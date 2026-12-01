@@ -1709,11 +1709,11 @@ export function useCodingAgentController({
             streamingDiffMapRef.current.set(preview.filePath, preview.diff);
             combinedDiff = Array.from(streamingDiffMapRef.current.values()).join('\n');
           }
-          const parsed = parseUnifiedDiff(combinedDiff);
-          if (parsed.files.length > 0) {
+          const parsedFiles = parseUnifiedDiff(combinedDiff);
+          if (parsedFiles.length > 0) {
             setStreamingDiffPreview({
               raw: combinedDiff,
-              files: parsed.files,
+              files: parsedFiles,
               isFinal: preview.isFinal,
               updatedAt: Date.now(),
             });
@@ -2667,8 +2667,7 @@ export function useCodingAgentController({
       onError('Select at least one hunk before applying.');
       return;
     }
-    const parsed = parseUnifiedDiff(trimmed);
-    const files = parsed.files;
+    const files = parseUnifiedDiff(trimmed);
     if (files.length === 0) {
       onError('Selected hunks did not produce a valid unified diff.');
       return;
@@ -2692,8 +2691,6 @@ export function useCodingAgentController({
           ...proposal,
           state: approved.state,
           lifecycleState: approved.lifecycleState,
-          proposalId: approved.proposalId || proposal.proposalId,
-          manifestHash: approved.manifestHash || proposal.manifestHash,
           runtime: approved.runtime || proposal.runtime,
         };
         setProposal(updatedProposal);
@@ -2755,8 +2752,6 @@ export function useCodingAgentController({
         ...selectiveProposal,
         state: approved.state,
         lifecycleState: approved.lifecycleState,
-        proposalId: approved.proposalId || selectiveProposal.proposalId,
-        manifestHash: approved.manifestHash || selectiveProposal.manifestHash,
         runtime: approved.runtime || selectiveProposal.runtime,
       };
       setProposal(updatedSelectiveProposal);

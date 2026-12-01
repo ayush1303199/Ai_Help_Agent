@@ -47,10 +47,20 @@ const ALLOWLISTED_DOC_DOMAINS = Object.freeze(new Set([
   'typescriptlang.org',
   'docs.python.org',
   'registry.npmjs.org',
+  'pypi.org',
   'crates.io',
   'docs.rs',
   'pkg.go.dev',
   'go.dev',
+  'react.dev',
+  'nextjs.org',
+  'tailwindcss.com',
+  'vitejs.dev',
+  'docs.stripe.com',
+  'stripe.com',
+  'fastapi.tiangolo.com',
+  'docs.pydantic.dev',
+  'raw.githubusercontent.com',
   'localhost',
   '127.0.0.1',
 ]));
@@ -445,6 +455,107 @@ async function augmentDiagnosisWithResearch(diagnosis, options = {}) {
   };
 }
 
+const FRAMEWORK_DOC_CATALOG = Object.freeze([
+  { keywords: ['tailwind', 'tailwindcss'], url: 'https://tailwindcss.com/docs/installation' },
+  { keywords: ['next.js', 'nextjs', 'app router'], url: 'https://nextjs.org/docs/app' },
+  { keywords: ['react', 'usestate', 'useeffect'], url: 'https://react.dev/reference/react' },
+  { keywords: ['vite', 'vitejs'], url: 'https://vitejs.dev/guide/' },
+  { keywords: ['stripe'], url: 'https://docs.stripe.com/api' },
+  { keywords: ['fastapi'], url: 'https://fastapi.tiangolo.com/' },
+  { keywords: ['pydantic'], url: 'https://docs.pydantic.dev/latest/' },
+  { keywords: ['typescript', 'tsconfig'], url: 'https://www.typescriptlang.org/docs/' },
+  { keywords: ['python', 'asyncio', 'pathlib'], url: 'https://docs.python.org/3/library/index.html' },
+  { keywords: ['node', 'nodejs'], url: 'https://nodejs.org/docs/latest/api/' },
+]);
+
+function resolveDocumentationSuggestions(query = '', packageName = '') {
+  const lowered = `${query || ''} ${packageName || ''}`.toLowerCase();
+  const suggestions = [];
+  for (const entry of FRAMEWORK_DOC_CATALOG) {
+    if (entry.keywords.some((kw) => lowered.includes(kw))) {
+      suggestions.push(entry.url);
+    }
+  }
+  const cleanPkg = String(packageName || '').trim();
+  if (cleanPkg && /^[a-z0-9@._/-]+$/i.test(cleanPkg)) {
+    if (!cleanPkg.includes('..')) {
+      suggestions.push(`https://registry.npmjs.org/${encodeURIComponent(cleanPkg)}`);
+      suggestions.push(`https://pypi.org/pypi/${encodeURIComponent(cleanPkg)}/json`);
+    }
+  }
+  return Array.from(new Set(suggestions));
+}
+
+async function searchDocumentationWeb(query, options = {}) {
+  const cleanQuery = String(query || '').trim().slice(0, 300);
+  const offlineHit = cleanQuery ? defaultLocalStore.lookup(cleanQuery) : null;
+  const targetUrl = typeof options.url === 'string' ? options.url.trim() : '';
+  const packageName = typeof options.packageName === 'string' ? options.packageName.trim() : '';
+  const suggestedUrls = resolveDocumentationSuggestions(cleanQuery, packageName);
+  const fetcher = options.customFetcher || null;
+  const includeLiveWeb = options.includeLiveWeb === true;
+
+  let fetchedDocumentation = null;
+  if (targetUrl) {
+    fetchedDocumentation = await fetchReadOnlyDocumentation(targetUrl, {
+      customFetcher: fetcher,
+      timeoutMs: options.timeoutMs,
+    });
+  } else if (includeLiveWeb && !offlineHit && suggestedUrls.length > 0) {
+    fetchedDocumentation = await fetchReadOnlyDocumentation(suggestedUrls[0], {
+      customFetcher: fetcher,
+      timeoutMs: options.timeoutMs,
+    });
+  }
+
+  let liveSearchResults = [];
+  let searchStatus = offlineHit || (fetchedDocumentation && fetchedDocumentation.status === RESEARCH_STATUSES.SUCCESS)
+    ? RESEARCH_STATUSES.SUCCESS
+    : RESEARCH_STATUSES.NO_RESULTS;
+
+  if (includeLiveWeb && typeof options.searchEndpoint === 'string' && options.searchEndpoint.trim() && cleanQuery) {
+    try {
+      const searchRes = await fetch(options.searchEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: cleanQuery, start: 1 }),
+        signal: AbortSignal.timeout(Math.min(options.timeoutMs || DEFAULT_TIMEOUT_MS, 5000)),
+      });
+      if (searchRes.ok) {
+        const body = await searchRes.json();
+        if (Array.isArray(body?.results)) {
+          liveSearchResults = body.results.slice(0, 5).map((item) => ({
+            title: sanitizeDocContent(String(item?.title || '')).slice(0, 160),
+            url: String(item?.link || item?.url || ''),
+            snippet: sanitizeDocContent(String(item?.snippet || '')).slice(0, 500),
+            allowlistedForFetch: isDomainAllowed(String(item?.link || item?.url || '')),
+          }));
+          if (liveSearchResults.length > 0) {
+            searchStatus = RESEARCH_STATUSES.SUCCESS;
+          }
+        }
+      }
+    } catch {
+      // Search endpoint optional; preserve offline & suggested URL fallback
+    }
+  }
+
+  return {
+    status: searchStatus,
+    query: cleanQuery,
+    allowlistedDomains: [...ALLOWLISTED_DOC_DOMAINS],
+    suggestedUrls,
+    offlineMatch: offlineHit,
+    fetchedDocumentation,
+    liveSearchResults,
+    trust: {
+      isExternal: true,
+      untrusted: true,
+      evidenceTier: RESEARCH_EVIDENCE_TIER,
+    },
+  };
+}
+
 module.exports = {
   RESEARCH_EVIDENCE_TIER,
   RESEARCH_STATUSES,
@@ -456,6 +567,8 @@ module.exports = {
   isDomainAllowed,
   createResearchQuery,
   fetchReadOnlyDocumentation,
+  resolveDocumentationSuggestions,
+  searchDocumentationWeb,
   LocalDocumentationStore,
   defaultLocalStore,
   augmentDiagnosisWithResearch,

@@ -4195,6 +4195,76 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                 UNIVERSAL_INDEX.scan_and_update(str(root), max_files=200)
             res = UNIVERSAL_CODE_GRAPH.get_type_info(symbol, file_path=file_path_arg, project_root=str(root))
             return {"ok": True, "data": SecretProtector.redact_data(res)}
+        elif canonical in ("verify_browser_route", "browser_verify", "check_route"):
+            import urllib.request
+            import urllib.parse
+            raw_url = str(args.get("url") or "").strip()
+            route = str(args.get("route") or "/").strip() or "/"
+            if not route.startswith("/"):
+                route = "/" + route
+            port = args.get("port")
+            host = "127.0.0.1"
+            if raw_url:
+                parsed_url = urllib.parse.urlparse(raw_url)
+                if parsed_url.scheme not in ("http", "https") or parsed_url.hostname not in ("localhost", "127.0.0.1"):
+                    return {"ok": False, "error": {"code": "LOOPBACK_ONLY", "message": "Only localhost/127.0.0.1 URLs are permitted."}}
+                host = parsed_url.hostname
+                port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
+                route = (parsed_url.path or "/") + (f"?{parsed_url.query}" if parsed_url.query else "")
+            if not isinstance(port, int) or port < 1 or port > 65535:
+                return {"ok": False, "error": {"code": "PORT_REQUIRED", "message": "A valid localhost port (1-65535) is required."}}
+            target_url = f"http://{host}:{port}{route}"
+            try:
+                req = urllib.request.Request(target_url, headers={"User-Agent": "CodingAgent-Verifier/1.0"})
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    body = resp.read(4096).decode("utf-8", errors="replace")
+                    return {
+                        "ok": 200 <= resp.status < 400,
+                        "data": {
+                            "ok": 200 <= resp.status < 400,
+                            "statusCode": resp.status,
+                            "bodySnippet": SecretProtector.redact_text(body[:500]),
+                            "capabilityMode": "HTTP_DOM_FALLBACK",
+                        },
+                    }
+            except Exception as err:
+                return {"ok": False, "data": {"ok": False, "error": SecretProtector.redact_text(str(err))[:300], "classification": "CONNECTION_REFUSED"}}
+        elif canonical in ("research_docs", "docs_search", "fetch_docs", "web_search", "search_web", "search_docs", "fetch_web_docs"):
+            query_text = str(args.get("query") or "").strip()
+            return {
+                "ok": True,
+                "data": {
+                    "query": query_text,
+                    "allowlistedDomains": [
+                        "nodejs.org", "developer.mozilla.org", "www.typescriptlang.org",
+                        "docs.python.org", "registry.npmjs.org", "pypi.org",
+                        "crates.io", "docs.rs", "pkg.go.dev", "react.dev",
+                        "nextjs.org", "tailwindcss.com", "vitejs.dev", "docs.stripe.com",
+                        "fastapi.tiangolo.com", "docs.pydantic.dev",
+                    ],
+                    "trust": {"isExternal": True, "untrusted": True, "evidenceTier": "EXTERNAL_DOCUMENTATION"},
+                },
+            }
+        elif canonical in ("save_memory", "write_scratchpad", "remember"):
+            root = str(_resolve_coding_project_root(project_root))
+            res = UNIVERSAL_MEMORY.save_scratchpad_entry(
+                project_root=root,
+                key=str(args.get("key") or ""),
+                note=str(args.get("note") or args.get("content") or ""),
+                category=str(args.get("category") or "scratchpad"),
+                source="agent",
+                tags=args.get("tags") if isinstance(args.get("tags"), list) else None,
+            )
+            return {"ok": True, "data": res}
+        elif canonical in ("read_memory", "read_scratchpad", "recall"):
+            root = str(_resolve_coding_project_root(project_root))
+            entries = UNIVERSAL_MEMORY.read_scratchpad_entries(
+                project_root=root,
+                category=args.get("category"),
+                query=args.get("query"),
+                limit=int(args.get("limit") or 30),
+            )
+            return {"ok": True, "data": {"entries": entries, "count": len(entries)}}
         elif canonical == "get_context":
             return {
                 "ok": False,
@@ -4407,6 +4477,85 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
         }
     except Exception as ex:
         return {"ok": False, "error": {"code": "CODING_TOOL_FAILED", "message": str(ex)}}
+
+
+def _memory_project_root(request: Request, explicit_root: Optional[str] = None) -> str:
+    origin = request.headers.get("origin")
+    candidate = explicit_root.strip() if isinstance(explicit_root, str) and explicit_root.strip() else None
+    if not candidate:
+        header_root = request.headers.get("x-coding-project-root")
+        if header_root and header_root.strip():
+            candidate = header_root.strip()
+    if origin in TRUSTED_RENDERER_ORIGINS:
+        try:
+            return str(_resolve_coding_project_root(candidate, request=request))
+        except HTTPException as exc:
+            if exc.status_code == 409 and candidate is None:
+                return ""
+            raise
+    if candidate:
+        return str(_resolve_coding_project_root(candidate, request=request))
+    backend_state = get_backend_project_state()
+    if backend_state.get("attached") and backend_state.get("projectRoot"):
+        return str(_resolve_coding_project_root(str(backend_state["projectRoot"]), request=request))
+    return ""
+
+
+@app.get("/api/coding/memory")
+async def get_coding_memory_endpoint(
+    request: Request,
+    projectRoot: Optional[str] = None,
+    category: Optional[str] = None,
+    query: Optional[str] = None,
+) -> Dict[str, Any]:
+    root = _memory_project_root(request, projectRoot)
+    if not root:
+        return {"ok": True, "entries": [], "count": 0, "projectRoot": None}
+    entries = UNIVERSAL_MEMORY.read_scratchpad_entries(
+        project_root=root,
+        category=category,
+        query=query,
+        limit=50,
+    )
+    return {"ok": True, "entries": entries, "count": len(entries), "projectRoot": root}
+
+
+@app.post("/api/coding/memory")
+async def save_coding_memory_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    root = _memory_project_root(request, payload.get("projectRoot") if isinstance(payload, dict) else None)
+    if not root:
+        raise HTTPException(status_code=400, detail="Attach a project before saving project memory.")
+    key = str(payload.get("key") or "").strip()
+    note = str(payload.get("note") or "").strip()
+    category = str(payload.get("category") or "scratchpad").strip()
+    tags = payload.get("tags") if isinstance(payload.get("tags"), list) else None
+    try:
+        saved = UNIVERSAL_MEMORY.save_scratchpad_entry(
+            project_root=root,
+            key=key,
+            note=note,
+            category=category,
+            source="user",
+            tags=tags,
+        )
+    except ValueError as err:
+        raise HTTPException(status_code=422, detail=str(err)) from err
+    entries = UNIVERSAL_MEMORY.read_scratchpad_entries(project_root=root, limit=50)
+    return {"ok": True, **saved, "entries": entries, "projectRoot": root}
+
+
+@app.delete("/api/coding/memory")
+async def delete_coding_memory_endpoint(
+    request: Request,
+    key: str,
+    projectRoot: Optional[str] = None,
+) -> Dict[str, Any]:
+    root = _memory_project_root(request, projectRoot)
+    if not root:
+        return {"ok": False, "deleted": False, "entries": []}
+    deleted = UNIVERSAL_MEMORY.delete_scratchpad_entry(project_root=root, key=key)
+    entries = UNIVERSAL_MEMORY.read_scratchpad_entries(project_root=root, limit=50)
+    return {"ok": True, "deleted": deleted, "entries": entries, "projectRoot": root}
 
 
 @app.post("/api/settings/provider")

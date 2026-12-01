@@ -980,17 +980,214 @@ class MemoryStatus:
 
 class CodingMemorySystem:
     """
-    4-Tier Persistent Coding Memory:
+    4-Tier Persistent Coding Memory + Per-Project Context Scratchpad:
     1. Repository Memory (architecture, conventions, build commands, test patterns)
     2. Task Memory (goal, hypotheses, investigated files, failed attempts)
     3. Session Memory (active files, tool results, unresolved questions)
     4. Knowledge Memory (validated framework behaviors, documentation references)
+    5. Project Scratchpad (disk-persisted architecture rules, decisions, fixes, notes)
     """
-    def __init__(self):
+    MAX_ENTRIES_PER_PROJECT = 80
+    VALID_CATEGORIES = ("architecture", "decision", "fix", "rule", "scratchpad")
+
+    def __init__(self, store_path: Optional[Path] = None):
         self.repository_memory: List[Dict[str, Any]] = []
-        self.task_memory: Dict[str, List[Dict[str, Any]]] = {} # task_id -> list
-        self.session_memory: Dict[str, Dict[str, Any]] = {} # session_id -> dict
+        self.task_memory: Dict[str, List[Dict[str, Any]]] = {}  # task_id -> list
+        self.session_memory: Dict[str, Dict[str, Any]] = {}  # session_id -> dict
         self.knowledge_memory: List[Dict[str, Any]] = []
+        self._lock = threading.RLock()
+        self._store_path_override = Path(store_path) if store_path else None
+        self._scratchpad_by_project: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self._loaded_path: Optional[Path] = None
+
+    def _resolve_store_path(self) -> Path:
+        if self._store_path_override is not None:
+            return self._store_path_override
+        explicit = os.getenv("AI_CODING_MEMORY_PATH", "").strip()
+        if explicit:
+            return Path(explicit)
+        state_path = os.getenv("AI_CODING_PROJECT_STATE_PATH", "").strip()
+        if state_path:
+            return Path(state_path).parent / "coding-memory-scratchpad.json"
+        return Path.home() / ".ai-help-agent" / "coding-memory-scratchpad.json"
+
+    @staticmethod
+    def project_key(project_root: Optional[str]) -> str:
+        raw = str(project_root or "").strip()
+        if not raw:
+            return "_global"
+        try:
+            normalized = str(Path(raw).resolve()).replace("\\", "/").lower()
+        except Exception:
+            normalized = raw.replace("\\", "/").lower()
+        return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
+
+    def _ensure_loaded(self) -> None:
+        target = self._resolve_store_path()
+        if self._loaded_path == target:
+            return
+        self._scratchpad_by_project = {}
+        self._loaded_path = target
+        try:
+            raw = target.read_text(encoding="utf-8")
+            data = json.loads(raw)
+            if isinstance(data, dict) and isinstance(data.get("projects"), dict):
+                for pkey, entry_list in data["projects"].items():
+                    if not isinstance(pkey, str) or not isinstance(entry_list, list):
+                        continue
+                    bucket: Dict[str, Dict[str, Any]] = {}
+                    for item in entry_list[:self.MAX_ENTRIES_PER_PROJECT]:
+                        if isinstance(item, dict) and isinstance(item.get("key"), str):
+                            bucket[item["key"]] = item
+                    if bucket:
+                        self._scratchpad_by_project[pkey] = bucket
+        except FileNotFoundError:
+            return
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            logger.warning("Persisted Coding memory scratchpad could not be loaded: %s", type(exc).__name__)
+
+    def _persist_store(self) -> bool:
+        target = self._resolve_store_path()
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "version": 1,
+                "updatedAt": time.time(),
+                "projects": {
+                    pkey: sorted(
+                        bucket.values(),
+                        key=lambda item: float(item.get("updatedAt") or 0),
+                        reverse=True,
+                    )[:self.MAX_ENTRIES_PER_PROJECT]
+                    for pkey, bucket in self._scratchpad_by_project.items()
+                },
+            }
+            tmp_path = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_path, target)
+            return True
+        except OSError as exc:
+            logger.warning("Coding memory scratchpad could not be persisted: %s", type(exc).__name__)
+            return False
+
+    def save_scratchpad_entry(
+        self,
+        project_root: Optional[str],
+        key: str,
+        note: str,
+        category: str = "scratchpad",
+        source: str = "agent",
+        tags: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        clean_key = SecretProtector.redact_text(str(key or "").strip())[:120]
+        clean_note = SecretProtector.redact_text(str(note or "").strip())[:2500]
+        if not clean_key:
+            raise ValueError("INVALID_MEMORY_KEY: save_memory requires a non-empty key.")
+        if not clean_note:
+            raise ValueError("INVALID_MEMORY_NOTE: save_memory requires a non-empty note.")
+        clean_cat = str(category or "scratchpad").strip().lower()
+        if clean_cat not in self.VALID_CATEGORIES:
+            clean_cat = "scratchpad"
+        clean_tags = [
+            SecretProtector.redact_text(str(t).strip())[:40]
+            for t in (tags if isinstance(tags, list) else [])
+            if str(t).strip()
+        ][:8]
+
+        now = time.time()
+        with self._lock:
+            self._ensure_loaded()
+            pkey = self.project_key(project_root)
+            bucket = self._scratchpad_by_project.setdefault(pkey, {})
+            existing = bucket.get(clean_key)
+            entry = {
+                "key": clean_key,
+                "note": clean_note,
+                "category": clean_cat,
+                "source": str(source or "agent")[:40],
+                "tags": clean_tags,
+                "createdAt": existing.get("createdAt", now) if isinstance(existing, dict) else now,
+                "updatedAt": now,
+            }
+            bucket[clean_key] = entry
+            if len(bucket) > self.MAX_ENTRIES_PER_PROJECT:
+                ordered = sorted(
+                    bucket.items(),
+                    key=lambda kv: float(kv[1].get("updatedAt") or 0),
+                    reverse=True,
+                )[:self.MAX_ENTRIES_PER_PROJECT]
+                self._scratchpad_by_project[pkey] = dict(ordered)
+            persisted = self._persist_store()
+            return {
+                "ok": True,
+                "persisted": persisted,
+                "entry": entry,
+                "totalEntries": len(self._scratchpad_by_project[pkey]),
+            }
+
+    def read_scratchpad_entries(
+        self,
+        project_root: Optional[str],
+        category: Optional[str] = None,
+        query: Optional[str] = None,
+        limit: int = 30,
+    ) -> List[Dict[str, Any]]:
+        clean_cat = str(category or "").strip().lower() or None
+        clean_query = str(query or "").strip().lower()
+        with self._lock:
+            self._ensure_loaded()
+            pkey = self.project_key(project_root)
+            bucket = self._scratchpad_by_project.get(pkey, {})
+            items = sorted(
+                bucket.values(),
+                key=lambda item: float(item.get("updatedAt") or 0),
+                reverse=True,
+            )
+            results: List[Dict[str, Any]] = []
+            for item in items:
+                if clean_cat and str(item.get("category") or "").lower() != clean_cat:
+                    continue
+                if clean_query:
+                    haystack = f"{item.get('key', '')} {item.get('note', '')} {' '.join(item.get('tags') or [])}".lower()
+                    if clean_query not in haystack:
+                        continue
+                results.append(dict(item))
+                if len(results) >= max(1, min(limit, 80)):
+                    break
+            return results
+
+    def delete_scratchpad_entry(self, project_root: Optional[str], key: str) -> bool:
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            return False
+        with self._lock:
+            self._ensure_loaded()
+            pkey = self.project_key(project_root)
+            bucket = self._scratchpad_by_project.get(pkey)
+            if not bucket or clean_key not in bucket:
+                return False
+            del bucket[clean_key]
+            self._persist_store()
+            return True
+
+    def format_project_memory_context(
+        self,
+        project_root: Optional[str],
+        max_chars: int = 1600,
+        max_entries: int = 12,
+    ) -> str:
+        entries = self.read_scratchpad_entries(project_root, limit=max_entries)
+        if not entries:
+            return ""
+        lines: List[str] = []
+        used = 0
+        for item in entries:
+            line = f"- [{item.get('category', 'scratchpad')}] {item.get('key')}: {item.get('note')}"
+            if used + len(line) + 1 > max_chars:
+                break
+            lines.append(line)
+            used += len(line) + 1
+        return "\n".join(lines)
 
     def record_repository_fact(self, key: str, value: Any, source: str = "discovery") -> Dict[str, Any]:
         fact = {
@@ -1448,6 +1645,12 @@ class CanonicalCapability:
     LSP_HOVER = "LSP_HOVER"
     FAST_DIAGNOSTICS = "FAST_DIAGNOSTICS"
     FILE_EDIT = "FILE_EDIT"
+    SUBAGENT_DELEGATE = "SUBAGENT_DELEGATE"
+    BROWSER_VERIFY = "BROWSER_VERIFY"
+    DOCS_RESEARCH = "DOCS_RESEARCH"
+    WEB_SEARCH = "WEB_SEARCH"
+    MEMORY_SAVE = "MEMORY_SAVE"
+    MEMORY_READ = "MEMORY_READ"
     DATABASE_QUERY = "DATABASE_QUERY"
     DATABASE_EXPLAIN = "DATABASE_EXPLAIN"
     DATABASE_LIST_TABLES = "DATABASE_LIST_TABLES"
@@ -1516,6 +1719,27 @@ class CapabilityIntelligenceEngine:
         "type_info": CanonicalCapability.LSP_HOVER,
         "edit_file": CanonicalCapability.FILE_EDIT,
         "propose_edit": CanonicalCapability.FILE_EDIT,
+        "delegate_subagent": CanonicalCapability.SUBAGENT_DELEGATE,
+        "subagent": CanonicalCapability.SUBAGENT_DELEGATE,
+        "delegate": CanonicalCapability.SUBAGENT_DELEGATE,
+        "spawn_subagent": CanonicalCapability.SUBAGENT_DELEGATE,
+        "verify_browser_route": CanonicalCapability.BROWSER_VERIFY,
+        "browser_verify": CanonicalCapability.BROWSER_VERIFY,
+        "check_route": CanonicalCapability.BROWSER_VERIFY,
+        "inspect_browser": CanonicalCapability.BROWSER_VERIFY,
+        "research_docs": CanonicalCapability.DOCS_RESEARCH,
+        "docs_search": CanonicalCapability.DOCS_RESEARCH,
+        "fetch_docs": CanonicalCapability.DOCS_RESEARCH,
+        "web_search": CanonicalCapability.WEB_SEARCH,
+        "search_web": CanonicalCapability.WEB_SEARCH,
+        "search_docs": CanonicalCapability.WEB_SEARCH,
+        "fetch_web_docs": CanonicalCapability.WEB_SEARCH,
+        "save_memory": CanonicalCapability.MEMORY_SAVE,
+        "write_scratchpad": CanonicalCapability.MEMORY_SAVE,
+        "remember": CanonicalCapability.MEMORY_SAVE,
+        "read_memory": CanonicalCapability.MEMORY_READ,
+        "read_scratchpad": CanonicalCapability.MEMORY_READ,
+        "recall": CanonicalCapability.MEMORY_READ,
         "execute_sql": CanonicalCapability.DATABASE_QUERY,
         "inspect_database_schema": CanonicalCapability.DATABASE_QUERY,
         "run_query": CanonicalCapability.DATABASE_QUERY,
@@ -1548,6 +1772,12 @@ class CapabilityIntelligenceEngine:
         CanonicalCapability.LSP_HOVER: {"resource": "CODE"},
         CanonicalCapability.FAST_DIAGNOSTICS: {"resource": "CODE"},
         CanonicalCapability.FILE_EDIT: {"resource": "CODE"},
+        CanonicalCapability.SUBAGENT_DELEGATE: {"resource": "PROJECT"},
+        CanonicalCapability.BROWSER_VERIFY: {"resource": "BROWSER"},
+        CanonicalCapability.DOCS_RESEARCH: {"resource": "CODE"},
+        CanonicalCapability.WEB_SEARCH: {"resource": "CODE"},
+        CanonicalCapability.MEMORY_SAVE: {"resource": "PROJECT"},
+        CanonicalCapability.MEMORY_READ: {"resource": "PROJECT"},
         CanonicalCapability.DATABASE_QUERY: {"resource": "DATABASE"},
         CanonicalCapability.DATABASE_EXPLAIN: {"resource": "DATABASE"},
         CanonicalCapability.DATABASE_LIST_TABLES: {"resource": "DATABASE"},
@@ -1570,6 +1800,12 @@ class CapabilityIntelligenceEngine:
         CanonicalCapability.LSP_HOVER: ["get_type_info"],
         CanonicalCapability.FAST_DIAGNOSTICS: ["fast_diagnostics"],
         CanonicalCapability.FILE_EDIT: ["edit_file"],
+        CanonicalCapability.SUBAGENT_DELEGATE: ["delegate_subagent"],
+        CanonicalCapability.BROWSER_VERIFY: ["verify_browser_route"],
+        CanonicalCapability.DOCS_RESEARCH: ["research_docs"],
+        CanonicalCapability.WEB_SEARCH: ["web_search"],
+        CanonicalCapability.MEMORY_SAVE: ["save_memory"],
+        CanonicalCapability.MEMORY_READ: ["read_memory"],
         CanonicalCapability.DATABASE_QUERY: ["execute_sql"],
         CanonicalCapability.DATABASE_EXPLAIN: ["execute_sql"],
         CanonicalCapability.DATABASE_LIST_TABLES: ["execute_sql"],
@@ -11919,3 +12155,173 @@ UNIVERSAL_CODE_GRAPH = LazyCodeGraph(UNIVERSAL_INDEX)
 UNIVERSAL_SEARCH_ROUTER = AdaptiveSearchRouter()
 UNIVERSAL_DB_ENGINE = DatabaseIntelligenceEngine()
 UNIVERSAL_EVENT_STREAM = EvidenceEventStream()
+
+
+class SubagentCoordinator:
+    """
+    Bounded internal specialist helper for the single authoritative Coding Agent owner.
+    Supports role-scoped micro-ReAct subtasks (`researcher`, `coder`, `verifier`, `browser`)
+    without delegating core task ownership or bypassing developerAgent.cjs proposal/approval gates.
+    """
+
+    MAX_ROUNDS = 4
+    VALID_ROLES = ("researcher", "coder", "verifier", "browser")
+
+    ROLE_TOOLS: Dict[str, Tuple[str, ...]] = {
+        "researcher": (
+            "list_directory",
+            "read_file",
+            "search_code",
+            "semantic_search",
+            "get_context",
+            "get_repository_map",
+            "search_symbols",
+            "find_references",
+            "get_file_outline",
+            "find_callers",
+            "find_callees",
+            "get_call_graph",
+            "goto_definition",
+            "get_type_info",
+            "research_docs",
+            "web_search",
+            "read_memory",
+        ),
+        "coder": (
+            "read_file",
+            "get_file_outline",
+            "goto_definition",
+            "get_type_info",
+            "fast_diagnostics",
+            "edit_file",
+            "read_memory",
+            "save_memory",
+        ),
+        "verifier": (
+            "fast_diagnostics",
+            "run_verification",
+            "read_file",
+            "search_code",
+            "get_call_graph",
+            "read_memory",
+        ),
+        "browser": (
+            "verify_browser_route",
+            "read_file",
+            "search_code",
+        ),
+    }
+
+    ROLE_DESCRIPTIONS: Dict[str, str] = {
+        "researcher": (
+            "You are the bounded Researcher specialist operating under the single Coding Agent owner. "
+            "Inspect relevant files, call graphs, definitions, and external documentation snippets when needed. "
+            "Do NOT fabricate file paths or edits. Return a concise factual summary of exact findings."
+        ),
+        "coder": (
+            "You are the bounded Coder specialist operating under the single Coding Agent owner. "
+            "Inspect target files and LSP types, stage minimal edits via `edit_file`, and validate them with "
+            "`fast_diagnostics`. Never claim files were written to disk—only report staged diffs and findings."
+        ),
+        "verifier": (
+            "You are the bounded Verifier specialist operating under the single Coding Agent owner. "
+            "Run `fast_diagnostics` and allowlisted `run_verification` checks, and inspect failing locations. "
+            "Report exact pass/fail status, error codes, and line numbers."
+        ),
+        "browser": (
+            "You are the bounded Browser Verification specialist operating under the single Coding Agent owner. "
+            "Inspect local project routes via `verify_browser_route` and related frontend route files. "
+            "Report HTTP status, route classification, and any observed console/DOM limitations honestly."
+        ),
+    }
+
+    @classmethod
+    def normalize_delegation(cls, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        raw_role = str(
+            arguments.get("role")
+            or arguments.get("specialist")
+            or arguments.get("agent")
+            or "researcher"
+        ).strip().lower()
+        role_aliases = {
+            "research": "researcher",
+            "investigator": "researcher",
+            "explorer": "researcher",
+            "code": "coder",
+            "editor": "coder",
+            "implementer": "coder",
+            "verify": "verifier",
+            "tester": "verifier",
+            "qa": "verifier",
+            "web": "browser",
+            "ui": "browser",
+        }
+        role = role_aliases.get(raw_role, raw_role)
+        if role not in cls.VALID_ROLES:
+            raise ValueError(
+                f"INVALID_SUBAGENT_ROLE: '{raw_role}' must be one of {', '.join(cls.VALID_ROLES)}."
+            )
+        task = str(arguments.get("task") or arguments.get("objective") or arguments.get("prompt") or "").strip()
+        if not task:
+            raise ValueError("INVALID_SUBAGENT_TASK: delegate_subagent requires a non-empty task description.")
+        raw_targets = arguments.get("targetPaths") or arguments.get("targets") or arguments.get("files") or []
+        target_paths = [
+            str(item).strip()[:300]
+            for item in (raw_targets if isinstance(raw_targets, list) else [raw_targets])
+            if str(item).strip()
+        ][:12]
+        route = str(arguments.get("route") or "").strip()[:300]
+        return {
+            "role": role,
+            "task": task[:2000],
+            "targetPaths": target_paths,
+            "route": route,
+        }
+
+    @classmethod
+    def is_tool_allowed(cls, role: str, canonical_tool: str) -> bool:
+        allowed = cls.ROLE_TOOLS.get(role, ())
+        return canonical_tool in allowed and canonical_tool != "delegate_subagent"
+
+    @classmethod
+    def filter_tools_for_role(cls, all_tools: List[Dict[str, Any]], role: str) -> List[Dict[str, Any]]:
+        allowed = set(cls.ROLE_TOOLS.get(role, ()))
+        return [
+            tool for tool in all_tools
+            if isinstance(tool, dict)
+            and (tool.get("function") or {}).get("name") in allowed
+            and (tool.get("function") or {}).get("name") != "delegate_subagent"
+        ]
+
+    @classmethod
+    def build_role_messages(
+        cls,
+        role: str,
+        task: str,
+        project_root: str,
+        scope: str,
+        target_paths: Optional[List[str]] = None,
+        route: str = "",
+    ) -> List[Dict[str, Any]]:
+        role_guide = cls.ROLE_DESCRIPTIONS.get(role, cls.ROLE_DESCRIPTIONS["researcher"])
+        details = [
+            f"Attached project root: {project_root or '.'}",
+            f"Active scope: {scope or '.'}",
+            f"Specialist role: {role}",
+            f"Assigned bounded objective: {task}",
+        ]
+        if target_paths:
+            details.append(f"Suggested target files: {', '.join(target_paths)}")
+        if route:
+            details.append(f"Target local route: {route}")
+        details.append(
+            f"Stay strictly within {cls.MAX_ROUNDS} tool rounds and report only facts observed from tools."
+        )
+        return [
+            {"role": "system", "content": role_guide},
+            {"role": "user", "content": "\n".join(details)},
+        ]
+
+
+UNIVERSAL_SUBAGENT_COORDINATOR = SubagentCoordinator()
+

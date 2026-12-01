@@ -1585,6 +1585,12 @@ export class CodingAgentTransport {
         name = 'goto_definition';
       } else if (name === 'lsp_hover' || name === 'hover_info' || name === 'type_info') {
         name = 'get_type_info';
+      } else if (name === 'browser_verify' || name === 'check_route' || name === 'inspect_browser') {
+        name = 'verify_browser_route';
+      } else if (name === 'docs_search' || name === 'fetch_docs') {
+        name = 'research_docs';
+      } else if (name === 'search_web' || name === 'search_docs' || name === 'fetch_web_docs') {
+        name = 'web_search';
       }
 
       // Argument aliases

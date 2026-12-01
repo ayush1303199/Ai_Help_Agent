@@ -427,20 +427,27 @@ function buildUnifiedDiffPreview({
     return null;
   }
 
+  const simulated = normOrig.slice(0, normMatchIndex)
+    + normReplacement
+    + normOrig.slice(normMatchIndex + normTarget.length);
   const origLines = normOrig.split('\n');
-  const prefix = normOrig.slice(0, normMatchIndex);
-  const startLineIdx = prefix === '' ? 0 : prefix.split('\n').length - 1;
-  const targetLines = normTarget.split('\n');
-  const replacementLines = normReplacement.split('\n');
+  const simLines = simulated.split('\n');
+
+  const startLineIdx = normOrig.slice(0, normMatchIndex).split('\n').length - 1;
+  const origEndIdx = normOrig.slice(0, normMatchIndex + normTarget.length).split('\n').length - 1;
+  const simEndIdx = (normOrig.slice(0, normMatchIndex) + normReplacement).split('\n').length - 1;
+
+  const removedLines = origLines.slice(startLineIdx, origEndIdx + 1);
+  const addedLines = simLines.slice(startLineIdx, simEndIdx + 1);
 
   const ctxBeforeStart = Math.max(0, startLineIdx - contextLines);
   const ctxBefore = origLines.slice(ctxBeforeStart, startLineIdx);
-  const afterStartIdx = startLineIdx + targetLines.length;
+  const afterStartIdx = origEndIdx + 1;
   const ctxAfterEnd = Math.min(origLines.length, afterStartIdx + contextLines);
   const ctxAfter = origLines.slice(afterStartIdx, ctxAfterEnd);
 
-  const oldCount = ctxBefore.length + targetLines.length + ctxAfter.length;
-  const newCount = ctxBefore.length + replacementLines.length + ctxAfter.length;
+  const oldCount = ctxBefore.length + removedLines.length + ctxAfter.length;
+  const newCount = ctxBefore.length + addedLines.length + ctxAfter.length;
   const oldStart = ctxBeforeStart + 1;
   const newStart = ctxBeforeStart + 1;
 
@@ -450,8 +457,8 @@ function buildUnifiedDiffPreview({
     `+++ b/${rel}`,
     `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`,
     ...ctxBefore.map((l) => ` ${l}`),
-    ...targetLines.map((l) => `-${l}`),
-    ...replacementLines.map((l) => `+${l}`),
+    ...removedLines.map((l) => `-${l}`),
+    ...addedLines.map((l) => `+${l}`),
     ...ctxAfter.map((l) => ` ${l}`),
   ];
   return lines.join('\n');

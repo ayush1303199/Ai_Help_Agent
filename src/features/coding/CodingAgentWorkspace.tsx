@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { runtimeConfig } from '../../config/runtimeConfig';
 import type { CodingConversationState, CodingPatchRecord, CodingPreference } from './codingSessionStore';
 import type { CodingActivity, CodingActivityMessage, CodingProviderRecovery } from './codingTransport';
+import type { DeveloperDiffFile } from './codingDiff';
 import { InlineProposalActionCard } from './InlineProposalActionCard';
 import { CodingExecutionSettingsControl } from './CodingExecutionSettingsControl';
 import type { CodingExecutionSettings } from './codingExecutionSettings';
@@ -16,6 +17,7 @@ import { useWorkspaceFileViewer } from './workspace/viewer/useWorkspaceFileViewe
 import { WorkspaceFileViewerPanel } from './workspace/viewer/WorkspaceFileViewerPanel';
 import { WorkspaceReviewDiffPanel } from './workspace/review/WorkspaceReviewDiffPanel';
 import { WorkspaceBrowserPreviewPanel } from './workspace/browser/WorkspaceBrowserPreviewPanel';
+import { ProjectMemoryScratchpadSection } from './ProjectMemoryScratchpadSection';
 
 type WorkspaceResolution = 'UPDATE_AND_INTEGRATE' | 'REPLACE_TARGETS' | 'KEEP_AND_SCAFFOLD';
 
@@ -35,14 +37,22 @@ function codingActivityLabel(item: CodingActivity): string {
     if (item.action.tool === 'proposal_transaction') return 'Proposal transaction';
     if (item.action.tool === 'proposal_apply') return 'Applying approved proposal';
     if (item.action.tool === 'rollback') return 'Restoring approved snapshot';
+    if (item.action.tool === 'delegate_subagent') return 'Specialist delegation';
+    if (item.action.tool === 'save_memory') return 'Saved project memory';
+    if (item.action.tool === 'read_memory') return 'Read project memory';
   }
   switch (item.activityType) {
-    case 'SEARCHING': return 'Searched code';
+    case 'SEARCHING':
+      if (item.action.tool === 'web_search') return 'Searched live web docs';
+      return item.action.tool === 'research_docs' ? 'Researched documentation' : 'Searched code';
     case 'READING_FILE': return 'Read file';
     case 'DISCOVERING_REPOSITORY': return 'Explored directory';
     case 'INSPECTING_SYMBOL': return 'Inspected symbol';
     case 'TRACING_CALLER': return 'Traced references';
     case 'VERIFYING':
+      if (item.action.tool === 'verify_browser_route') {
+        return item.status === 'STARTED' ? 'Verifying local route' : 'Verified browser route';
+      }
       if (item.result?.exitCode !== undefined && item.result.exitCode !== null) {
         if (item.result.exitCode === 0) return 'Command succeeded';
         return `Command exited with code ${item.result.exitCode}`;
@@ -82,17 +92,21 @@ function codingActivityLabel(item: CodingActivity): string {
 function codingActivityIcon(item: CodingActivity): string {
   if (!('event' in item)) return '🧠';
   switch (item.activityType) {
-    case 'SEARCHING': return '🔍';
+    case 'SEARCHING':
+      if (item.action.tool === 'web_search') return '🌍';
+      return item.action.tool === 'research_docs' ? '📚' : '🔍';
     case 'READING_FILE': return '📄';
     case 'DISCOVERING_REPOSITORY': return '📁';
     case 'INSPECTING_SYMBOL': return '🏷️';
     case 'TRACING_CALLER': return '🔗';
-    case 'VERIFYING': return '⚡';
+    case 'VERIFYING': return item.action.tool === 'verify_browser_route' ? '🌐' : '⚡';
     case 'INSPECTING_DATABASE': return '🗄️';
     case 'PROPOSAL': return '✏️';
     case 'TOOL':
       if (item.action.tool === 'proposal_apply') return '✏️';
       if (item.action.tool === 'rollback') return '↩️';
+      if (item.action.tool === 'delegate_subagent') return '🤖';
+      if (item.action.tool === 'save_memory' || item.action.tool === 'read_memory') return '📝';
       return '🛠️';
     default: return '⚙️';
   }
@@ -1052,6 +1066,7 @@ export function CodingAgentWorkspace({
               </div>
               {codingPreferences.length === 0 ? <p className="mt-2 text-xs text-slate-500">No saved preferences.</p> : <div className="mt-2 space-y-1">{codingPreferences.map((preference) => <label key={preference.id} className="flex items-start gap-2 text-xs text-slate-300"><input type="checkbox" checked={preference.enabled} onChange={() => onToggleCodingPreference(preference.id)} className="mt-0.5" /><span><span className="mr-2 text-[10px] uppercase text-sky-300">{preference.category}</span>{preference.text}</span></label>)}</div>}
             </div>
+            <ProjectMemoryScratchpadSection projectRoot={projectRoot} />
           </div>
           </details>
               </div>

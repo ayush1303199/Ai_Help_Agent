@@ -3374,6 +3374,12 @@ app.whenReady().then(async () => {
       name = 'goto_definition';
     } else if (name === 'lsp_hover' || name === 'hover_info' || name === 'type_info') {
       name = 'get_type_info';
+    } else if (name === 'browser_verify' || name === 'check_route' || name === 'inspect_browser') {
+      name = 'verify_browser_route';
+    } else if (name === 'docs_search' || name === 'fetch_docs') {
+      name = 'research_docs';
+    } else if (name === 'search_web' || name === 'search_docs' || name === 'fetch_web_docs') {
+      name = 'web_search';
     } else if (name === 'execute_sql' || name === 'run_query' || name === 'db_query' || name === 'database.query' || name === 'sql_query' || name === 'query_database' || name === 'executeQuery' || name === 'check_db' || name === 'inspect_database' || name === 'show_tables' || name === 'list_tables') {
       name = 'run_verification';
     } else if (name === 'execute_commands' || name === 'run_workspace_commands' || name === 'run_project' || name === 'run_commands') {
@@ -3802,12 +3808,99 @@ app.whenReady().then(async () => {
       }
       return { ok: true, tool: name, data: lspRes };
     }
+    if (name === 'verify_browser_route') {
+      const { browserVerifier } = require('./coding-pipeline/browserVerifier.cjs');
+      let port = Number.isInteger(args.port) ? args.port : Number.parseInt(String(args.port || ''), 10);
+      let route = typeof args.route === 'string' && args.route.trim() ? args.route.trim() : '/';
+      let host = '127.0.0.1';
+      if (typeof args.url === 'string' && args.url.trim()) {
+        try {
+          const parsedUrl = new URL(args.url.trim());
+          if (!['http:', 'https:'].includes(parsedUrl.protocol) || !['localhost', '127.0.0.1'].includes(parsedUrl.hostname)) {
+            return {
+              ok: false,
+              tool: name,
+              error: {
+                code: 'LOOPBACK_ONLY',
+                message: 'verify_browser_route only permits localhost or 127.0.0.1 HTTP routes.',
+              },
+            };
+          }
+          host = parsedUrl.hostname;
+          if (parsedUrl.port) {
+            port = Number.parseInt(parsedUrl.port, 10);
+          }
+          route = `${parsedUrl.pathname || '/'}${parsedUrl.search || ''}`;
+        } catch {
+          return {
+            ok: false,
+            tool: name,
+            error: {
+              code: 'INVALID_URL',
+              message: 'Invalid URL passed to verify_browser_route.',
+            },
+          };
+        }
+      }
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        for (const preview of developerBrowserPreviews.values()) {
+          if (preview.ownerWebContentsId === event.sender.id && preview.url) {
+            try {
+              const previewUrl = new URL(preview.url);
+              if (previewUrl.port) {
+                port = Number.parseInt(previewUrl.port, 10);
+                break;
+              }
+            } catch {
+              // ignore malformed preview URL
+            }
+          }
+        }
+      }
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        return {
+          ok: false,
+          tool: name,
+          error: {
+            code: 'PORT_REQUIRED',
+            message: 'Provide a valid localhost port (1-65535) or start the project preview server before calling verify_browser_route.',
+          },
+        };
+      }
+      const expectedStatus = Number.isInteger(args.expectedStatus) ? args.expectedStatus : 200;
+      const result = await browserVerifier.evaluateBrowserOrFallback({
+        port,
+        route,
+        host,
+        expectedStatus,
+        browserAvailable: false,
+      });
+      return { ok: Boolean(result.ok), tool: name, data: result };
+    }
+    if (name === 'research_docs' || name === 'web_search') {
+      const researchMod = require('./coding-pipeline/readOnlyResearchAugmentation.cjs');
+      const queryText = String(args.query || query || '').trim();
+      const targetUrl = typeof args.url === 'string' ? args.url.trim() : '';
+      const packageName = typeof args.packageName === 'string' ? args.packageName.trim() : '';
+      const includeLiveWeb = args.includeLiveWeb !== false && (name === 'web_search' || Boolean(targetUrl));
+      const data = await researchMod.searchDocumentationWeb(queryText, {
+        url: targetUrl,
+        packageName,
+        includeLiveWeb,
+        searchEndpoint: includeLiveWeb ? 'http://127.0.0.1:3001/api/browser/search' : '',
+      });
+      return {
+        ok: true,
+        tool: name,
+        data,
+      };
+    }
     return {
       ok: false,
       tool: name,
       error: {
         code: 'TOOL_UNAVAILABLE',
-        message: `Unsupported Coding Agent tool: ${name}. Available tools: list_directory, read_file, search_code, semantic_search, get_context, search_symbols, find_references, get_file_outline, find_callers, find_callees, get_call_graph, goto_definition, get_type_info, fast_diagnostics, edit_file, get_repository_map, run_verification, execute_workspace_commands.`,
+        message: `Unsupported Coding Agent tool: ${name}. Available tools: list_directory, read_file, search_code, semantic_search, get_context, search_symbols, find_references, get_file_outline, find_callers, find_callees, get_call_graph, goto_definition, get_type_info, fast_diagnostics, edit_file, verify_browser_route, research_docs, web_search, get_repository_map, run_verification, execute_workspace_commands.`,
       },
     };
   });

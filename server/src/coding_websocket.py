@@ -82,6 +82,8 @@ from coding_intelligence import (
     ProviderDataMinimizer,
     ProjectIsolationGuard,
     CODING_ENGINEERING_POLICY,
+    SubagentCoordinator,
+    UNIVERSAL_SUBAGENT_COORDINATOR,
 )
 
 _MAX_DATABASE_WORKERS = 4
@@ -863,6 +865,134 @@ CODING_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "delegate_subagent",
+            "description": (
+                "Delegate a bounded, role-scoped sub-task to an internal specialist under the Coding Agent owner: "
+                "'researcher' (codebase/AST/docs exploration), 'coder' (scoped edit staging & LSP checks), "
+                "'verifier' (tests/lint/LSP checks), or 'browser' (localhost HTTP/route check)."
+            ),
+            "parameters": {
+                "type": "object",
+                "required": ["role", "task"],
+                "properties": {
+                    "role": {
+                        "type": "string",
+                        "enum": ["researcher", "coder", "verifier", "browser"],
+                        "description": "Specialist role to execute this bounded subtask.",
+                    },
+                    "task": {
+                        "type": "string",
+                        "description": "Clear, specific bounded subtask objective for the specialist.",
+                    },
+                    "targetPaths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional project-relative file paths to focus on.",
+                    },
+                    "route": {
+                        "type": "string",
+                        "description": "Optional local route path (for example '/login') for browser specialist verification.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "verify_browser_route",
+            "description": "Verify a running localhost/127.0.0.1 project route HTTP status and HTML/DOM response (loopback-only).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "port": {"type": "integer", "minimum": 1, "maximum": 65535, "description": "Localhost port number."},
+                    "route": {"type": "string", "description": "Route path starting with '/' (default '/')."},
+                    "url": {"type": "string", "description": "Optional full http://127.0.0.1:PORT/path URL."},
+                    "expectedStatus": {"type": "integer", "description": "Expected HTTP status code (default 200)."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "research_docs",
+            "description": "Read-only lookup of offline compiler/runtime error docs or allowlisted external documentation pages.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "maxLength": 200, "description": "Error signature or library API topic."},
+                    "url": {"type": "string", "description": "Optional allowlisted documentation URL (e.g. nodejs.org, docs.python.org, typescriptlang.org)."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search live documentation and package registries (React, Next.js, Tailwind, Stripe, TypeScript, Python, Node.js, FastAPI, npm/PyPI) and fetch allowlisted docs.",
+            "parameters": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": {"type": "string", "maxLength": 200, "description": "Framework/library API query or error code."},
+                    "packageName": {"type": "string", "maxLength": 120, "description": "Optional npm or PyPI package name."},
+                    "url": {"type": "string", "description": "Optional specific allowlisted documentation URL to fetch."},
+                    "includeLiveWeb": {"type": "boolean", "description": "Whether to perform live web/doc lookup (default true)."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_memory",
+            "description": "Persist a project-level architecture decision, engineering rule, fix summary, or scratchpad note across turns and sessions.",
+            "parameters": {
+                "type": "object",
+                "required": ["key", "note"],
+                "properties": {
+                    "key": {"type": "string", "maxLength": 120, "description": "Short unique identifier key (e.g. 'auth-token-rule')."},
+                    "note": {"type": "string", "maxLength": 2500, "description": "Concise factual architectural rule, decision, or fix note."},
+                    "category": {
+                        "type": "string",
+                        "enum": ["architecture", "decision", "fix", "rule", "scratchpad"],
+                        "description": "Category of persistent note (default 'scratchpad').",
+                    },
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional search tags."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_memory",
+            "description": "Read persisted project context memory, architectural decisions, past fix summaries, and scratchpad notes.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": ["architecture", "decision", "fix", "rule", "scratchpad"],
+                        "description": "Optional category filter.",
+                    },
+                    "query": {"type": "string", "maxLength": 200, "description": "Optional keyword filter."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
 TOOL_NAMES = {tool["function"]["name"] for tool in CODING_TOOLS}
 TOOL_ALIASES: Dict[str, str] = {
@@ -914,6 +1044,27 @@ TOOL_ALIASES: Dict[str, str] = {
     "type_info": "get_type_info",
     "edit_file": "edit_file",
     "propose_edit": "edit_file",
+    "delegate_subagent": "delegate_subagent",
+    "subagent": "delegate_subagent",
+    "delegate": "delegate_subagent",
+    "spawn_subagent": "delegate_subagent",
+    "verify_browser_route": "verify_browser_route",
+    "browser_verify": "verify_browser_route",
+    "check_route": "verify_browser_route",
+    "inspect_browser": "verify_browser_route",
+    "research_docs": "research_docs",
+    "docs_search": "research_docs",
+    "fetch_docs": "research_docs",
+    "web_search": "web_search",
+    "search_web": "web_search",
+    "search_docs": "web_search",
+    "fetch_web_docs": "web_search",
+    "save_memory": "save_memory",
+    "write_scratchpad": "save_memory",
+    "remember": "save_memory",
+    "read_memory": "read_memory",
+    "read_scratchpad": "read_memory",
+    "recall": "read_memory",
     "execute_sql": "execute_sql",
     "run_query": "execute_sql",
     "db_query": "execute_sql",
@@ -7070,6 +7221,44 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
         if "filePath" in arguments or "relativePath" in arguments or "path" in arguments:
             raw_fp = arguments.get("filePath") or arguments.get("relativePath") or arguments.get("path") or ""
             normalized_args["filePath"] = str(raw_fp).strip()[:CODING_MAX_PATH_CHARS]
+    elif canonical_name == "delegate_subagent":
+        normalized_args = SubagentCoordinator.normalize_delegation(arguments)
+    elif canonical_name == "verify_browser_route":
+        if isinstance(arguments.get("port"), int) and not isinstance(arguments.get("port"), bool):
+            normalized_args["port"] = arguments["port"]
+        if isinstance(arguments.get("expectedStatus"), int) and not isinstance(arguments.get("expectedStatus"), bool):
+            normalized_args["expectedStatus"] = arguments["expectedStatus"]
+        if arguments.get("route"):
+            normalized_args["route"] = str(arguments["route"]).strip()[:300]
+        if arguments.get("url"):
+            normalized_args["url"] = str(arguments["url"]).strip()[:CODING_MAX_PATH_CHARS]
+    elif canonical_name == "research_docs":
+        if arguments.get("query"):
+            normalized_args["query"] = str(arguments["query"]).strip()[:200]
+        if arguments.get("url"):
+            normalized_args["url"] = str(arguments["url"]).strip()[:CODING_MAX_PATH_CHARS]
+    elif canonical_name == "web_search":
+        normalized_args["query"] = str(arguments.get("query") or arguments.get("q") or "").strip()[:200]
+        if arguments.get("packageName"):
+            normalized_args["packageName"] = str(arguments["packageName"]).strip()[:120]
+        if arguments.get("url"):
+            normalized_args["url"] = str(arguments["url"]).strip()[:CODING_MAX_PATH_CHARS]
+        if isinstance(arguments.get("includeLiveWeb"), bool):
+            normalized_args["includeLiveWeb"] = arguments["includeLiveWeb"]
+    elif canonical_name == "save_memory":
+        normalized_args["key"] = str(arguments.get("key") or "").strip()[:120]
+        normalized_args["note"] = str(arguments.get("note") or arguments.get("content") or "").strip()[:2500]
+        if arguments.get("category"):
+            normalized_args["category"] = str(arguments["category"]).strip().lower()
+        if isinstance(arguments.get("tags"), list):
+            normalized_args["tags"] = [str(t).strip()[:40] for t in arguments["tags"] if str(t).strip()][:8]
+    elif canonical_name == "read_memory":
+        if arguments.get("category"):
+            normalized_args["category"] = str(arguments["category"]).strip().lower()
+        if arguments.get("query"):
+            normalized_args["query"] = str(arguments["query"]).strip()[:200]
+        if isinstance(arguments.get("limit"), int) and not isinstance(arguments.get("limit"), bool):
+            normalized_args["limit"] = max(1, min(arguments["limit"], 50))
     elif canonical_name == "execute_sql":
         raw_sql = arguments.get("sql") or arguments.get("query") or arguments.get("command") or ""
         normalized_args["sql"] = str(raw_sql).strip()[:CODING_MAX_PATH_CHARS]
@@ -7128,6 +7317,21 @@ def _activity_type_for_tool(tool: str) -> str:
         "check_syntax": "VERIFYING",
         "edit_file": "TOOL",
         "propose_edit": "TOOL",
+        "delegate_subagent": "TOOL",
+        "subagent": "TOOL",
+        "delegate": "TOOL",
+        "verify_browser_route": "VERIFYING",
+        "browser_verify": "VERIFYING",
+        "research_docs": "SEARCHING",
+        "docs_search": "SEARCHING",
+        "web_search": "SEARCHING",
+        "search_web": "SEARCHING",
+        "search_docs": "SEARCHING",
+        "fetch_web_docs": "SEARCHING",
+        "save_memory": "TOOL",
+        "write_scratchpad": "TOOL",
+        "read_memory": "TOOL",
+        "read_scratchpad": "TOOL",
         "run_verification": "VERIFYING",
         "terminal.run_command": "VERIFYING",
         "execute_workspace_commands": "EXECUTING_COMMANDS",
@@ -7298,6 +7502,22 @@ def _activity_target_for_tool(tool: str, arguments: Dict[str, Any]) -> str:
     if tool in ("edit_file", "propose_edit"):
         target = arguments.get("relativePath") or arguments.get("path") or arguments.get("file")
         return _redact_activity_text(target, 300) if isinstance(target, str) and target else "file edit"
+    if tool in ("delegate_subagent", "subagent", "delegate", "spawn_subagent"):
+        sub_role = arguments.get("role") or arguments.get("specialist") or "researcher"
+        sub_task = arguments.get("task") or arguments.get("objective") or "subtask"
+        return _redact_activity_text(f"{sub_role}: {sub_task}", 300)
+    if tool in ("verify_browser_route", "browser_verify", "check_route", "inspect_browser"):
+        target = arguments.get("url") or arguments.get("route") or (f"port {arguments['port']}" if arguments.get("port") else "localhost route")
+        return _redact_activity_text(target, 300)
+    if tool in ("research_docs", "docs_search", "fetch_docs", "web_search", "search_web", "search_docs", "fetch_web_docs"):
+        target = arguments.get("query") or arguments.get("url") or arguments.get("packageName") or "documentation"
+        return _redact_activity_text(target, 300)
+    if tool in ("save_memory", "write_scratchpad", "remember"):
+        target = f"{arguments.get('category', 'scratchpad')}: {arguments.get('key', 'note')}"
+        return _redact_activity_text(target, 300)
+    if tool in ("read_memory", "read_scratchpad", "recall"):
+        target = arguments.get("query") or arguments.get("category") or "project scratchpad"
+        return _redact_activity_text(target, 300)
     if tool in ("get_file_outline", "outline", "file_outline"):
         target = arguments.get("filePath") or arguments.get("relativePath") or arguments.get("path")
         return _redact_activity_text(target, 300) if isinstance(target, str) and target else "file outline"
@@ -7822,6 +8042,260 @@ async def _activate_deferred_database_resource(
         "activationEvidenceIds": list(dict.fromkeys(source_evidence_ids)),
     })
     return db_config, db_capabilities
+
+
+def _execute_coding_memory_tool(
+    tool_name: str,
+    args: Dict[str, Any],
+    project_root: str,
+) -> Dict[str, Any]:
+    if tool_name == "save_memory":
+        res = UNIVERSAL_MEMORY.save_scratchpad_entry(
+            project_root=project_root,
+            key=str(args.get("key") or ""),
+            note=str(args.get("note") or ""),
+            category=str(args.get("category") or "scratchpad"),
+            source="agent",
+            tags=args.get("tags") if isinstance(args.get("tags"), list) else None,
+        )
+        return {"ok": True, "tool": "save_memory", "data": res}
+    entries = UNIVERSAL_MEMORY.read_scratchpad_entries(
+        project_root=project_root,
+        category=args.get("category"),
+        query=args.get("query"),
+        limit=int(args.get("limit") or 30),
+    )
+    return {
+        "ok": True,
+        "tool": "read_memory",
+        "data": {
+            "entries": entries,
+            "count": len(entries),
+        },
+    }
+
+
+async def _execute_subagent_delegation(
+    *,
+    state: Dict[str, Any],
+    send_json,
+    semantic_task: Dict[str, Any],
+    registry: Any,
+    config_path: Any,
+    selected_provider_id: Optional[str],
+    request_id: str,
+    turn_id: str,
+    session_id: str,
+    project_root: str,
+    scope: str,
+    parent_tool_call_id: str,
+    arguments: Dict[str, Any],
+    subagent_read_files: Dict[str, str],
+) -> Dict[str, Any]:
+    """Run a bounded role-scoped micro-ReAct subtask under the single Coding Agent owner."""
+    delegation = SubagentCoordinator.normalize_delegation(arguments)
+    sub_role = delegation["role"]
+    sub_task = delegation["task"]
+    sub_messages = SubagentCoordinator.build_role_messages(
+        role=sub_role,
+        task=sub_task,
+        project_root=project_root,
+        scope=scope,
+        target_paths=delegation["targetPaths"],
+        route=delegation["route"],
+    )
+    sub_tools = SubagentCoordinator.filter_tools_for_role(CODING_TOOLS, sub_role)
+    await _send(send_json, {
+        "type": "activity",
+        "requestId": request_id,
+        "executionId": request_id,
+        "sessionId": session_id,
+        "phase": f"subagent:{sub_role}",
+        "message": _redact_activity_text(f"Delegated {sub_role} specialist: {sub_task}", 400),
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    })
+
+    tools_executed: List[Dict[str, Any]] = []
+    files_inspected: List[str] = []
+    staged_diffs: List[Dict[str, Any]] = []
+    final_summary = ""
+    rounds_used = 0
+
+    for sub_round in range(SubagentCoordinator.MAX_ROUNDS):
+        if request_id in state.get("cancelled_request_ids", []):
+            break
+        rounds_used = sub_round + 1
+        try:
+            sub_msg, _ = await asyncio.to_thread(
+                complete_coding_model,
+                registry,
+                config_path,
+                sub_messages,
+                sub_tools,
+                selected_provider_id,
+                False,
+                request_id,
+                session_id,
+            )
+        except Exception as sub_err:
+            return {
+                "ok": False,
+                "tool": "delegate_subagent",
+                "error": SecretProtector.redact_text(str(sub_err))[:500],
+                "data": {
+                    "role": sub_role,
+                    "task": sub_task,
+                    "roundsUsed": rounds_used,
+                    "toolsExecuted": tools_executed,
+                },
+            }
+
+        sub_messages.append(sub_msg)
+        sub_calls = sub_msg.get("tool_calls") or []
+        if not sub_calls:
+            final_summary = str(sub_msg.get("content") or "").strip()
+            break
+
+        for sub_idx, sub_call in enumerate(sub_calls[:4]):
+            if request_id in state.get("cancelled_request_ids", []):
+                break
+            fn = (sub_call.get("function") or {}) if isinstance(sub_call, dict) else {}
+            raw_sub_name = str(fn.get("name") or "")
+            try:
+                raw_sub_args = json.loads(fn.get("arguments") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                raw_sub_args = {}
+            if not isinstance(raw_sub_args, dict):
+                raw_sub_args = {}
+
+            sub_call_id = str(sub_call.get("id") or f"{parent_tool_call_id}:call:{sub_round}:{sub_idx}")
+            try:
+                sub_name, sub_args = _validate_tool_call(sub_call)
+            except Exception as norm_err:
+                sub_messages.append({
+                    "role": "tool",
+                    "tool_call_id": sub_call_id,
+                    "name": raw_sub_name or "unknown",
+                    "content": json.dumps({"ok": False, "error": str(norm_err)}),
+                })
+                continue
+
+            if not SubagentCoordinator.is_tool_allowed(sub_role, sub_name):
+                sub_messages.append({
+                    "role": "tool",
+                    "tool_call_id": sub_call_id,
+                    "name": sub_name,
+                    "content": json.dumps({
+                        "ok": False,
+                        "error": f"Tool '{sub_name}' is outside the '{sub_role}' specialist boundary.",
+                    }),
+                })
+                continue
+
+            sub_action_id = f"{parent_tool_call_id}:sub:{sub_round}:{sub_idx}"
+            sub_action = {
+                "actionId": sub_action_id,
+                "taskId": semantic_task.get("taskId"),
+                "tool": sub_name,
+                "arguments": SecretProtector.redact_data(sub_args),
+                "target": _activity_target_for_tool(sub_name, sub_args),
+                "status": "RUNNING",
+                "resultEvidenceIds": [],
+                "role": sub_role,
+            }
+            semantic_task.setdefault("actions", []).append(sub_action)
+            try:
+                if sub_name in ("save_memory", "read_memory"):
+                    await _publish_activity_event(send_json, sub_action, request_id, session_id, "STARTED")
+                    sub_result = _execute_coding_memory_tool(sub_name, sub_args, project_root)
+                else:
+                    await _dispatch_coding_tool(
+                        send_json,
+                        sub_action,
+                        request_id,
+                        turn_id,
+                        session_id,
+                        sub_action_id,
+                        sub_name,
+                        sub_args,
+                    )
+                    sub_result = await _wait_for_tool(state, request_id, sub_action_id)
+            except Exception as exec_err:
+                sub_result = {"ok": False, "error": SecretProtector.redact_text(str(exec_err))[:500]}
+
+            sub_ok = isinstance(sub_result, dict) and sub_result.get("ok") is True
+            tools_executed.append({"tool": sub_name, "role": sub_role, "ok": sub_ok})
+            sub_data = sub_result.get("data") if isinstance(sub_result, dict) and isinstance(sub_result.get("data"), dict) else {}
+            if sub_ok and sub_name == "read_file":
+                p = sub_data.get("path") or sub_args.get("relativePath")
+                c = sub_data.get("content")
+                if isinstance(p, str) and p:
+                    files_inspected.append(p)
+                    if isinstance(c, str):
+                        subagent_read_files[p] = c
+            elif sub_ok and sub_name == "edit_file" and isinstance(sub_data.get("stagedDiff"), str) and sub_data["stagedDiff"].strip():
+                staged_diffs.append({
+                    "filePath": str(sub_data.get("filePath") or sub_args.get("relativePath") or ""),
+                    "stagedDiff": sub_data["stagedDiff"],
+                    "diagnostics": sub_data.get("diagnostics"),
+                })
+                await _send(send_json, {
+                    "type": "diff_preview",
+                    "requestId": request_id,
+                    "filePath": str(sub_data.get("filePath") or sub_args.get("relativePath") or ""),
+                    "diff": sub_data["stagedDiff"],
+                    "isFinal": False,
+                })
+
+            sub_serialized = _serialize_coding_tool_result(sub_result)
+            _update_task_from_tool_result(semantic_task, sub_action, sub_result, sub_serialized, session_id)
+            await _publish_activity_event(
+                send_json,
+                sub_action,
+                request_id,
+                session_id,
+                _activity_status_for_result(sub_name, sub_result),
+                result=sub_result,
+            )
+            sub_messages.append({
+                "role": "tool",
+                "tool_call_id": sub_call_id,
+                "name": sub_name,
+                "content": sub_serialized,
+            })
+
+    if not final_summary and tools_executed:
+        try:
+            synth_msg, _ = await asyncio.to_thread(
+                complete_coding_model,
+                registry,
+                config_path,
+                sub_messages,
+                None,
+                selected_provider_id,
+                False,
+                request_id,
+                session_id,
+            )
+            final_summary = str(synth_msg.get("content") or "").strip()
+        except Exception:
+            final_summary = ""
+    if not final_summary:
+        final_summary = f"{sub_role} specialist completed {len(tools_executed)} tool call(s)."
+
+    return {
+        "ok": True,
+        "tool": "delegate_subagent",
+        "data": {
+            "role": sub_role,
+            "task": sub_task,
+            "roundsUsed": rounds_used,
+            "toolsExecuted": tools_executed,
+            "filesInspected": list(dict.fromkeys(files_inspected)),
+            "stagedDiffs": staged_diffs,
+            "summary": SecretProtector.redact_text(final_summary)[:4000],
+        },
+    }
 
 
 async def _dispatch_coding_tool(
@@ -10902,7 +11376,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         "\n[AUTONOMOUS REACT TOOL-CALLING PROTOCOL]\n"
         "You operate in an autonomous ReAct (Reasoning + Acting) loop like Google Antigravity and Cursor:\n"
         "1. Thought: Reason about what information is missing, what file to read, what code to search, or what test/diagnostic to run.\n"
-        "2. Action: Call the appropriate tool (`read_file`, `list_directory`, `search_code`, `semantic_search`, `search_symbols`, `find_references`, `get_file_outline`, `find_callers`, `find_callees`, `get_call_graph`, `goto_definition`, `get_type_info`, `fast_diagnostics`, `execute_workspace_commands`, `edit_file`).\n"
+        "2. Action: Call the appropriate tool (`read_file`, `list_directory`, `search_code`, `semantic_search`, `search_symbols`, `find_references`, `get_file_outline`, `find_callers`, `find_callees`, `get_call_graph`, `goto_definition`, `get_type_info`, `fast_diagnostics`, `execute_workspace_commands`, `edit_file`, `verify_browser_route`, `research_docs`, `web_search`, `save_memory`, `read_memory`, or `delegate_subagent` for bounded `researcher`/`coder`/`verifier`/`browser` specialist subtasks).\n"
         "3. Observation: Evaluate the returned tool result.\n"
         "4. Loop: Take multiple consecutive investigation steps dynamically until you have complete confidence and verified evidence.\n"
         "Always ground your reasoning in actual file contents."
@@ -10966,6 +11440,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
     )
     if continuation_context:
         context += f"\nPersistent session knowledge from earlier in this task:\n{continuation_context}"
+    persistent_project_memory = UNIVERSAL_MEMORY.format_project_memory_context(project_root)
+    if persistent_project_memory:
+        context += (
+            "\n[PERSISTENT PROJECT MEMORY & SCRATCHPAD]\n"
+            "Previously recorded architectural rules, decisions, and fix summaries for this project:\n"
+            f"{persistent_project_memory}"
+        )
     if active_database_task and semantic_task["conversationContext"].get("continuityDetected"):
         active_arguments = active_database_task.get("arguments") or {}
         context += (
@@ -10991,6 +11472,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
     ]
     tool_calls = []
     tool_result_cache: Dict[str, str] = {}
+    subagent_read_files: Dict[str, str] = {}
     selected_provider = None
     active_provider = registry.get_active_provider() if (registry and hasattr(registry, "get_active_provider")) else None
     configured_provider_id = getattr(active_provider, "id", None)
@@ -11136,6 +11618,12 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     "get_diagnostics",
                     "lsp_diagnostics",
                     "edit_file",
+                    "delegate_subagent",
+                    "verify_browser_route",
+                    "research_docs",
+                    "web_search",
+                    "save_memory",
+                    "read_memory",
                     "list_directory",
                     "repo_browser.list_directory",
                     "get_repository_map",
@@ -12064,17 +12552,39 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     "session_id": session_id,
                 }
                 try:
-                    await _dispatch_coding_tool(
-                        send_json,
-                        action,
-                        request_id,
-                        str(payload.get("turnId") or request_id),
-                        session_id,
-                        tool_call_id,
-                        name,
-                        arguments,
-                    )
-                    result = await _wait_for_tool(state, request_id, tool_call_id)
+                    if name == "delegate_subagent":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = await _execute_subagent_delegation(
+                            state=state,
+                            send_json=send_json,
+                            semantic_task=semantic_task,
+                            registry=registry,
+                            config_path=config_path,
+                            selected_provider_id=selected_provider_id,
+                            request_id=request_id,
+                            turn_id=str(payload.get("turnId") or request_id),
+                            session_id=session_id,
+                            project_root=project_root,
+                            scope=scope,
+                            parent_tool_call_id=tool_call_id,
+                            arguments=arguments,
+                            subagent_read_files=subagent_read_files,
+                        )
+                    elif name in ("save_memory", "read_memory"):
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = _execute_coding_memory_tool(name, arguments, project_root)
+                    else:
+                        await _dispatch_coding_tool(
+                            send_json,
+                            action,
+                            request_id,
+                            str(payload.get("turnId") or request_id),
+                            session_id,
+                            tool_call_id,
+                            name,
+                            arguments,
+                        )
+                        result = await _wait_for_tool(state, request_id, tool_call_id)
                 except Exception as tool_error:
                     active_activities.pop(active_activity_key, None)
                     failed_result = {"ok": False, "error": SecretProtector.redact_text(str(tool_error))[:500]}
@@ -12779,6 +13289,10 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             files_read_payload.append({"path": p, "content": d_obj["content"]})
                 except Exception:
                     pass
+        for sub_path, sub_content in subagent_read_files.items():
+            if sub_path not in seen_read_paths:
+                seen_read_paths.add(sub_path)
+                files_read_payload.append({"path": sub_path, "content": sub_content})
         if proposal_required and _has_relevant_proposal_source_evidence(semantic_task):
             CODING_TASK_STORE.emit_lifecycle_event(session_id, "CHANGE_PROPOSED", {"files": [f["path"] for f in files_read_payload]})
         unresolved_required_evidence = any(
