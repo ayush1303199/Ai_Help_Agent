@@ -403,11 +403,66 @@ function check_diff({
   };
 }
 
+function buildUnifiedDiffPreview({
+  filePath,
+  originalContent,
+  target,
+  replacement,
+  contextLines = 3,
+}) {
+  const rel = normalizePath(String(filePath || '')).replace(/^\/+/, '');
+  if (!rel || typeof originalContent !== 'string' || typeof target !== 'string' || typeof replacement !== 'string') {
+    return null;
+  }
+  const matchIndex = originalContent.indexOf(target);
+  if (matchIndex === -1) {
+    return null;
+  }
+
+  const normOrig = originalContent.replace(/\r\n/g, '\n');
+  const normTarget = target.replace(/\r\n/g, '\n');
+  const normReplacement = replacement.replace(/\r\n/g, '\n');
+  const normMatchIndex = normOrig.indexOf(normTarget);
+  if (normMatchIndex === -1) {
+    return null;
+  }
+
+  const origLines = normOrig.split('\n');
+  const prefix = normOrig.slice(0, normMatchIndex);
+  const startLineIdx = prefix === '' ? 0 : prefix.split('\n').length - 1;
+  const targetLines = normTarget.split('\n');
+  const replacementLines = normReplacement.split('\n');
+
+  const ctxBeforeStart = Math.max(0, startLineIdx - contextLines);
+  const ctxBefore = origLines.slice(ctxBeforeStart, startLineIdx);
+  const afterStartIdx = startLineIdx + targetLines.length;
+  const ctxAfterEnd = Math.min(origLines.length, afterStartIdx + contextLines);
+  const ctxAfter = origLines.slice(afterStartIdx, ctxAfterEnd);
+
+  const oldCount = ctxBefore.length + targetLines.length + ctxAfter.length;
+  const newCount = ctxBefore.length + replacementLines.length + ctxAfter.length;
+  const oldStart = ctxBeforeStart + 1;
+  const newStart = ctxBeforeStart + 1;
+
+  const lines = [
+    `diff --git a/${rel} b/${rel}`,
+    `--- a/${rel}`,
+    `+++ b/${rel}`,
+    `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`,
+    ...ctxBefore.map((l) => ` ${l}`),
+    ...targetLines.map((l) => `-${l}`),
+    ...replacementLines.map((l) => `+${l}`),
+    ...ctxAfter.map((l) => ` ${l}`),
+  ];
+  return lines.join('\n');
+}
+
 module.exports = {
   check_diff,
   checkDiff: check_diff,
   computeSha256,
   parseUnifiedDiff,
   validateHunksAgainstOriginal,
+  buildUnifiedDiffPreview,
   DIFF_OUTCOMES,
 };

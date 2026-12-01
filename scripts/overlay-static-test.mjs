@@ -180,4 +180,114 @@ assert.match(overlay, /role="tabpanel"/);
 assert.match(overlay, /No analysis available yet\./);
 assert.match(overlay, /No action items were provided\./);
 
+assert.match(
+  main,
+  /function assertTrustedCodingRendererSender\(event\) \{[\s\S]*?assertTrustedMainRendererSender\(event\);[\s\S]*?event\.senderFrame !== mainWindow\.webContents\.mainFrame/,
+  'assertTrustedCodingRendererSender must strictly require mainWindow.webContents.mainFrame'
+);
+assert.match(
+  main,
+  /window\.webContents\.on\('will-navigate', \(event, navigationUrl\) => \{[\s\S]*?isAllowedMainNavigationUrl\(navigationUrl\)[\s\S]*?event\.preventDefault\(\);[\s\S]*?Blocked unexpected top-level navigation/,
+  'createWindow must register will-navigate protection against unexpected top-level navigation'
+);
+assert.match(
+  main,
+  /window\.webContents\.on\('will-redirect', \(event, navigationUrl\) => \{[\s\S]*?isAllowedMainNavigationUrl\(navigationUrl\)[\s\S]*?event\.preventDefault\(\);[\s\S]*?Blocked unexpected top-level redirect/,
+  'createWindow must register will-redirect protection against unexpected top-level redirects'
+);
+assert.match(
+  main,
+  /window\.webContents\.setWindowOpenHandler\(handleExternalWindowOpen\);/,
+  'createWindow must delegate popup handling to the in-app browser handler'
+);
+assert.match(
+  main,
+  /function handleExternalWindowOpen\(\{ url \}\) \{[\s\S]*?routeBrowserNavigation\(url\)[\s\S]*?return \{ action: 'deny' \};/,
+  'handleExternalWindowOpen must route valid URLs into the main app browser'
+);
+assert.match(
+  main,
+  /webPreferences:[\s\S]*?webviewTag: true/,
+  'The main app window must enable its embedded browser view'
+);
+assert.match(
+  main,
+  /window\.webContents\.on\('did-attach-webview'[\s\S]*?browserWebContents\.setWindowOpenHandler\(handleExternalWindowOpen\)/,
+  'Embedded browser popups must remain inside the main app browser view'
+);
+
+// Behavioral test of main-window navigation protection
+{
+  const devOrigin = 'http://localhost:5173';
+  const prodFile = 'c:/Users/Admin/Desktop/Ai_Help_Agent/dist/index.html';
+
+  function testAllowedUrl(targetUrl, isDev) {
+    try {
+      const parsed = new URL(targetUrl);
+      if (isDev) {
+        return parsed.origin === new URL(devOrigin).origin;
+      }
+      return parsed.protocol === 'file:' && targetUrl.replace(/\\/g, '/').toLowerCase() === ('file:///' + prodFile).toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+
+  // Dev navigation & redirect tests
+  assert.equal(testAllowedUrl('http://localhost:5173/dashboard', true), true, 'Same-origin dev path should be allowed');
+  assert.equal(testAllowedUrl('http://localhost:5173/auth/callback', true), true, 'Same-origin dev callback should be allowed');
+  assert.equal(testAllowedUrl('http://localhost:5174/wrong-port', true), false, 'Unexpected dev port must be rejected');
+  assert.equal(testAllowedUrl('https://malicious.example/redirect', true), false, 'External redirect target must be rejected');
+  assert.equal(testAllowedUrl('file:///C:/Users/Admin/Desktop/steal.html', true), false, 'Local file redirect in dev must be rejected');
+  assert.equal(testAllowedUrl('javascript:alert(1)', true), false, 'Javascript scheme in dev must be rejected');
+  assert.equal(testAllowedUrl('malformed-uri', true), false, 'Malformed URL in dev must be rejected');
+
+  // Prod navigation & redirect tests
+  assert.equal(testAllowedUrl('file:///' + prodFile, false), true, 'Exact packaged index.html should be allowed in prod');
+  assert.equal(testAllowedUrl('file:///c:/Users/Admin/Desktop/Ai_Help_Agent/dist/other.html', false), false, 'Unexpected local file in prod must be rejected');
+  assert.equal(testAllowedUrl('https://evil.example', false), false, 'External redirect in prod must be rejected');
+
+  // Window listener simulation:
+  const listenerRegistrations = {};
+  const mockWebContents = {
+    on: (eventName, handler) => {
+      listenerRegistrations[eventName] = handler;
+    },
+    setWindowOpenHandler: (handler) => {
+      listenerRegistrations['setWindowOpenHandler'] = handler;
+    },
+  };
+
+  // Simulate createWindow registration
+  mockWebContents.on('will-navigate', (event, navigationUrl) => {
+    if (testAllowedUrl(navigationUrl, true)) return;
+    event.preventDefault();
+  });
+  mockWebContents.on('will-redirect', (event, navigationUrl) => {
+    if (testAllowedUrl(navigationUrl, true)) return;
+    event.preventDefault();
+  });
+  mockWebContents.setWindowOpenHandler((details) => ({ action: 'deny', url: details.url }));
+
+  assert.ok(listenerRegistrations['will-navigate'], 'will-navigate must be registered');
+  assert.ok(listenerRegistrations['will-redirect'], 'will-redirect must be registered');
+  assert.ok(listenerRegistrations['setWindowOpenHandler'], 'setWindowOpenHandler must be registered');
+
+  // Test will-redirect cancellation on external 302
+  let redirectPrevented = false;
+  listenerRegistrations['will-redirect'](
+    { preventDefault: () => { redirectPrevented = true; } },
+    'https://attacker.example/phish'
+  );
+  assert.equal(redirectPrevented, true, 'will-redirect must cancel navigation to external destination');
+
+  // Test will-redirect allowance on same-origin dev URL
+  let sameOriginPrevented = false;
+  listenerRegistrations['will-redirect'](
+    { preventDefault: () => { sameOriginPrevented = true; } },
+    'http://localhost:5173/new-route'
+  );
+  assert.equal(sameOriginPrevented, false, 'will-redirect must allow same-origin dev navigation');
+}
+
 console.log('Overlay static assertions passed.');

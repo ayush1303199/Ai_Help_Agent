@@ -1554,6 +1554,50 @@ function App() {
               onAppModeChange={setAppMode}
               onAssistantModeChange={setMode}
             />
+            {appMode === 'developer' && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => window.dispatchEvent(new CustomEvent('coding:toggle-project-bar'))}
+                  title="Toggle Project Panel (Left Sidebar)"
+                  aria-label="Toggle Project Panel"
+                  className="flex items-center justify-center rounded-lg border border-slate-700 bg-slate-800 p-2 text-slate-300 hover:border-sky-400 hover:text-sky-300 transition-colors"
+                >
+                  <svg
+                    className="w-4 h-4"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <rect width="18" height="18" x="3" y="3" rx="2" />
+                    <path d="M9 3v18" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.dispatchEvent(new CustomEvent('coding:toggle-dock'))}
+                  title="Toggle Workspace Dock (Ctrl+B)"
+                  aria-label="Toggle Workspace Dock"
+                  className="flex items-center justify-center rounded-lg border border-slate-700 bg-slate-800 p-2 text-slate-300 hover:border-sky-400 hover:text-sky-300 transition-colors"
+                >
+                  <svg
+                    className="w-4 h-4"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <rect width="18" height="18" x="3" y="3" rx="2" />
+                    <path d="M15 3v18" />
+                  </svg>
+                </button>
+              </div>
+            )}
             <OverlayButton visible={appMode === 'assistant' || appMode === 'meeting'} onClick={() => {
               if (window.electronAPI) {
                 void window.electronAPI.toggleOverlay();
@@ -2071,7 +2115,13 @@ function App() {
         </div>
       )}
 
-      <main className={`${appMode === 'assistant' ? 'hidden' : 'mx-auto flex min-h-[calc(100dvh-57px)] w-full max-w-3xl flex-col px-4 py-6'}`}>
+      <main className={`${
+        appMode === 'assistant'
+          ? 'hidden'
+          : appMode === 'developer'
+          ? 'flex flex-1 w-full h-[calc(100dvh-57px)] flex-col px-2 sm:px-4 py-2'
+          : 'mx-auto flex min-h-[calc(100dvh-57px)] w-full max-w-3xl flex-col px-4 py-6'
+      }`}>
         <GeneralAgentPage
           active={appMode === 'general'}
           providers={configuredProviders}

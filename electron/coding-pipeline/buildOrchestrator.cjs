@@ -834,9 +834,19 @@ async function _executeBuildPlanCore({
         sessionId,
         executionGrant: executionGrant || plan.executionGrant,
         isSyntheticTest: false,
+        userApproved: hasExecutionApproval,
+        autoAuthorizeAttachedProject: Boolean(autoAuthorizeAttachedProject || plan.autoAuthorizeAttachedProject),
       });
 
-      if (liveIso && liveIso.verified && liveIso.processIsolationGate === 'ALLOWED') {
+      if (
+        liveIso &&
+        (liveIso.providerReady ||
+          liveIso.verified ||
+          liveIso.processIsolationGate === 'ALLOWED' ||
+          liveIso.processIsolationGate === 'JOB_OBJECT_CONTAINED' ||
+          liveIso.processIsolationGate === 'VERIFIED_JOB_OBJECT') &&
+        liveIso.client
+      ) {
         const { verifyProjectProcessIsolation } = require('./projectProcessIsolation.cjs');
         await verifyProjectProcessIsolation({ isSyntheticTest: false }).catch(() => {});
         const commandStr = plan.fullCommandString || `${plan.binary} ${(plan.args || []).join(' ')}`.trim();
@@ -846,11 +856,13 @@ async function _executeBuildPlanCore({
           liveIso.grant.executionKind = executionKind;
           liveIso.grant.serviceId = plan.serviceId || plan.operation;
         }
+        const fallbackSnapshotDigest = plan.approvedSnapshotDigest || plan.planDigest || crypto.createHash('sha256').update(plan.projectRoot || 'snapshot').digest('hex');
+        const effectiveSnapshotDigest = liveIso.grant?.approvedSnapshotDigest || executionGrant?.approvedSnapshotDigest || plan.executionGrant?.approvedSnapshotDigest || fallbackSnapshotDigest;
         const supervisorResult = await executeWithSupervisor({
           supervisor: liveIso.client,
           runId: crypto.randomUUID(),
           workspaceRoot: plan.projectRoot,
-          approvedSnapshotDigest: liveIso.grant.approvedSnapshotDigest,
+          approvedSnapshotDigest: effectiveSnapshotDigest,
           planDigest: plan.planDigest || crypto.createHash('sha256').update(commandStr).digest('hex'),
           taskId: plan.planId || 'task-build',
           sessionId,

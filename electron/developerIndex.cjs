@@ -5,6 +5,7 @@ const { authorizeAppOwnedMutation } = require('./appOwnedPersistence.cjs');
 const { INDEX_STAGE, runIndexStage } = require('./coding-pipeline/index/indexStage.cjs');
 const { createSemanticProjectGraph } = require('./coding-pipeline/projectGraphModel.cjs');
 const { extractPathAliases } = require('./coding-pipeline/moduleResolver.cjs');
+const { parseAstEvidence } = require('./coding-pipeline/astParser.cjs');
 
 const SUPPORTED = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.php', '.java', '.kt', '.go', '.rb', '.cs', '.fs', '.vb', '.rs', '.py']);
 const ignored = new Set(['.git', 'node_modules', 'dist', 'build', 'coverage', '.next', '.turbo', '.cache', 'logs', 'tmp', 'temp']);
@@ -69,12 +70,64 @@ function parseSource(relativePath, content) {
     if (imported || required) imports.push({ source: (imported || required)[1], path: relativePath, line: index + 1 });
     for (const reference of line.matchAll(/\b([A-Za-z_$][\w$]*)\s*\(/g)) references.push({ name: reference[1], path: relativePath, line: index + 1 });
   });
+
+  let astData = null;
+  try {
+    astData = parseAstEvidence(relativePath, content);
+  } catch {
+    astData = null;
+  }
+
+  const symbolMap = new Map();
+  for (const s of symbols) {
+    symbolMap.set(`${s.name}:${s.line}`, s);
+  }
+  if (astData && Array.isArray(astData.symbols)) {
+    for (const s of astData.symbols) {
+      const key = `${s.name}:${s.line}`;
+      if (!symbolMap.has(key)) {
+        symbolMap.set(key, s);
+      } else {
+        const existing = symbolMap.get(key);
+        if (s.signature && !existing.signature) existing.signature = s.signature;
+        if (s.endLine && !existing.endLine) existing.endLine = s.endLine;
+        if (s.extends && !existing.extends) existing.extends = s.extends;
+        if (s.parent && !existing.parent) existing.parent = s.parent;
+      }
+    }
+  }
+
+  const mergedSymbols = Array.from(symbolMap.values());
+  const calls = astData?.calls || [];
+  const outline = astData?.outline || [];
+  const inheritance = astData?.inheritance || [];
+
   return {
-    path: relativePath, hash: digest(content), symbols, imports, exports, definitions, references,
+    path: relativePath,
+    hash: digest(content),
+    symbols: mergedSymbols,
+    imports,
+    exports,
+    definitions: mergedSymbols,
+    references,
+    calls,
+    outline,
+    inheritance,
     dependencyEdges: imports.map((item) => ({ from: relativePath, to: item.source, line: item.line })),
-    capabilities: { symbols: true, imports: true, exports: true, definitions: true, references: true,
-    typeResolution: false, guaranteedCallGraph: false,     languages: ['javascript', 'typescript', 'php', 'java', 'go', 'ruby', 'dotnet', 'rust', 'python'] },
-    unsupported: ['type resolution', 'guaranteed call graph'],
+    capabilities: {
+      symbols: true,
+      imports: true,
+      exports: true,
+      definitions: true,
+      references: true,
+      calls: true,
+      outline: true,
+      inheritance: true,
+      typeResolution: false,
+      guaranteedCallGraph: calls.length > 0,
+      languages: ['javascript', 'typescript', 'php', 'java', 'go', 'ruby', 'dotnet', 'rust', 'python'],
+    },
+    unsupported: ['type resolution'],
   };
 }
 
@@ -288,6 +341,122 @@ function findReferences(index, query) {
     }
   }
   return matches.slice(0, 100);
+}
+
+function getFileOutline(index, filePath) {
+  if (!index?.files) return [];
+  const normalized = String(filePath || '').replace(/\\/g, '/').replace(/^\.\//, '');
+  const file = index.files[normalized];
+  if (file?.outline) return file.outline;
+  for (const [key, val] of Object.entries(index.files)) {
+    if (key.endsWith(normalized) || normalized.endsWith(key)) {
+      if (val.outline) return val.outline;
+    }
+  }
+  return [];
+}
+
+function findCallers(index, targetSymbol, targetFilePath = null) {
+  if (!index?.files) return [];
+  const query = String(targetSymbol || '').trim();
+  if (!query) return [];
+  const shortQuery = query.includes('.') ? query.split('.').pop() : query;
+  const normalizedTarget = targetFilePath && targetFilePath !== '.'
+    ? String(targetFilePath).replace(/\\/g, '/').replace(/^\.\//, '')
+    : null;
+  const callers = [];
+  const seen = new Set();
+
+  for (const file of Object.values(index.files)) {
+    if (Array.isArray(file.calls)) {
+      for (const call of file.calls) {
+        if (call.callee === query || call.callee === shortQuery || call.callee.endsWith(`.${shortQuery}`)) {
+          const key = `${call.path}:${call.line}:${call.caller}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            const sameFile = normalizedTarget ? (call.path === normalizedTarget || call.path.endsWith(normalizedTarget)) : false;
+            const importsTarget = normalizedTarget && Array.isArray(file.imports)
+              ? file.imports.some((imp) => {
+                  const src = String(imp.source || imp.specifier || '');
+                  const targetStem = normalizedTarget.replace(/\.[^/.]+$/, '').split('/').pop();
+                  return src.includes(normalizedTarget.replace(/\.[^/.]+$/, '')) || (targetStem && src.endsWith(`/${targetStem}`)) || src === targetStem;
+                })
+              : false;
+            callers.push({
+              caller: call.caller,
+              callee: call.callee,
+              file: call.path,
+              line: call.line,
+              relationship: 'caller',
+              _score: sameFile ? 2 : (importsTarget ? 1 : 0),
+            });
+          }
+        }
+      }
+    }
+  }
+  if (normalizedTarget) {
+    callers.sort((a, b) => b._score - a._score || a.file.localeCompare(b.file) || a.line - b.line);
+  }
+  return callers.map(({ _score, ...rest }) => rest).slice(0, 100);
+}
+
+function findCallees(index, sourceSymbol, sourceFilePath = null) {
+  if (!index?.files) return [];
+  const query = String(sourceSymbol || '').trim();
+  if (!query) return [];
+  const shortQuery = query.includes('.') ? query.split('.').pop() : query;
+  const normalizedPath = sourceFilePath && sourceFilePath !== '.'
+    ? String(sourceFilePath).replace(/\\/g, '/').replace(/^\.\//, '')
+    : null;
+  const callees = [];
+  const seen = new Set();
+
+  for (const file of Object.values(index.files)) {
+    if (normalizedPath && !file.path.endsWith(normalizedPath) && !normalizedPath.endsWith(file.path)) {
+      continue;
+    }
+    if (Array.isArray(file.calls)) {
+      for (const call of file.calls) {
+        if (
+          call.caller === query
+          || call.caller === shortQuery
+          || call.caller.endsWith(`.${shortQuery}`)
+          || (query === '*' && (!normalizedPath || file.path.endsWith(normalizedPath)))
+        ) {
+          const key = `${call.path}:${call.line}:${call.callee}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            callees.push({
+              caller: call.caller,
+              callee: call.callee,
+              file: call.path,
+              line: call.line,
+              relationship: 'callee',
+            });
+          }
+        }
+      }
+    }
+  }
+  return callees.slice(0, 100);
+}
+
+function getCallGraph(index, options = {}) {
+  const symbol = options.symbol || options.name || null;
+  const filePath = options.filePath || options.path || null;
+  const callers = symbol ? findCallers(index, symbol, filePath) : [];
+  const callees = symbol ? findCallees(index, symbol, filePath) : (filePath ? findCallees(index, '*', filePath) : []);
+  const outline = filePath && filePath !== '.' ? getFileOutline(index, filePath) : [];
+  return {
+    symbol,
+    filePath,
+    callers,
+    callees,
+    outline,
+    totalCallers: callers.length,
+    totalCallees: callees.length,
+  };
 }
 async function assertWithinRoot(rootInput, relativePath) {
   const root = await fs.realpath(rootInput);
@@ -646,6 +815,7 @@ module.exports = {
   SUPPORTED, parseSource, buildIndex, buildRepositoryMap, readProjectMetadata, searchSymbols, definitions, relationships,
   findReferences, inside, assertWithinRoot, isIgnoredName, isSensitivePath,
   configureSemanticSearch, searchSemantic, mergeSearchResults,
+  getFileOutline, findCallers, findCallees, getCallGraph,
   INDEX_STAGE, runIndexStage,
   buildSemanticProjectGraph,
 };

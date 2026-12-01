@@ -145,6 +145,16 @@ try {
   assert.equal(developerFiles.projectStatusForFsError({ code: 'ENOENT' }), 'PROJECT_MISSING');
   developerFiles.clearProject(missingOwner);
 
+  // RC2: Verify previously attached valid project is preserved when new invalid attach fails
+  const validOwner = 71025;
+  await developerFiles.attachProject(uniqueProject, validOwner);
+  assert.equal(developerFiles.getProjectRoot(validOwner), await fs.realpath(uniqueProject));
+  const failedAttach = await developerFiles.attachProject(path.join(testRoot, 'does-not-exist'), validOwner);
+  assert.equal(failedAttach.status, 'PROJECT_MISSING');
+  assert.equal(failedAttach.previousProjectRoot, await fs.realpath(uniqueProject));
+  assert.equal(developerFiles.getProjectRoot(validOwner), await fs.realpath(uniqueProject));
+  developerFiles.releaseProject(validOwner);
+
   console.log('Coding project discovery tests passed (unique/ambiguous match, bounds, exclusions, cross-project, and file resolution).');
 } finally {
   developerFiles.releaseProject(uniqueOwner);

@@ -15,13 +15,21 @@ const workspaceApiSource = await readFile(new URL('../src/features/coding/worksp
 assert.match(workspaceSource, /<ProjectFileTreeExplorer/);
 assert.match(workspaceSource, /<WorkspaceTerminalPanel/);
 assert.match(explorerSource, /loadWorkspaceFileTree/);
-assert.match(explorerSource, /Select a file to preview it/);
+assert.match(explorerSource, /Select a file to (inspect|preview it)/);
 assert.match(workspaceApiSource, /listWorkspaceDirectory/);
 assert.match(workspaceApiSource, /readWorkspaceFile/);
 for (const command of ['tree', 'cat', 'status', 'verify-routes', 'resync-broker', 'clear']) {
   assert.ok(terminalHookSource.includes(`name === '${command}'`), `Safe terminal command ${command} should be supported.`);
 }
 assert.doesNotMatch(terminalHookSource, /child_process|execSync|spawnSync/);
+// RC2.46: Activity UI routing and Enter button static assertions
+assert.match(terminalSource, /aria-label="Execute command"/);
+assert.match(terminalSource, /Enter\s*<\/button>/);
+assert.doesNotMatch(terminalHookSource, /\[\.\.\.activityEntries/);
+// RC2.47.4.8: Terminal Copy All with complete prompt paths
+assert.match(terminalSource, /aria-label="Copy All"/);
+assert.match(terminalSource, /Copy All/);
+assert.match(terminalSource, /buildTerminalTranscript/);
 
 const projectRoot = 'C:\\repair-runtime-project';
 const original = 'console.log("original");\n';
@@ -54,6 +62,16 @@ globalThis.fetch = async (input, init) => {
   if (String(input).includes('/api/coding/project-attach')) {
     assert.ok(new Headers(init.headers).get('X-Coding-Browser-Session'), 'Project attachment should carry a persistent browser session identity.');
     return Response.json({ status: 'PROJECT_ATTACHED', projectRoot });
+  }
+  if (String(input).includes('/api/coding/broker/workspace/commands')) {
+    return new Response(JSON.stringify({
+      ok: false,
+      error: { code: 'PROCESS_ISOLATION_BLOCKED', message: 'Verified Windows process isolation is required before executing project binaries.' },
+      data: { executed: false, processIsolationGate: 'BLOCKED', hostFallback: 'ZERO', reason: 'Verified Windows process isolation is required before executing project binaries.' },
+    }), {
+      status: 403,
+      headers: { 'Content-Type': 'application/json' },
+    });
   }
   if (String(input).includes('/api/coding/broker')) {
     assert.ok(new Headers(init.headers).get('X-Coding-Browser-Session'), 'Broker discovery should carry the same browser session identity.');
@@ -331,8 +349,18 @@ try {
     return null;
   }
   await act(async () => terminalRoot.render(createElement(TerminalHarness)));
+  // RC2.46 BUG-1: Terminal must NEVER display spontaneous workflow/activity events
+  assert.equal(terminalState.entries.length, 0, 'Spontaneous workflow activity must not appear in terminal output before a command is run.');
+
+  // Genuine command execution routes result strictly to terminal
+  await act(async () => terminalState.runCommand('verify-routes'));
+  assert.equal(terminalState.entries.length, 1);
   assert.match(terminalState.entries[0].detail, /STATIC_WIRING_VERIFIED/);
-  assert.match(terminalState.entries[0].detail, /stdout:\nroutes connected/);
+
+  // RC2.46 BUG-2: Empty command is safely ignored
+  await act(async () => terminalState.runCommand('   '));
+  assert.equal(terminalState.entries.length, 1, 'Whitespace-only command must not create a terminal entry.');
+
   await act(async () => terminalState.runCommand('tree'));
   assert.ok(terminalState.entries.some((entry) => entry.label === '[TREE]' && entry.detail.includes('src/created.ts')));
   await act(async () => terminalState.runCommand('resync-broker'));
@@ -340,6 +368,473 @@ try {
   await act(async () => terminalState.runCommand('clear'));
   assert.equal(terminalState.entries.length, 0);
   await act(async () => terminalRoot.unmount());
+
+  // RC2.47.4.8: Terminal Copy All transcript preservation suite
+  const { buildTerminalTranscript } = await vite.ssrLoadModule('/src/features/coding/WorkspaceTerminalPanel.tsx');
+
+  // 1. Empty terminal safe behavior
+  const emptyTranscript = buildTerminalTranscript({
+    entries: [],
+    displayCwd: 'C:\\Users\\Admin\\Downloads\\Hello',
+    displayRoot: 'C:\\Users\\Admin\\Downloads\\Hello',
+    activeCommand: '',
+  });
+  assert.ok(emptyTranscript.includes('Windows PowerShell 5.1'), 'Empty terminal transcript should include PowerShell banner.');
+  assert.ok(emptyTranscript.includes('PS C:\\Users\\Admin\\Downloads\\Hello>'), 'Empty terminal transcript should include base prompt path.');
+
+  // 2. Multi-entry chronological transcript preserving prompt paths, commands, outputs and newlines
+  const sampleEntries = [
+    {
+      id: 'entry-1',
+      timestamp: '2026-11-28T04:00:00.000Z',
+      label: '[COMMAND]',
+      detail: 'd-----  28-11-2026  09:33         tests\n-a----  28-11-2026  09:33      25 .gitignore',
+      commandText: 'ls',
+      cwd: 'C:\\Users\\Admin\\Downloads\\Hello',
+    },
+    {
+      id: 'entry-2',
+      timestamp: '2026-11-28T04:01:00.000Z',
+      label: '[COMMAND]',
+      detail: 'Lifecycle scripts included in hello:\n  start\n    node server.js\n  test\n    node tests/order.test.js',
+      commandText: 'npm run',
+      cwd: 'C:\\Users\\Admin\\Downloads\\Hello\\packages\\frontend',
+    },
+  ];
+  const fullTranscript = buildTerminalTranscript({
+    entries: sampleEntries,
+    displayCwd: 'C:\\Users\\Admin\\Downloads\\Hello',
+    displayRoot: 'C:\\Users\\Admin\\Downloads\\Hello',
+    activeCommand: 'git status',
+  });
+
+  // Prompt path is included with command, honoring individual entry working directories
+  assert.ok(fullTranscript.includes('PS C:\\Users\\Admin\\Downloads\\Hello> ls'), 'Base working directory prompt must precede first command.');
+  assert.ok(fullTranscript.includes('PS C:\\Users\\Admin\\Downloads\\Hello\\packages\\frontend> npm run'), 'Subdirectory working directory prompt must precede second command.');
+  // Command text is included
+  assert.ok(fullTranscript.includes('npm run'), 'Command text must be included in transcript.');
+  // Detail output with line breaks is preserved
+  assert.ok(fullTranscript.includes('Lifecycle scripts included in hello:\n  start\n    node server.js'), 'Output indentation and newlines must be preserved.');
+  // Chronological ordering is preserved
+  const lsPos = fullTranscript.indexOf('PS C:\\Users\\Admin\\Downloads\\Hello> ls');
+  const npmRunPos = fullTranscript.indexOf('PS C:\\Users\\Admin\\Downloads\\Hello\\packages\\frontend> npm run');
+  const activePromptPos = fullTranscript.indexOf('PS C:\\Users\\Admin\\Downloads\\Hello> git status');
+  assert.ok(lsPos < npmRunPos, 'First entry must appear before second entry.');
+  assert.ok(npmRunPos < activePromptPos, 'Active prompt must appear after output entries.');
+  // Active command input is included
+  assert.ok(fullTranscript.endsWith('PS C:\\Users\\Admin\\Downloads\\Hello> git status'), 'Active command line must be included at the end of transcript.');
+
+  // 3. UI Component Runtime Test: mount WorkspaceTerminalPanel, click Copy All, verify clipboard content and UI status
+  const { WorkspaceTerminalPanel } = await vite.ssrLoadModule('/src/features/coding/WorkspaceTerminalPanel.tsx');
+  let writtenClipboardText = '';
+  let clipboardWriteShouldFail = false;
+  const originalClipboard = globalThis.navigator.clipboard;
+  globalThis.navigator.clipboard = {
+    writeText: async (text) => {
+      if (clipboardWriteShouldFail) {
+        throw new Error('NotAllowedError: Clipboard write permission denied');
+      }
+      writtenClipboardText = text;
+    },
+  };
+
+  const copyPanelContainer = document.createElement('div');
+  document.body.appendChild(copyPanelContainer);
+  const copyPanelRoot = createRoot(copyPanelContainer);
+
+  await act(async () => {
+    copyPanelRoot.render(
+      createElement(WorkspaceTerminalPanel, {
+        activity: [],
+        projectRoot: 'C:\\Users\\Admin\\Downloads\\Hello',
+        projectStatus: 'PROJECT_ATTACHED',
+        brokerStatus: 'ready',
+        onSynchronizeBroker: async () => {},
+      })
+    );
+  });
+
+  // Find Copy All button in DOM
+  const copyBtn = copyPanelContainer.querySelector('button[aria-label="Copy All"]');
+  assert.ok(copyBtn, 'Copy All button must be rendered in DOM');
+
+  // Click Copy All on empty terminal
+  await act(async () => {
+    copyBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+  });
+
+  // Verify clipboard received the exact formatted transcript
+  assert.ok(writtenClipboardText.includes('Windows PowerShell 5.1'), 'Clipboard must contain PowerShell banner');
+  assert.ok(writtenClipboardText.includes('PS C:\\Users\\Admin\\Downloads\\Hello>'), 'Clipboard must contain working directory prompt');
+
+  // Verify UI feedback shows "Transcript copied"
+  const successBadge = copyPanelContainer.querySelector('[role="status"]');
+  assert.ok(successBadge, 'Status badge must appear on successful copy');
+  assert.match(successBadge.textContent, /Transcript copied/);
+
+  // Test clipboard failure feedback
+  clipboardWriteShouldFail = true;
+  await act(async () => {
+    copyBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+  });
+  const errorBadge = copyPanelContainer.querySelector('[role="alert"]');
+  assert.ok(errorBadge, 'Alert badge must appear when clipboard access is denied');
+  assert.match(errorBadge.textContent, /Clipboard access denied/);
+
+  await act(async () => copyPanelRoot.unmount());
+  copyPanelContainer.remove();
+  globalThis.navigator.clipboard = originalClipboard;
+
+  // RC2.40: Project-Switch Terminal Isolation behavioral test suite
+  let multiTerminalState;
+  const multiTerminalRoot = createRoot(document.createElement('div'));
+  let slowFileDeferredResolve;
+  const originalReadFile = window.electronAPI.readDeveloperFile;
+  window.electronAPI.readDeveloperFile = async (relPath) => {
+    if (relPath === 'slow-leak-test.txt') {
+      return new Promise((resolve) => {
+        slowFileDeferredResolve = () => resolve({ path: relPath, content: 'SENSITIVE_PROJECT_A_DATA' });
+      });
+    }
+    return originalReadFile ? originalReadFile(relPath) : { path: relPath, content: `content of ${relPath}` };
+  };
+
+  function MultiTerminalHarness({ root, activity = [] }) {
+    multiTerminalState = useWorkspaceTerminal({
+      activity,
+      projectRoot: root,
+      projectStatus: root ? 'PROJECT_ATTACHED' : 'PROJECT_DETACHED',
+      brokerStatus: 'ready',
+      onSynchronizeBroker: async () => {},
+    });
+    return null;
+  }
+
+  // 1. Initial mount with Project A
+  await act(async () => {
+    multiTerminalRoot.render(createElement(MultiTerminalHarness, { root: 'C:\\ProjectA' }));
+  });
+  assert.equal(multiTerminalState.displayRoot, 'C:\\ProjectA');
+  await act(async () => {
+    await multiTerminalState.runCommand('pwd');
+  });
+  assert.equal(multiTerminalState.entries.length, 1);
+  assert.equal(multiTerminalState.entries[0].label, '[PATH]');
+  assert.equal(multiTerminalState.entries[0].detail, 'C:\\ProjectA');
+  assert.deepEqual(multiTerminalState.history, ['pwd']);
+
+  // 2. Same-project rerender preserves output and history
+  await act(async () => {
+    multiTerminalRoot.render(createElement(MultiTerminalHarness, { root: 'C:\\ProjectA' }));
+  });
+  assert.equal(multiTerminalState.entries.length, 1, 'Same-project rerender must preserve entries.');
+  assert.deepEqual(multiTerminalState.history, ['pwd'], 'Same-project rerender must preserve command history.');
+
+  // 3. Initiate in-flight async command in Project A
+  let inFlightPromise;
+  act(() => {
+    inFlightPromise = multiTerminalState.runCommand('cat slow-leak-test.txt');
+  });
+  assert.equal(multiTerminalState.busy, true, 'Terminal should be busy while async command is pending in Project A.');
+
+  // 4. While async command is pending in A, switch directly to Project B (Direct A -> B)
+  await act(async () => {
+    multiTerminalRoot.render(createElement(MultiTerminalHarness, { root: 'C:\\ProjectB' }));
+  });
+  assert.equal(multiTerminalState.displayRoot, 'C:\\ProjectB');
+  assert.equal(multiTerminalState.entries.length, 0, 'Switching A -> B must immediately clear Project A output.');
+  assert.deepEqual(multiTerminalState.history, [], 'Switching A -> B must reset command history.');
+  assert.equal(multiTerminalState.busy, false, 'Project B terminal must start with busy: false.');
+
+  // 5. Complete stale Project A async operation while Project B is active
+  assert.ok(slowFileDeferredResolve, 'Slow file read resolver should be captured');
+  await act(async () => {
+    slowFileDeferredResolve();
+    await inFlightPromise;
+  });
+  assert.equal(multiTerminalState.entries.length, 0, 'Stale Project A async result must NOT append to Project B.');
+  assert.equal(multiTerminalState.busy, false, 'Stale Project A completion must NOT alter Project B busy state.');
+
+  // 6. Test A -> null -> B transition
+  await act(async () => {
+    await multiTerminalState.runCommand('echo hello in project B');
+  });
+  assert.equal(multiTerminalState.entries.length, 1);
+  assert.equal(multiTerminalState.entries[0].detail, 'hello in project B');
+
+  // Transition to null root
+  await act(async () => {
+    multiTerminalRoot.render(createElement(MultiTerminalHarness, { root: null }));
+  });
+  assert.equal(multiTerminalState.entries.length, 0, 'Transitioning to null root must clear entries.');
+
+  // Transition to Project C
+  await act(async () => {
+    multiTerminalRoot.render(createElement(MultiTerminalHarness, { root: 'C:\\ProjectC' }));
+  });
+  assert.equal(multiTerminalState.displayRoot, 'C:\\ProjectC');
+  assert.equal(multiTerminalState.entries.length, 0, 'Mounting new project after null root must start clean.');
+
+  // 7. Verify process execution gate fails closed without host execution
+  await act(async () => {
+    await multiTerminalState.runCommand('npm start');
+  });
+  assert.equal(multiTerminalState.entries.length, 1);
+  assert.equal(multiTerminalState.entries[0].label, '[GATE]');
+  assert.match(multiTerminalState.entries[0].detail, /Verified Windows process isolation is required/);
+
+  await act(async () => multiTerminalRoot.unmount());
+  window.electronAPI.readDeveloperFile = originalReadFile;
+
+  // RC2.47.3: Safe npm Package Script Inspection Error Classification Test Suite
+  let rc2473TerminalState;
+  const rc2473Root = createRoot(document.createElement('div'));
+  let mockPkgBehavior = 'valid-with-scripts';
+  let deferredPkgResolve;
+
+  window.electronAPI.readDeveloperFile = async (relPath) => {
+    if (relPath === 'package.json') {
+      if (mockPkgBehavior === 'missing') {
+        const err = new Error('File not found: package.json');
+        err.code = 'ENOENT';
+        throw err;
+      }
+      if (mockPkgBehavior === 'malformed-json') {
+        return { path: 'package.json', content: '{\n  "name": "malformed-pkg",\n  "scripts": { broken json\n}' };
+      }
+      if (mockPkgBehavior === 'valid-no-scripts') {
+        return { path: 'package.json', content: JSON.stringify({ name: 'no-scripts-pkg' }) };
+      }
+      if (mockPkgBehavior === 'empty-scripts') {
+        return { path: 'package.json', content: JSON.stringify({ name: 'empty-scripts-pkg', scripts: {} }) };
+      }
+      if (mockPkgBehavior === 'permission-denied') {
+        const err = new Error('Permission denied reading package.json');
+        err.code = 'EACCES';
+        throw err;
+      }
+      if (mockPkgBehavior === 'auth-failure') {
+        const err = new Error('HTTP 403 Forbidden');
+        err.status = 403;
+        throw err;
+      }
+      if (mockPkgBehavior === 'generic-read-failure') {
+        const err = new Error('Network timeout reaching storage broker');
+        err.code = 'ETIMEDOUT';
+        throw err;
+      }
+      if (mockPkgBehavior === 'slow-deferred') {
+        return new Promise((resolve) => {
+          deferredPkgResolve = () => resolve({
+            path: 'package.json',
+            content: JSON.stringify({ name: 'stale-pkg', scripts: { test: 'vitest' } }),
+          });
+        });
+      }
+      return {
+        path: 'package.json',
+        content: JSON.stringify({
+          name: 'sample-project',
+          scripts: {
+            build: 'vite build',
+            test: 'vitest run',
+            lint: 'eslint .',
+          },
+        }),
+      };
+    }
+    return originalReadFile ? originalReadFile(relPath) : { path: relPath, content: '' };
+  };
+
+  function RC2473Harness({ root = 'C:\\RC2473Project' }) {
+    rc2473TerminalState = useWorkspaceTerminal({
+      activity: [],
+      projectRoot: root,
+      projectStatus: 'PROJECT_ATTACHED',
+      brokerStatus: 'ready',
+      onSynchronizeBroker: async () => {},
+    });
+    return null;
+  }
+
+  // 1. Valid JSON with scripts -> all configured scripts are listed
+  mockPkgBehavior = 'valid-with-scripts';
+  await act(async () => {
+    rc2473Root.render(createElement(RC2473Harness, { root: 'C:\\RC2473Project' }));
+  });
+  await act(async () => {
+    await rc2473TerminalState.runCommand('npm run');
+  });
+  assert.equal(rc2473TerminalState.entries.length, 1);
+  assert.equal(rc2473TerminalState.entries[0].label, '[NPM]');
+  assert.match(rc2473TerminalState.entries[0].detail, /Lifecycle scripts included in sample-project:/);
+  assert.match(rc2473TerminalState.entries[0].detail, /build\s*\n\s*vite build/);
+  assert.match(rc2473TerminalState.entries[0].detail, /test\s*\n\s*vitest run/);
+  assert.match(rc2473TerminalState.entries[0].detail, /lint\s*\n\s*eslint \./);
+
+  // 2. Missing package.json -> ENOENT
+  mockPkgBehavior = 'missing';
+  await act(async () => {
+    await rc2473TerminalState.runCommand('clear');
+    await rc2473TerminalState.runCommand('npm run');
+  });
+  assert.equal(rc2473TerminalState.entries.length, 1);
+  assert.equal(rc2473TerminalState.entries[0].label, '[NPM]');
+  assert.match(rc2473TerminalState.entries[0].detail, /npm ERR! code ENOENT/);
+  assert.match(rc2473TerminalState.entries[0].detail, /A package\.json file was not found/);
+
+  // 3. Malformed JSON -> EJSONPARSE, never ENOENT
+  mockPkgBehavior = 'malformed-json';
+  await act(async () => {
+    await rc2473TerminalState.runCommand('clear');
+    await rc2473TerminalState.runCommand('npm run');
+  });
+  assert.equal(rc2473TerminalState.entries.length, 1);
+  assert.equal(rc2473TerminalState.entries[0].label, '[NPM]');
+  assert.match(rc2473TerminalState.entries[0].detail, /npm ERR! code EJSONPARSE/);
+  assert.doesNotMatch(rc2473TerminalState.entries[0].detail, /ENOENT/);
+  assert.match(rc2473TerminalState.entries[0].detail, /JSON\.parse error:/);
+
+  // 4. Valid JSON without scripts property -> existing no-scripts message
+  mockPkgBehavior = 'valid-no-scripts';
+  await act(async () => {
+    await rc2473TerminalState.runCommand('clear');
+    await rc2473TerminalState.runCommand('npm run');
+  });
+  assert.equal(rc2473TerminalState.entries.length, 1);
+  assert.equal(rc2473TerminalState.entries[0].label, '[NPM]');
+  assert.match(rc2473TerminalState.entries[0].detail, /no scripts configured in package\.json/);
+
+  // 5. Empty scripts object -> existing no-scripts message
+  mockPkgBehavior = 'empty-scripts';
+  await act(async () => {
+    await rc2473TerminalState.runCommand('clear');
+    await rc2473TerminalState.runCommand('npm run');
+  });
+  assert.equal(rc2473TerminalState.entries.length, 1);
+  assert.equal(rc2473TerminalState.entries[0].label, '[NPM]');
+  assert.match(rc2473TerminalState.entries[0].detail, /no scripts configured in package\.json/);
+
+  // 6. Permission-denied read -> EACCES confirmed by error metadata
+  mockPkgBehavior = 'permission-denied';
+  await act(async () => {
+    await rc2473TerminalState.runCommand('clear');
+    await rc2473TerminalState.runCommand('npm run');
+  });
+  assert.equal(rc2473TerminalState.entries.length, 1);
+  assert.equal(rc2473TerminalState.entries[0].label, '[NPM]');
+  assert.match(rc2473TerminalState.entries[0].detail, /npm ERR! code EACCES/);
+  assert.doesNotMatch(rc2473TerminalState.entries[0].detail, /ENOENT/);
+
+  // 6b. Authorization failure -> EAUTH, never conflated with filesystem EACCES
+  mockPkgBehavior = 'auth-failure';
+  await act(async () => {
+    await rc2473TerminalState.runCommand('clear');
+    await rc2473TerminalState.runCommand('npm run');
+  });
+  assert.equal(rc2473TerminalState.entries.length, 1);
+  assert.equal(rc2473TerminalState.entries[0].label, '[NPM]');
+  assert.match(rc2473TerminalState.entries[0].detail, /npm ERR! code EAUTH/);
+  assert.doesNotMatch(rc2473TerminalState.entries[0].detail, /EACCES/);
+  assert.doesNotMatch(rc2473TerminalState.entries[0].detail, /ENOENT/);
+
+  // 7. Generic read failure -> EREAD, never falsely ENOENT or EACCES
+  mockPkgBehavior = 'generic-read-failure';
+  await act(async () => {
+    await rc2473TerminalState.runCommand('clear');
+    await rc2473TerminalState.runCommand('npm run');
+  });
+  assert.equal(rc2473TerminalState.entries.length, 1);
+  assert.equal(rc2473TerminalState.entries[0].label, '[NPM]');
+  assert.match(rc2473TerminalState.entries[0].detail, /npm ERR! code EREAD/);
+  assert.doesNotMatch(rc2473TerminalState.entries[0].detail, /ENOENT/);
+  assert.doesNotMatch(rc2473TerminalState.entries[0].detail, /EACCES/);
+
+  // 8. Project switch during asynchronous read -> stale result is discarded
+  mockPkgBehavior = 'slow-deferred';
+  let slowInFlightPromise;
+  act(() => {
+    slowInFlightPromise = rc2473TerminalState.runCommand('npm run');
+  });
+  // Switch to Project B while read is in flight
+  await act(async () => {
+    rc2473Root.render(createElement(RC2473Harness, { root: 'C:\\RC2473ProjectB' }));
+  });
+  assert.equal(rc2473TerminalState.entries.length, 0, 'Switching project clears output');
+  // Resolve the slow Project A read
+  assert.ok(deferredPkgResolve, 'Deferred resolver should be captured');
+  await act(async () => {
+    deferredPkgResolve();
+    await slowInFlightPromise;
+  });
+  assert.equal(rc2473TerminalState.entries.length, 0, 'Stale Project A async result must NOT append to Project B');
+
+  await act(async () => rc2473Root.unmount());
+  window.electronAPI.readDeveloperFile = originalReadFile;
+
+  // RC2.46: Activity UI Routing & Terminal Interaction Behavioral Test Suite
+  let rc246TerminalState;
+  const rc246Root = createRoot(document.createElement('div'));
+  const testActivities = [
+    { id: 'act-1', executionId: 'turn-1', phase: 'understand', message: 'Analyzing task requirements and ambiguity.' },
+    { id: 'act-2', executionId: 'turn-1', phase: 'plan', message: 'Formulating patch hypothesis.' },
+    { id: 'act-3', executionId: 'turn-1', phase: 'investigate', message: 'Inspecting codebase files.' },
+    { id: 'act-4', executionId: 'turn-1', phase: 'verify', message: 'Running test verification suite.' },
+    { id: 'act-5', executionId: 'turn-1', phase: 'audit', message: 'Auditing repository preservation.' },
+  ];
+
+  function RC246Harness({ activity = [] }) {
+    rc246TerminalState = useWorkspaceTerminal({
+      activity,
+      projectRoot: 'C:\\RC246Project',
+      projectStatus: 'PROJECT_ATTACHED',
+      brokerStatus: 'ready',
+      onSynchronizeBroker: async () => {},
+    });
+    return null;
+  }
+
+  // 1. Mount terminal with workflow activities active
+  await act(async () => {
+    rc246Root.render(createElement(RC246Harness, { activity: testActivities }));
+  });
+
+  // BUG-1 Assertion: Zero workflow activities may appear in terminal entries!
+  assert.equal(rc246TerminalState.entries.length, 0, 'Coding Agent workflow messages (UNDERSTAND, PLAN, etc.) must NEVER appear in the Terminal panel.');
+
+  // 2. BUG-2 Assertion: Empty or whitespace command is safely ignored
+  await act(async () => {
+    await rc246TerminalState.runCommand('');
+    await rc246TerminalState.runCommand('   \t\n  ');
+  });
+  assert.equal(rc246TerminalState.entries.length, 0, 'Empty command execution must be ignored.');
+
+  // 3. BUG-2 Assertion: Valid command execution via Enter produces exactly one entry
+  await act(async () => {
+    await rc246TerminalState.runCommand('pwd');
+  });
+  assert.equal(rc246TerminalState.entries.length, 1);
+  assert.equal(rc246TerminalState.entries[0].label, '[PATH]');
+  assert.equal(rc246TerminalState.entries[0].commandText, 'pwd');
+  assert.equal(rc246TerminalState.entries[0].detail, 'C:\\RC246Project');
+
+  // 4. BUG-2 Assertion: Duplicate submission while busy is blocked
+  await act(async () => {
+    const p1 = rc246TerminalState.runCommand('tree');
+    const p2 = rc246TerminalState.runCommand('echo duplicate');
+    await Promise.all([p1, p2]);
+  });
+  const duplicateEntries = rc246TerminalState.entries.filter((e) => e.commandText === 'echo duplicate');
+  assert.equal(duplicateEntries.length, 0, 'Concurrent execution while busy must block duplicate submission.');
+
+  // 5. Clear command clears entries cleanly
+  await act(async () => {
+    await rc246TerminalState.runCommand('clear');
+  });
+  assert.equal(rc246TerminalState.entries.length, 0, 'Clear must empty terminal entries.');
+
+  await act(async () => rc246Root.unmount());
+
   window.electronAPI.listDeveloperDirectory = savedListDirectory;
   window.electronAPI.readDeveloperFile = savedReadFile;
 

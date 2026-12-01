@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 
 const os = await import('node:os');
 const fs = await import('node:fs/promises');
@@ -43,6 +44,17 @@ await fs.mkdir(projectA, { recursive: true });
 await fs.mkdir(projectB, { recursive: true });
 await fs.writeFile(path.join(projectA, 'alpha.txt'), 'A');
 await fs.writeFile(path.join(projectB, 'beta.txt'), 'B');
+if (process.platform === 'win32') {
+  execFileSync('git', ['init', '--quiet'], {
+    cwd: projectA,
+    env: {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: 'NUL',
+      GIT_CONFIG_NOSYSTEM: '1',
+    },
+    stdio: 'ignore',
+  });
+}
 
 await developerFiles.chooseProjectFolder({ showOpenDialog: async () => ({ canceled: false, filePaths: [projectA] }) }, 'owner-a');
 await developerFiles.chooseProjectFolder({ showOpenDialog: async () => ({ canceled: false, filePaths: [projectB] }) }, 'owner-b');
@@ -161,10 +173,9 @@ assert.ok(runnerStaging < runnerSpawn);
 assert.match(windowsSandboxRunnerSource, /sandboxResourceLifecycle\.cleanup\(resource\)/);
 assert.match(windowsSandboxRunnerSource, /createTemporaryRoot: \(\) => fs\.mkdtemp/);
 if (process.platform === 'win32') {
-  await assert.rejects(
-    developerFiles.runGit(['status', '--short'], 'owner-a-reloaded'),
-    /Windows host-side Git inspection is unavailable pending verified isolation/,
-  );
+  const gitInspection = await developerFiles.runGit(['status', '--short'], 'owner-a-reloaded');
+  assert.deepEqual(gitInspection.args, ['status', '--short']);
+  assert.match(gitInspection.stdout, /alpha\.txt/);
 }
 assert.match(windowsSandboxRunnerSource, /<Networking>Disable<\/Networking>/);
 assert.match(windowsSandboxRunnerSource, /<ReadOnly>true<\/ReadOnly>/);
@@ -651,6 +662,49 @@ await assert.rejects(fs.access(path.join(devProject, 'dev-server-write.txt')), {
 developerFiles.clearProject('owner-a');
 developerFiles.clearProject('owner-b');
 developerFiles.clearProject('owner-a-reloaded');
+
+// RC2: Attachment State Integrity, Cancellation & Concurrency Regression Tests
+const rc2Owner = 'rc2-test-owner';
+await developerFiles.chooseProjectFolder({ showOpenDialog: async () => ({ canceled: false, filePaths: [projectA] }) }, rc2Owner);
+assert.equal(developerFiles.getProjectRoot(rc2Owner), projectA);
+
+// 1. Invalid attachment must preserve previous valid project
+const invalidAttach = await developerFiles.attachProject(path.join(tempRoot, 'non-existent-directory'), rc2Owner);
+assert.equal(invalidAttach.status, 'PROJECT_MISSING');
+assert.equal(invalidAttach.projectRoot, null);
+assert.equal(invalidAttach.previousProjectRoot, projectA);
+assert.equal(developerFiles.getProjectRoot(rc2Owner), projectA);
+const preservedState = await developerFiles.getProjectState(rc2Owner);
+assert.equal(preservedState.status, 'PROJECT_ATTACHED');
+assert.equal(preservedState.projectRoot, projectA);
+
+// 2. Picker cancellation must preserve existing attached project
+const cancelPick = await developerFiles.chooseProjectFolder({ showOpenDialog: async () => ({ canceled: true, filePaths: [] }) }, rc2Owner);
+assert.equal(cancelPick.canceled, true);
+assert.equal(cancelPick.projectRoot, projectA);
+assert.equal(developerFiles.getProjectRoot(rc2Owner), projectA);
+
+// 3. Stale asynchronous operation sequence protection
+const seqOwner = 'rc2-seq-owner';
+await developerFiles.chooseProjectFolder({ showOpenDialog: async () => ({ canceled: false, filePaths: [projectA] }) }, seqOwner);
+assert.equal(developerFiles.getProjectRoot(seqOwner), projectA);
+const p1 = developerFiles.attachProject(projectA, seqOwner);
+const p2 = developerFiles.attachProject(projectB, seqOwner);
+const [res1, res2] = await Promise.all([p1, p2]);
+assert.equal(res1.status, 'PROJECT_STALE');
+assert.equal(res2.status, 'PROJECT_ATTACHED');
+assert.equal(developerFiles.getProjectRoot(seqOwner), projectB);
+
+// 4. Error sanitization validation
+const sanitizedMsg = developerFiles.sanitizeAttachmentErrorMessage({
+  code: 'EACCES',
+  message: 'EACCES: permission denied, stat C:\\Users\\SensitiveAdmin\\Desktop\\secret',
+});
+assert.equal(sanitizedMsg.includes('SensitiveAdmin'), false);
+assert.equal(sanitizedMsg.includes('PROJECT_INACCESSIBLE'), true);
+
+developerFiles.clearProject(rc2Owner);
+developerFiles.clearProject(seqOwner);
 
 console.log(JSON.stringify({
   projectIsolation: true,

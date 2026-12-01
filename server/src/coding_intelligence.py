@@ -15,6 +15,7 @@ Provides production-grade runtime intelligence for AI Coding Agent:
 
 import os
 import re
+import ast
 import json
 import logging
 import time
@@ -256,6 +257,8 @@ class IncrementalRepositoryIndex:
         self._file_mtimes: Dict[str, float] = {}
         self._symbols: Dict[str, List[Dict[str, Any]]] = {} # name_lower -> list of symbol records
         self._file_symbols: Dict[str, List[Dict[str, Any]]] = {} # rel_path -> list of symbols in file
+        self._file_outlines: Dict[str, List[Dict[str, Any]]] = {} # rel_path -> AST outline items
+        self._file_calls: Dict[str, List[Dict[str, Any]]] = {} # rel_path -> caller/callee call records
         self._references: Dict[str, Set[str]] = {} # symbol_lower -> set of rel_paths referencing it
         self._routes: List[Dict[str, Any]] = []
         self._db_references: List[Dict[str, Any]] = []
@@ -283,6 +286,8 @@ class IncrementalRepositoryIndex:
         self._file_mtimes.clear()
         self._symbols.clear()
         self._file_symbols.clear()
+        self._file_outlines.clear()
+        self._file_calls.clear()
         self._references.clear()
         self._routes.clear()
         self._db_references.clear()
@@ -369,12 +374,181 @@ class IncrementalRepositoryIndex:
                 if not self._symbols[low_name]:
                     self._symbols.pop(low_name, None)
 
+        self._file_outlines.pop(rel_path, None)
+        self._file_calls.pop(rel_path, None)
         self._routes = [r for r in self._routes if r["path"] != rel_path]
         self._db_references = [d for d in self._db_references if d["path"] != rel_path]
+
+    def extract_outline_and_calls(self, rel_path: str, content: str, ext: str = "") -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Extract structured AST outline and caller-callee pairs for Python, TS/JS, and general languages."""
+        norm_ext = (ext or os.path.splitext(rel_path)[1]).lower()
+        outlines: List[Dict[str, Any]] = []
+        calls: List[Dict[str, Any]] = []
+
+        if norm_ext == ".py":
+            try:
+                tree = ast.parse(content, filename=rel_path)
+
+                class _PyVisitor(ast.NodeVisitor):
+                    def __init__(self) -> None:
+                        self.scope_stack: List[str] = []
+                        self.outline_stack: List[Dict[str, Any]] = []
+
+                    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+                        bases = [ast.unparse(b) if hasattr(ast, "unparse") else getattr(b, "id", "") for b in node.bases]
+                        sig = f"class {node.name}({', '.join(bases)})" if bases else f"class {node.name}"
+                        item = {
+                            "name": node.name,
+                            "kind": "class",
+                            "line": node.lineno,
+                            "endLine": getattr(node, "end_lineno", node.lineno) or node.lineno,
+                            "signature": sig,
+                            "children": [],
+                        }
+                        if self.outline_stack:
+                            self.outline_stack[-1]["children"].append(item)
+                        else:
+                            outlines.append(item)
+                        self.scope_stack.append(node.name)
+                        self.outline_stack.append(item)
+                        self.generic_visit(node)
+                        self.outline_stack.pop()
+                        self.scope_stack.pop()
+
+                    def _visit_fn(self, node: Any, is_async: bool) -> None:
+                        parent = self.scope_stack[-1] if self.scope_stack else None
+                        full_name = f"{parent}.{node.name}" if parent else node.name
+                        args_names = [a.arg for a in getattr(node.args, "args", [])]
+                        prefix = "async def" if is_async else "def"
+                        sig = f"{prefix} {node.name}({', '.join(args_names)})"
+                        kind = "method" if parent else "function"
+                        item = {
+                            "name": node.name,
+                            "fullName": full_name,
+                            "kind": kind,
+                            "line": node.lineno,
+                            "endLine": getattr(node, "end_lineno", node.lineno) or node.lineno,
+                            "signature": sig,
+                            "children": [],
+                        }
+                        if self.outline_stack:
+                            self.outline_stack[-1]["children"].append(item)
+                        else:
+                            outlines.append(item)
+                        self.scope_stack.append(full_name)
+                        self.outline_stack.append(item)
+                        self.generic_visit(node)
+                        self.outline_stack.pop()
+                        self.scope_stack.pop()
+
+                    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                        self._visit_fn(node, False)
+
+                    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+                        self._visit_fn(node, True)
+
+                    def visit_Call(self, node: ast.Call) -> None:
+                        callee = None
+                        if isinstance(node.func, ast.Name):
+                            callee = node.func.id
+                        elif isinstance(node.func, ast.Attribute):
+                            callee = node.func.attr
+                        if callee and callee not in ("print", "len", "range", "str", "int", "float", "bool", "dict", "list", "set", "tuple", "isinstance", "super"):
+                            caller = self.scope_stack[-1] if self.scope_stack else "<module>"
+                            calls.append({
+                                "caller": caller,
+                                "callee": callee,
+                                "file": rel_path,
+                                "line": node.lineno,
+                            })
+                        self.generic_visit(node)
+
+                _PyVisitor().visit(tree)
+                return outlines, calls
+            except Exception:
+                pass
+
+        lines = content.splitlines()
+        current_scope: Optional[str] = None
+        brace_depth = 0
+        scope_stack: List[Tuple[str, int, Dict[str, Any]]] = []
+        skip_callees = {"if", "for", "while", "switch", "catch", "function", "return", "import", "require", "console", "log", "warn", "error"}
+        class_re = re.compile(r"^(?:export\s+(?:default\s+)?)?(?:abstract\s+)?(?:class|interface|type|enum|struct)\s+([A-Za-z_$][\w$]*)")
+        fn_re = re.compile(r"^(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)")
+        arrow_re = re.compile(r"^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>")
+        method_re = re.compile(r"^(?:(?:public|private|protected|static|async|override|readonly)\s+)*([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*(?::\s*[^{]+)?\{")
+        call_re = re.compile(r"\b([A-Za-z_$][\w$]*)\s*\(")
+
+        for idx, line in enumerate(lines, start=1):
+            trimmed = line.strip()
+            if not trimmed or trimmed.startswith("//") or trimmed.startswith("#"):
+                continue
+
+            m_cls = class_re.match(trimmed)
+            m_fn = fn_re.match(trimmed)
+            m_arr = arrow_re.match(trimmed)
+            m_meth = None if (m_cls or m_fn or m_arr) else method_re.match(trimmed)
+
+            new_item: Optional[Dict[str, Any]] = None
+            new_scope: Optional[str] = None
+            if m_cls:
+                cname = m_cls.group(1)
+                new_scope = cname
+                new_item = {"name": cname, "kind": "class", "line": idx, "endLine": idx, "signature": trimmed.split("{")[0].strip()[:120], "children": []}
+            elif m_fn:
+                fname = m_fn.group(1)
+                new_scope = fname
+                new_item = {"name": fname, "kind": "function", "line": idx, "endLine": idx, "signature": trimmed.split("{")[0].strip()[:120], "children": []}
+            elif m_arr:
+                aname = m_arr.group(1)
+                new_scope = aname
+                new_item = {"name": aname, "kind": "function", "line": idx, "endLine": idx, "signature": f"const {aname} = (...) => ...", "children": []}
+            elif m_meth:
+                mname = m_meth.group(1)
+                if mname not in skip_callees:
+                    parent = scope_stack[-1][0] if scope_stack else None
+                    new_scope = f"{parent}.{mname}" if parent else mname
+                    new_item = {"name": mname, "fullName": new_scope, "kind": "method" if parent else "function", "line": idx, "endLine": idx, "signature": trimmed.split("{")[0].strip()[:120], "children": []}
+
+            if new_item is not None and new_scope is not None:
+                if scope_stack:
+                    scope_stack[-1][2]["children"].append(new_item)
+                else:
+                    outlines.append(new_item)
+                if "{" in trimmed:
+                    scope_stack.append((new_scope, brace_depth, new_item))
+                    current_scope = new_scope
+                    body_fragment = trimmed.split("{", 1)[1]
+                elif "=>" in trimmed:
+                    body_fragment = trimmed.split("=>", 1)[1]
+                else:
+                    body_fragment = ""
+                if body_fragment:
+                    for c_match in call_re.finditer(body_fragment):
+                        callee = c_match.group(1)
+                        if callee not in skip_callees:
+                            calls.append({"caller": new_scope, "callee": callee, "file": rel_path, "line": idx})
+            else:
+                caller = current_scope or "<global>"
+                for c_match in call_re.finditer(trimmed):
+                    callee = c_match.group(1)
+                    if callee not in skip_callees:
+                        calls.append({"caller": caller, "callee": callee, "file": rel_path, "line": idx})
+
+            brace_depth += trimmed.count("{") - trimmed.count("}")
+            while scope_stack and brace_depth <= scope_stack[-1][1]:
+                _, _, popped_item = scope_stack.pop()
+                popped_item["endLine"] = idx
+                current_scope = scope_stack[-1][0] if scope_stack else None
+
+        return outlines, calls
 
     def _index_file_content(self, rel_path: str, content: str, ext: str) -> None:
         lines = content.splitlines()
         file_syms: List[Dict[str, Any]] = []
+        outlines, calls = self.extract_outline_and_calls(rel_path, content, ext)
+        self._file_outlines[rel_path] = outlines
+        self._file_calls[rel_path] = calls
 
         # Extract classes, interfaces, functions, methods
         class_pat = re.compile(r"\b(?:class|interface|struct|trait)\s+([A-Za-z0-9_]+)\b")
@@ -509,6 +683,187 @@ class LazyCodeGraph:
             max_refs=max_refs,
             project_root=project_root,
         )
+
+    def get_file_outline(self, file_path: str, project_root: Optional[str] = None) -> List[Dict[str, Any]]:
+        norm = str(file_path or "").replace("\\", "/").lstrip("./")
+        with self.index._lock:
+            if project_root:
+                expected_root = os.path.normcase(os.path.realpath(os.path.abspath(project_root)))
+                indexed_root = (
+                    os.path.normcase(os.path.realpath(os.path.abspath(self.index.project_root)))
+                    if self.index.project_root
+                    else ""
+                )
+                if indexed_root != expected_root:
+                    raise ProjectIndexMismatchError()
+            if norm in self.index._file_outlines:
+                return list(self.index._file_outlines[norm])
+            for key, outline in self.index._file_outlines.items():
+                if key.endswith(norm) or norm.endswith(key):
+                    return list(outline)
+        return []
+
+    def find_callers(
+        self,
+        symbol_name: str,
+        file_path: Optional[str] = None,
+        project_root: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        query = str(symbol_name or "").strip()
+        if not query:
+            return []
+        short_q = query.split(".")[-1] if "." in query else query
+        results: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        with self.index._lock:
+            if project_root:
+                expected_root = os.path.normcase(os.path.realpath(os.path.abspath(project_root)))
+                indexed_root = (
+                    os.path.normcase(os.path.realpath(os.path.abspath(self.index.project_root)))
+                    if self.index.project_root
+                    else ""
+                )
+                if indexed_root != expected_root:
+                    raise ProjectIndexMismatchError()
+            for calls in self.index._file_calls.values():
+                for c in calls:
+                    callee = c.get("callee", "")
+                    if callee == query or callee == short_q or callee.endswith(f".{short_q}"):
+                        key = f"{c.get('file')}:{c.get('line')}:{c.get('caller')}"
+                        if key not in seen:
+                            seen.add(key)
+                            results.append({**c, "relationship": "caller"})
+        return results[:100]
+
+    def find_callees(
+        self,
+        symbol_name: str,
+        file_path: Optional[str] = None,
+        project_root: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        query = str(symbol_name or "").strip()
+        if not query:
+            return []
+        short_q = query.split(".")[-1] if "." in query else query
+        norm_path = str(file_path).replace("\\", "/").lstrip("./") if file_path and file_path != "." else None
+        results: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        with self.index._lock:
+            if project_root:
+                expected_root = os.path.normcase(os.path.realpath(os.path.abspath(project_root)))
+                indexed_root = (
+                    os.path.normcase(os.path.realpath(os.path.abspath(self.index.project_root)))
+                    if self.index.project_root
+                    else ""
+                )
+                if indexed_root != expected_root:
+                    raise ProjectIndexMismatchError()
+            for path_key, calls in self.index._file_calls.items():
+                if norm_path and not (path_key.endswith(norm_path) or norm_path.endswith(path_key)):
+                    continue
+                for c in calls:
+                    caller = c.get("caller", "")
+                    if caller == query or caller == short_q or caller.endswith(f".{short_q}") or query == "*":
+                        key = f"{c.get('file')}:{c.get('line')}:{c.get('callee')}"
+                        if key not in seen:
+                            seen.add(key)
+                            results.append({**c, "relationship": "callee"})
+        return results[:100]
+
+    def get_call_graph(
+        self,
+        symbol_name: Optional[str] = None,
+        file_path: Optional[str] = None,
+        project_root: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        callers = self.find_callers(symbol_name, file_path, project_root=project_root) if symbol_name else []
+        callees = (
+            self.find_callees(symbol_name, file_path, project_root=project_root)
+            if symbol_name
+            else (self.find_callees("*", file_path, project_root=project_root) if file_path else [])
+        )
+        outline = self.get_file_outline(file_path, project_root=project_root) if file_path and file_path != "." else []
+        return {
+            "symbol": symbol_name,
+            "filePath": file_path,
+            "callers": callers,
+            "callees": callees,
+            "outline": outline,
+            "totalCallers": len(callers),
+            "totalCallees": len(callees),
+        }
+
+    def get_definition(
+        self,
+        symbol_name: str,
+        project_root: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        recs = self.index.search_symbols(symbol_name, limit=15, project_root=project_root) if symbol_name else []
+        defs = [
+            {
+                "name": s["name"],
+                "kind": s.get("kind", "symbol"),
+                "filePath": s["path"],
+                "line": s.get("line", 1),
+                "column": 1,
+            }
+            for s in recs
+        ]
+        return {"found": len(defs) > 0, "definitions": defs, "provider": "python-ast-index"}
+
+    def get_type_info(
+        self,
+        symbol_name: str,
+        file_path: Optional[str] = None,
+        project_root: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        defs = self.get_definition(symbol_name, project_root=project_root).get("definitions", [])
+        if not defs and file_path:
+            outline = self.get_file_outline(file_path, project_root=project_root)
+            for item in outline:
+                if item.get("name") == symbol_name:
+                    return {
+                        "found": True,
+                        "symbol": symbol_name,
+                        "kind": item.get("kind"),
+                        "signature": item.get("signature"),
+                        "filePath": file_path,
+                        "line": item.get("line", 1),
+                        "provider": "python-ast-index",
+                    }
+                for child in item.get("children", []):
+                    if child.get("name") == symbol_name or child.get("fullName") == symbol_name:
+                        return {
+                            "found": True,
+                            "symbol": symbol_name,
+                            "kind": child.get("kind"),
+                            "signature": child.get("signature"),
+                            "filePath": file_path,
+                            "line": child.get("line", 1),
+                            "provider": "python-ast-index",
+                        }
+        if defs:
+            first = defs[0]
+            outline = self.get_file_outline(first["filePath"], project_root=project_root)
+            sig = f"{first['kind']} {first['name']}"
+            for item in outline:
+                if item.get("name") == first["name"] and item.get("signature"):
+                    sig = item["signature"]
+                    break
+                for child in item.get("children", []):
+                    if child.get("name") == first["name"] and child.get("signature"):
+                        sig = child["signature"]
+                        break
+            return {
+                "found": True,
+                "symbol": first["name"],
+                "kind": first["kind"],
+                "signature": sig,
+                "filePath": first["filePath"],
+                "line": first["line"],
+                "provider": "python-ast-index",
+            }
+        return {"found": False, "signature": None, "provider": "python-ast-index"}
 
     def trace_api_data_flow(self, route_query: str) -> List[Dict[str, Any]]:
         """Traces route -> handler file -> database references."""
@@ -1078,12 +1433,21 @@ class ProjectContextLock:
 
 class CanonicalCapability:
     CODE_SEARCH = "CODE_SEARCH"
+    SEMANTIC_SEARCH = "SEMANTIC_SEARCH"
     FILE_READ = "FILE_READ"
     DIRECTORY_LIST = "DIRECTORY_LIST"
     REPOSITORY_MAP = "REPOSITORY_MAP"
     SOURCE_CONTEXT = "SOURCE_CONTEXT"
     SYMBOL_SEARCH = "SYMBOL_SEARCH"
     REFERENCE_SEARCH = "REFERENCE_SEARCH"
+    FILE_OUTLINE = "FILE_OUTLINE"
+    CALLER_TRACE = "CALLER_TRACE"
+    CALLEE_TRACE = "CALLEE_TRACE"
+    CALL_GRAPH = "CALL_GRAPH"
+    LSP_DEFINITION = "LSP_DEFINITION"
+    LSP_HOVER = "LSP_HOVER"
+    FAST_DIAGNOSTICS = "FAST_DIAGNOSTICS"
+    FILE_EDIT = "FILE_EDIT"
     DATABASE_QUERY = "DATABASE_QUERY"
     DATABASE_EXPLAIN = "DATABASE_EXPLAIN"
     DATABASE_LIST_TABLES = "DATABASE_LIST_TABLES"
@@ -1103,6 +1467,11 @@ class CapabilityIntelligenceEngine:
         "find_code": CanonicalCapability.CODE_SEARCH,
         "find_files": CanonicalCapability.CODE_SEARCH,
         "search_files": CanonicalCapability.CODE_SEARCH,
+        "grep_search": CanonicalCapability.CODE_SEARCH,
+        "grep": CanonicalCapability.CODE_SEARCH,
+        "semantic_search": CanonicalCapability.SEMANTIC_SEARCH,
+        "vector_search": CanonicalCapability.SEMANTIC_SEARCH,
+        "rag_search": CanonicalCapability.SEMANTIC_SEARCH,
         "read_file": CanonicalCapability.FILE_READ,
         "open_file": CanonicalCapability.FILE_READ,
         "repo_browser.read_file": CanonicalCapability.FILE_READ,
@@ -1118,6 +1487,35 @@ class CapabilityIntelligenceEngine:
         "repo_browser.search_symbols": CanonicalCapability.SYMBOL_SEARCH,
         "find_references": CanonicalCapability.REFERENCE_SEARCH,
         "repo_browser.find_references": CanonicalCapability.REFERENCE_SEARCH,
+        "references": CanonicalCapability.REFERENCE_SEARCH,
+        "get_file_outline": CanonicalCapability.FILE_OUTLINE,
+        "outline": CanonicalCapability.FILE_OUTLINE,
+        "file_outline": CanonicalCapability.FILE_OUTLINE,
+        "get_outline": CanonicalCapability.FILE_OUTLINE,
+        "find_callers": CanonicalCapability.CALLER_TRACE,
+        "callers": CanonicalCapability.CALLER_TRACE,
+        "find_callers_of": CanonicalCapability.CALLER_TRACE,
+        "find_callees": CanonicalCapability.CALLEE_TRACE,
+        "callees": CanonicalCapability.CALLEE_TRACE,
+        "find_callees_of": CanonicalCapability.CALLEE_TRACE,
+        "get_call_graph": CanonicalCapability.CALL_GRAPH,
+        "call_graph": CanonicalCapability.CALL_GRAPH,
+        "callgraph": CanonicalCapability.CALL_GRAPH,
+        "fast_diagnostics": CanonicalCapability.FAST_DIAGNOSTICS,
+        "lsp_diagnostics": CanonicalCapability.FAST_DIAGNOSTICS,
+        "get_diagnostics": CanonicalCapability.FAST_DIAGNOSTICS,
+        "diagnostics": CanonicalCapability.FAST_DIAGNOSTICS,
+        "check_syntax": CanonicalCapability.FAST_DIAGNOSTICS,
+        "goto_definition": CanonicalCapability.LSP_DEFINITION,
+        "get_definition": CanonicalCapability.LSP_DEFINITION,
+        "lsp_definition": CanonicalCapability.LSP_DEFINITION,
+        "definition": CanonicalCapability.LSP_DEFINITION,
+        "get_type_info": CanonicalCapability.LSP_HOVER,
+        "lsp_hover": CanonicalCapability.LSP_HOVER,
+        "hover_info": CanonicalCapability.LSP_HOVER,
+        "type_info": CanonicalCapability.LSP_HOVER,
+        "edit_file": CanonicalCapability.FILE_EDIT,
+        "propose_edit": CanonicalCapability.FILE_EDIT,
         "execute_sql": CanonicalCapability.DATABASE_QUERY,
         "inspect_database_schema": CanonicalCapability.DATABASE_QUERY,
         "run_query": CanonicalCapability.DATABASE_QUERY,
@@ -1135,12 +1533,21 @@ class CapabilityIntelligenceEngine:
 
     CAPABILITY_METADATA = {
         CanonicalCapability.CODE_SEARCH: {"resource": "CODE"},
+        CanonicalCapability.SEMANTIC_SEARCH: {"resource": "CODE"},
         CanonicalCapability.FILE_READ: {"resource": "CODE"},
         CanonicalCapability.DIRECTORY_LIST: {"resource": "REPOSITORY"},
         CanonicalCapability.REPOSITORY_MAP: {"resource": "REPOSITORY"},
         CanonicalCapability.SOURCE_CONTEXT: {"resource": "CODE"},
         CanonicalCapability.SYMBOL_SEARCH: {"resource": "CODE"},
         CanonicalCapability.REFERENCE_SEARCH: {"resource": "CODE"},
+        CanonicalCapability.FILE_OUTLINE: {"resource": "CODE"},
+        CanonicalCapability.CALLER_TRACE: {"resource": "CODE"},
+        CanonicalCapability.CALLEE_TRACE: {"resource": "CODE"},
+        CanonicalCapability.CALL_GRAPH: {"resource": "CODE"},
+        CanonicalCapability.LSP_DEFINITION: {"resource": "CODE"},
+        CanonicalCapability.LSP_HOVER: {"resource": "CODE"},
+        CanonicalCapability.FAST_DIAGNOSTICS: {"resource": "CODE"},
+        CanonicalCapability.FILE_EDIT: {"resource": "CODE"},
         CanonicalCapability.DATABASE_QUERY: {"resource": "DATABASE"},
         CanonicalCapability.DATABASE_EXPLAIN: {"resource": "DATABASE"},
         CanonicalCapability.DATABASE_LIST_TABLES: {"resource": "DATABASE"},
@@ -1150,10 +1557,19 @@ class CapabilityIntelligenceEngine:
 
     CANONICAL_IMPLEMENTATIONS = {
         CanonicalCapability.CODE_SEARCH: ["search_code"],
+        CanonicalCapability.SEMANTIC_SEARCH: ["semantic_search"],
         CanonicalCapability.FILE_READ: ["read_file"],
         CanonicalCapability.DIRECTORY_LIST: ["list_directory"],
         CanonicalCapability.SYMBOL_SEARCH: ["search_symbols"],
         CanonicalCapability.REFERENCE_SEARCH: ["find_references"],
+        CanonicalCapability.FILE_OUTLINE: ["get_file_outline"],
+        CanonicalCapability.CALLER_TRACE: ["find_callers"],
+        CanonicalCapability.CALLEE_TRACE: ["find_callees"],
+        CanonicalCapability.CALL_GRAPH: ["get_call_graph"],
+        CanonicalCapability.LSP_DEFINITION: ["goto_definition"],
+        CanonicalCapability.LSP_HOVER: ["get_type_info"],
+        CanonicalCapability.FAST_DIAGNOSTICS: ["fast_diagnostics"],
+        CanonicalCapability.FILE_EDIT: ["edit_file"],
         CanonicalCapability.DATABASE_QUERY: ["execute_sql"],
         CanonicalCapability.DATABASE_EXPLAIN: ["execute_sql"],
         CanonicalCapability.DATABASE_LIST_TABLES: ["execute_sql"],

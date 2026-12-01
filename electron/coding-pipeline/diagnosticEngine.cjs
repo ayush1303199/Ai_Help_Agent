@@ -396,6 +396,187 @@ function diagnoseFailure(failureEvidence = {}, context = {}) {
   };
 }
 
+/**
+ * Fast in-memory syntax and diagnostic check for source code without heavy builds.
+ * Supports JavaScript, TypeScript, Python, and JSON.
+ *
+ * @param {Object} options
+ * @param {string} options.filePath - Relative or absolute file path.
+ * @param {string} options.content - Source code content.
+ * @returns {{ valid: boolean, errors: Array<{ line: number, column: number, message: string, severity: string }>, syntaxChecked: boolean }}
+ */
+function fastDiagnosticCheck({ filePath, content }) {
+  if (typeof content !== 'string') {
+    return { valid: true, errors: [], syntaxChecked: false };
+  }
+  const path = require('node:path');
+  const vm = require('node:vm');
+  const ext = path.extname(String(filePath || '')).toLowerCase();
+  const errors = [];
+
+  // 1. JSON
+  if (ext === '.json') {
+    try {
+      JSON.parse(content);
+    } catch (err) {
+      const match = String(err.message).match(/at position (\d+)/i);
+      let line = 1;
+      let column = 1;
+      if (match) {
+        const pos = Number(match[1]);
+        const linesBefore = content.slice(0, pos).split('\n');
+        line = linesBefore.length;
+        column = linesBefore[linesBefore.length - 1].length + 1;
+      }
+      errors.push({
+        line,
+        column,
+        message: `JSON syntax error: ${err.message}`,
+        severity: 'error',
+      });
+    }
+    return { valid: errors.length === 0, errors, syntaxChecked: true };
+  }
+
+  // 2. TypeScript / TSX / JavaScript / JSX via TypeScript Compiler AST parser
+  if (['.ts', '.tsx', '.jsx', '.js', '.cjs', '.mjs'].includes(ext)) {
+    let tsModule = null;
+    try {
+      tsModule = require('typescript');
+    } catch {
+      tsModule = null;
+    }
+    if (tsModule) {
+      const scriptKind = ext === '.tsx'
+        ? tsModule.ScriptKind.TSX
+        : ext === '.jsx'
+          ? tsModule.ScriptKind.JSX
+          : ext === '.ts'
+            ? tsModule.ScriptKind.TS
+            : tsModule.ScriptKind.JS;
+      const sourceFile = tsModule.createSourceFile(
+        filePath || `anonymous${ext}`,
+        content,
+        tsModule.ScriptTarget.Latest,
+        true,
+        scriptKind,
+      );
+      const diagnostics = Array.isArray(sourceFile.parseDiagnostics) ? sourceFile.parseDiagnostics : [];
+      for (const diag of diagnostics.slice(0, 20)) {
+        const pos = typeof diag.start === 'number' ? diag.start : 0;
+        const { line, character } = sourceFile.getLineAndCharacterOfPosition(pos);
+        errors.push({
+          line: line + 1,
+          column: character + 1,
+          code: `TS${diag.code}`,
+          message: tsModule.flattenDiagnosticMessageText(diag.messageText, ' '),
+          severity: 'error',
+        });
+      }
+      return {
+        valid: errors.length === 0,
+        errors,
+        syntaxChecked: true,
+      };
+    }
+
+    if (['.js', '.cjs', '.mjs'].includes(ext)) {
+      try {
+        new vm.Script(content, { filename: filePath || 'anonymous.js' });
+      } catch (err) {
+        if (err instanceof SyntaxError) {
+          let line = 1;
+          let column = 1;
+          const lineMatch = (err.stack || '').match(/:(\d+)(?::(\d+))?/);
+          if (lineMatch) {
+            line = Number(lineMatch[1]) || 1;
+            column = Number(lineMatch[2]) || 1;
+          }
+          errors.push({
+            line,
+            column,
+            message: err.message,
+            severity: 'error',
+          });
+        }
+      }
+      return { valid: errors.length === 0, errors, syntaxChecked: true };
+    }
+  }
+
+  // 4. Python (.py)
+  if (ext === '.py') {
+    const lines = content.split(/\r?\n/);
+    const parenStack = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      let inString = false;
+      let stringChar = '';
+
+      for (let j = 0; j < line.length; j += 1) {
+        const char = line[j];
+        if (inString) {
+          if (char === '\\') {
+            j += 1;
+          } else if (char === stringChar) {
+            inString = false;
+          }
+          continue;
+        }
+        if (char === '#') break;
+        if (char === '"' || char === "'") {
+          inString = true;
+          stringChar = char;
+          continue;
+        }
+        if (char === '(' || char === '[' || char === '{') {
+          parenStack.push({ char, line: i + 1, col: j + 1 });
+        } else if (char === ')' || char === ']' || char === '}') {
+          const expected = char === ')' ? '(' : char === ']' ? '[' : '{';
+          if (parenStack.length === 0 || parenStack[parenStack.length - 1].char !== expected) {
+            errors.push({
+              line: i + 1,
+              column: j + 1,
+              message: `Python syntax error: unmatched '${char}'`,
+              severity: 'error',
+            });
+            break;
+          } else {
+            parenStack.pop();
+          }
+        }
+      }
+      const trimmed = line.trim();
+      if (/^(?:def|class|if|elif|else|for|while|try|except|finally|with)\b/i.test(trimmed)) {
+        if (!trimmed.endsWith(':') && !trimmed.endsWith('\\') && parenStack.length === 0 && !trimmed.includes('#')) {
+          errors.push({
+            line: i + 1,
+            column: line.length,
+            message: `Python syntax error: statement '${trimmed.split(/[\s(]/)[0]}' must end with a colon ':'`,
+            severity: 'error',
+          });
+        }
+      }
+      if (errors.length > 5) break;
+    }
+    if (parenStack.length > 0 && errors.length === 0) {
+      const unclosed = parenStack.pop();
+      errors.push({
+        line: unclosed.line,
+        column: unclosed.col,
+        message: `Python syntax error: unclosed '${unclosed.char}' at line ${unclosed.line}`,
+        severity: 'error',
+      });
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    syntaxChecked: true,
+  };
+}
+
 module.exports = {
   DIAGNOSTIC_STATUSES,
   FAILURE_CATEGORIES,
@@ -403,4 +584,5 @@ module.exports = {
   redactSensitiveData,
   extractDiagnosticDetails,
   diagnoseFailure,
+  fastDiagnosticCheck,
 };

@@ -91,6 +91,7 @@ class TrustedLocalDesktopBroker {
     this.executeWorkspaceCommandsDelegate = executeWorkspaceCommands;
     this.projects = new Map();
     this.projectsByOwner = new Map();
+    this.registrationGenerations = new Map();
     this.leases = new Map();
     this.grants = new Map();
     this.server = null;
@@ -128,18 +129,59 @@ class TrustedLocalDesktopBroker {
     await new Promise((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
   }
 
-  async registerProject({ root, registrationOwnerId }) {
+  async registerProject({ root, registrationOwnerId, barrier = null }) {
     if (!Number.isInteger(registrationOwnerId) || typeof root !== 'string' || !path.isAbsolute(root)) {
       throw brokerError('BROKER_PROJECT_UNAUTHORIZED', 'Project registration requires a trusted desktop owner.', 403);
     }
+    const currentGen = (this.registrationGenerations.get(registrationOwnerId) || 0) + 1;
+    this.registrationGenerations.set(registrationOwnerId, currentGen);
+
     const canonicalRoot = await fs.realpath(root);
+    if (this.registrationGenerations.get(registrationOwnerId) !== currentGen) {
+      return {
+        projectId: null,
+        rootHash: null,
+        stale: true,
+        status: 'STALE',
+        reason: 'Project registration was superseded by a newer registration.',
+      };
+    }
     const stat = await fs.stat(canonicalRoot);
     if (!stat.isDirectory()) {
       throw brokerError('BROKER_PROJECT_UNAUTHORIZED', 'Registered project root must be a directory.', 403);
     }
+    if (this.registrationGenerations.get(registrationOwnerId) !== currentGen) {
+      return {
+        projectId: null,
+        rootHash: null,
+        stale: true,
+        status: 'STALE',
+        reason: 'Project registration was superseded by a newer registration.',
+      };
+    }
+
+    if (barrier) {
+      if (typeof barrier === 'function') {
+        await barrier();
+      } else if (barrier && typeof barrier.then === 'function') {
+        await barrier;
+      }
+    }
+
+    if (this.registrationGenerations.get(registrationOwnerId) !== currentGen) {
+      return {
+        projectId: null,
+        rootHash: null,
+        stale: true,
+        status: 'STALE',
+        reason: 'Project registration was superseded by a newer registration.',
+      };
+    }
+
     const existing = this.projectsByOwner.get(registrationOwnerId);
     const rootHash = hashProjectRoot(canonicalRoot);
     if (existing && existing.rootHash === rootHash) {
+      existing.generation = currentGen;
       return { projectId: existing.projectId, rootHash: existing.rootHash };
     }
     if (existing) this.projects.delete(existing.projectId);
@@ -148,14 +190,29 @@ class TrustedLocalDesktopBroker {
       registrationOwnerId,
       root: canonicalRoot,
       rootHash,
+      generation: currentGen,
     };
     this.projects.set(project.projectId, project);
     this.projectsByOwner.set(registrationOwnerId, project);
     return { projectId: project.projectId, rootHash: project.rootHash };
   }
 
-  async unregisterProject(registrationOwnerId) {
+  async unregisterProject(registrationOwnerId, options = {}) {
+    if (!Number.isInteger(registrationOwnerId)) return false;
     const project = this.projectsByOwner.get(registrationOwnerId);
+
+    if (options && typeof options === 'object') {
+      if (typeof options.projectId === 'string' && (!project || project.projectId !== options.projectId)) {
+        return false;
+      }
+      if (Number.isInteger(options.generation) && (!project || project.generation !== options.generation)) {
+        return false;
+      }
+    }
+
+    const nextGen = (this.registrationGenerations.get(registrationOwnerId) || 0) + 1;
+    this.registrationGenerations.set(registrationOwnerId, nextGen);
+
     if (!project) return false;
     this.projectsByOwner.delete(registrationOwnerId);
     this.projects.delete(project.projectId);
@@ -168,7 +225,10 @@ class TrustedLocalDesktopBroker {
   }
 
   registeredProjects() {
-    return [...this.projects.values()].map(({ projectId, rootHash }) => ({ projectId, rootHash }));
+    const activeProjectIds = new Set([...this.projectsByOwner.values()].map((p) => p.projectId));
+    return [...this.projects.values()]
+      .filter((project) => activeProjectIds.has(project.projectId))
+      .map(({ projectId, rootHash }) => ({ projectId, rootHash }));
   }
 
   async issueLease({ projectId, origin }) {
@@ -1071,7 +1131,11 @@ class TrustedLocalDesktopBroker {
       if (request.method === 'POST' && url.pathname === '/v1/synchronize') {
         const body = await this.readJson(request);
         this.assertAllowedKeys(body, []);
-        await this.synchronizeProjectsDelegate();
+        try {
+          await this.synchronizeProjectsDelegate();
+        } catch (syncError) {
+          console.warn('[CODING][BROKER] Project synchronization warning:', syncError?.message || syncError);
+        }
         this.sendJson(response, 200, { synchronized: true, projects: this.registeredProjects() });
         return;
       }

@@ -24,6 +24,10 @@ const runtimeSettingsPath = path.join(fixtureRoot, 'runtime-settings.json');
 const authToken = randomBytes(32).toString('base64url');
 const mutationSecret = randomBytes(32).toString('base64url');
 let registered;
+let currentEpoch = 0;
+let activePublisherId = null;
+let leaseExpiresAt = 0;
+let hostRenewCount = 0;
 let activeWorkspaceRoot = rejectedWorkspaceRoot;
 const browserSessionBindings = new Map();
 let child;
@@ -35,6 +39,83 @@ const backend = http.createServer(async (request, response) => {
   const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
   if (request.headers['x-coding-auth'] !== authToken) {
     response.writeHead(401).end();
+  } else if (request.method === 'POST' && request.url === '/api/coding/broker/epoch') {
+    const publisherId = body.publisherId;
+    const mode = body.mode || 'acquire';
+    const now = Date.now();
+    if (!['acquire', 'renew', 'release'].includes(mode)) {
+      response.writeHead(400, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ error: 'Invalid mode' }));
+      return;
+    }
+    if (mode === 'release') {
+      if (!publisherId) {
+        response.writeHead(400, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ error: 'publisherId required' }));
+        return;
+      }
+      if (body.epoch === undefined || typeof body.epoch !== 'number' || !Number.isInteger(body.epoch)) {
+        response.writeHead(400, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ error: 'Explicit integer epoch required for release' }));
+        return;
+      }
+      if (activePublisherId !== publisherId) {
+        response.writeHead(403, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ status: 'IGNORED', epoch: currentEpoch, activePublisherId }));
+        return;
+      }
+      if (body.epoch !== currentEpoch) {
+        response.writeHead(409, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ status: 'STALE_EPOCH', epoch: currentEpoch }));
+        return;
+      }
+      activePublisherId = null;
+      leaseExpiresAt = 0;
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ status: 'RELEASED', epoch: currentEpoch, activePublisherId: null }));
+    } else if (mode === 'renew') {
+      if (!publisherId || body.epoch === undefined) {
+        response.writeHead(400, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ error: 'publisherId and epoch required' }));
+        return;
+      }
+      if (activePublisherId !== publisherId || now >= leaseExpiresAt) {
+        response.writeHead(409, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ status: 'EXPIRED' }));
+        return;
+      }
+      if (body.epoch !== currentEpoch) {
+        response.writeHead(409, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ status: 'STALE_EPOCH' }));
+        return;
+      }
+      hostRenewCount++;
+      leaseExpiresAt = now + 10000;
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ status: 'ACTIVE', epoch: currentEpoch, publisherId }));
+    } else if (mode === 'acquire') {
+      if (activePublisherId && now < leaseExpiresAt && activePublisherId !== publisherId) {
+        response.writeHead(409, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({
+          status: 'STANDBY',
+          detail: 'Another publisher holds active lease.',
+          activePublisherId,
+        }));
+      } else {
+        if (!activePublisherId || now >= leaseExpiresAt) {
+          currentEpoch++;
+        }
+        activePublisherId = publisherId;
+        leaseExpiresAt = now + 10000;
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({
+          status: 'ACTIVE',
+          epoch: currentEpoch,
+          publisherEpoch: currentEpoch,
+          activePublisherId,
+        }));
+      }
+    }
   } else if (request.method === 'GET' && request.url === '/api/coding/project-state') {
     const browserSessionId = request.headers['x-coding-browser-session'];
     if (typeof browserSessionId === 'string') browserSessionBindings.set(browserSessionId, activeWorkspaceRoot);
@@ -52,7 +133,13 @@ const backend = http.createServer(async (request, response) => {
     response.end(JSON.stringify({ status: 'PROJECT_ATTACHED', projectRoot: activeWorkspaceRoot }));
   } else if (request.method === 'POST' && request.url === '/api/coding/broker/register') {
     registered = body;
-    response.writeHead(200).end();
+    if (currentEpoch && body.epoch !== currentEpoch) {
+      response.writeHead(409, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ error: 'Epoch mismatch' }));
+      return;
+    }
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ registered: true, epoch: body.epoch, sequence: body.sequence }));
   } else if (request.method === 'POST' && request.url === '/api/coding/policy/file-mutation') {
     const canonical = (value) => Array.isArray(value)
       ? value.map(canonical)
@@ -128,6 +215,69 @@ try {
   assert.equal(registered.projects.length, 1);
   assert.match(registered.projects[0].projectId, /^[0-9a-f-]{36}$/i);
   assert.equal(Object.hasOwn(registered.projects[0], 'root'), false, 'Broker registration must not publish raw workspace paths.');
+  assert.equal(registered.epoch, 1, 'Broker registration must include active publisher epoch.');
+  assert.ok(registered.sequence >= 1, 'Broker registration must include valid publication sequence.');
+  assert.ok(typeof registered.publisherId === 'string' && registered.publisherId.length > 0, 'Broker registration must include publisherId.');
+
+  // Standby arbitration check: another publisher requesting epoch gets 409 STANDBY while Host is active
+  const standbyResp = await fetch(new URL('/api/coding/broker/epoch', `http://127.0.0.1:${backendPort}`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': authToken },
+    body: JSON.stringify({ publisherId: 'competitor-publisher-id', mode: 'acquire' }),
+  });
+  assert.equal(standbyResp.status, 409);
+  const standbyData = await standbyResp.json();
+  assert.equal(standbyData.status, 'STANDBY');
+  assert.equal(standbyData.activePublisherId, registered.publisherId);
+
+  // Security checks:
+  // 1. Unknown mode rejected with 400
+  const badModeResp = await fetch(new URL('/api/coding/broker/epoch', `http://127.0.0.1:${backendPort}`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': authToken },
+    body: JSON.stringify({ publisherId: 'competitor', mode: 'invalid_mode' }),
+  });
+  assert.equal(badModeResp.status, 400);
+
+  // 2. Release without publisherId rejected with 400
+  const anonReleaseResp = await fetch(new URL('/api/coding/broker/epoch', `http://127.0.0.1:${backendPort}`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': authToken },
+    body: JSON.stringify({ mode: 'release', epoch: 1 }),
+  });
+  assert.equal(anonReleaseResp.status, 400);
+
+  // 2b. Release without epoch rejected with 400
+  const noEpochReleaseResp = await fetch(new URL('/api/coding/broker/epoch', `http://127.0.0.1:${backendPort}`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': authToken },
+    body: JSON.stringify({ publisherId: 'competitor', mode: 'release' }),
+  });
+  assert.equal(noEpochReleaseResp.status, 400);
+
+  // 2c. Release with null epoch rejected with 400
+  const nullEpochReleaseResp = await fetch(new URL('/api/coding/broker/epoch', `http://127.0.0.1:${backendPort}`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': authToken },
+    body: JSON.stringify({ publisherId: 'competitor', mode: 'release', epoch: null }),
+  });
+  assert.equal(nullEpochReleaseResp.status, 400);
+
+  // 2d. Release with boolean epoch rejected with 400
+  const boolEpochReleaseResp = await fetch(new URL('/api/coding/broker/epoch', `http://127.0.0.1:${backendPort}`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': authToken },
+    body: JSON.stringify({ publisherId: 'competitor', mode: 'release', epoch: true }),
+  });
+  assert.equal(boolEpochReleaseResp.status, 400);
+
+  // 3. Release with mismatched publisherId and valid epoch rejected with 403 (IGNORED)
+  const fakeReleaseResp = await fetch(new URL('/api/coding/broker/epoch', `http://127.0.0.1:${backendPort}`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': authToken },
+    body: JSON.stringify({ publisherId: 'competitor', mode: 'release', epoch: 1 }),
+  });
+  assert.equal(fakeReleaseResp.status, 403);
 
   const origin = `http://127.0.0.1:${rendererPort}`;
   const browserSessionId = crypto.randomUUID();
@@ -794,6 +944,7 @@ Create a Next.js App Router page and React form component with Tailwind CSS, dyn
     brokerSessionId: brokerRepeatLease.brokerSessionId,
     sessionLeaseToken: brokerRepeatLease.sessionLeaseToken,
   });
+  assert.ok(hostRenewCount >= 1, `Host heartbeat must periodically renew lease while running (renewCount=${hostRenewCount})`);
   console.log('Populated Windows-style stub workspace passed explicit approval and repeated autonomous workflows through /v1/workflows.');
   console.log('Standalone broker host integration passed (production developerAgent proposal, inline reject/approve, materialization, and verification; backend policy/registry endpoints are isolated fixtures).');
 } finally {

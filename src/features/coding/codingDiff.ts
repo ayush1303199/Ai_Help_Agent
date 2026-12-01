@@ -221,3 +221,206 @@ export function formatNoChangesMessage(context: NoChangesContext): { message: st
     turnState: 'blocked',
   };
 }
+
+export interface ParsedDiffHunk {
+  id: string;
+  filePath: string;
+  sourcePath?: string;
+  operation: DeveloperDiffFile['operation'];
+  hunkIndex: number;
+  header: string;
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  lines: string[];
+  additions: number;
+  deletions: number;
+}
+
+export interface SelectiveUnifiedDiffResult {
+  rawDiff: string;
+  acceptedFiles: number;
+  acceptedHunks: number;
+  totalHunks: number;
+}
+
+const HUNK_HEADER_RE = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/;
+
+function buildHunkId(filePath: string, hunkIndex: number): string {
+  return `${filePath}::hunk_${hunkIndex}`;
+}
+
+export function parseDiffHunks(files: DeveloperDiffFile[]): ParsedDiffHunk[] {
+  const result: ParsedDiffHunk[] = [];
+  for (const file of files) {
+    if (!file || !file.path || file.operation === 'delete_directory') {
+      continue;
+    }
+
+    const lines = Array.isArray(file.lines) ? file.lines : [];
+    let currentHunk: ParsedDiffHunk | null = null;
+    let hunkIndex = 0;
+
+    const flushHunk = () => {
+      if (!currentHunk) return;
+      result.push(currentHunk);
+      currentHunk = null;
+    };
+
+    for (const line of lines) {
+      const match = line.match(HUNK_HEADER_RE);
+      if (match) {
+        flushHunk();
+        const oldStart = Number.parseInt(match[1], 10);
+        const oldCount = match[2] !== undefined ? Number.parseInt(match[2], 10) : 1;
+        const newStart = Number.parseInt(match[3], 10);
+        const newCount = match[4] !== undefined ? Number.parseInt(match[4], 10) : 1;
+        currentHunk = {
+          id: buildHunkId(file.path, hunkIndex),
+          filePath: file.path,
+          sourcePath: file.sourcePath,
+          operation: file.operation,
+          hunkIndex,
+          header: line,
+          oldStart,
+          oldCount,
+          newStart,
+          newCount,
+          lines: [],
+          additions: 0,
+          deletions: 0,
+        };
+        hunkIndex += 1;
+        continue;
+      }
+
+      // Skip diff metadata headers preceding hunks
+      if (
+        !currentHunk &&
+        (line.startsWith('diff --git ') ||
+          line.startsWith('--- ') ||
+          line.startsWith('+++ ') ||
+          line.startsWith('index ') ||
+          line.startsWith('new file mode ') ||
+          line.startsWith('deleted file mode ') ||
+          line.startsWith('rename from ') ||
+          line.startsWith('rename to '))
+      ) {
+        continue;
+      }
+
+      if (!currentHunk) {
+        // Synthesize a fallback hunk when diff lines lack explicit @@ headers
+        currentHunk = {
+          id: buildHunkId(file.path, hunkIndex),
+          filePath: file.path,
+          sourcePath: file.sourcePath,
+          operation: file.operation,
+          hunkIndex,
+          header: file.operation === 'create' ? '@@ -0,0 +1,1 @@' : '@@ -1,1 +1,1 @@',
+          oldStart: file.operation === 'create' ? 0 : 1,
+          oldCount: 0,
+          newStart: file.operation === 'delete' ? 0 : 1,
+          newCount: 0,
+          lines: [],
+          additions: 0,
+          deletions: 0,
+        };
+        hunkIndex += 1;
+      }
+
+      currentHunk.lines.push(line);
+      if (line.startsWith('+') && !line.startsWith('+++')) {
+        currentHunk.additions += 1;
+      } else if (line.startsWith('-') && !line.startsWith('---')) {
+        currentHunk.deletions += 1;
+      }
+    }
+
+    flushHunk();
+  }
+  return result;
+}
+
+export function buildSelectiveUnifiedDiff(
+  files: DeveloperDiffFile[],
+  rejectedHunkIds: ReadonlySet<string>,
+): SelectiveUnifiedDiffResult {
+  const allHunks = parseDiffHunks(files);
+  const chunks: string[] = [];
+  let acceptedFiles = 0;
+  let acceptedHunks = 0;
+
+  for (const file of files) {
+    if (!file || !file.path || file.operation === 'delete_directory') {
+      continue;
+    }
+    const fileHunks = allHunks.filter((h) => h.filePath === file.path);
+    const keptHunks = fileHunks.filter((h) => !rejectedHunkIds.has(h.id));
+    if (keptHunks.length === 0) {
+      continue;
+    }
+
+    acceptedFiles += 1;
+    acceptedHunks += keptHunks.length;
+
+    const srcPath = file.sourcePath || file.path;
+    chunks.push(`diff --git a/${srcPath} b/${file.path}`);
+    if (file.operation === 'create') {
+      chunks.push('new file mode 100644');
+      chunks.push('--- /dev/null');
+      chunks.push(`+++ b/${file.path}`);
+    } else if (file.operation === 'delete') {
+      chunks.push('deleted file mode 100644');
+      chunks.push(`--- a/${srcPath}`);
+      chunks.push('+++ /dev/null');
+    } else {
+      if (file.operation === 'rename' && file.sourcePath) {
+        chunks.push(`rename from ${file.sourcePath}`);
+        chunks.push(`rename to ${file.path}`);
+      }
+      chunks.push(`--- a/${srcPath}`);
+      chunks.push(`+++ b/${file.path}`);
+    }
+
+    let cumulativeDelta = 0;
+    for (const hunk of keptHunks) {
+      const match = hunk.header.match(HUNK_HEADER_RE);
+      const suffix = match ? match[5] : '';
+      let actualOldCount = 0;
+      let actualNewCount = 0;
+      for (const line of hunk.lines) {
+        if (line.startsWith('\\')) continue;
+        if (line.startsWith('+')) {
+          actualNewCount += 1;
+        } else if (line.startsWith('-')) {
+          actualOldCount += 1;
+        } else {
+          actualOldCount += 1;
+          actualNewCount += 1;
+        }
+      }
+      const oldCount = hunk.lines.length > 0 ? actualOldCount : hunk.oldCount;
+      const newCount = hunk.lines.length > 0 ? actualNewCount : hunk.newCount;
+      const adjustedNewStart =
+        file.operation === 'create'
+          ? Math.max(1, hunk.newStart)
+          : file.operation === 'delete'
+            ? 0
+            : Math.max(1, hunk.oldStart + cumulativeDelta);
+
+      chunks.push(`@@ -${hunk.oldStart},${oldCount} +${adjustedNewStart},${newCount} @@${suffix}`);
+      chunks.push(...hunk.lines);
+      cumulativeDelta += newCount - oldCount;
+    }
+  }
+
+  return {
+    rawDiff: chunks.join('\n'),
+    acceptedFiles,
+    acceptedHunks,
+    totalHunks: allHunks.length,
+  };
+}
+

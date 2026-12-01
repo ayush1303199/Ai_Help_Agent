@@ -221,13 +221,21 @@ export function CodingAgentPage({ active, restoreRequest, onBusyChange }: Coding
 
   return (
     <>
-      <section hidden={!active} className={`${active ? 'flex' : 'hidden'} m-auto w-full max-w-5xl flex-1 flex-col rounded-2xl border border-sky-500/20 bg-slate-900/80 p-4 shadow-xl sm:p-6`}>
-        <div className="mb-5">
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">Developer Mode</p>
-          <h2 className="mt-1 text-xl font-semibold">Coding assistant</h2>
-          <p className="mt-2 text-xs text-slate-500">Read and search are automatic. Source writes happen only through a validated proposal after you explicitly approve it; project verification stays disabled until OS process isolation is verified.</p>
-          <p className="mt-2 text-xs text-slate-500">Coding follows the active global provider and model settings. The actual provider used appears after each response.</p>
-        </div>
+      <section hidden={!active} className={`${active ? 'flex' : 'hidden'} w-full flex-1 flex-col rounded-2xl border border-sky-500/20 bg-slate-900/80 p-3 sm:p-4 shadow-xl min-h-0`}>
+        <details className="mb-2 rounded-lg border border-slate-800 bg-slate-950/40">
+          <summary className="cursor-pointer list-none px-3 py-1.5 text-xs font-medium text-slate-400 hover:text-sky-300 flex items-center justify-between">
+            <span className="flex items-center gap-2">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-sky-400">Developer Mode</span>
+              <span className="text-slate-600">·</span>
+              <span>Coding Assistant (validated proposals & OS process isolation)</span>
+            </span>
+            <span className="text-[10px] text-slate-500">Info ▾</span>
+          </summary>
+          <div className="px-3 pb-2 pt-1 text-[11px] text-slate-500 space-y-1 border-t border-slate-800/60">
+            <p>Read and search are automatic. Source writes happen only through a validated proposal after you explicitly approve it; project verification stays disabled until OS process isolation is verified.</p>
+            <p>Coding follows the active global provider and model settings. The actual provider used appears after each response.</p>
+          </div>
+        </details>
         <CodingAgentWorkspace
           {...workspace}
           acceptancePreflight={acceptancePreflight}

@@ -104,18 +104,207 @@ async function authorizeMutation({
   };
 }
 
-async function publishRegistry() {
-  if (!broker?.endpoint) return;
-  const response = await fetch(new URL('/api/coding/broker/register', backendBaseUrl), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': authToken },
-    body: JSON.stringify({ endpoint: broker.endpoint, projects: broker.registeredProjects() }),
-    signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs || 10000),
-  });
-  if (!response.ok) {
-    const detail = await response.text().catch(() => '');
-    throw new Error(`Standalone broker registration failed (${response.status})${detail ? `: ${detail.slice(0, 300)}` : ''}.`);
+const hostPublisherId = crypto.randomUUID();
+let hostPublisherStatus = 'IDLE';
+let hostPublisherEpoch = null;
+let hostPublisherSequence = 0;
+let hostPublicationLock = Promise.resolve();
+const HOST_HEARTBEAT_INTERVAL_MS = 3000;
+let hostHeartbeatTimer = null;
+let hostHeartbeatInFlight = false;
+let hostLifecycleToken = 0;
+
+function stopHostHeartbeat() {
+  if (hostHeartbeatTimer) {
+    clearInterval(hostHeartbeatTimer);
+    hostHeartbeatTimer = null;
   }
+}
+
+function startHostHeartbeat() {
+  stopHostHeartbeat();
+  if (hostPublisherStatus !== 'ACTIVE' || !broker?.endpoint || stopping) return;
+  hostHeartbeatTimer = setInterval(async () => {
+    if (hostPublisherStatus !== 'ACTIVE' || !broker?.endpoint || stopping) {
+      stopHostHeartbeat();
+      return;
+    }
+    if (hostHeartbeatInFlight) return;
+    hostHeartbeatInFlight = true;
+    try {
+      const expectedEpoch = hostPublisherEpoch;
+      if (expectedEpoch === null) {
+        stopHostHeartbeat();
+        return;
+      }
+      const response = await fetch(new URL('/api/coding/broker/epoch', backendBaseUrl), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': authToken },
+        body: JSON.stringify({
+          publisherId: hostPublisherId,
+          mode: 'renew',
+          epoch: expectedEpoch,
+        }),
+        signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs || 5000),
+      });
+      if (!response.ok) {
+        if (response.status === 409) {
+          const data = await response.json().catch(() => null);
+          console.warn('[CODING][BROKER] Standalone host lease renewal rejected; entering STANDBY:', data?.detail || response.statusText);
+          hostPublisherStatus = 'STANDBY';
+          hostPublisherEpoch = null;
+          stopHostHeartbeat();
+        }
+      }
+    } catch (error) {
+      console.warn('[CODING][BROKER] Standalone host heartbeat network error:', error.message);
+    } finally {
+      hostHeartbeatInFlight = false;
+    }
+  }, HOST_HEARTBEAT_INTERVAL_MS);
+  if (hostHeartbeatTimer?.unref) {
+    hostHeartbeatTimer.unref();
+  }
+}
+
+async function acquireHostPublisherEpoch(mode = 'acquire') {
+  if (!broker?.endpoint || stopping) return null;
+  const currentBroker = broker;
+  const currentLifecycle = ++hostLifecycleToken;
+  let response;
+  try {
+    response = await fetch(new URL('/api/coding/broker/epoch', backendBaseUrl), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': authToken },
+      body: JSON.stringify({ publisherId: hostPublisherId, mode }),
+      signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs || 10000),
+    });
+  } catch (error) {
+    if (stopping || hostLifecycleToken !== currentLifecycle || broker !== currentBroker) {
+      return null;
+    }
+    throw error;
+  }
+  if (stopping || hostLifecycleToken !== currentLifecycle || broker !== currentBroker || !broker?.endpoint) {
+    return null;
+  }
+  if (!response.ok) {
+    if (response.status === 409) {
+      const data = await response.json().catch(() => null);
+      if (stopping || hostLifecycleToken !== currentLifecycle || broker !== currentBroker) {
+        return null;
+      }
+      if (data?.status === 'STANDBY' || data?.detail?.status === 'STANDBY' || (typeof data?.detail === 'string' && data.detail.includes('STANDBY'))) {
+        hostPublisherStatus = 'STANDBY';
+        hostPublisherEpoch = null;
+        stopHostHeartbeat();
+        return null;
+      }
+    }
+    const detail = await response.text().catch(() => '');
+    if (stopping || hostLifecycleToken !== currentLifecycle || broker !== currentBroker) {
+      return null;
+    }
+    throw new Error(`Standalone broker epoch acquisition failed (${response.status})${detail ? `: ${detail.slice(0, 300)}` : ''}.`);
+  }
+  const data = await response.json().catch(() => null);
+  if (stopping || hostLifecycleToken !== currentLifecycle || broker !== currentBroker || !data) {
+    return null;
+  }
+  if (data.status === 'RELEASED') {
+    hostPublisherStatus = 'IDLE';
+    hostPublisherEpoch = null;
+    stopHostHeartbeat();
+    return null;
+  }
+  const lastAccepted = Number.isInteger(data.lastAcceptedSequence)
+    ? data.lastAcceptedSequence
+    : (Number.isInteger(data.lastSequence) ? data.lastSequence : 0);
+  hostPublisherEpoch = data.epoch;
+  hostPublisherStatus = 'ACTIVE';
+  hostPublisherSequence = Math.max(hostPublisherSequence, lastAccepted);
+  startHostHeartbeat();
+  return hostPublisherEpoch;
+}
+
+async function publishRegistry() {
+  if (!broker?.endpoint || stopping) return;
+  const runPublish = async () => {
+    if (!broker?.endpoint || stopping) return;
+    if (hostPublisherEpoch === null || hostPublisherStatus !== 'ACTIVE') {
+      await acquireHostPublisherEpoch();
+      if (hostPublisherStatus === 'STANDBY') {
+        stopHostHeartbeat();
+        return;
+      }
+    }
+    if (hostPublisherEpoch === null) return;
+    const projects = broker.registeredProjects();
+    const seq = ++hostPublisherSequence;
+    const response = await fetch(new URL('/api/coding/broker/register', backendBaseUrl), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': authToken },
+      body: JSON.stringify({
+        endpoint: broker.endpoint,
+        projects,
+        epoch: hostPublisherEpoch,
+        sequence: seq,
+        publisherId: hostPublisherId,
+      }),
+      signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs || 10000),
+    });
+    if (!response.ok) {
+      if (response.status === 409) {
+        const errorText = await response.text().catch(() => '');
+        let conflictSeq = null;
+        try {
+          const errJson = JSON.parse(errorText);
+          const d = errJson?.detail;
+          if (typeof d === 'object' && d !== null) {
+            conflictSeq = d.lastAcceptedSequence ?? d.lastSequence;
+          } else if (typeof d === 'string') {
+            const m = d.match(/last accepted is (\d+)/i);
+            if (m) conflictSeq = parseInt(m[1], 10);
+          }
+        } catch (_) {
+          const m = errorText.match(/last accepted is (\d+)/i);
+          if (m) conflictSeq = parseInt(m[1], 10);
+        }
+        if (Number.isInteger(conflictSeq)) {
+          hostPublisherSequence = Math.max(hostPublisherSequence, conflictSeq);
+        }
+        hostPublisherEpoch = null;
+        stopHostHeartbeat();
+        await acquireHostPublisherEpoch();
+        if (hostPublisherStatus === 'STANDBY' || hostPublisherEpoch === null) {
+          stopHostHeartbeat();
+          return;
+        }
+        const retryProjects = broker?.registeredProjects() || [];
+        const retrySeq = ++hostPublisherSequence;
+        const retryResp = await fetch(new URL('/api/coding/broker/register', backendBaseUrl), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': authToken },
+          body: JSON.stringify({
+            endpoint: broker.endpoint,
+            projects: retryProjects,
+            epoch: hostPublisherEpoch,
+            sequence: retrySeq,
+            publisherId: hostPublisherId,
+          }),
+          signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs || 10000),
+        });
+        if (retryResp.ok) return;
+        const retryDetail = await retryResp.text().catch(() => '');
+        throw new Error(`Standalone broker registration retry failed (${retryResp.status})${retryDetail ? `: ${retryDetail.slice(0, 300)}` : ''}.`);
+      }
+      const detail = await response.text().catch(() => '');
+      throw new Error(`Standalone broker registration failed (${response.status})${detail ? `: ${detail.slice(0, 300)}` : ''}.`);
+    }
+  };
+  const currentTask = hostPublicationLock.then(runPublish, runPublish);
+  hostPublicationLock = currentTask.catch(() => {});
+  return currentTask;
 }
 
 async function syncAttachedProject() {
@@ -175,10 +364,25 @@ async function synchronize() {
 async function shutdown() {
   if (stopping) return;
   stopping = true;
+  hostLifecycleToken++;
+  const wasActive = hostPublisherStatus === 'ACTIVE';
+  const releaseEpoch = hostPublisherEpoch;
+  stopHostHeartbeat();
+  hostPublisherStatus = 'IDLE';
+  hostPublisherEpoch = null;
+  hostPublisherSequence = 0;
   try {
     if (broker) {
       await broker.unregisterProject(registrationOwnerId);
       await publishRegistry();
+      if (wasActive && Number.isInteger(releaseEpoch) && backendBaseUrl) {
+        await fetch(new URL('/api/coding/broker/epoch', backendBaseUrl), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': authToken },
+          body: JSON.stringify({ publisherId: hostPublisherId, mode: 'release', epoch: releaseEpoch }),
+          signal: AbortSignal.timeout(1000),
+        }).catch(() => {});
+      }
       await broker.stop();
     }
   } catch (error) {
@@ -242,4 +446,22 @@ if (require.main === module) {
   }
 }
 
-module.exports = { main, syncAttachedProject, mutationProof };
+module.exports = {
+  main,
+  syncAttachedProject,
+  mutationProof,
+  acquireHostPublisherEpoch,
+  shutdown,
+  startHostHeartbeat,
+  stopHostHeartbeat,
+  getHostPublisherStatus: () => hostPublisherStatus,
+  getHostPublisherEpoch: () => hostPublisherEpoch,
+  getHostHeartbeatTimer: () => hostHeartbeatTimer,
+  setHostStateForTest: (state) => {
+    if (state.broker !== undefined) broker = state.broker;
+    if (state.stopping !== undefined) stopping = state.stopping;
+    if (state.hostPublisherStatus !== undefined) hostPublisherStatus = state.hostPublisherStatus;
+    if (state.hostPublisherEpoch !== undefined) hostPublisherEpoch = state.hostPublisherEpoch;
+    if (state.hostLifecycleToken !== undefined) hostLifecycleToken = state.hostLifecycleToken;
+  },
+};

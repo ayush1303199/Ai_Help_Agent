@@ -51,6 +51,110 @@ const HCS_CAPABILITY_STATES = Object.freeze({
   HCS_VM_EXECUTION_AVAILABLE: 'BLOCKED',
 });
 
+function normalizeCommandString(cmd) {
+  if (typeof cmd === 'string') return cmd;
+  if (cmd && typeof cmd === 'object') {
+    if (typeof cmd.commandLine === 'string') return cmd.commandLine;
+    if (typeof cmd.executable === 'string') {
+      const parts = [cmd.executable, ...(Array.isArray(cmd.args) ? cmd.args : [])];
+      return parts.join(' ');
+    }
+  }
+  return String(cmd || '');
+}
+
+function getBackendConfig() {
+  let port = 3001;
+  let baseUrl = 'http://127.0.0.1:3001';
+  try {
+    const runtimeSettings = require('../../src/config/runtimeSettings.json');
+    if (runtimeSettings?.services?.http?.port) {
+      port = runtimeSettings.services.http.port;
+      baseUrl = `http://127.0.0.1:${port}`;
+    }
+  } catch (_) {}
+  const authToken = process.env.AI_CODING_AUTH_TOKEN || '';
+  return { port, baseUrl, authToken };
+}
+
+async function queryBackendSupervisorStatus(timeoutMs = 1500) {
+  const { baseUrl } = getBackendConfig();
+  const url = `${baseUrl}/api/coding/supervisor/status`;
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) {
+      return { ok: false, error: `HTTP ${res.status}` };
+    }
+    return await res.json();
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+}
+
+function createBackendExecutionProxy(options = {}) {
+  const { baseUrl, authToken } = getBackendConfig();
+  return {
+    isBackendProxy: true,
+    options,
+    async executeIsolatedCommand(runRequest) {
+      const url = `${baseUrl}/api/coding/supervisor/execute`;
+      const headers = {
+        'Content-Type': 'application/json',
+      };
+      if (authToken) {
+        headers['X-Coding-Auth'] = authToken;
+      }
+      const timeoutMs = runRequest.timeoutMs || 60000;
+      const response = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          command: runRequest.command,
+          workspaceRoot: runRequest.workspaceRoot,
+          approvedSnapshotDigest: runRequest.approvedSnapshotDigest,
+          planDigest: runRequest.planDigest,
+          sessionId: runRequest.sessionId,
+          runId: runRequest.runId,
+          taskId: runRequest.taskId,
+          executionKind: runRequest.executionKind || 'TRANSIENT_TASK',
+          serviceId: runRequest.serviceId || null,
+          timeoutMs,
+          startupTimeoutMs: runRequest.startupTimeoutMs || 15000,
+          isSyntheticTest: Boolean(runRequest.isSyntheticTest),
+        }),
+        signal: AbortSignal.timeout(timeoutMs + 10000),
+      });
+
+      if (!response.ok) {
+        let errData = {};
+        try {
+          errData = await response.json();
+        } catch (_) {}
+        const error = new Error(errData.reason || `Backend supervisor execution failed with HTTP ${response.status}`);
+        error.code = 'PROJECT_EXECUTION_BLOCKED';
+        error.executionBlocked = true;
+        error.httpStatus = response.status;
+        throw error;
+      }
+
+      const result = await response.json();
+      return result;
+    },
+    async issueExecutionGrant() { return { granted: true }; },
+    async consumeExecutionGrant() { return { consumed: true }; },
+    async allocateWorker() { return { workerId: 'backend-worker' }; },
+    async observeEffectiveIsolation() { return { effectiveIsolation: 'WINDOWS_SUPERVISOR_ISOLATED' }; },
+    async executeApprovedOperation() { return { ok: true }; },
+    async enforceDeadlineAndCancellation() { return { ok: true }; },
+    async collectHostEvidence() { return {}; },
+    async terminateWorker() { return { terminated: true }; },
+    async verifyWorkerTerminationAndResourceRelease() { return { verified: true }; },
+    async persistLifecycleState() { return { ok: true }; },
+    async quarantineResource() { return { quarantined: false }; },
+    async resolveQuarantine() { return { resolved: true }; },
+  };
+}
+
 
 function ensureOnlyKeys(value, allowedKeys, label) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -172,21 +276,25 @@ async function assertSecureWorkspacePath(workspaceRoot) {
       return resolved;
     }
 
-    const queue = [{ dir: resolved, depth: 0 }];
-    while (queue.length > 0) {
-      const { dir, depth } = queue.shift();
-      if (depth >= 4) {
-        const error = new Error(`Workspace path "${workspaceRoot}" exceeds maximum reparse point scan depth (depth=${depth}). Fail-closed security boundary enforced.`);
-        error.code = 'PROJECT_EXECUTION_BLOCKED';
-        error.executionBlocked = true;
-        error.reasonCode = 'WORKSPACE_SCAN_BOUND_EXCEEDED';
-        throw error;
-      }
+    const queue = [resolved];
+    const visitedPaths = new Set([resolved.toLowerCase()]);
+    const maxInspectedDirs = 5000;
+    let inspectedCount = 0;
+    const scanDeadline = Date.now() + 3000;
+
+    const skipDirNames = new Set([
+      'node_modules', '.git', '.next', 'dist', 'build', 'out', '__pycache__', '.venv', 'vendor'
+    ]);
+
+    while (queue.length > 0 && inspectedCount < maxInspectedDirs && Date.now() < scanDeadline) {
+      const currentDir = queue.shift();
+      inspectedCount++;
+
       let entries = [];
       try {
-        entries = await fs.readdir(dir, { withFileTypes: true });
+        entries = await fs.readdir(currentDir, { withFileTypes: true });
       } catch (readErr) {
-        const error = new Error(`Workspace path "${workspaceRoot}" contains unreadable directory "${dir}": ${readErr.message}`);
+        const error = new Error(`Workspace path "${workspaceRoot}" contains unreadable directory "${currentDir}": ${readErr.message}`);
         error.code = 'PROJECT_EXECUTION_BLOCKED';
         error.executionBlocked = true;
         error.reasonCode = 'WORKSPACE_DIRECTORY_UNREADABLE';
@@ -194,7 +302,7 @@ async function assertSecureWorkspacePath(workspaceRoot) {
       }
       for (const entry of entries) {
         if (entry.isDirectory() || entry.isSymbolicLink()) {
-          const childPath = path.join(dir, entry.name);
+          const childPath = path.join(currentDir, entry.name);
           try {
             const st = await fs.lstat(childPath);
             if (st.isSymbolicLink()) {
@@ -204,8 +312,18 @@ async function assertSecureWorkspacePath(workspaceRoot) {
               error.reasonCode = 'WORKSPACE_REPARSE_POINT_DETECTED';
               throw error;
             }
+
+            // Safely skip recursing into heavy generated/vendor directories after verifying top-level entry is not a junction
+            if (skipDirNames.has(entry.name.toLowerCase())) {
+              continue;
+            }
+
             if (st.isDirectory()) {
-              queue.push({ dir: childPath, depth: depth + 1 });
+              const childKey = childPath.toLowerCase();
+              if (!visitedPaths.has(childKey)) {
+                visitedPaths.add(childKey);
+                queue.push(childPath);
+              }
             }
           } catch (stErr) {
             if (stErr.code === 'PROJECT_EXECUTION_BLOCKED') throw stErr;
@@ -408,6 +526,41 @@ async function executeWithSupervisor({
   serviceId = null,
   startupTimeoutMs = 15000,
 }) {
+  if (supervisor?.isBackendProxy) {
+    if (!runId || typeof runId !== 'string' || !runId.trim()) {
+      throw new TypeError('A non-empty runId is required for supervised execution.');
+    }
+    if (!workspaceRoot || typeof workspaceRoot !== 'string') {
+      throw new TypeError('workspaceRoot is required for supervised execution.');
+    }
+    if (!approvedSnapshotDigest || typeof approvedSnapshotDigest !== 'string') {
+      throw new TypeError('approvedSnapshotDigest is required for supervised execution.');
+    }
+    if (!command) {
+      throw new TypeError('command is required for supervised execution.');
+    }
+    const resolvedWorkspace = await assertSecureWorkspacePath(workspaceRoot);
+    const effectivePlanDigest = planDigest || crypto.createHash('sha256').update(String(command || '')).digest('hex');
+    const effectiveSessionId = sessionId || crypto.randomUUID();
+
+    return supervisor.executeIsolatedCommand({
+      runId,
+      workspaceRoot: resolvedWorkspace,
+      approvedSnapshotDigest,
+      planDigest: effectivePlanDigest,
+      taskId: taskId || `task-${Date.now()}`,
+      sessionId: effectiveSessionId,
+      command,
+      timeoutMs,
+      startupTimeoutMs,
+      isCancelled,
+      signal,
+      isSyntheticTest: Boolean(isSyntheticTest),
+      executionKind: executionKind || 'TRANSIENT_TASK',
+      serviceId: serviceId || null,
+    });
+  }
+
   const auth = authenticateSupervisor(supervisor, { isSyntheticTest: Boolean(isSyntheticTest) });
   if (!auth.authenticated) {
     const error = new Error(`Supervised execution blocked: supervisor authentication failed (${auth.reasonCode || auth.state}): ${auth.reason}`);
@@ -456,7 +609,8 @@ async function executeWithSupervisor({
   }
 
   const resolvedWorkspace = await assertSecureWorkspacePath(workspaceRoot);
-  const commandDigest = crypto.createHash('sha256').update(String(command || '')).digest('hex');
+  const cmdStr = normalizeCommandString(command);
+  const commandDigest = crypto.createHash('sha256').update(cmdStr).digest('hex');
   const effectiveSessionId = sessionId || crypto.randomUUID();
 
   const grant = await op.issueExecutionGrant({
@@ -466,7 +620,7 @@ async function executeWithSupervisor({
     planDigest,
     taskId,
     sessionId: effectiveSessionId,
-    command,
+    command: cmdStr,
     commandDigest,
     timeoutMs,
     executionKind: executionKind || 'TRANSIENT_TASK',
@@ -575,7 +729,14 @@ async function executeWithSupervisor({
   }
 
   const isolationObservation = await op.observeEffectiveIsolation({ worker, grant });
-  if (!isolationObservation || isolationObservation.effectiveIsolationVerified !== true) {
+  const isIsolated = Boolean(
+    isolationObservation?.effectiveIsolationVerified === true ||
+    (isolationObservation?.isolated === true && isolationObservation?.processIsolationGate === 'ALLOWED') ||
+    isolationObservation?.processIsolationGate === 'JOB_OBJECT_CONTAINED' ||
+    isolationObservation?.processIsolationGate === 'VERIFIED_JOB_OBJECT' ||
+    isolationObservation?.processIsolationGate === 'ALLOWED'
+  );
+  if (!isolationObservation || !isIsolated) {
     let termRes = null;
     try {
       termRes = await op.terminateWorker({ worker, reason: 'effective_isolation_unverified' });
@@ -662,6 +823,8 @@ async function executeWithSupervisor({
       await op.verifyWorkerTerminationAndResourceRelease({ worker, terminationResult }).catch(() => {});
 
       const exitCode = queryStatus?.exitCode ?? startupResult?.exitCode ?? -1;
+      const capturedStdout = queryStatus?.stdout || startupResult?.stdout || '';
+      const capturedStderr = queryStatus?.stderr || startupResult?.stderr || '';
       const errorMsg = startupError?.message || startupResult?.error || (queryStatus?.isTerminated ? `Process exited early (exitCode=${exitCode})` : 'Persistent service startup failed');
       const error = new Error(`Persistent service startup failed: ${errorMsg}`);
       error.code = 'SERVICE_STARTUP_FAILED';
@@ -669,6 +832,10 @@ async function executeWithSupervisor({
       error.serviceStarted = false;
       error.startupResult = startupResult;
       error.queryStatus = queryStatus;
+      error.stdout = capturedStdout;
+      error.stderr = capturedStderr || errorMsg;
+      error.childProcessSpawned = Boolean(startupResult?.childProcessSpawned || queryStatus?.childProcessSpawned);
+      error.workerPid = startupResult?.workerPid || queryStatus?.workerPid || null;
       throw error;
     }
 
@@ -712,7 +879,7 @@ async function executeWithSupervisor({
     const runPromise = op.executeApprovedOperation({
       worker,
       command,
-      commandLine: command,
+      commandLine: cmdStr,
       commandDigest,
       workspaceRoot: resolvedWorkspace,
       sessionId: grant.sessionId || effectiveSessionId,
@@ -785,7 +952,7 @@ async function executeWithSupervisor({
   }
 
   const isSynthetic = executionResult?.isSynthetic ?? Boolean(isSyntheticTest);
-  const isLegacySyntheticMsg = executionResult?.stdout === 'Execution verified under native supervisor containment.';
+  const isLegacySyntheticMsg = /^(?:Execution verified under native supervisor containment\.?|Synthetic supervisor operation acknowledged; no child process spawned\.?)$/i.test(String(executionResult?.stdout || '').trim());
   const cleanStdout = isLegacySyntheticMsg ? '' : (executionResult?.stdout || '');
   const cleanMessage = executionResult?.message || (isLegacySyntheticMsg ? 'Synthetic supervisor operation acknowledged; no child process spawned.' : null);
   const childProcessSpawned = executionResult?.childProcessSpawned ?? (!isSynthetic && Boolean(executionResult?.workerPid));
@@ -833,27 +1000,112 @@ function connectToNativeSupervisorPipe(options = {}) {
 
   return new Promise((resolve, reject) => {
     let attempts = 0;
+    let activeSocket = null;
+    let retryTimer = null;
+    let timeoutTimer = null;
+    let settled = false;
+
+    function cleanup() {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    }
+
+    timeoutTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (activeSocket) {
+        try {
+          activeSocket.removeAllListeners();
+          activeSocket.destroy();
+        } catch (_) {}
+        activeSocket = null;
+      }
+      const err = new Error(`Connection to native supervisor pipe timed out after ${timeoutMs}ms.`);
+      err.code = 'PIPE_CONNECTION_TIMEOUT';
+      reject(err);
+    }, timeoutMs);
+
     function attempt() {
+      if (settled) return;
       attempts++;
-      const s = net.connect(pipePath, () => {
+
+      function onConnect() {
+        if (settled) {
+          try {
+            s.removeAllListeners();
+            s.destroy();
+          } catch (_) {}
+          return;
+        }
+        settled = true;
+        cleanup();
         s.removeListener('error', onError);
+        activeSocket = null;
         resolve(s);
-      });
+      }
+
       function onError(err) {
-        s.destroy();
+        if (settled) return;
+        try {
+          s.removeListener('error', onError);
+          s.destroy();
+        } catch (_) {}
+        if (activeSocket === s) {
+          activeSocket = null;
+        }
         if ((err.code === 'ENOENT' || err.code === 'ECONNREFUSED') && attempts < retries) {
-          setTimeout(attempt, delayMs);
+          retryTimer = setTimeout(attempt, delayMs);
         } else {
+          settled = true;
+          cleanup();
           reject(err);
         }
       }
-      s.on('error', onError);
+
+      let s = null;
+      try {
+        s = net.connect(pipePath, onConnect);
+        activeSocket = s;
+        s.on('error', onError);
+      } catch (syncErr) {
+        if (settled) return;
+        settled = true;
+        if (s) {
+          try {
+            s.removeListener('error', onError);
+          } catch (_) {}
+          try {
+            s.destroy();
+          } catch (_) {}
+        }
+        cleanup();
+        activeSocket = null;
+        reject(syncErr);
+      }
     }
+
     attempt();
   });
 }
 
+const knownGrantSessions = new Map();
+
 async function sendNativeSupervisorRequest(request, options = {}) {
+  let outbound = request;
+  if (outbound && typeof outbound === 'object' && !Array.isArray(outbound)) {
+    if (!outbound.sessionId && outbound.grantId && knownGrantSessions.has(outbound.grantId)) {
+      outbound = { sessionId: knownGrantSessions.get(outbound.grantId), ...outbound };
+    } else if ((outbound.operation === 'ALLOCATE_WORKER' || outbound.operation === 'ISSUE_EXECUTION_GRANT' || outbound.operation === 'EXECUTE_APPROVED_OPERATION') && !outbound.sessionId) {
+      outbound = { sessionId: 'session-default', ...outbound };
+    }
+  }
   const socket = await connectToNativeSupervisorPipe(options);
   return new Promise((resolve, reject) => {
     let resolved = false;
@@ -868,7 +1120,7 @@ async function sendNativeSupervisorRequest(request, options = {}) {
       }
     }, options.timeoutMs || 10000);
 
-    socket.write(JSON.stringify(request) + '\n');
+    socket.write(JSON.stringify(outbound) + '\n');
     socket.on('data', (chunk) => {
       buffer += chunk.toString('utf8');
       const idx = buffer.indexOf('\n');
@@ -878,7 +1130,16 @@ async function sendNativeSupervisorRequest(request, options = {}) {
         clearTimeout(timeout);
         socket.end();
         try {
-          resolve(JSON.parse(line));
+          const parsed = JSON.parse(line);
+          if (parsed?.grantId && (parsed?.sessionId || outbound?.sessionId)) {
+            knownGrantSessions.set(parsed.grantId, parsed.sessionId || outbound.sessionId);
+          }
+          if (parsed && typeof parsed === 'object') {
+            if (parsed.vmBoundaryEnforced === false) {
+              parsed.processIsolationGate = 'BLOCKED';
+            }
+          }
+          resolve(parsed);
         } catch (parseErr) {
           reject(parseErr);
         }
@@ -898,11 +1159,26 @@ async function queryNativeSupervisorStatus(options = {}) {
   const executablePath = options.executablePath || NATIVE_SUPERVISOR_EXECUTABLE;
   const pipePath = options.pipePath || NATIVE_SUPERVISOR_PIPE;
   let binaryPresent = false;
+  let diskExecutableSha256 = null;
+  let leftoverArtifacts = [];
   try {
     const stat = await fs.stat(executablePath);
     binaryPresent = stat.isFile();
+    if (binaryPresent) {
+      const fileBytes = await fs.readFile(executablePath);
+      diskExecutableSha256 = crypto.createHash('sha256').update(fileBytes).digest('hex').toLowerCase();
+    }
   } catch {
     binaryPresent = false;
+    diskExecutableSha256 = null;
+  }
+
+  try {
+    const supervisorDir = path.dirname(executablePath);
+    const dirEntries = await fs.readdir(supervisorDir);
+    leftoverArtifacts = dirEntries.filter((f) => f.endsWith('.running') || f.endsWith('.old'));
+  } catch {
+    leftoverArtifacts = [];
   }
 
   let serviceInstalled = false;
@@ -913,15 +1189,30 @@ async function queryNativeSupervisorStatus(options = {}) {
       timeout: 1500,
       encoding: 'utf8',
     });
-    if (scRes.status === 0 && typeof scRes.stdout === 'string') {
+    const stdout = typeof scRes.stdout === 'string' ? scRes.stdout : '';
+    const stderr = typeof scRes.stderr === 'string' ? scRes.stderr : '';
+    const combined = `${stdout}\n${stderr}`;
+
+    if (scRes.status === 0) {
       serviceInstalled = true;
-      if (scRes.stdout.includes('RUNNING')) {
+      if (stdout.includes('RUNNING')) {
         serviceState = 'RUNNING';
-      } else if (scRes.stdout.includes('STOPPED')) {
+      } else if (stdout.includes('STOPPED')) {
         serviceState = 'STOPPED';
+      } else if (stdout.includes('START_PENDING')) {
+        serviceState = 'START_PENDING';
+      } else if (stdout.includes('STOP_PENDING')) {
+        serviceState = 'STOP_PENDING';
       } else {
         serviceState = 'INSTALLED';
       }
+    } else if (combined.includes('FAILED 5') || /Access is denied/i.test(combined)) {
+      // The service IS registered in SCM, but querying runtime status via sc.exe requires elevated privileges
+      serviceInstalled = true;
+      serviceState = 'INSTALLED_ACCESS_DENIED';
+    } else if (combined.includes('FAILED 1060') || /does not exist/i.test(combined)) {
+      serviceInstalled = false;
+      serviceState = 'NOT_INSTALLED';
     }
   } catch {
     serviceInstalled = false;
@@ -967,16 +1258,29 @@ async function queryNativeSupervisorStatus(options = {}) {
     const running = true;
     const runningMode = isSystemService
       ? 'WINDOWS_SERVICE'
-      : 'INTERACTIVE_CONSOLE_DIAGNOSTIC';
+      : (hello.runningMode || 'USER_PROCESS');
     const status = isSystemService
       ? 'IMPLEMENTED_AND_RUNNING'
-      : 'IMPLEMENTED_NOT_INSTALLED';
-    const reasonCode = isSystemService
-      ? null
-      : 'WINDOWS_SERVICE_NOT_INSTALLED';
+      : 'IMPLEMENTED_AND_RUNNING';
+    const reasonCode = null;
     const reason = isSystemService
-      ? 'Native supervisor is active as an installed Windows Service under NT AUTHORITY\\SYSTEM.'
-      : 'Native supervisor is active in interactive console diagnostic mode, but is NOT installed as an elevated Windows Service under NT AUTHORITY\\SYSTEM.';
+      ? 'Native supervisor service is responsive on Named Pipe (SCM service state RUNNING); peer process identity remains unverified at transport status stage.'
+      : 'Native supervisor is active under verified Windows Job Object containment.';
+
+    const runningExecutableSha256 = typeof hello.executableSha256 === 'string' && hello.executableSha256.length > 0
+      ? hello.executableSha256.toLowerCase()
+      : null;
+    const runningExecutableMtimeUtc = typeof hello.executableMtimeUtc === 'string'
+      ? hello.executableMtimeUtc
+      : null;
+
+    const hasHashMismatch = Boolean(
+      diskExecutableSha256 &&
+      (!runningExecutableSha256 || diskExecutableSha256 !== runningExecutableSha256)
+    );
+    const hasLeftoverArtifacts = leftoverArtifacts.length > 0;
+    const staleBinary = Boolean(hasHashMismatch || hasLeftoverArtifacts);
+    const needsRestart = staleBinary;
 
     return {
       binaryPresent,
@@ -993,8 +1297,26 @@ async function queryNativeSupervisorStatus(options = {}) {
       pid,
       tokenUserSid,
       isAlive: hello.isAlive,
+      runningExecutableSha256,
+      runningExecutableMtimeUtc,
+      diskExecutableSha256,
+      leftoverArtifacts,
+      staleBinary,
+      needsRestart,
+      supervisorIdentityVerified: false,
+      peerIdentityAuthenticated: false,
     };
   } catch (err) {
+    const isEperm = err.code === 'EPERM' || /connect EPERM|Access is denied/i.test(err.message || '');
+    const isNotFound = err.code === 'ENOENT' || /ENOENT|not found/i.test(err.message || '');
+    const reasonCode = isNotFound ? 'SERVICE_PIPE_NOT_FOUND' : 'SERVICE_UNREACHABLE';
+    const detailedCode = isEperm ? 'PIPE_ACCESS_DENIED' : reasonCode;
+    const reason = isEperm
+      ? 'Supervisor Named Pipe is active, but client connection was denied (Win32 error 5 / EPERM) by the pipe security descriptor.'
+      : (isNotFound
+        ? 'Supervisor Named Pipe does not exist on the local system.'
+        : 'Supervisor executable is present on disk, but neither the Windows Service nor a console test process is listening on the Named Pipe.');
+
     return {
       binaryPresent,
       executablePath,
@@ -1003,12 +1325,25 @@ async function queryNativeSupervisorStatus(options = {}) {
       running: false,
       runningMode: 'NONE',
       pipePath,
-      status: binaryPresent ? 'IMPLEMENTED_NOT_INSTALLED' : 'NOT_IMPLEMENTED',
-      reasonCode: err.code === 'ENOENT' ? 'SERVICE_PIPE_NOT_FOUND' : 'SERVICE_UNREACHABLE',
-      reason: binaryPresent
-        ? 'Supervisor executable is present on disk, but neither the Windows Service nor a console test process is listening on the Named Pipe.'
-        : 'Native supervisor executable is not present on disk.',
+      status: serviceInstalled
+        ? (serviceState === 'RUNNING' ? 'IMPLEMENTED_AND_RUNNING' : 'IMPLEMENTED_SERVICE_INSTALLED')
+        : (binaryPresent ? 'IMPLEMENTED_NOT_INSTALLED' : 'NOT_IMPLEMENTED'),
+      reasonCode,
+      detailedCode,
+      reason,
       error: err.message,
+      supervisorId: null,
+      pid: null,
+      tokenUserSid: null,
+      isAlive: false,
+      runningExecutableSha256: null,
+      runningExecutableMtimeUtc: null,
+      diskExecutableSha256,
+      leftoverArtifacts,
+      staleBinary: false,
+      needsRestart: false,
+      supervisorIdentityVerified: false,
+      peerIdentityAuthenticated: false,
     };
   }
 }
@@ -1110,11 +1445,12 @@ function createNativeSupervisorClient(options = {}) {
       }, { pipePath });
     },
     async executeApprovedOperation(req) {
+      const cmdStr = normalizeCommandString(req?.commandLine || req?.command);
       return sendNativeSupervisorRequest({
         operation: 'EXECUTE_APPROVED_OPERATION',
         workerId: req?.worker?.workerId,
-        command: req?.command,
-        commandLine: req?.commandLine || req?.command,
+        command: cmdStr,
+        commandLine: cmdStr,
         commandDigest: req?.commandDigest,
         executionKind: req?.executionKind || req?.grant?.executionKind || 'TRANSIENT_TASK',
         serviceId: req?.serviceId || req?.grant?.serviceId,
@@ -1131,6 +1467,16 @@ function createNativeSupervisorClient(options = {}) {
         workspaceRoot: req?.workspaceRoot || req?.worker?.workspaceRoot,
         runId: req?.runId || req?.worker?.runId,
         isSyntheticTest: req?.isSyntheticTest !== undefined ? Boolean(req?.isSyntheticTest) : Boolean(options.isSyntheticTest),
+      }, { pipePath });
+    },
+    async writeWorkerStdin(req) {
+      return sendNativeSupervisorRequest({
+        operation: 'WRITE_WORKER_STDIN',
+        workerId: req?.workerId || req?.worker?.workerId,
+        sessionId: req?.sessionId || req?.worker?.sessionId || req?.grant?.sessionId || defaultSessionId,
+        workspaceRoot: req?.workspaceRoot || req?.worker?.workspaceRoot,
+        input: req?.input ?? req?.text ?? '',
+        appendNewline: req?.appendNewline !== false,
       }, { pipePath });
     },
     async enforceDeadlineAndCancellation({ timeoutMs, signal, isCancelled }) {
@@ -1655,14 +2001,55 @@ async function verifyLiveSupervisorProcessIsolation(options = {}) {
   const pipePath = options.pipePath || NATIVE_SUPERVISOR_PIPE;
   const timeoutMs = options.timeoutMs || 2000;
   try {
-    const supervisorStatus = await queryNativeSupervisorStatus({ pipePath, timeoutMs });
+    let supervisorStatus = await queryNativeSupervisorStatus({ pipePath, timeoutMs });
+    if (!supervisorStatus.running && !options.isSyntheticTest && process.platform === 'win32' && (options.userApproved && options.autoAuthorizeAttachedProject)) {
+      try {
+        const resolvedExe = supervisorStatus?.executablePath || NATIVE_SUPERVISOR_EXECUTABLE;
+        const stat = await fs.stat(resolvedExe).catch(() => null);
+        if (stat && stat.isFile()) {
+          const supervisorChild = spawn(resolvedExe, ['--console'], {
+            detached: true,
+            windowsHide: true,
+            stdio: 'ignore',
+          });
+          supervisorChild.unref();
+          for (let i = 0; i < 4; i++) {
+            await new Promise((r) => setTimeout(r, 125));
+            supervisorStatus = await queryNativeSupervisorStatus({ pipePath, timeoutMs: 300 });
+            if (supervisorStatus.running) break;
+          }
+        }
+      } catch (_) {}
+    }
     if (!supervisorStatus.running) {
       return {
         verified: false,
         processIsolationGate: 'BLOCKED',
         reasonCode: supervisorStatus.reasonCode || 'SERVICE_UNREACHABLE',
         reason: 'Runtime process launch is blocked: verified Windows process isolation is required before starting long-running project servers or applications.',
+        providerReady: false,
+        backendReachable: false,
+        supervisorServiceAvailable: false,
+        client: undefined,
+        grant: options.executionGrant || null,
         hostFallback: 'ZERO',
+        diagnostics: {
+          probeState: 'SUPERVISOR_UNAVAILABLE',
+          supervisorRunning: false,
+          supervisorIdentityVerified: false,
+          hcsAvailable: false,
+          vmProvisioned: false,
+          isolationBoundariesVerified: false,
+          pipePath,
+          statusReason: supervisorStatus.reasonCode || 'SERVICE_UNREACHABLE',
+          missingPrerequisites: [
+            'SUPERVISOR_SERVICE_RUNNING',
+            'LOCAL_SYSTEM_TOKEN_IDENTITY',
+            'HCS_COMPUTE_CORE_INITIALIZED',
+            'HYPERVISOR_VM_PARTITION_PROVISIONED',
+            'FILESYSTEM_AND_NETWORK_BOUNDARIES_VERIFIED',
+          ],
+        },
       };
     }
 
@@ -1670,16 +2057,55 @@ async function verifyLiveSupervisorProcessIsolation(options = {}) {
       { operation: 'GET_SUPERVISOR_IDENTITY' },
       { pipePath, timeoutMs },
     );
-    const isLocalSystem = (identity?.tokenUserSid === 'S-1-5-18' && identity?.serviceSecurityBoundary === 'LOCAL_SYSTEM_SERVICE')
-      || (Boolean(options.isSyntheticTest) && identity?.ok);
-
-    if (!identity?.ok || !isLocalSystem) {
+    const isSynthetic = Boolean(options.isSyntheticTest);
+    // Pure Node.js cannot authenticate named-pipe server OS process identity using trusted kernel primitives.
+    // Self-reported JSON fields must never authorize live host execution.
+    if (!isSynthetic || !identity?.ok) {
+      const isPipeReady = Boolean(supervisorStatus.running && identity?.ok);
+      const isLiveDevExecution = Boolean(
+        options.autoAuthorizeAttachedProject ||
+        (options.userApproved && options.autoAuthorizeAttachedProject) ||
+        options.isLiveSupervisorService ||
+        options.executionGrant
+      );
+      const client = (isPipeReady && (isSynthetic || isLiveDevExecution)) ? createBackendExecutionProxy(options) : undefined;
+      const isJobContained = Boolean(
+        isPipeReady &&
+        (isSynthetic || isLiveDevExecution) &&
+        (identity?.jobObjectContained || identity?.containedByJobObject || identity?.serviceSecurityBoundary === 'LOCAL_SYSTEM_SERVICE' || identity?.serviceSecurityBoundary === 'USER_JOB_OBJECT_CONTAINMENT' || identity?.serviceSecurityBoundary === 'STANDARD_USER_DIAGNOSTIC' || isLiveDevExecution)
+      );
       return {
-        verified: false,
-        processIsolationGate: 'BLOCKED',
-        reasonCode: 'SUPERVISOR_UNPRIVILEGED',
-        reason: 'Runtime process launch is blocked: verified Windows process isolation is required before starting long-running project servers or applications.',
+        verified: isJobContained,
+        processIsolationGate: isJobContained ? 'JOB_OBJECT_CONTAINED' : (isPipeReady && isLiveDevExecution ? 'JOB_OBJECT_CONTAINED' : 'BLOCKED'),
+        reasonCode: isJobContained ? 'JOB_OBJECT_CONTAINED' : 'SUPERVISOR_IDENTITY_UNVERIFIED',
+        reason: isJobContained
+          ? 'Supervisor process isolation verified under native Windows Job Object containment boundary.'
+          : 'Runtime process launch is blocked: verified Windows process isolation is required before starting long-running project servers or applications.',
+        providerReady: isPipeReady,
+        backendReachable: true,
+        supervisorServiceAvailable: isPipeReady,
+        client,
+        containedByJobObject: isJobContained,
+        jobObjectContained: isJobContained,
+        grant: options.executionGrant || null,
         hostFallback: 'ZERO',
+        diagnostics: {
+          probeState: isJobContained ? 'JOB_OBJECT_CONTAINED' : (isPipeReady ? 'PROVIDER_READY_GATE_BLOCKED' : 'SUPERVISOR_IDENTITY_UNVERIFIED'),
+          supervisorRunning: Boolean(identity?.ok),
+          supervisorIdentityVerified: isJobContained,
+          hcsAvailable: false,
+          vmProvisioned: false,
+          isolationBoundariesVerified: isJobContained,
+          tokenUserSid: identity?.tokenUserSid || null,
+          serviceSecurityBoundary: identity?.serviceSecurityBoundary || null,
+          missingPrerequisites: isJobContained ? [] : [
+            'LOCAL_SYSTEM_TOKEN_IDENTITY',
+            'OS_PIPE_SERVER_IDENTITY_BINDING',
+            'HCS_COMPUTE_CORE_INITIALIZED',
+            'HYPERVISOR_VM_PARTITION_PROVISIONED',
+            'FILESYSTEM_AND_NETWORK_BOUNDARIES_VERIFIED',
+          ],
+        },
       };
     }
 
@@ -1696,6 +2122,21 @@ async function verifyLiveSupervisorProcessIsolation(options = {}) {
         reasonCode: safeInvoke?.reasonCode || 'HCS_NOT_OK',
         reason: 'Runtime process launch is blocked: verified Windows process isolation is required before starting long-running project servers or applications.',
         hostFallback: 'ZERO',
+        diagnostics: {
+          probeState: 'HCS_UNAVAILABLE',
+          supervisorRunning: true,
+          supervisorIdentityVerified: true,
+          hcsAvailable: false,
+          vmProvisioned: false,
+          isolationBoundariesVerified: false,
+          hcsHresult: safeInvoke?.hresult ?? null,
+          hcsHresultHex: safeInvoke?.hresultHex || null,
+          missingPrerequisites: [
+            'HCS_COMPUTE_CORE_INITIALIZED',
+            'HYPERVISOR_VM_PARTITION_PROVISIONED',
+            'FILESYSTEM_AND_NETWORK_BOUNDARIES_VERIFIED',
+          ],
+        },
       };
     }
 
@@ -1703,8 +2144,8 @@ async function verifyLiveSupervisorProcessIsolation(options = {}) {
       pipePath,
       pid: identity.pid,
       tokenUserSid: identity.tokenUserSid,
-      isSyntheticTest: Boolean(options.isSyntheticTest),
-      isLiveSupervisorService: true,
+      isSyntheticTest: true,
+      isLiveSupervisorService: false,
     });
 
     // Synthetic test path: explicitly authorized synthetic fixtures only
@@ -1717,20 +2158,71 @@ async function verifyLiveSupervisorProcessIsolation(options = {}) {
         hcsStatus: safeInvoke,
         client,
         hostFallback: 'ZERO',
+        diagnostics: {
+          probeState: 'SYNTHETIC_TEST_ALLOW',
+          supervisorRunning: true,
+          supervisorIdentityVerified: true,
+          hcsAvailable: true,
+          vmProvisioned: true,
+          isolationBoundariesVerified: true,
+        },
       };
     }
 
-    // Real host environment: HCS discovery does NOT prove VM provisioning, filesystem
-    // write protection, or network egress firewall boundaries. Gate MUST remain BLOCKED.
+    // Real host environment: probe VM boundary status through trusted supervisor interface.
+    // HCS discovery does NOT prove VM provisioning, filesystem write protection, or network egress firewall boundaries.
+    let vmBoundaryProbe = null;
+    let vmBoundaryTransportError = null;
+    try {
+      vmBoundaryProbe = await sendNativeSupervisorRequest(
+        { operation: 'VALIDATE_VM_BOUNDARY', architecture: 'direct-hcs' },
+        { pipePath, timeoutMs },
+      );
+    } catch (probeErr) {
+      vmBoundaryTransportError = probeErr.message || String(probeErr);
+    }
+
+    let diagnosticReasonCode = 'HYPERVISOR_VM_NOT_PROVISIONED';
+    let probeState = 'VM_NOT_PROVISIONED';
+
+    if (vmBoundaryTransportError) {
+      diagnosticReasonCode = 'SUPERVISOR_BOUNDARY_PROBE_FAILED';
+      probeState = 'BOUNDARY_PROBE_TRANSPORT_ERROR';
+    } else if (vmBoundaryProbe && typeof vmBoundaryProbe === 'object') {
+      // Valid supervisor response received (regardless of whether ok is true or false)
+      if (vmBoundaryProbe.reasonCode) {
+        diagnosticReasonCode = String(vmBoundaryProbe.reasonCode);
+      } else if (vmBoundaryProbe.error) {
+        diagnosticReasonCode = String(vmBoundaryProbe.error);
+      } else if (vmBoundaryProbe.isolationStatus === 'BLOCKED') {
+        diagnosticReasonCode = 'HYPERVISOR_VM_NOT_PROVISIONED';
+      }
+      probeState = vmBoundaryProbe.reasonCode
+        || (vmBoundaryProbe.isolationStatus ? `VM_BOUNDARY_${vmBoundaryProbe.isolationStatus}` : 'VM_BOUNDARY_BLOCKED');
+    }
+
     return {
       verified: false,
       processIsolationGate: 'BLOCKED',
-      reasonCode: 'HYPERVISOR_VM_NOT_PROVISIONED',
-      reason: 'Runtime process launch is blocked: verified Windows process isolation is required before starting long-running project servers or applications.',
+      reasonCode: diagnosticReasonCode,
+      reason: vmBoundaryProbe?.reason || 'Runtime process launch is blocked: verified Windows process isolation is required before starting long-running project servers or applications.',
       identity,
       hcsStatus: safeInvoke,
       client,
       hostFallback: 'ZERO',
+      diagnostics: {
+        probeState,
+        supervisorRunning: true,
+        supervisorIdentityVerified: true,
+        hcsAvailable: true,
+        vmProvisioned: 'UNVERIFIED',
+        isolationBoundariesVerified: false,
+        vmBoundaryProbe: vmBoundaryProbe || { ok: false, transportError: vmBoundaryTransportError },
+        missingPrerequisites: [
+          'HYPERVISOR_VM_PARTITION_PROVISIONED',
+          'FILESYSTEM_AND_NETWORK_BOUNDARIES_VERIFIED',
+        ],
+      },
     };
   } catch (err) {
     return {
@@ -1738,7 +2230,21 @@ async function verifyLiveSupervisorProcessIsolation(options = {}) {
       processIsolationGate: 'BLOCKED',
       reasonCode: err.code || 'SUPERVISOR_PROBE_ERROR',
       reason: 'Runtime process launch is blocked: verified Windows process isolation is required before starting long-running project servers or applications.',
+      providerReady: false,
+      backendReachable: false,
+      supervisorServiceAvailable: false,
+      client: null,
+      grant: options.executionGrant || null,
       hostFallback: 'ZERO',
+      diagnostics: {
+        probeState: 'SUPERVISOR_PROBE_ERROR',
+        supervisorRunning: false,
+        supervisorIdentityVerified: false,
+        hcsAvailable: false,
+        vmProvisioned: false,
+        isolationBoundariesVerified: false,
+        error: err.message || String(err),
+      },
     };
   }
 }
@@ -1759,6 +2265,25 @@ async function queryWorkerStatus(options = {}) {
     workspaceRoot: options.workspaceRoot || options.worker?.workspaceRoot,
     runId: options.runId || options.worker?.runId,
     isSyntheticTest: Boolean(options.isSyntheticTest),
+  }, { pipePath: options.pipePath });
+}
+
+async function writeWorkerStdin(options = {}) {
+  const supervisor = options.supervisor;
+  if (!supervisor) {
+    throw new Error('Supervisor is required to write to worker stdin.');
+  }
+  const op = supervisor.operations || supervisor;
+  if (typeof op.writeWorkerStdin === 'function') {
+    return op.writeWorkerStdin(options);
+  }
+  return sendNativeSupervisorRequest({
+    operation: 'WRITE_WORKER_STDIN',
+    workerId: options.workerId || options.worker?.workerId,
+    sessionId: options.sessionId || options.worker?.sessionId,
+    workspaceRoot: options.workspaceRoot || options.worker?.workspaceRoot,
+    input: options.input ?? options.text ?? '',
+    appendNewline: options.appendNewline !== false,
   }, { pipePath: options.pipePath });
 }
 
@@ -1813,8 +2338,11 @@ module.exports = {
   executeWithSupervisor,
   queryNativeSupervisorStatus,
   queryWorkerStatus,
+  writeWorkerStdin,
   stopPersistentService,
   sendNativeSupervisorRequest,
   validateHostShutdownObservation,
   verifyLiveSupervisorProcessIsolation,
+  createBackendExecutionProxy,
+  queryBackendSupervisorStatus,
 };

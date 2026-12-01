@@ -174,7 +174,18 @@ PORT=3001
 WS_PORT=3002
 MAX_PDF_MB=10
 AI_MAX_TOKENS=384
+
+# Optional: enable Google-backed results in the web browser
+GOOGLE_CSE_API_KEY=your_google_custom_search_api_key
+GOOGLE_CSE_CX=your_programmable_search_engine_id
 ```
+
+For web Google results, create a Google Programmable Search Engine with the
+desired search scope (whole-web search where available) and enable the Custom
+Search JSON API in Google Cloud. Keep both values in `server/.env`; the API key
+is used only by the backend and is never sent to the browser. The API returns
+up to 10 results per page and supports at most 100 results for a query. The
+Electron browser continues to load Google directly.
 
 The Python service uses the configured provider preset model by default. The
 model, base URL, priority, enable/disable state, fallback behavior, and API key
@@ -247,6 +258,8 @@ Runtime credentials remain outside source control.
 | `WS_PORT` | `3002` | Chat WebSocket port. |
 | `MAX_PDF_MB` | `10` | Maximum accepted PDF size in megabytes. |
 | `AI_MAX_TOKENS` | `384` | Maximum provider response tokens. |
+| `GOOGLE_CSE_API_KEY` | unset | Server-only Google Custom Search JSON API key for web browser results. |
+| `GOOGLE_CSE_CX` | unset | Programmable Search Engine ID used by the server-side web search endpoint. |
 | `AI_MAX_INPUT_CHARS` | `14000` | Maximum compacted model input size. |
 | `AI_MAX_MESSAGE_CHARS` | `1800` | Maximum individual message size. |
 | `AI_MAX_SYSTEM_CHARS` | `13000` | Maximum system-prompt size. |

@@ -53,6 +53,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('screen:read-shortcut', listener);
     return () => ipcRenderer.removeListener('screen:read-shortcut', listener);
   },
+  onBrowserNavigation: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, url) => {
+      if (typeof url === 'string') callback(url);
+    };
+    ipcRenderer.on('browser:navigate', listener);
+    return () => ipcRenderer.removeListener('browser:navigate', listener);
+  },
   chooseDeveloperProject: () => ipcRenderer.invoke('developer:choose-project'),
   discoverDeveloperProject: (projectName) => ipcRenderer.invoke('developer:discover-project', { projectName }),
   getDeveloperProjectState: () => ipcRenderer.invoke('developer:project-state'),
@@ -63,8 +71,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
   clearDeveloperProject: () => ipcRenderer.invoke('developer:clear-project'),
   getDeveloperRuntimeStatus: (serviceId) => ipcRenderer.invoke('developer:get-runtime-status', { serviceId }),
   listDeveloperRuntimeServices: () => ipcRenderer.invoke('developer:list-runtime-services'),
+  openDeveloperBrowserPreview: (previewId, url, external = false) => ipcRenderer.invoke('developer:browser-preview-open', { previewId, url, external }),
+  inspectDeveloperBrowserPreview: (previewId) => ipcRenderer.invoke('developer:browser-preview-inspect', { previewId }),
+  onDeveloperWorkspaceServerReady: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('developer:workspace-server-ready', listener);
+    return () => ipcRenderer.removeListener('developer:workspace-server-ready', listener);
+  },
   stopDeveloperRuntimeService: (serviceId) => ipcRenderer.invoke('developer:stop-runtime-service', { serviceId }),
   stopAllDeveloperRuntimeServices: () => ipcRenderer.invoke('developer:stop-all-runtime-services'),
+  readDeveloperRuntimeServiceOutput: (serviceId) => ipcRenderer.invoke('developer:read-runtime-service-output', { serviceId }),
+  writeDeveloperRuntimeServiceStdin: (serviceId, input, appendNewline = true) => ipcRenderer.invoke('developer:write-runtime-service-stdin', { serviceId, input, appendNewline }),
   listDeveloperDirectory: (relativePath) => ipcRenderer.invoke('developer:list-directory', relativePath),
   readDeveloperFile: (relativePath) => ipcRenderer.invoke('developer:read-file', relativePath),
   searchDeveloperCode: (query, scope = '.') => ipcRenderer.invoke('developer:search-code', { query, scope }),

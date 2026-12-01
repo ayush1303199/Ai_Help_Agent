@@ -2,6 +2,7 @@ import asyncio
 import http.server
 import hashlib
 import json
+import os
 import socket
 import sys
 import tempfile
@@ -55,6 +56,8 @@ def start_synchronization_server():
 
 class TrustedDesktopBrokerBackendTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.original_browser_access = os.environ.get("AI_CODING_BROWSER_ACCESS")
+        os.environ["AI_CODING_BROWSER_ACCESS"] = "1"
         self.temp_dir = tempfile.TemporaryDirectory(prefix="trusted-broker-backend-")
         self.project_root = Path(self.temp_dir.name).resolve()
         self.original_project_state_path = coding_websocket._backend_project_state_path
@@ -71,6 +74,10 @@ class TrustedDesktopBrokerBackendTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.client.aclose()
+        if self.original_browser_access is None:
+            os.environ.pop("AI_CODING_BROWSER_ACCESS", None)
+        else:
+            os.environ["AI_CODING_BROWSER_ACCESS"] = self.original_browser_access
         index._trusted_desktop_broker_state = {"endpoint": None, "projects": []}
         index.set_backend_project_state(None)
         coding_websocket._backend_project_state_path = self.original_project_state_path
@@ -163,12 +170,14 @@ class TrustedDesktopBrokerBackendTests(unittest.IsolatedAsyncioTestCase):
             "X-Coding-Browser-Session": str(uuid.uuid4()),
         }
         displayed_only = await self.client.get("/api/coding/project-state", headers=unbound_headers)
+        self.assertEqual(displayed_only.status_code, 200, displayed_only.text)
         self.assertEqual(displayed_only.json()["status"], "PROJECT_NOT_ATTACHED")
         self.assertIsNone(displayed_only.json()["projectRoot"])
         unattached_preflight = await self.client.get(
             "/api/coding/acceptance-preflight",
             headers=unbound_headers,
         )
+        self.assertEqual(unattached_preflight.status_code, 200, unattached_preflight.text)
         self.assertFalse(unattached_preflight.json()["projectAttached"])
         attached = await self.client.post(
             "/api/coding/project-attach",
@@ -775,11 +784,603 @@ class TrustedDesktopBrokerBackendTests(unittest.IsolatedAsyncioTestCase):
             clear_resp = await self.client.post("/api/coding/project-clear", headers=browser_headers)
             self.assertEqual(clear_resp.status_code, 200)
             post_clear_resp = await self.client.get("/api/coding/project-state", headers=browser_headers)
+            self.assertEqual(post_clear_resp.status_code, 200, post_clear_resp.text)
             self.assertEqual(post_clear_resp.json()["status"], "PROJECT_NOT_ATTACHED")
         finally:
             synchronization_server.shutdown()
             synchronization_server.server_close()
             synchronization_thread.join(timeout=2)
+
+    async def test_publication_ordering_and_epoch_validation(self):
+        # 1. A snapshot is captured; B publishes successfully; delayed A arrives afterward. Backend remains at B.
+        epoch_resp = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+        )
+        self.assertEqual(epoch_resp.status_code, 200)
+        epoch = epoch_resp.json()["epoch"]
+        self.assertEqual(epoch, 1)
+
+        endpoint = "http://127.0.0.1:19999"
+        proj_a = {"projectId": str(uuid.uuid4()), "rootHash": hashlib.sha256(b"proj-a").hexdigest()}
+        proj_b = {"projectId": str(uuid.uuid4()), "rootHash": hashlib.sha256(b"proj-b").hexdigest()}
+
+        payload_a = {"endpoint": endpoint, "projects": [proj_a], "epoch": epoch, "sequence": 1}
+        payload_b = {"endpoint": endpoint, "projects": [proj_b], "epoch": epoch, "sequence": 2}
+
+        resp_b = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json=payload_b,
+        )
+        self.assertEqual(resp_b.status_code, 200)
+        self.assertEqual(resp_b.json()["projectCount"], 1)
+
+        resp_a = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json=payload_a,
+        )
+        self.assertEqual(resp_a.status_code, 409)
+        self.assertIn("Stale publication sequence", resp_a.text)
+
+        with index._trusted_desktop_broker_lock:
+            current_projects = index._trusted_desktop_broker_state.get("projects")
+            self.assertEqual(len(current_projects), 1)
+            self.assertEqual(current_projects[0]["projectId"], proj_b["projectId"])
+
+        # 2. A detach publication completes; delayed pre-detach A arrives afterward. Backend remains detached.
+        detach_payload = {"endpoint": endpoint, "projects": [], "epoch": epoch, "sequence": 3}
+        resp_detach = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json=detach_payload,
+        )
+        self.assertEqual(resp_detach.status_code, 200)
+        self.assertEqual(resp_detach.json()["projectCount"], 0)
+
+        resp_delayed = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json=payload_a,
+        )
+        self.assertEqual(resp_delayed.status_code, 409)
+        with index._trusted_desktop_broker_lock:
+            self.assertEqual(len(index._trusted_desktop_broker_state.get("projects", [])), 0)
+
+        # 8. Duplicate same-sequence/same-payload request is handled idempotently.
+        resp_idempotent = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json=detach_payload,
+        )
+        self.assertEqual(resp_idempotent.status_code, 200)
+        self.assertTrue(resp_idempotent.json().get("idempotent"))
+
+        # 9. Same sequence with conflicting payload is rejected.
+        conflicting_payload = {"endpoint": endpoint, "projects": [proj_a], "epoch": epoch, "sequence": 3}
+        resp_conflicting = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json=conflicting_payload,
+        )
+        self.assertEqual(resp_conflicting.status_code, 409)
+        self.assertIn("Conflicting payload", resp_conflicting.text)
+
+        # 10. Invalid authentication and invalid project data remain rejected.
+        resp_unauth = await self.client.post(
+            "/api/coding/broker/register",
+            json={"endpoint": endpoint, "projects": [], "epoch": epoch, "sequence": 4},
+        )
+        self.assertEqual(resp_unauth.status_code, 401)
+
+        resp_invalid = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"endpoint": endpoint, "projects": [{"projectId": "not-a-uuid", "rootHash": "bad"}], "epoch": epoch, "sequence": 4},
+        )
+        self.assertEqual(resp_invalid.status_code, 400)
+
+        # 6. Two publisher instances attempt publication; old epoch is rejected.
+        # 7. Old publisher resumes after a newer epoch has been issued.
+        epoch2_resp = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+        )
+        self.assertEqual(epoch2_resp.status_code, 200)
+        epoch2 = epoch2_resp.json()["epoch"]
+        self.assertEqual(epoch2, 2)
+
+        resp_old_epoch = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"endpoint": endpoint, "projects": [proj_a], "epoch": epoch, "sequence": 4},
+        )
+        self.assertEqual(resp_old_epoch.status_code, 409)
+        self.assertIn("Stale publisher epoch", resp_old_epoch.text)
+
+        resp_future_epoch = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"endpoint": endpoint, "projects": [proj_a], "epoch": 999, "sequence": 1},
+        )
+        self.assertEqual(resp_future_epoch.status_code, 409)
+        self.assertIn("Unrecognized publisher epoch", resp_future_epoch.text)
+
+        resp_new_epoch = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"endpoint": endpoint, "projects": [proj_b], "epoch": epoch2, "sequence": 1},
+        )
+        self.assertEqual(resp_new_epoch.status_code, 200)
+        with index._trusted_desktop_broker_lock:
+            self.assertEqual(index._trusted_desktop_broker_state["projects"][0]["projectId"], proj_b["projectId"])
+
+        # 11. Broker Host and Electron Main cannot bypass publication ordering without epoch.
+        resp_no_epoch = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"endpoint": endpoint, "projects": [proj_a]},
+        )
+        self.assertEqual(resp_no_epoch.status_code, 400)
+
+        # 12. Backend restart/reconnect behavior against epoch lifecycle.
+        with index._trusted_desktop_broker_lock:
+            index._trusted_desktop_broker_state.clear()
+            index._trusted_desktop_broker_state.update({"endpoint": None, "projects": [], "sessions": {}})
+
+        resp_after_restart = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"endpoint": endpoint, "projects": [proj_b], "epoch": epoch2, "sequence": 2},
+        )
+        self.assertEqual(resp_after_restart.status_code, 409)
+        self.assertIn("No active publisher epoch", resp_after_restart.text)
+
+        new_epoch_resp = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+        )
+        self.assertEqual(new_epoch_resp.status_code, 200)
+        restarted_epoch = new_epoch_resp.json()["epoch"]
+        self.assertEqual(restarted_epoch, 1)
+
+        resp_reconnect = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"endpoint": endpoint, "projects": [proj_b], "epoch": restarted_epoch, "sequence": 1},
+        )
+        self.assertEqual(resp_reconnect.status_code, 200)
+        with index._trusted_desktop_broker_lock:
+            self.assertEqual(index._trusted_desktop_broker_state["projects"][0]["projectId"], proj_b["projectId"])
+
+    async def test_concurrent_publication_and_retry_ordering(self):
+        # 3. Network request fails; retry uses latest snapshot, not stale captured data.
+        # 4 & 5. Background retry overlaps direct registration / startup sync
+        epoch_resp = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+        )
+        epoch = epoch_resp.json()["epoch"]
+        endpoint = "http://127.0.0.1:19999"
+        proj_a = {"projectId": str(uuid.uuid4()), "rootHash": hashlib.sha256(b"proj-a").hexdigest()}
+        proj_b = {"projectId": str(uuid.uuid4()), "rootHash": hashlib.sha256(b"proj-b").hexdigest()}
+
+        barrier_a = asyncio.Event()
+
+        async def task_a():
+            await barrier_a.wait()
+            return await self.client.post(
+                "/api/coding/broker/register",
+                headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+                json={"endpoint": endpoint, "projects": [proj_a], "epoch": epoch, "sequence": 1},
+            )
+
+        async def task_b():
+            return await self.client.post(
+                "/api/coding/broker/register",
+                headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+                json={"endpoint": endpoint, "projects": [proj_b], "epoch": epoch, "sequence": 2},
+            )
+
+        fut_a = asyncio.create_task(task_a())
+        fut_b = asyncio.create_task(task_b())
+
+        res_b = await fut_b
+        self.assertEqual(res_b.status_code, 200)
+
+        barrier_a.set()
+        res_a = await fut_a
+        self.assertEqual(res_a.status_code, 409)
+
+        with index._trusted_desktop_broker_lock:
+            self.assertEqual(index._trusted_desktop_broker_state["projects"][0]["projectId"], proj_b["projectId"])
+
+    async def test_publisher_ownership_lease_arbitration_and_failover(self):
+        main_pub_id = f"main-{uuid.uuid4()}"
+        host_pub_id = f"host-{uuid.uuid4()}"
+        endpoint = "http://127.0.0.1:19999"
+        proj_a = {"projectId": str(uuid.uuid4()), "rootHash": hashlib.sha256(b"proj-a").hexdigest()}
+        proj_b = {"projectId": str(uuid.uuid4()), "rootHash": hashlib.sha256(b"proj-b").hexdigest()}
+
+        # 1. Main acquires epoch -> becomes ACTIVE
+        res_main = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": main_pub_id, "mode": "acquire", "leaseDurationSeconds": 1.0},
+        )
+        self.assertEqual(res_main.status_code, 200)
+        data_main = res_main.json()
+        self.assertEqual(data_main["status"], "ACTIVE")
+        self.assertEqual(data_main["activePublisherId"], main_pub_id)
+        main_epoch = data_main["epoch"]
+
+        # 2. Duplicate same-publisher epoch request -> idempotent lease extension without epoch bump
+        res_main_dup = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": main_pub_id, "mode": "acquire"},
+        )
+        self.assertEqual(res_main_dup.status_code, 200)
+        data_dup = res_main_dup.json()
+        self.assertEqual(data_dup["status"], "ACTIVE")
+        self.assertEqual(data_dup["epoch"], main_epoch)
+
+        # 3. Host attempts to acquire -> gets 409 STANDBY while Main holds active lease
+        res_host = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": host_pub_id, "mode": "acquire"},
+        )
+        self.assertEqual(res_host.status_code, 409)
+        data_host = res_host.json()
+        self.assertEqual(data_host["status"], "STANDBY")
+        self.assertEqual(data_host["activePublisherId"], main_pub_id)
+
+        # 4. Host attempts publication -> rejected as not the active publisher
+        res_host_pub = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"endpoint": endpoint, "projects": [proj_b], "epoch": main_epoch, "sequence": 1, "publisherId": host_pub_id},
+        )
+        self.assertEqual(res_host_pub.status_code, 409)
+        self.assertIn("not the active publisher", res_host_pub.text)
+
+        # 5. Main publishes successfully -> accepted and extends lease
+        res_main_pub = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"endpoint": endpoint, "projects": [proj_a], "epoch": main_epoch, "sequence": 1, "publisherId": main_pub_id},
+        )
+        self.assertEqual(res_main_pub.status_code, 200)
+        self.assertEqual(res_main_pub.json()["registered"], True)
+
+        # 6. Clean shutdown: Main releases epoch
+        res_release = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": main_pub_id, "mode": "release", "epoch": main_epoch},
+        )
+        self.assertEqual(res_release.status_code, 200)
+        self.assertEqual(res_release.json()["status"], "RELEASED")
+
+        # 7. Host now acquires immediately -> becomes ACTIVE with epoch + 1
+        res_host_takeover = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": host_pub_id, "mode": "acquire", "leaseDurationSeconds": 0.5},
+        )
+        self.assertEqual(res_host_takeover.status_code, 200)
+        data_takeover = res_host_takeover.json()
+        self.assertEqual(data_takeover["status"], "ACTIVE")
+        self.assertEqual(data_takeover["activePublisherId"], host_pub_id)
+        host_epoch = data_takeover["epoch"]
+        self.assertEqual(host_epoch, main_epoch + 1)
+
+        # 8. Host crashes without release: lease expiration after timeout
+        await asyncio.sleep(0.6)
+        res_main_recovery = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": main_pub_id, "mode": "acquire"},
+        )
+        self.assertEqual(res_main_recovery.status_code, 200)
+        data_recovery = res_main_recovery.json()
+        self.assertEqual(data_recovery["status"], "ACTIVE")
+        self.assertEqual(data_recovery["activePublisherId"], main_pub_id)
+        self.assertEqual(data_recovery["epoch"], host_epoch + 1)
+
+    async def test_simultaneous_epoch_acquisition_arbitration(self):
+        main_pub_id = f"main-concurrent-{uuid.uuid4()}"
+        host_pub_id = f"host-concurrent-{uuid.uuid4()}"
+
+        barrier = asyncio.Event()
+
+        async def acquire_task(pub_id):
+            await barrier.wait()
+            return await self.client.post(
+                "/api/coding/broker/epoch",
+                headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+                json={"publisherId": pub_id, "mode": "acquire"},
+            )
+
+        fut_a = asyncio.create_task(acquire_task(main_pub_id))
+        fut_b = asyncio.create_task(acquire_task(host_pub_id))
+
+        barrier.set()
+        res_a, res_b = await asyncio.gather(fut_a, fut_b)
+
+        statuses = {res_a.status_code, res_b.status_code}
+        self.assertEqual(statuses, {200, 409})
+
+        active_res = res_a if res_a.status_code == 200 else res_b
+        standby_res = res_b if res_a.status_code == 200 else res_a
+
+        self.assertEqual(active_res.json()["status"], "ACTIVE")
+        self.assertEqual(standby_res.json()["status"], "STANDBY")
+        self.assertEqual(standby_res.json()["activePublisherId"], active_res.json()["activePublisherId"])
+
+    async def test_publisher_heartbeat_renewal_and_validation(self):
+        pub_id = f"pub-{uuid.uuid4()}"
+        standby_id = f"standby-{uuid.uuid4()}"
+
+        # 1. Acquire epoch -> becomes ACTIVE
+        res_acq = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_id, "mode": "acquire", "leaseDurationSeconds": 1.0},
+        )
+        self.assertEqual(res_acq.status_code, 200)
+        curr_epoch = res_acq.json()["epoch"]
+
+        # 2. Repeated renewal preserves epoch and owner (Heartbeat 1, 2)
+        res_renew1 = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_id, "mode": "renew", "epoch": curr_epoch, "leaseDurationSeconds": 1.0},
+        )
+        self.assertEqual(res_renew1.status_code, 200)
+        data_renew1 = res_renew1.json()
+        self.assertEqual(data_renew1["status"], "ACTIVE")
+        self.assertEqual(data_renew1["epoch"], curr_epoch)
+        self.assertEqual(data_renew1["publisherId"], pub_id)
+
+        res_renew2 = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_id, "mode": "renew", "epoch": curr_epoch, "leaseDurationSeconds": 1.0},
+        )
+        self.assertEqual(res_renew2.status_code, 200)
+        self.assertEqual(res_renew2.json()["epoch"], curr_epoch)
+
+        # 3. Renewal without publisher ID is rejected (400)
+        res_no_pub = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"mode": "renew", "epoch": curr_epoch},
+        )
+        self.assertEqual(res_no_pub.status_code, 400)
+
+        # 4. Renewal without epoch is rejected (400)
+        res_no_epoch = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_id, "mode": "renew"},
+        )
+        self.assertEqual(res_no_epoch.status_code, 400)
+
+        # 5. Renewal with stale epoch is rejected (409 STALE_EPOCH)
+        res_stale_epoch = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_id, "mode": "renew", "epoch": curr_epoch - 1},
+        )
+        self.assertEqual(res_stale_epoch.status_code, 409)
+        self.assertEqual(res_stale_epoch.json()["status"], "STALE_EPOCH")
+
+        # 6. Standby publisher cannot renew (409 EXPIRED / NOT_ACTIVE)
+        res_standby_renew = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": standby_id, "mode": "renew", "epoch": curr_epoch},
+        )
+        self.assertEqual(res_standby_renew.status_code, 409)
+        self.assertEqual(res_standby_renew.json()["status"], "EXPIRED")
+
+        # 7. Renewal after lease expiration is rejected (409 EXPIRED)
+        # Re-acquire with short 0.1s TTL
+        await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_id, "mode": "acquire", "leaseDurationSeconds": 0.1},
+        )
+        await asyncio.sleep(0.2)
+        res_expired_renew = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_id, "mode": "renew", "epoch": curr_epoch},
+        )
+        self.assertEqual(res_expired_renew.status_code, 409)
+        self.assertEqual(res_expired_renew.json()["status"], "EXPIRED")
+
+    async def test_publisher_ownership_security_and_strict_modes(self):
+        pub_a = f"owner-a-{uuid.uuid4()}"
+        pub_b = f"owner-b-{uuid.uuid4()}"
+        endpoint = "http://127.0.0.1:19999"
+        proj = {"projectId": str(uuid.uuid4()), "rootHash": hashlib.sha256(b"proj-sec").hexdigest()}
+
+        # 1. Unknown mode returns HTTP 400 and does not increment epoch
+        res_bad_mode = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_a, "mode": "invalid_mode_test"},
+        )
+        self.assertEqual(res_bad_mode.status_code, 400)
+        with index._trusted_desktop_broker_lock:
+            self.assertEqual(index._trusted_desktop_broker_state.get("publisherEpoch", 0), 0)
+
+        # 2. Acquire valid epoch -> Owner A is ACTIVE
+        res_acq_a = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_a, "mode": "acquire", "leaseDurationSeconds": 10.0},
+        )
+        self.assertEqual(res_acq_a.status_code, 200)
+        epoch_a = res_acq_a.json()["epoch"]
+
+        # 3. Release without publisher ID is rejected (400)
+        res_rel_no_id = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"mode": "release", "epoch": epoch_a},
+        )
+        self.assertEqual(res_rel_no_id.status_code, 400)
+        with index._trusted_desktop_broker_lock:
+            self.assertEqual(index._trusted_desktop_broker_state.get("activePublisherId"), pub_a)
+
+        # 4. Release with null publisher ID is rejected (400)
+        res_rel_null = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": None, "mode": "release", "epoch": epoch_a},
+        )
+        self.assertEqual(res_rel_null.status_code, 400)
+        with index._trusted_desktop_broker_lock:
+            self.assertEqual(index._trusted_desktop_broker_state.get("activePublisherId"), pub_a)
+
+        # 4a. Release without epoch is rejected (400)
+        res_rel_no_epoch = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_a, "mode": "release"},
+        )
+        self.assertEqual(res_rel_no_epoch.status_code, 400)
+        with index._trusted_desktop_broker_lock:
+            self.assertEqual(index._trusted_desktop_broker_state.get("activePublisherId"), pub_a)
+            self.assertEqual(index._trusted_desktop_broker_state.get("currentEpoch"), epoch_a)
+
+        # 4b. Release with null epoch is rejected (400)
+        res_rel_null_epoch = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_a, "mode": "release", "epoch": None},
+        )
+        self.assertEqual(res_rel_null_epoch.status_code, 400)
+        with index._trusted_desktop_broker_lock:
+            self.assertEqual(index._trusted_desktop_broker_state.get("activePublisherId"), pub_a)
+            self.assertEqual(index._trusted_desktop_broker_state.get("currentEpoch"), epoch_a)
+
+        # 4c. Release with boolean True epoch is rejected (400)
+        res_rel_bool_true = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_a, "mode": "release", "epoch": True},
+        )
+        self.assertEqual(res_rel_bool_true.status_code, 400)
+        with index._trusted_desktop_broker_lock:
+            self.assertEqual(index._trusted_desktop_broker_state.get("activePublisherId"), pub_a)
+
+        # 4d. Release with boolean False epoch is rejected (400)
+        res_rel_bool_false = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_a, "mode": "release", "epoch": False},
+        )
+        self.assertEqual(res_rel_bool_false.status_code, 400)
+        with index._trusted_desktop_broker_lock:
+            self.assertEqual(index._trusted_desktop_broker_state.get("activePublisherId"), pub_a)
+
+        # 4e. Release with string epoch is rejected (400)
+        res_rel_str = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_a, "mode": "release", "epoch": str(epoch_a)},
+        )
+        self.assertEqual(res_rel_str.status_code, 400)
+        with index._trusted_desktop_broker_lock:
+            self.assertEqual(index._trusted_desktop_broker_state.get("activePublisherId"), pub_a)
+
+        # 4f. Release with float epoch is rejected (400)
+        res_rel_float = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_a, "mode": "release", "epoch": float(epoch_a)},
+        )
+        self.assertEqual(res_rel_float.status_code, 400)
+        with index._trusted_desktop_broker_lock:
+            self.assertEqual(index._trusted_desktop_broker_state.get("activePublisherId"), pub_a)
+
+        # 5. Release with mismatched publisher ID is rejected (403 IGNORED)
+        res_rel_fake = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_b, "mode": "release", "epoch": epoch_a},
+        )
+        self.assertEqual(res_rel_fake.status_code, 403)
+        self.assertEqual(res_rel_fake.json()["status"], "IGNORED")
+        with index._trusted_desktop_broker_lock:
+            self.assertEqual(index._trusted_desktop_broker_state.get("activePublisherId"), pub_a)
+
+        # 6. Release with stale epoch is rejected (409 STALE_EPOCH)
+        res_rel_stale = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_a, "mode": "release", "epoch": epoch_a - 1},
+        )
+        self.assertEqual(res_rel_stale.status_code, 409)
+        self.assertEqual(res_rel_stale.json()["status"], "STALE_EPOCH")
+        with index._trusted_desktop_broker_lock:
+            self.assertEqual(index._trusted_desktop_broker_state.get("activePublisherId"), pub_a)
+
+        # 7. Anonymous registration cannot bypass epoch-managed ownership
+        res_anon_reg = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"endpoint": endpoint, "projects": [proj], "epoch": epoch_a, "sequence": 1},
+        )
+        self.assertEqual(res_anon_reg.status_code, 409)
+        self.assertIn("Publisher ID is required", res_anon_reg.text)
+
+        # 8. Mismatched publisher registration is rejected
+        res_fake_reg = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"endpoint": endpoint, "projects": [proj], "epoch": epoch_a, "sequence": 1, "publisherId": pub_b},
+        )
+        self.assertEqual(res_fake_reg.status_code, 409)
+        self.assertIn("not the active publisher", res_fake_reg.text)
+
+        # 9. Valid release by owner A with exact epoch succeeds
+        res_rel_valid = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_a, "mode": "release", "epoch": epoch_a},
+        )
+        self.assertEqual(res_rel_valid.status_code, 200)
+        self.assertEqual(res_rel_valid.json()["status"], "RELEASED")
+        with index._trusted_desktop_broker_lock:
+            self.assertIsNone(index._trusted_desktop_broker_state.get("activePublisherId"))
+
+        # 10. Owner B acquires new epoch
+        res_acq_b = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_b, "mode": "acquire", "leaseDurationSeconds": 10.0},
+        )
+        self.assertEqual(res_acq_b.status_code, 200)
+        epoch_b = res_acq_b.json()["epoch"]
+        self.assertEqual(epoch_b, epoch_a + 1)
+
+        # 11. Stale owner A cannot release new owner B's lease
+        res_stale_release = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_a, "mode": "release", "epoch": epoch_a},
+        )
+        self.assertEqual(res_stale_release.status_code, 403)
+        self.assertEqual(res_stale_release.json()["status"], "IGNORED")
+        with index._trusted_desktop_broker_lock:
+            self.assertEqual(index._trusted_desktop_broker_state.get("activePublisherId"), pub_b)
 
 
 if __name__ == "__main__":

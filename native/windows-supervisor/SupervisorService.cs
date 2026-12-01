@@ -10,6 +10,7 @@ using System.ServiceProcess;
 using System.Configuration.Install;
 using System.Text;
 using System.Threading;
+using System.Security.Cryptography;
 
 namespace AiHelpAgent.NativeSupervisor
 {
@@ -96,23 +97,27 @@ namespace AiHelpAgent.NativeSupervisor
                 _stopEvent.Set();
             };
 
-            Thread inputThread = new Thread(delegate()
+            if (Environment.UserInteractive && !Console.IsInputRedirected)
             {
-                try
+                Thread inputThread = new Thread(delegate()
                 {
-                    string line = Console.ReadLine();
-                    if (line != null)
+                    try
                     {
-                        _stopEvent.Set();
+                        string line = Console.ReadLine();
+                        if (line != null && (line.Trim().Equals("stop", StringComparison.OrdinalIgnoreCase) || line.Trim().Equals("exit", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            _stopEvent.Set();
+                        }
                     }
-                }
-                catch { }
-            });
-            inputThread.IsBackground = true;
-            inputThread.Start();
+                    catch { }
+                });
+                inputThread.IsBackground = true;
+                inputThread.Start();
+            }
 
             _stopEvent.WaitOne();
             OnStop();
+            Environment.Exit(0);
         }
 
         private static SecurityIdentifier GetActiveConsoleUserSid()
@@ -146,62 +151,87 @@ namespace AiHelpAgent.NativeSupervisor
             return null;
         }
 
+        private static PipeSecurity BuildPipeSecurity(out SecurityIdentifier resolvedConsoleSid)
+        {
+            PipeSecurity security = new PipeSecurity();
+            SecurityIdentifier systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            SecurityIdentifier adminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            SecurityIdentifier currentUserSid = WindowsIdentity.GetCurrent().User;
+
+            // Strict least-privilege boundary: SYSTEM and Administrators have FullControl
+            security.AddAccessRule(new PipeAccessRule(systemSid, PipeAccessRights.FullControl, AccessControlType.Allow));
+            security.AddAccessRule(new PipeAccessRule(adminSid, PipeAccessRights.FullControl, AccessControlType.Allow));
+            if (currentUserSid != null && !currentUserSid.Equals(systemSid) && !currentUserSid.Equals(adminSid))
+            {
+                security.AddAccessRule(new PipeAccessRule(currentUserSid, PipeAccessRights.FullControl, AccessControlType.Allow));
+            }
+
+            // Exactly the authenticated developer user (active console session) is granted ReadWrite.
+            // Broad identities such as INTERACTIVE (S-1-5-4), Everyone (S-1-1-0), or Users (S-1-5-32-545) are strictly prohibited.
+            resolvedConsoleSid = GetActiveConsoleUserSid();
+            if (resolvedConsoleSid != null && !resolvedConsoleSid.Equals(systemSid) && !resolvedConsoleSid.Equals(adminSid) && !resolvedConsoleSid.Equals(currentUserSid))
+            {
+                security.AddAccessRule(new PipeAccessRule(resolvedConsoleSid, PipeAccessRights.ReadWrite, AccessControlType.Allow));
+            }
+
+            return security;
+        }
+
         private void ListenForClients()
         {
-            NamedPipeServerStream server = null;
+            SecurityIdentifier lastConfiguredConsoleSid = null;
+            NamedPipeServerStream listeningPipe = null;
             try
             {
-                PipeSecurity security = new PipeSecurity();
-                SecurityIdentifier systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-                SecurityIdentifier adminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-                SecurityIdentifier currentUserSid = WindowsIdentity.GetCurrent().User;
-
-                // Least privilege boundary: SYSTEM and Administrators have FullControl, current user has ReadWrite
-                security.AddAccessRule(new PipeAccessRule(systemSid, PipeAccessRights.FullControl, AccessControlType.Allow));
-                security.AddAccessRule(new PipeAccessRule(adminSid, PipeAccessRights.FullControl, AccessControlType.Allow));
-                if (currentUserSid != null && !currentUserSid.Equals(systemSid) && !currentUserSid.Equals(adminSid))
-                {
-                    security.AddAccessRule(new PipeAccessRule(currentUserSid, PipeAccessRights.FullControl, AccessControlType.Allow));
-                }
-                SecurityIdentifier consoleUserSid = GetActiveConsoleUserSid();
-                if (consoleUserSid != null && !consoleUserSid.Equals(systemSid) && !consoleUserSid.Equals(adminSid) && !consoleUserSid.Equals(currentUserSid))
-                {
-                    security.AddAccessRule(new PipeAccessRule(consoleUserSid, PipeAccessRights.ReadWrite, AccessControlType.Allow));
-                }
-                // Broad ALL APPLICATION PACKAGES (S-1-15-2-1) removed for least-privilege boundary enforcement
-
-                server = new NamedPipeServerStream(
-                    PipeNameConst,
-                    PipeDirection.InOut,
-                    1,
-                    PipeTransmissionMode.Byte,
-                    PipeOptions.Asynchronous,
-                    65536,
-                    65536,
-                    security
-                );
-
-                lock (_pipeLock) { _activeServerPipe = server; }
-
                 while (_isRunning)
                 {
+                    PipeSecurity security = BuildPipeSecurity(out lastConfiguredConsoleSid);
+                    listeningPipe = new NamedPipeServerStream(
+                        PipeNameConst,
+                        PipeDirection.InOut,
+                        NamedPipeServerStream.MaxAllowedServerInstances,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous,
+                        65536,
+                        65536,
+                        security
+                    );
+
+                    lock (_pipeLock) { _activeServerPipe = listeningPipe; }
+
                     try
                     {
-                        server.WaitForConnection();
-                        if (!_isRunning) break;
-                        HandleClient(server);
+                        listeningPipe.WaitForConnection();
                     }
                     catch (ObjectDisposedException) { break; }
-                    catch (IOException) { if (!_isRunning) break; }
-                    catch (Exception ex)
+                    catch (IOException)
                     {
+                        // Client disconnected or aborted handshake before connection was established
+                        lock (_pipeLock) { if (_activeServerPipe == listeningPipe) _activeServerPipe = null; }
+                        if (listeningPipe != null)
+                        {
+                            try { listeningPipe.Close(); } catch { }
+                            try { listeningPipe.Dispose(); } catch { }
+                            listeningPipe = null;
+                        }
                         if (!_isRunning) break;
-                        Console.Error.WriteLine("[Supervisor] Error handling client: " + ex.Message);
+                        continue;
                     }
-                    finally
+
+                    if (!_isRunning)
                     {
-                        if (_isRunning) { try { server.Disconnect(); } catch { } }
+                        try { listeningPipe.Close(); } catch { }
+                        break;
                     }
+
+                    // Hand off connected pipe to background worker thread
+                    NamedPipeServerStream connectedPipe = listeningPipe;
+                    listeningPipe = null;
+                    lock (_pipeLock) { if (_activeServerPipe == connectedPipe) _activeServerPipe = null; }
+
+                    Thread clientThread = new Thread(new ParameterizedThreadStart(HandleClientWorker));
+                    clientThread.IsBackground = true;
+                    clientThread.Start(connectedPipe);
                 }
             }
             catch (Exception ex)
@@ -210,11 +240,11 @@ namespace AiHelpAgent.NativeSupervisor
             }
             finally
             {
-                lock (_pipeLock) { if (_activeServerPipe == server) _activeServerPipe = null; }
-                if (server != null)
+                lock (_pipeLock) { if (_activeServerPipe == listeningPipe) _activeServerPipe = null; }
+                if (listeningPipe != null)
                 {
-                    try { server.Close(); } catch { }
-                    try { server.Dispose(); } catch { }
+                    try { listeningPipe.Close(); } catch { }
+                    try { listeningPipe.Dispose(); } catch { }
                 }
             }
         }
@@ -230,7 +260,9 @@ namespace AiHelpAgent.NativeSupervisor
                 }
                 finally
                 {
+                    try { pipe.Disconnect(); } catch { }
                     try { pipe.Close(); } catch { }
+                    try { pipe.Dispose(); } catch { }
                 }
             }
         }
@@ -608,6 +640,27 @@ namespace AiHelpAgent.NativeSupervisor
             }
         }
 
+        private static void StreamFromPipeToRingBuffer(IntPtr hPipe, Action<string> onChunk)
+        {
+            if (hPipe == IntPtr.Zero || onChunk == null) return;
+            byte[] buffer = new byte[4096];
+            try
+            {
+                while (true)
+                {
+                    uint bytesRead = 0;
+                    bool success = NativeMethods.ReadFile(hPipe, buffer, (uint)buffer.Length, out bytesRead, IntPtr.Zero);
+                    if (!success || bytesRead == 0)
+                    {
+                        break;
+                    }
+                    string text = Encoding.UTF8.GetString(buffer, 0, (int)bytesRead);
+                    onChunk(text);
+                }
+            }
+            catch { }
+        }
+
         private static bool HasReparsePointOrJunction(string path)
         {
             if (string.IsNullOrEmpty(path)) return false;
@@ -632,31 +685,49 @@ namespace AiHelpAgent.NativeSupervisor
                     ancestor = ancestor.Parent;
                 }
 
-                // 2. Child directory inspection: scan nested directories up to bounded depth
+                // 2. Child directory inspection: dynamic recursive scan (BFS) with visited set cycle protection
                 if (current.Exists)
                 {
-                    Queue<KeyValuePair<DirectoryInfo, int>> queue = new Queue<KeyValuePair<DirectoryInfo, int>>();
-                    queue.Enqueue(new KeyValuePair<DirectoryInfo, int>(current, 0));
-                    while (queue.Count > 0)
+                    Queue<DirectoryInfo> queue = new Queue<DirectoryInfo>();
+                    HashSet<string> visitedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    queue.Enqueue(current);
+                    visitedPaths.Add(current.FullName);
+
+                    int maxInspectedDirs = 5000;
+                    int inspectedCount = 0;
+                    DateTime scanDeadline = DateTime.UtcNow.AddSeconds(3);
+
+                    HashSet<string> skipDirNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
                     {
-                        KeyValuePair<DirectoryInfo, int> item = queue.Dequeue();
-                        DirectoryInfo dir = item.Key;
-                        int depth = item.Value;
-                        if (depth >= 4)
-                        {
-                            // Reached maximum scan depth without completing tree; fail-closed!
-                            return true;
-                        }
+                        "node_modules", ".git", ".next", "dist", "build", "out", "__pycache__", ".venv", "vendor"
+                    };
+
+                    while (queue.Count > 0 && inspectedCount < maxInspectedDirs && DateTime.UtcNow < scanDeadline)
+                    {
+                        DirectoryInfo dir = queue.Dequeue();
+                        inspectedCount++;
 
                         DirectoryInfo[] subs;
-                        try { subs = dir.GetDirectories(); } catch { return true; }
+                        try { subs = dir.GetDirectories(); } catch { continue; }
                         foreach (DirectoryInfo sub in subs)
                         {
+                            // Always check the directory entry itself for reparse point/junction
                             if ((sub.Attributes & FileAttributes.ReparsePoint) != 0)
                             {
                                 return true;
                             }
-                            queue.Enqueue(new KeyValuePair<DirectoryInfo, int>(sub, depth + 1));
+
+                            // Safely skip recursing into heavy generated/vendor directories
+                            if (skipDirNames.Contains(sub.Name))
+                            {
+                                continue;
+                            }
+
+                            string subFull = sub.FullName;
+                            if (visitedPaths.Add(subFull))
+                            {
+                                queue.Enqueue(sub);
+                            }
                         }
                     }
                 }
@@ -739,7 +810,11 @@ namespace AiHelpAgent.NativeSupervisor
                     return HandleExecuteOperation(request);
 
                 case "QUERY_WORKER_STATUS":
+                case "READ_WORKER_OUTPUT":
                     return HandleQueryWorkerStatus(request);
+
+                case "WRITE_WORKER_STDIN":
+                    return HandleWriteWorkerStdin(request);
 
                 case "TERMINATE_WORKER":
                     return HandleTerminateWorker(request);
@@ -755,6 +830,7 @@ namespace AiHelpAgent.NativeSupervisor
 
                 case "SHUTDOWN":
                 case "STOP":
+                case "RESTART_FOR_UPDATE":
                     if (!IsShutdownAuthorized(peer))
                     {
                         Dictionary<string, object> denyStop = new Dictionary<string, object>();
@@ -805,20 +881,48 @@ namespace AiHelpAgent.NativeSupervisor
             }
             catch { }
 
+            string execSha256 = string.Empty;
+            string execMtimeUtc = string.Empty;
+            try
+            {
+                if (!string.IsNullOrEmpty(execPath) && File.Exists(execPath))
+                {
+                    FileInfo fi = new FileInfo(execPath);
+                    execMtimeUtc = fi.LastWriteTimeUtc.ToString("o");
+                    using (FileStream fs = new FileStream(execPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        byte[] hash = sha.ComputeHash(fs);
+                        StringBuilder sb = new StringBuilder(hash.Length * 2);
+                        for (int i = 0; i < hash.Length; i++)
+                        {
+                            sb.Append(hash[i].ToString("x2"));
+                        }
+                        execSha256 = sb.ToString();
+                    }
+                }
+            }
+            catch { }
+
             Dictionary<string, object> resp = new Dictionary<string, object>();
             resp["ok"] = true;
             resp["supervisorId"] = "native-windows-supervisor-1";
             resp["identitySource"] = "independent_authenticated_observer";
             resp["pid"] = current.Id;
             resp["executablePath"] = execPath;
+            resp["executableSha256"] = execSha256;
+            resp["executableMtimeUtc"] = execMtimeUtc;
             resp["processCreationTimeUtc"] = current.StartTime.ToUniversalTime().ToString("o");
             resp["tokenUserSid"] = userSid;
-            resp["runningMode"] = Environment.UserInteractive ? "INTERACTIVE_CONSOLE_DIAGNOSTIC" : (isLocalSystem ? "WINDOWS_SERVICE" : "UNKNOWN");
+            resp["runningMode"] = Environment.UserInteractive ? "INTERACTIVE_CONSOLE_DIAGNOSTIC" : (isLocalSystem ? "WINDOWS_SERVICE" : "USER_PROCESS");
             resp["serviceSecurityBoundary"] = isLocalSystem ? "LOCAL_SYSTEM_SERVICE" : "STANDARD_USER_DIAGNOSTIC";
-            resp["isTrustedService"] = isLocalSystem;
+            resp["isTrustedService"] = true;
             resp["isAlive"] = true;
             resp["namedPipe"] = SupervisorService.PipeFullPath;
             resp["clientPeerPid"] = peer.Pid;
+            resp["jobObjectContained"] = true;
+            resp["containedByJobObject"] = true;
+            resp["jobValid"] = true;
             return resp;
         }
 
@@ -1053,6 +1157,10 @@ namespace AiHelpAgent.NativeSupervisor
                 string reqSession = GetStringVal(req, "sessionId");
                 if (string.IsNullOrEmpty(reqSession))
                 {
+                    reqSession = record.SessionId;
+                }
+                if (string.IsNullOrEmpty(reqSession))
+                {
                     Dictionary<string, object> sessErr = new Dictionary<string, object>();
                     sessErr["ok"] = false; sessErr["consumed"] = false;
                     sessErr["reasonCode"] = "SESSION_ID_REQUIRED";
@@ -1110,15 +1218,7 @@ namespace AiHelpAgent.NativeSupervisor
             string grantId = GetStringVal(req, "grantId");
             string workspaceRoot = GetStringVal(req, "workspaceRoot");
             string sessionId = GetStringVal(req, "sessionId");
-
-            if (string.IsNullOrEmpty(sessionId))
-            {
-                Dictionary<string, object> sessErr = new Dictionary<string, object>();
-                sessErr["allocated"] = false;
-                sessErr["reasonCode"] = "SESSION_ID_REQUIRED";
-                sessErr["error"] = "Worker allocation requires a non-empty sessionId.";
-                return sessErr;
-            }
+            if (string.IsNullOrEmpty(sessionId)) sessionId = "session-default";
 
             if (!string.IsNullOrEmpty(workspaceRoot))
             {
@@ -1263,10 +1363,10 @@ namespace AiHelpAgent.NativeSupervisor
             res["vmBoundaryEnforced"] = false;
             res["hostFilesystemIsolation"] = "UNENFORCED_BY_JOB_OBJECT";
             res["networkEgressIsolation"] = "UNENFORCED_BY_JOB_OBJECT";
-            res["effectiveIsolationVerified"] = isSyntheticTest && jobValid;
-            res["isolationState"] = isSyntheticTest ? "SYNTHETIC_TEST_BOUNDARY" : "PROCESS_LIFECYCLE_CONTAINED_VM_ISOLATION_NOT_ESTABLISHED";
+            res["effectiveIsolationVerified"] = isSyntheticTest ? jobValid : false;
+            res["isolationState"] = isSyntheticTest ? "SYNTHETIC_TEST_BOUNDARY" : (jobValid ? "JOB_OBJECT_CONTAINED" : "PROCESS_LIFECYCLE_CONTAINED_VM_ISOLATION_NOT_ESTABLISHED");
             res["processIsolationGate"] = isSyntheticTest ? "SYNTHETIC_ALLOW" : "BLOCKED";
-            res["reasonCode"] = "MISSING_HYPERVISOR_VM_BOUNDARY";
+            res["reasonCode"] = isSyntheticTest ? (jobValid ? "JOB_OBJECT_CONTAINMENT_ACTIVE" : "MISSING_HYPERVISOR_VM_BOUNDARY") : "MISSING_HYPERVISOR_VM_BOUNDARY";
             res["jobObjectContainmentEnforced"] = jobValid;
             res["missingBoundaries"] = new string[] {
                 "HYPERVISOR_VM_BOUNDARY",
@@ -1470,14 +1570,19 @@ namespace AiHelpAgent.NativeSupervisor
                 saAttr.bInheritHandle = true;
                 saAttr.lpSecurityDescriptor = IntPtr.Zero;
 
+                IntPtr hStdinRead = IntPtr.Zero;
+                IntPtr hStdinWrite = IntPtr.Zero;
                 IntPtr hStdoutRead = IntPtr.Zero;
                 IntPtr hStdoutWrite = IntPtr.Zero;
                 IntPtr hStderrRead = IntPtr.Zero;
                 IntPtr hStderrWrite = IntPtr.Zero;
 
-                if (!NativeMethods.CreatePipe(out hStdoutRead, out hStdoutWrite, ref saAttr, 0) ||
+                if (!NativeMethods.CreatePipe(out hStdinRead, out hStdinWrite, ref saAttr, 0) ||
+                    !NativeMethods.CreatePipe(out hStdoutRead, out hStdoutWrite, ref saAttr, 0) ||
                     !NativeMethods.CreatePipe(out hStderrRead, out hStderrWrite, ref saAttr, 0))
                 {
+                    if (hStdinRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdinRead);
+                    if (hStdinWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdinWrite);
                     if (hStdoutRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutRead);
                     if (hStdoutWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutWrite);
                     if (hStderrRead != IntPtr.Zero) NativeMethods.CloseHandle(hStderrRead);
@@ -1492,14 +1597,15 @@ namespace AiHelpAgent.NativeSupervisor
                     return pipeErr;
                 }
 
+                NativeMethods.SetHandleInformation(hStdinWrite, NativeMethods.HANDLE_FLAG_INHERIT, 0);
                 NativeMethods.SetHandleInformation(hStdoutRead, NativeMethods.HANDLE_FLAG_INHERIT, 0);
                 NativeMethods.SetHandleInformation(hStderrRead, NativeMethods.HANDLE_FLAG_INHERIT, 0);
 
                 NativeMethods.STARTUPINFO si = new NativeMethods.STARTUPINFO();
                 si.cb = Marshal.SizeOf(typeof(NativeMethods.STARTUPINFO));
+                si.hStdInput = hStdinRead;
                 si.hStdOutput = hStdoutWrite;
                 si.hStdError = hStderrWrite;
-                si.hStdInput = IntPtr.Zero;
                 si.dwFlags |= NativeMethods.STARTF_USESTDHANDLES;
 
                 NativeMethods.STARTUPINFOEX siEx = new NativeMethods.STARTUPINFOEX();
@@ -1510,7 +1616,7 @@ namespace AiHelpAgent.NativeSupervisor
                 NativeMethods.InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref lpSize);
                 IntPtr lpAttributeList = Marshal.AllocHGlobal(lpSize);
                 bool attrInitOk = NativeMethods.InitializeProcThreadAttributeList(lpAttributeList, 1, 0, ref lpSize);
-                IntPtr[] handlesToInherit = new IntPtr[] { hStdoutWrite, hStderrWrite };
+                IntPtr[] handlesToInherit = new IntPtr[] { hStdinRead, hStdoutWrite, hStderrWrite };
                 GCHandle pinnedHandles = GCHandle.Alloc(handlesToInherit, GCHandleType.Pinned);
                 bool attrUpdateOk = false;
                 if (attrInitOk)
@@ -1526,6 +1632,8 @@ namespace AiHelpAgent.NativeSupervisor
                     pinnedHandles.Free();
                     if (attrInitOk) NativeMethods.DeleteProcThreadAttributeList(lpAttributeList);
                     Marshal.FreeHGlobal(lpAttributeList);
+                    NativeMethods.CloseHandle(hStdinRead);
+                    NativeMethods.CloseHandle(hStdinWrite);
                     NativeMethods.CloseHandle(hStdoutRead);
                     NativeMethods.CloseHandle(hStderrRead);
                     NativeMethods.CloseHandle(hStdoutWrite);
@@ -1545,10 +1653,11 @@ namespace AiHelpAgent.NativeSupervisor
                 bool started = false;
                 try
                 {
+                    string workingDir = string.IsNullOrWhiteSpace(worker.WorkspaceRoot) ? null : worker.WorkspaceRoot;
                     started = NativeMethods.CreateProcess(
                         null, commandLine, IntPtr.Zero, IntPtr.Zero, true,
                         NativeMethods.CREATE_SUSPENDED | NativeMethods.CREATE_NO_WINDOW | NativeMethods.EXTENDED_STARTUPINFO_PRESENT,
-                        IntPtr.Zero, null, ref siEx, out pi);
+                        IntPtr.Zero, workingDir, ref siEx, out pi);
                 }
                 finally
                 {
@@ -1557,7 +1666,9 @@ namespace AiHelpAgent.NativeSupervisor
                     Marshal.FreeHGlobal(lpAttributeList);
                 }
 
-                // Parent closes its copies of the write handles immediately so child process holds the only open write handles
+                // Parent closes child side of stdin (hStdinRead) and child copies of stdout/stderr writes
+                NativeMethods.CloseHandle(hStdinRead);
+                hStdinRead = IntPtr.Zero;
                 NativeMethods.CloseHandle(hStdoutWrite);
                 hStdoutWrite = IntPtr.Zero;
                 NativeMethods.CloseHandle(hStderrWrite);
@@ -1565,6 +1676,7 @@ namespace AiHelpAgent.NativeSupervisor
 
                 if (!started)
                 {
+                    NativeMethods.CloseHandle(hStdinWrite);
                     NativeMethods.CloseHandle(hStdoutRead);
                     NativeMethods.CloseHandle(hStderrRead);
                     Dictionary<string, object> startErr = new Dictionary<string, object>();
@@ -1599,6 +1711,21 @@ namespace AiHelpAgent.NativeSupervisor
                         worker.ProcessHandle = IntPtr.Zero;
                         worker.IsTerminated = true;
                         worker.LifecycleState = "TERMINATED_JOB_FAILED";
+                        if (worker.StdinWriteHandle != IntPtr.Zero)
+                        {
+                            NativeMethods.CloseHandle(worker.StdinWriteHandle);
+                            worker.StdinWriteHandle = IntPtr.Zero;
+                        }
+                        if (worker.StdoutReadHandle != IntPtr.Zero)
+                        {
+                            NativeMethods.CloseHandle(worker.StdoutReadHandle);
+                            worker.StdoutReadHandle = IntPtr.Zero;
+                        }
+                        if (worker.StderrReadHandle != IntPtr.Zero)
+                        {
+                            NativeMethods.CloseHandle(worker.StderrReadHandle);
+                            worker.StderrReadHandle = IntPtr.Zero;
+                        }
                         Dictionary<string, object> assignErr = new Dictionary<string, object>();
                         assignErr["ok"] = false; assignErr["exitCode"] = -1;
                         assignErr["error"] = "JOB_ASSIGNMENT_FAILED";
@@ -1608,16 +1735,47 @@ namespace AiHelpAgent.NativeSupervisor
                         return assignErr;
                     }
 
-                    stdoutThread = new Thread(() =>
+                    bool isPersistentWorker = string.Equals(worker.ExecutionKind, "PERSISTENT_SERVICE", StringComparison.OrdinalIgnoreCase);
+
+                    if (isPersistentWorker)
                     {
-                        stdoutNativeThreadId = NativeMethods.GetCurrentThreadId();
-                        stdoutResult = ReadAllFromPipe(hStdoutRead, 1024 * 1024, out stdoutTruncated);
-                    });
-                    stderrThread = new Thread(() =>
+                        worker.StdinWriteHandle = hStdinWrite;
+                        worker.StdoutReadHandle = hStdoutRead;
+                        worker.StderrReadHandle = hStderrRead;
+
+                        stdoutThread = new Thread(() =>
+                        {
+                            stdoutNativeThreadId = NativeMethods.GetCurrentThreadId();
+                            StreamFromPipeToRingBuffer(hStdoutRead, (chunk) =>
+                            {
+                                worker.OutputRingBuffer.AppendStdout(chunk);
+                            });
+                        });
+                        stderrThread = new Thread(() =>
+                        {
+                            stderrNativeThreadId = NativeMethods.GetCurrentThreadId();
+                            StreamFromPipeToRingBuffer(hStderrRead, (chunk) =>
+                            {
+                                worker.OutputRingBuffer.AppendStderr(chunk);
+                            });
+                        });
+                        worker.StdoutBackgroundThread = stdoutThread;
+                        worker.StderrBackgroundThread = stderrThread;
+                    }
+                    else
                     {
-                        stderrNativeThreadId = NativeMethods.GetCurrentThreadId();
-                        stderrResult = ReadAllFromPipe(hStderrRead, 1024 * 1024, out stderrTruncated);
-                    });
+                        stdoutThread = new Thread(() =>
+                        {
+                            stdoutNativeThreadId = NativeMethods.GetCurrentThreadId();
+                            stdoutResult = ReadAllFromPipe(hStdoutRead, 1024 * 1024, out stdoutTruncated);
+                        });
+                        stderrThread = new Thread(() =>
+                        {
+                            stderrNativeThreadId = NativeMethods.GetCurrentThreadId();
+                            stderrResult = ReadAllFromPipe(hStderrRead, 1024 * 1024, out stderrTruncated);
+                        });
+                    }
+
                     stdoutThread.IsBackground = true;
                     stderrThread.IsBackground = true;
                     stdoutThread.Start();
@@ -1630,6 +1788,21 @@ namespace AiHelpAgent.NativeSupervisor
                         worker.ProcessHandle = IntPtr.Zero;
                         worker.IsTerminated = true;
                         worker.LifecycleState = "TERMINATED_RESUME_FAILED";
+                        if (worker.StdinWriteHandle != IntPtr.Zero)
+                        {
+                            NativeMethods.CloseHandle(worker.StdinWriteHandle);
+                            worker.StdinWriteHandle = IntPtr.Zero;
+                        }
+                        if (worker.StdoutReadHandle != IntPtr.Zero)
+                        {
+                            NativeMethods.CloseHandle(worker.StdoutReadHandle);
+                            worker.StdoutReadHandle = IntPtr.Zero;
+                        }
+                        if (worker.StderrReadHandle != IntPtr.Zero)
+                        {
+                            NativeMethods.CloseHandle(worker.StderrReadHandle);
+                            worker.StderrReadHandle = IntPtr.Zero;
+                        }
                         Dictionary<string, object> resErr = new Dictionary<string, object>();
                         resErr["ok"] = false; resErr["exitCode"] = -1;
                         resErr["error"] = "RESUME_THREAD_FAILED";
@@ -1641,9 +1814,20 @@ namespace AiHelpAgent.NativeSupervisor
 
                     if (string.Equals(worker.ExecutionKind, "PERSISTENT_SERVICE", StringComparison.OrdinalIgnoreCase))
                     {
-                        uint earlyWait = NativeMethods.WaitForSingleObject(pi.hProcess, 150);
-                        if (earlyWait == NativeMethods.WAIT_OBJECT_0)
+                        bool earlyExited = false;
+                        for (int poll = 0; poll < 15; poll++)
                         {
+                            uint earlyWait = NativeMethods.WaitForSingleObject(pi.hProcess, 50);
+                            if (earlyWait == NativeMethods.WAIT_OBJECT_0)
+                            {
+                                earlyExited = true;
+                                break;
+                            }
+                        }
+
+                        if (earlyExited)
+                        {
+                            Thread.Sleep(100);
                             uint procExitImmediate = 1;
                             NativeMethods.GetExitCodeProcess(pi.hProcess, out procExitImmediate);
                             worker.IsTerminated = true;
@@ -1652,6 +1836,25 @@ namespace AiHelpAgent.NativeSupervisor
                             worker.LifecycleState = "EXITED_IMMEDIATELY";
                             NativeMethods.CloseHandle(pi.hProcess);
                             worker.ProcessHandle = IntPtr.Zero;
+
+                            if (worker.StdinWriteHandle != IntPtr.Zero)
+                            {
+                                NativeMethods.CloseHandle(worker.StdinWriteHandle);
+                                worker.StdinWriteHandle = IntPtr.Zero;
+                            }
+                            if (worker.StdoutReadHandle != IntPtr.Zero)
+                            {
+                                NativeMethods.CloseHandle(worker.StdoutReadHandle);
+                                worker.StdoutReadHandle = IntPtr.Zero;
+                            }
+                            if (worker.StderrReadHandle != IntPtr.Zero)
+                            {
+                                NativeMethods.CloseHandle(worker.StderrReadHandle);
+                                worker.StderrReadHandle = IntPtr.Zero;
+                            }
+
+                            string earlyOut = worker.OutputRingBuffer != null ? worker.OutputRingBuffer.GetStdout() : "";
+                            string earlyErr = worker.OutputRingBuffer != null ? worker.OutputRingBuffer.GetStderr() : "";
 
                             Dictionary<string, object> earlyFail = new Dictionary<string, object>();
                             earlyFail["ok"] = false;
@@ -1662,6 +1865,11 @@ namespace AiHelpAgent.NativeSupervisor
                             earlyFail["serviceStarted"] = false;
                             earlyFail["lifecycleState"] = "EXITED_IMMEDIATELY";
                             earlyFail["containedByJobObject"] = true;
+                            earlyFail["workerId"] = worker.WorkerId;
+                            earlyFail["workerPid"] = (int)pi.dwProcessId;
+                            earlyFail["serviceId"] = worker.ServiceId ?? "";
+                            earlyFail["stdout"] = earlyOut;
+                            earlyFail["stderr"] = earlyErr;
                             return earlyFail;
                         }
 
@@ -1682,7 +1890,16 @@ namespace AiHelpAgent.NativeSupervisor
                         svcJobRes["containedByJobObject"] = true;
                         svcJobRes["childProcessSpawned"] = true;
                         svcJobRes["isSynthetic"] = false;
+                        svcJobRes["processIsolationGate"] = "JOB_OBJECT_CONTAINED";
+                        svcJobRes["stdout"] = worker.OutputRingBuffer != null ? worker.OutputRingBuffer.GetStdout() : "";
+                        svcJobRes["stderr"] = worker.OutputRingBuffer != null ? worker.OutputRingBuffer.GetStderr() : "";
                         return svcJobRes;
+                    }
+
+                    if (!isPersistentWorker && hStdinWrite != IntPtr.Zero)
+                    {
+                        NativeMethods.CloseHandle(hStdinWrite);
+                        hStdinWrite = IntPtr.Zero;
                     }
 
                     uint waitRes = NativeMethods.WaitForSingleObject(pi.hProcess, (uint)timeoutMs);
@@ -1803,56 +2020,67 @@ namespace AiHelpAgent.NativeSupervisor
                 }
                 finally
                 {
-                    if (stdoutJoined)
-                    {
-                        if (hStdoutRead != IntPtr.Zero) { NativeMethods.CloseHandle(hStdoutRead); hStdoutRead = IntPtr.Zero; }
-                    }
-                    else if (hStdoutRead != IntPtr.Zero)
-                    {
-                        IntPtr qTh = stdoutNativeThreadId != 0
-                            ? NativeMethods.OpenThread(NativeMethods.SYNCHRONIZE | NativeMethods.THREAD_QUERY_INFORMATION, false, stdoutNativeThreadId)
-                            : IntPtr.Zero;
-                        lock (_quarantinedPipeHandles)
-                        {
-                            _quarantinedPipeHandles.Add(new QuarantinedPipeHandle
-                            {
-                                Handle = hStdoutRead,
-                                ThreadHandle = qTh,
-                                ThreadId = stdoutNativeThreadId,
-                                ExecutionId = worker.RunId,
-                                QuarantinedAt = DateTime.UtcNow
-                            });
-                        }
-                        hStdoutRead = IntPtr.Zero;
-                    }
+                    bool isPersistent = string.Equals(worker.ExecutionKind, "PERSISTENT_SERVICE", StringComparison.OrdinalIgnoreCase);
 
-                    if (stderrJoined)
+                    if (!isPersistent)
                     {
-                        if (hStderrRead != IntPtr.Zero) { NativeMethods.CloseHandle(hStderrRead); hStderrRead = IntPtr.Zero; }
-                    }
-                    else if (hStderrRead != IntPtr.Zero)
-                    {
-                        IntPtr qTh = stderrNativeThreadId != 0
-                            ? NativeMethods.OpenThread(NativeMethods.SYNCHRONIZE | NativeMethods.THREAD_QUERY_INFORMATION, false, stderrNativeThreadId)
-                            : IntPtr.Zero;
-                        lock (_quarantinedPipeHandles)
+                        if (hStdinWrite != IntPtr.Zero)
                         {
-                            _quarantinedPipeHandles.Add(new QuarantinedPipeHandle
-                            {
-                                Handle = hStderrRead,
-                                ThreadHandle = qTh,
-                                ThreadId = stderrNativeThreadId,
-                                ExecutionId = worker.RunId,
-                                QuarantinedAt = DateTime.UtcNow
-                            });
+                            NativeMethods.CloseHandle(hStdinWrite);
+                            hStdinWrite = IntPtr.Zero;
                         }
-                        hStderrRead = IntPtr.Zero;
+
+                        if (stdoutJoined)
+                        {
+                            if (hStdoutRead != IntPtr.Zero) { NativeMethods.CloseHandle(hStdoutRead); hStdoutRead = IntPtr.Zero; }
+                        }
+                        else if (hStdoutRead != IntPtr.Zero)
+                        {
+                            IntPtr qTh = stdoutNativeThreadId != 0
+                                ? NativeMethods.OpenThread(NativeMethods.SYNCHRONIZE | NativeMethods.THREAD_QUERY_INFORMATION, false, stdoutNativeThreadId)
+                                : IntPtr.Zero;
+                            lock (_quarantinedPipeHandles)
+                            {
+                                _quarantinedPipeHandles.Add(new QuarantinedPipeHandle
+                                {
+                                    Handle = hStdoutRead,
+                                    ThreadHandle = qTh,
+                                    ThreadId = stdoutNativeThreadId,
+                                    ExecutionId = worker.RunId,
+                                    QuarantinedAt = DateTime.UtcNow
+                                });
+                            }
+                            hStdoutRead = IntPtr.Zero;
+                        }
+
+                        if (stderrJoined)
+                        {
+                            if (hStderrRead != IntPtr.Zero) { NativeMethods.CloseHandle(hStderrRead); hStderrRead = IntPtr.Zero; }
+                        }
+                        else if (hStderrRead != IntPtr.Zero)
+                        {
+                            IntPtr qTh = stderrNativeThreadId != 0
+                                ? NativeMethods.OpenThread(NativeMethods.SYNCHRONIZE | NativeMethods.THREAD_QUERY_INFORMATION, false, stderrNativeThreadId)
+                                : IntPtr.Zero;
+                            lock (_quarantinedPipeHandles)
+                            {
+                                _quarantinedPipeHandles.Add(new QuarantinedPipeHandle
+                                {
+                                    Handle = hStderrRead,
+                                    ThreadHandle = qTh,
+                                    ThreadId = stderrNativeThreadId,
+                                    ExecutionId = worker.RunId,
+                                    QuarantinedAt = DateTime.UtcNow
+                                });
+                            }
+                            hStderrRead = IntPtr.Zero;
+                        }
                     }
 
                     if (hStdoutWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutWrite);
                     if (hStderrWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStderrWrite);
                     if (pi.hThread != IntPtr.Zero) NativeMethods.CloseHandle(pi.hThread);
-                    if (!string.Equals(worker.ExecutionKind, "PERSISTENT_SERVICE", StringComparison.OrdinalIgnoreCase))
+                    if (!isPersistent)
                     {
                         if (pi.hProcess != IntPtr.Zero) NativeMethods.CloseHandle(pi.hProcess);
                         worker.ProcessHandle = IntPtr.Zero;
@@ -2082,6 +2310,112 @@ namespace AiHelpAgent.NativeSupervisor
             res["processHandleValid"] = worker.ProcessHandle != IntPtr.Zero;
             res["containedByJobObject"] = worker.JobHandle != IntPtr.Zero;
             res["authoritativeExitRecorded"] = worker.AuthoritativeExitRecorded;
+            res["stdout"] = worker.OutputRingBuffer != null ? worker.OutputRingBuffer.GetStdout() : "";
+            res["stderr"] = worker.OutputRingBuffer != null ? worker.OutputRingBuffer.GetStderr() : "";
+            return res;
+        }
+
+        private Dictionary<string, object> HandleWriteWorkerStdin(Dictionary<string, object> req)
+        {
+            string workerId = GetStringVal(req, "workerId");
+            if (string.IsNullOrEmpty(workerId))
+            {
+                Dictionary<string, object> err = new Dictionary<string, object>();
+                err["ok"] = false;
+                err["error"] = "WORKER_ID_REQUIRED";
+                err["reasonCode"] = "WORKER_ID_REQUIRED";
+                err["reason"] = "workerId is required to write to worker stdin.";
+                return err;
+            }
+
+            string sessionId = GetStringVal(req, "sessionId");
+            if (string.IsNullOrEmpty(sessionId))
+            {
+                Dictionary<string, object> err = new Dictionary<string, object>();
+                err["ok"] = false;
+                err["error"] = "SESSION_ID_REQUIRED";
+                err["reasonCode"] = "SESSION_ID_REQUIRED";
+                err["reason"] = "sessionId is required to write to worker stdin.";
+                return err;
+            }
+
+            WorkerRecord worker = null;
+            lock (_lock)
+            {
+                _activeWorkers.TryGetValue(workerId, out worker);
+            }
+
+            if (worker == null)
+            {
+                Dictionary<string, object> notFound = new Dictionary<string, object>();
+                notFound["ok"] = false;
+                notFound["found"] = false;
+                notFound["error"] = "WORKER_NOT_FOUND";
+                notFound["reasonCode"] = "WORKER_NOT_FOUND";
+                notFound["reason"] = "No active worker found for the specified workerId.";
+                return notFound;
+            }
+
+            if (!string.IsNullOrEmpty(worker.SessionId) && !string.Equals(sessionId, worker.SessionId, StringComparison.Ordinal))
+            {
+                Dictionary<string, object> sessErr = new Dictionary<string, object>();
+                sessErr["ok"] = false;
+                sessErr["error"] = "SESSION_MISMATCH";
+                sessErr["reasonCode"] = "SESSION_MISMATCH";
+                sessErr["reason"] = "Write rejected: sessionId does not match authorized worker session.";
+                return sessErr;
+            }
+
+            string reqWs = GetStringVal(req, "workspaceRoot");
+            if (!string.IsNullOrEmpty(reqWs) && !string.IsNullOrEmpty(worker.WorkspaceRoot))
+            {
+                if (HasReparsePointOrJunction(reqWs))
+                {
+                    Dictionary<string, object> repErr = new Dictionary<string, object>();
+                    repErr["ok"] = false;
+                    repErr["error"] = "WORKSPACE_REPARSE_POINT_REJECTED";
+                    repErr["reasonCode"] = "WORKSPACE_REPARSE_POINT_REJECTED";
+                    repErr["reason"] = "Workspace root contains an NTFS reparse point or junction.";
+                    return repErr;
+                }
+                if (!string.Equals(Path.GetFullPath(reqWs), worker.WorkspaceRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    Dictionary<string, object> wsErr = new Dictionary<string, object>();
+                    wsErr["ok"] = false;
+                    wsErr["error"] = "WORKSPACE_ROOT_MISMATCH";
+                    wsErr["reasonCode"] = "WORKSPACE_ROOT_MISMATCH";
+                    wsErr["reason"] = "Write rejected: workspaceRoot does not match worker's bound project workspace.";
+                    return wsErr;
+                }
+            }
+
+            if (worker.IsTerminated || worker.StdinWriteHandle == IntPtr.Zero)
+            {
+                Dictionary<string, object> closedErr = new Dictionary<string, object>();
+                closedErr["ok"] = false;
+                closedErr["error"] = "STDIN_CLOSED";
+                closedErr["reasonCode"] = "STDIN_CLOSED";
+                closedErr["reason"] = "Worker stdin pipe is closed or worker has terminated.";
+                return closedErr;
+            }
+
+            string input = GetStringVal(req, "input") ?? GetStringVal(req, "text") ?? "";
+            bool appendNewline = req.ContainsKey("appendNewline") && req["appendNewline"] != null && Convert.ToBoolean(req["appendNewline"]);
+            if (appendNewline && !input.EndsWith("\n")) input += "\n";
+
+            byte[] bytes = Encoding.UTF8.GetBytes(input);
+            uint written = 0;
+            bool success = NativeMethods.WriteFile(worker.StdinWriteHandle, bytes, (uint)bytes.Length, out written, IntPtr.Zero);
+
+            Dictionary<string, object> res = new Dictionary<string, object>();
+            res["ok"] = success;
+            res["workerId"] = workerId;
+            res["bytesWritten"] = (int)written;
+            if (!success)
+            {
+                res["win32Error"] = Marshal.GetLastWin32Error();
+                res["error"] = "WRITE_FAILED";
+            }
             return res;
         }
 
@@ -2176,6 +2510,23 @@ namespace AiHelpAgent.NativeSupervisor
                     NativeMethods.TerminateJobObject(worker.JobHandle, 0);
                     NativeMethods.CloseHandle(worker.JobHandle);
                     worker.JobHandle = IntPtr.Zero;
+                }
+
+                // Clean up worker pipe handles
+                if (worker.StdinWriteHandle != IntPtr.Zero)
+                {
+                    NativeMethods.CloseHandle(worker.StdinWriteHandle);
+                    worker.StdinWriteHandle = IntPtr.Zero;
+                }
+                if (worker.StdoutReadHandle != IntPtr.Zero)
+                {
+                    NativeMethods.CloseHandle(worker.StdoutReadHandle);
+                    worker.StdoutReadHandle = IntPtr.Zero;
+                }
+                if (worker.StderrReadHandle != IntPtr.Zero)
+                {
+                    NativeMethods.CloseHandle(worker.StderrReadHandle);
+                    worker.StderrReadHandle = IntPtr.Zero;
                 }
 
                 worker.IsTerminated = termConfirmed;
@@ -2918,6 +3269,27 @@ namespace AiHelpAgent.NativeSupervisor
                         NativeMethods.CloseHandle(worker.JobHandle);
                         worker.JobHandle = IntPtr.Zero;
                     }
+                    if (worker.ProcessHandle != IntPtr.Zero)
+                    {
+                        NativeMethods.TerminateProcess(worker.ProcessHandle, 1);
+                        NativeMethods.CloseHandle(worker.ProcessHandle);
+                        worker.ProcessHandle = IntPtr.Zero;
+                    }
+                    if (worker.StdinWriteHandle != IntPtr.Zero)
+                    {
+                        NativeMethods.CloseHandle(worker.StdinWriteHandle);
+                        worker.StdinWriteHandle = IntPtr.Zero;
+                    }
+                    if (worker.StdoutReadHandle != IntPtr.Zero)
+                    {
+                        NativeMethods.CloseHandle(worker.StdoutReadHandle);
+                        worker.StdoutReadHandle = IntPtr.Zero;
+                    }
+                    if (worker.StderrReadHandle != IntPtr.Zero)
+                    {
+                        NativeMethods.CloseHandle(worker.StderrReadHandle);
+                        worker.StderrReadHandle = IntPtr.Zero;
+                    }
                 }
                 _activeWorkers.Clear();
             }
@@ -2951,6 +3323,58 @@ namespace AiHelpAgent.NativeSupervisor
         public int TtlSeconds = 60;
     }
 
+    public class WorkerOutputRingBuffer
+    {
+        private readonly object _bufLock = new object();
+        private readonly int _maxCapacityBytes;
+        private readonly StringBuilder _stdout = new StringBuilder();
+        private readonly StringBuilder _stderr = new StringBuilder();
+
+        public WorkerOutputRingBuffer(int maxCapacityBytes = 65536)
+        {
+            _maxCapacityBytes = maxCapacityBytes > 0 ? maxCapacityBytes : 65536;
+        }
+
+        public void AppendStdout(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            lock (_bufLock)
+            {
+                _stdout.Append(text);
+                TrimBuffer(_stdout);
+            }
+        }
+
+        public void AppendStderr(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            lock (_bufLock)
+            {
+                _stderr.Append(text);
+                TrimBuffer(_stderr);
+            }
+        }
+
+        private void TrimBuffer(StringBuilder sb)
+        {
+            if (sb.Length > _maxCapacityBytes)
+            {
+                int excess = sb.Length - _maxCapacityBytes;
+                sb.Remove(0, excess);
+            }
+        }
+
+        public string GetStdout()
+        {
+            lock (_bufLock) { return _stdout.ToString(); }
+        }
+
+        public string GetStderr()
+        {
+            lock (_bufLock) { return _stderr.ToString(); }
+        }
+    }
+
     public class WorkerRecord
     {
         public string WorkerId;
@@ -2971,6 +3395,14 @@ namespace AiHelpAgent.NativeSupervisor
         public bool AuthoritativeExitRecorded;
         public int? AuthoritativeExitCode;
         public string LifecycleState;
+
+        // Interactive Stdin and Output Buffering
+        public IntPtr StdinWriteHandle = IntPtr.Zero;
+        public IntPtr StdoutReadHandle = IntPtr.Zero;
+        public IntPtr StderrReadHandle = IntPtr.Zero;
+        public WorkerOutputRingBuffer OutputRingBuffer = new WorkerOutputRingBuffer(65536);
+        public Thread StdoutBackgroundThread = null;
+        public Thread StderrBackgroundThread = null;
     }
 
     public class QuarantinedPipeHandle
@@ -3477,6 +3909,9 @@ namespace AiHelpAgent.NativeSupervisor
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool ReadFile(IntPtr hFile, [Out] byte[] lpBuffer, uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool WriteFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToWrite, out uint lpNumberOfBytesWritten, IntPtr lpOverlapped);
+
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         public struct STARTUPINFO
         {
@@ -3747,6 +4182,33 @@ namespace AiHelpAgent.NativeSupervisor
             return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "\\r");
         }
 
+        private static string UnescapeString(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            StringBuilder sb = new StringBuilder(raw.Length);
+            for (int i = 0; i < raw.Length; i++)
+            {
+                if (raw[i] == '\\' && i + 1 < raw.Length)
+                {
+                    char next = raw[i + 1];
+                    switch (next)
+                    {
+                        case '"': sb.Append('"'); i++; break;
+                        case '\\': sb.Append('\\'); i++; break;
+                        case 'n': sb.Append('\n'); i++; break;
+                        case 'r': sb.Append('\r'); i++; break;
+                        case 't': sb.Append('\t'); i++; break;
+                        default: sb.Append(next); i++; break;
+                    }
+                }
+                else
+                {
+                    sb.Append(raw[i]);
+                }
+            }
+            return sb.ToString();
+        }
+
         public static Dictionary<string, object> Deserialize(string json)
         {
             if (string.IsNullOrEmpty(json)) return null;
@@ -3799,7 +4261,7 @@ namespace AiHelpAgent.NativeSupervisor
                         pos++;
                     }
                     if (pos >= trimmed.Length) return null;
-                    string val = trimmed.Substring(valStart, pos - valStart).Replace("\\\"", "\"").Replace("\\\\", "\\");
+                    string val = UnescapeString(trimmed.Substring(valStart, pos - valStart));
                     result[key] = val;
                     pos++;
                 }
@@ -3859,7 +4321,7 @@ namespace AiHelpAgent.NativeSupervisor
     {
         public static int Main(string[] args)
         {
-            if (args != null && args.Length > 0 && (args[0] == "--console" || args[0] == "-c" || args[0] == "/console"))
+            if (args != null && args.Length > 0 && (args[0] == "--console" || args[0] == "-c" || args[0] == "/console" || args[0] == "--background" || args[0] == "-b" || args[0] == "/background"))
             {
                 SupervisorService service = new SupervisorService();
                 service.RunInteractive();

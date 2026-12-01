@@ -158,10 +158,18 @@ export type CodingMutationNotification =
   | 'patch_applied'
   | 'undo';
 
+export interface CodingDiffPreviewEvent {
+  requestId: string;
+  filePath?: string;
+  diff: string;
+  isFinal: boolean;
+}
+
 interface CodingHandlers {
   onStart: (turnId: string, projectRoot: string, scope: string) => void;
   onActivity: (activity: CodingActivity) => void;
   onToken: (content: string) => void;
+  onDiffPreview?: (preview: CodingDiffPreviewEvent) => void;
   onDone: (result: CodingTransportResult) => void;
   onError: (error: Error) => void;
   onWorkspaceCommandExecution?: (commands: string[], rationale?: string) => Promise<unknown>;
@@ -1439,7 +1447,7 @@ export class CodingAgentTransport {
       return;
     }
     const requestId = String(
-      message.type === 'activity_event'
+      message.type === 'activity_event' || message.type === 'thought'
         ? message.executionId || message.requestId || ''
         : message.requestId || '',
     );
@@ -1488,8 +1496,8 @@ export class CodingAgentTransport {
       }
       return;
     }
-    if (message.type === 'activity') {
-      const phase = String(message.phase || 'working');
+    if (message.type === 'activity' || message.type === 'thought') {
+      const phase = String(message.phase || (message.type === 'thought' ? 'reasoning' : 'working'));
       const detail = typeof message.message === 'string' ? message.message : 'Working on your request.';
       const activity: CodingActivityMessage = {
         id: `message:${requestId}:${request.activityCount++}`,
@@ -1501,10 +1509,30 @@ export class CodingAgentTransport {
       request.handlers.onActivity(activity);
       return;
     }
+    if (message.type === 'diff_preview') {
+      const diffText = typeof message.diff === 'string' ? message.diff : '';
+      if (diffText.trim()) {
+        request.handlers.onDiffPreview?.({
+          requestId,
+          filePath: typeof message.filePath === 'string' ? message.filePath : undefined,
+          diff: diffText,
+          isFinal: message.isFinal === true,
+        });
+      }
+      return;
+    }
     if (message.type === 'token') {
       const chunk = String(message.content || '');
       request.chunks.push(chunk);
       request.handlers.onToken(chunk);
+      const accumulated = request.chunks.join('');
+      if (/^(?:diff --git\s+|---\s+(?:a\/)?\S+\s*\n\+\+\+\s+|@@\s+-\d+)/m.test(accumulated)) {
+        request.handlers.onDiffPreview?.({
+          requestId,
+          diff: accumulated,
+          isFinal: false,
+        });
+      }
       return;
     }
     if (message.type === 'tool_call' || message.type === 'WORKSPACE_COMMAND_EXECUTION_REQUEST') {
@@ -1535,7 +1563,7 @@ export class CodingAgentTransport {
       const args = { ...rawArgs };
 
       // Canonical tool aliases
-      if (name === 'repo_browser.search_code' || name === 'find_code' || name === 'search_files') {
+      if (name === 'repo_browser.search_code' || name === 'find_code' || name === 'search_files' || name === 'grep_search' || name === 'grep') {
         name = 'search_code';
       } else if (name === 'repo_browser.read_file' || name === 'open_file') {
         name = 'read_file';
@@ -1543,6 +1571,20 @@ export class CodingAgentTransport {
         name = 'list_directory';
       } else if (name === 'execute_commands' || name === 'run_workspace_commands' || name === 'run_project' || name === 'run_commands') {
         name = 'execute_workspace_commands';
+      } else if (name === 'check_syntax' || name === 'get_diagnostics' || name === 'lsp_diagnostics' || name === 'diagnostics') {
+        name = 'fast_diagnostics';
+      } else if (name === 'outline' || name === 'file_outline' || name === 'get_outline') {
+        name = 'get_file_outline';
+      } else if (name === 'callers' || name === 'find_callers_of') {
+        name = 'find_callers';
+      } else if (name === 'callees' || name === 'find_callees_of') {
+        name = 'find_callees';
+      } else if (name === 'call_graph' || name === 'callgraph') {
+        name = 'get_call_graph';
+      } else if (name === 'get_definition' || name === 'lsp_definition' || name === 'definition') {
+        name = 'goto_definition';
+      } else if (name === 'lsp_hover' || name === 'hover_info' || name === 'type_info') {
+        name = 'get_type_info';
       }
 
       // Argument aliases
@@ -1553,17 +1595,32 @@ export class CodingAgentTransport {
           args.commands = [args.script];
         }
       }
-      if (name === 'search_code' && !args.query && typeof args.pattern === 'string') {
+      if ((name === 'search_code' || name === 'semantic_search') && !args.query && typeof args.pattern === 'string') {
         args.query = args.pattern;
       }
-      if (name === 'search_code' && !args.query && typeof args.q === 'string') {
+      if ((name === 'search_code' || name === 'semantic_search') && !args.query && typeof args.q === 'string') {
         args.query = args.q;
+      }
+      if ((name === 'search_code' || name === 'semantic_search') && !args.query && typeof args.term === 'string') {
+        args.query = args.term;
+      }
+      if (name === 'fast_diagnostics' && !args.relativePath && typeof args.filePath === 'string') {
+        args.relativePath = args.filePath;
       }
       if (name === 'read_file' && !args.relativePath && typeof args.path === 'string') {
         args.relativePath = args.path;
       }
       if (name === 'list_directory' && !args.relativePath && typeof args.path === 'string') {
         args.relativePath = args.path;
+      }
+      if (name === 'get_file_outline' && !args.filePath && typeof args.path === 'string') {
+        args.filePath = args.path;
+      }
+      if (name === 'get_file_outline' && !args.filePath && typeof args.relativePath === 'string') {
+        args.filePath = args.relativePath;
+      }
+      if ((name === 'find_callers' || name === 'find_callees' || name === 'get_call_graph' || name === 'goto_definition' || name === 'get_type_info') && !args.symbol && typeof args.name === 'string') {
+        args.symbol = args.name;
       }
 
       request.toolCalls.push({ name, arguments: args, round: request.toolCalls.length + 1 });
@@ -1953,7 +2010,7 @@ export class CodingAgentTransport {
     const response = value as { data?: unknown };
     const data = response.data;
     const isReadTool = name === 'read_file' || name === 'repo_browser.read_file' || name === 'repo_browser.open_file' || name === 'open_file';
-    const isSearchTool = name === 'search_code' || name === 'repo_browser.search_code' || name === 'find_code' || name === 'search_files' || name === 'get_context';
+    const isSearchTool = name === 'search_code' || name === 'semantic_search' || name === 'repo_browser.search_code' || name === 'find_code' || name === 'search_files' || name === 'get_context';
 
     if (isReadTool && data && typeof data === 'object') {
       const file = data as Partial<CodingReadFile>;

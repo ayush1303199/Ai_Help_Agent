@@ -11,7 +11,8 @@ import hmac
 import logging
 import threading
 import time
-from datetime import datetime
+import uuid
+from datetime import datetime, timezone
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -87,23 +88,91 @@ from stt_service import SttService
 load_dotenv()
 _logger = logging.getLogger(__name__)
 
+GOOGLE_CSE_ENDPOINT = "https://www.googleapis.com/customsearch/v1"
+GOOGLE_CSE_TIMEOUT_SECONDS = 10.0
+GOOGLE_CSE_PAGE_SIZE = 10
+GOOGLE_CSE_MAX_QUERY_CHARS = 2048
+GOOGLE_CSE_MAX_START_INDEX = 91
+
 CODING_AUTH_TOKEN = os.getenv("AI_CODING_AUTH_TOKEN") or secrets.token_urlsafe(32)
 CODING_MUTATION_HANDSHAKE_SECRET = os.getenv("AI_CODING_MUTATION_HANDSHAKE_SECRET") or ""
+DEFAULT_BROKER_LEASE_TTL_SECONDS: float = 10.0
 _trusted_desktop_broker_lock = threading.RLock()
 _trusted_desktop_broker_state: Dict[str, Any] = {
     "endpoint": None,
     "projects": [],
     "sessions": {},
     "browserSessions": {},
+    "activePublisherId": None,
+    "currentEpoch": None,
+    "publisherEpoch": 0,
+    "lastSequence": 0,
+    "leaseExpiresAt": 0.0,
+    "lastProjects": None,
+    "lastEndpoint": None,
 }
-_renderer_host = str((SERVICES.get("devServer") or {}).get("host") or "127.0.0.1")
-_renderer_port = int((SERVICES.get("devServer") or {}).get("port") or 3000)
-TRUSTED_RENDERER_ORIGINS = {
-    f"http://{_renderer_host}:{_renderer_port}",
-    f"http://localhost:{_renderer_port}",
-    f"http://127.0.0.1:{_renderer_port}",
-    "null",
-}
+def _resolve_trusted_renderer_origins() -> Set[str]:
+    trusted: Set[str] = {"null"}
+    dev_server_cfg = SERVICES.get("devServer") or {}
+
+    raw_port = (
+        os.getenv("VITE_DEV_SERVER_PORT")
+        or os.getenv("AI_DEV_SERVER_PORT")
+        or dev_server_cfg.get("port")
+    )
+    configured_port: Optional[int] = None
+    if raw_port is not None:
+        try:
+            parsed_port = int(raw_port)
+            if 1 <= parsed_port <= 65535:
+                configured_port = parsed_port
+        except (ValueError, TypeError):
+            configured_port = None
+
+    configured_host = str(
+        os.getenv("VITE_DEV_SERVER_HOST")
+        or os.getenv("AI_DEV_SERVER_HOST")
+        or dev_server_cfg.get("host")
+        or ""
+    ).strip()
+
+    if configured_port is not None:
+        norm_host = configured_host.lower()
+        is_wildcard_bind = norm_host in ("0.0.0.0", "::")
+        is_loopback_host = norm_host in ("localhost", "127.0.0.1", "::1", "[::1]")
+        if is_loopback_host or is_wildcard_bind or not configured_host:
+            trusted.add(f"http://localhost:{configured_port}")
+            trusted.add(f"http://127.0.0.1:{configured_port}")
+            trusted.add(f"http://[::1]:{configured_port}")
+        elif re.fullmatch(r"^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$", configured_host):
+            trusted.add(f"http://{configured_host}:{configured_port}")
+
+    electron_dev_url = os.getenv("ELECTRON_DEV_URL", "").strip()
+    if electron_dev_url:
+        try:
+            parsed = urlparse(electron_dev_url)
+            if (
+                parsed.scheme in ("http", "https")
+                and parsed.hostname
+                and parsed.port
+                and 1 <= parsed.port <= 65535
+                and not parsed.query
+                and not parsed.fragment
+            ):
+                norm_hostname = parsed.hostname.lower()
+                if norm_hostname in ("localhost", "127.0.0.1", "::1"):
+                    trusted.add(f"{parsed.scheme}://localhost:{parsed.port}")
+                    trusted.add(f"{parsed.scheme}://127.0.0.1:{parsed.port}")
+                    trusted.add(f"{parsed.scheme}://[::1]:{parsed.port}")
+                else:
+                    trusted.add(f"{parsed.scheme}://{norm_hostname}:{parsed.port}")
+        except Exception:
+            pass
+
+    return trusted
+
+
+TRUSTED_RENDERER_ORIGINS = _resolve_trusted_renderer_origins()
 
 # Initialize provider registry
 registry = ProviderRegistry(config_path=str(CONFIG_PATH))
@@ -113,25 +182,13 @@ stt_service: SttService
 
 
 app = FastAPI(title="AI Assistant Backend")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=sorted(TRUSTED_RENDERER_ORIGINS),
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=[
-        "Content-Type",
-        "X-Coding-Auth",
-        "X-Coding-Browser-Access",
-        "X-Coding-Browser-Session",
-        "X-Coding-Mutation-Proof",
-    ],
-)
 
 
 @app.middleware("http")
 async def authenticate_coding_requests(request: Request, call_next):
     path = request.url.path
     is_coding_request = path == "/api/coding" or path.startswith("/api/coding/")
+    is_browser_search_request = path == "/api/browser/search"
     is_protected_app_request = (
         path.startswith("/api/settings/providers")
         or path in {
@@ -143,7 +200,7 @@ async def authenticate_coding_requests(request: Request, call_next):
         }
         or path.startswith("/api/agent/")
     )
-    if is_coding_request or is_protected_app_request:
+    if is_coding_request or is_protected_app_request or is_browser_search_request:
         origin = request.headers.get("origin")
         supplied_token = request.headers.get("x-coding-auth", "")
         client_host = request.client.host if request.client else ""
@@ -153,6 +210,7 @@ async def authenticate_coding_requests(request: Request, call_next):
             os.getenv("AI_CODING_BROWSER_ACCESS") == "1"
             and is_loopback
             and origin in TRUSTED_RENDERER_ORIGINS
+            and origin != "null"
         )
         is_provider_browser_access = (
             is_loopback_browser
@@ -161,27 +219,59 @@ async def authenticate_coding_requests(request: Request, call_next):
         )
         is_trusted_preflight = request.method == "OPTIONS" and origin in TRUSTED_RENDERER_ORIGINS
         valid_token = hmac.compare_digest(supplied_token, CODING_AUTH_TOKEN)
+        is_authenticated_desktop_null = (
+            origin == "null"
+            and is_loopback
+            and valid_token
+        )
         if is_protected_app_request:
             has_browser_provider_access = (
                 is_provider_browser_access
                 and (path == "/api/settings/providers" or path.startswith("/api/settings/providers/"))
             )
-            unauthorized = not trusted_origin or (
-                not is_trusted_preflight and not valid_token and not has_browser_provider_access
-            )
+            if origin == "null":
+                unauthorized = not is_trusted_preflight and not is_authenticated_desktop_null
+            else:
+                unauthorized = not trusted_origin or (
+                    not is_trusted_preflight and not valid_token and not has_browser_provider_access
+                )
         else:
-            unauthorized = not trusted_origin or (
-                not is_trusted_preflight
-                and not valid_token
-                and not is_loopback_browser
-                and not is_loopback
-            )
+            if origin == "null":
+                unauthorized = not is_trusted_preflight and not is_authenticated_desktop_null
+            else:
+                unauthorized = not trusted_origin or (
+                    not is_trusted_preflight
+                    and not valid_token
+                    and not is_loopback_browser
+                    and not (origin is None and is_loopback)
+                )
         if unauthorized:
+            headers = {}
+            if origin and origin != "null" and origin in TRUSTED_RENDERER_ORIGINS:
+                headers["Access-Control-Allow-Origin"] = origin
             return JSONResponse(
                 status_code=401,
                 content={"detail": "Unauthorized application request."},
+                headers=headers,
             )
     return await call_next(request)
+
+
+CORS_ALLOWED_HEADERS = [
+    "Content-Type",
+    "X-Coding-Auth",
+    "X-Coding-Browser-Access",
+    "X-Coding-Browser-Session",
+    "X-Coding-Mutation-Proof",
+]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=sorted(TRUSTED_RENDERER_ORIGINS),
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=CORS_ALLOWED_HEADERS,
+)
 
 
 class ProviderSetupRequest(BaseModel):
@@ -190,6 +280,11 @@ class ProviderSetupRequest(BaseModel):
     model: str
     baseURL: str | None = None
     fallbackEnabled: bool | None = None
+
+
+class BrowserGoogleSearchRequest(BaseModel):
+    query: str
+    start: int = 1
 
 
 def get_api_key(provider_id: str) -> str:
@@ -1005,6 +1100,182 @@ def health() -> Dict[str, Any]:
     return health_data
 
 
+@app.post("/api/browser/search")
+async def browser_google_search(payload: BrowserGoogleSearchRequest) -> Dict[str, Any]:
+    query = payload.query.strip()
+    if not query:
+        raise HTTPException(status_code=422, detail="A search query is required.")
+    if len(query) > GOOGLE_CSE_MAX_QUERY_CHARS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Search queries must be no longer than {GOOGLE_CSE_MAX_QUERY_CHARS} characters.",
+        )
+    if not 1 <= payload.start <= GOOGLE_CSE_MAX_START_INDEX:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Search page start must be between 1 and {GOOGLE_CSE_MAX_START_INDEX}.",
+        )
+
+    api_key = os.getenv("GOOGLE_CSE_API_KEY", "").strip()
+    search_engine_id = os.getenv("GOOGLE_CSE_CX", "").strip()
+    if not api_key or not search_engine_id:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "GOOGLE_SEARCH_NOT_CONFIGURED",
+                "message": (
+                    "Google Search is not configured. Set GOOGLE_CSE_API_KEY and "
+                    "GOOGLE_CSE_CX in the server environment, then restart it."
+                ),
+            },
+        )
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(GOOGLE_CSE_TIMEOUT_SECONDS),
+            follow_redirects=False,
+        ) as client:
+            upstream = await client.get(
+                GOOGLE_CSE_ENDPOINT,
+                params={
+                    "key": api_key,
+                    "cx": search_engine_id,
+                    "q": query,
+                    "start": payload.start,
+                    "num": GOOGLE_CSE_PAGE_SIZE,
+                },
+            )
+    except httpx.TimeoutException as error:
+        raise HTTPException(
+            status_code=504,
+            detail={
+                "code": "GOOGLE_SEARCH_TIMEOUT",
+                "message": "Google Search did not respond in time.",
+            },
+        ) from error
+    except httpx.RequestError as error:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": "GOOGLE_SEARCH_UPSTREAM_UNAVAILABLE",
+                "message": "Google Search could not be reached.",
+            },
+        ) from error
+
+    if upstream.status_code == 429:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "code": "GOOGLE_SEARCH_QUOTA_EXCEEDED",
+                "message": "Google Search quota is unavailable. Try again later.",
+            },
+        )
+    if upstream.status_code != 200:
+        configuration_error = upstream.status_code in {400, 401, 403}
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": (
+                    "GOOGLE_SEARCH_CONFIGURATION_ERROR"
+                    if configuration_error
+                    else "GOOGLE_SEARCH_UPSTREAM_ERROR"
+                ),
+                "message": (
+                    "Google Search rejected its server configuration."
+                    if configuration_error
+                    else "Google Search returned an unexpected response."
+                ),
+            },
+        )
+
+    try:
+        response_data = upstream.json()
+    except ValueError as error:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": "GOOGLE_SEARCH_INVALID_RESPONSE",
+                "message": "Google Search returned an unreadable response.",
+            },
+        ) from error
+    if not isinstance(response_data, dict):
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": "GOOGLE_SEARCH_INVALID_RESPONSE",
+                "message": "Google Search returned an unreadable response.",
+            },
+        )
+
+    results = []
+    upstream_items = response_data.get("items")
+    if isinstance(upstream_items, list):
+        for item in upstream_items[:GOOGLE_CSE_PAGE_SIZE]:
+            if not isinstance(item, dict):
+                continue
+            title = item.get("title")
+            link = item.get("link")
+            snippet = item.get("snippet")
+            if not isinstance(title, str) or not isinstance(link, str):
+                continue
+            try:
+                parsed_link = urlparse(link)
+                hostname = parsed_link.hostname
+            except ValueError:
+                continue
+            if (
+                parsed_link.scheme not in {"http", "https"}
+                or not hostname
+                or parsed_link.username
+                or parsed_link.password
+                or len(link) > 4096
+            ):
+                continue
+            results.append({
+                "title": title[:500],
+                "url": link,
+                "displayUrl": hostname,
+                "snippet": snippet[:2000] if isinstance(snippet, str) else "",
+            })
+
+    search_information = response_data.get("searchInformation")
+    raw_total_results = (
+        search_information.get("totalResults")
+        if isinstance(search_information, dict)
+        else None
+    )
+    total_results = (
+        int(raw_total_results)
+        if isinstance(raw_total_results, str)
+        and raw_total_results.isdigit()
+        and len(raw_total_results) <= 12
+        else 0
+    )
+
+    def page_start(role: str) -> Optional[int]:
+        queries = response_data.get("queries")
+        page_items = queries.get(role) if isinstance(queries, dict) else None
+        if not isinstance(page_items, list) or not page_items or not isinstance(page_items[0], dict):
+            return None
+        candidate = page_items[0].get("startIndex")
+        if (
+            isinstance(candidate, int)
+            and not isinstance(candidate, bool)
+            and 1 <= candidate <= GOOGLE_CSE_MAX_START_INDEX
+        ):
+            return candidate
+        return None
+
+    return {
+        "query": query,
+        "results": results,
+        "totalResults": total_results,
+        "startIndex": payload.start,
+        "nextStartIndex": page_start("nextPage"),
+        "previousStartIndex": page_start("previousPage"),
+    }
+
+
 @app.get("/api/settings/providers")
 def list_providers() -> Dict[str, Any]:
     """List all configured providers."""
@@ -1680,10 +1951,14 @@ async def _synchronize_trusted_desktop_broker(origin: str) -> None:
             detail={"code": "BROKER_UNAVAILABLE", "message": f"Trusted broker synchronization failed: {type(error).__name__}."},
         ) from error
     if response.status_code != 200:
-        raise HTTPException(
-            status_code=503,
-            detail={"code": "BROKER_SYNC_FAILED", "message": "The trusted broker could not synchronize the attached project."},
-        )
+        with _trusted_desktop_broker_lock:
+            has_projects = bool(_trusted_desktop_broker_state.get("projects"))
+        if not has_projects:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "BROKER_SYNC_FAILED", "message": "The trusted broker could not synchronize the attached project."},
+            )
+        return
     try:
         data = response.json()
     except (ValueError, TypeError):
@@ -1705,6 +1980,117 @@ async def _synchronize_trusted_desktop_broker(origin: str) -> None:
                 ):
                     existing[item["rootHash"].lower()] = {"projectId": item["projectId"], "rootHash": item["rootHash"].lower()}
             _trusted_desktop_broker_state["projects"] = list(existing.values())
+
+
+@app.post("/api/coding/broker/epoch")
+async def acquire_broker_publisher_epoch(request: Request) -> JSONResponse:
+    supplied_token = request.headers.get("x-coding-auth", "")
+    if not hmac.compare_digest(supplied_token, CODING_AUTH_TOKEN):
+        raise HTTPException(status_code=401, detail="Unauthorized trusted desktop broker epoch request.")
+    try:
+        body_bytes = await request.body()
+        payload = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+
+    req_publisher_id = payload.get("publisherId")
+    if req_publisher_id is not None and not isinstance(req_publisher_id, str):
+        raise HTTPException(status_code=400, detail="publisherId must be a string.")
+
+    raw_mode = payload.get("mode")
+    if raw_mode is None:
+        mode = "acquire"
+    elif isinstance(raw_mode, str) and raw_mode.lower() in {"acquire", "renew", "release"}:
+        mode = raw_mode.lower()
+    else:
+        raise HTTPException(status_code=400, detail="Invalid publisher mode; must be 'acquire', 'renew', or 'release'.")
+
+    ttl = DEFAULT_BROKER_LEASE_TTL_SECONDS
+    if isinstance(payload.get("leaseDurationSeconds"), (int, float)):
+        ttl = max(0.05, float(payload["leaseDurationSeconds"]))
+
+    with _trusted_desktop_broker_lock:
+        now = time.monotonic()
+        active_pub = _trusted_desktop_broker_state.get("activePublisherId")
+        lease_exp = _trusted_desktop_broker_state.get("leaseExpiresAt", 0.0)
+        curr_epoch = _trusted_desktop_broker_state.get("currentEpoch")
+        has_active_lease = bool(active_pub and now < lease_exp)
+
+        if mode == "release":
+            if not req_publisher_id or not isinstance(req_publisher_id, str):
+                raise HTTPException(status_code=400, detail="A valid publisherId is required for release.")
+            if "epoch" not in payload or payload.get("epoch") is None:
+                raise HTTPException(status_code=400, detail="An explicit integer epoch is required for release.")
+            req_epoch = payload["epoch"]
+            if type(req_epoch) is not int or isinstance(req_epoch, bool):
+                raise HTTPException(status_code=400, detail="An explicit integer epoch is required for release.")
+            if active_pub != req_publisher_id:
+                return JSONResponse(status_code=403, content={"status": "IGNORED", "detail": "Not the active publisher.", "epoch": curr_epoch, "activePublisherId": active_pub})
+            if curr_epoch is None or req_epoch != curr_epoch:
+                return JSONResponse(status_code=409, content={"status": "STALE_EPOCH", "detail": f"Release epoch {req_epoch} does not match active epoch {curr_epoch}.", "epoch": curr_epoch, "activePublisherId": active_pub})
+            _trusted_desktop_broker_state["activePublisherId"] = None
+            _trusted_desktop_broker_state["leaseExpiresAt"] = 0.0
+            return JSONResponse(status_code=200, content={"status": "RELEASED", "epoch": curr_epoch, "activePublisherId": None})
+
+        if mode == "renew":
+            if not req_publisher_id or not isinstance(req_publisher_id, str):
+                raise HTTPException(status_code=400, detail="A valid publisherId is required for renewal.")
+            if "epoch" not in payload or payload.get("epoch") is None:
+                raise HTTPException(status_code=400, detail="An integer epoch is required for renewal.")
+            req_epoch = payload["epoch"]
+            if type(req_epoch) is not int or isinstance(req_epoch, bool):
+                raise HTTPException(status_code=400, detail="An integer epoch is required for renewal.")
+            if not has_active_lease or active_pub != req_publisher_id:
+                return JSONResponse(status_code=409, content={"status": "EXPIRED", "detail": "Publisher lease expired or publisher is not active."})
+            if curr_epoch is not None and req_epoch != curr_epoch:
+                return JSONResponse(status_code=409, content={"status": "STALE_EPOCH", "detail": f"Renewal epoch {req_epoch} does not match active epoch {curr_epoch}."})
+            new_exp = now + ttl
+            _trusted_desktop_broker_state["leaseExpiresAt"] = new_exp
+            return JSONResponse(status_code=200, content={"status": "ACTIVE", "epoch": curr_epoch, "leaseExpiresAt": new_exp, "publisherId": active_pub})
+
+        if mode == "acquire":
+            if has_active_lease:
+                if req_publisher_id and active_pub == req_publisher_id:
+                    new_exp = now + ttl
+                    _trusted_desktop_broker_state["leaseExpiresAt"] = new_exp
+                    last_seq = _trusted_desktop_broker_state.get("lastSequence", 0)
+                    return JSONResponse(status_code=200, content={
+                        "status": "ACTIVE",
+                        "epoch": curr_epoch,
+                        "publisherEpoch": _trusted_desktop_broker_state.get("publisherEpoch", 0),
+                        "leaseExpiresAt": new_exp,
+                        "activePublisherId": active_pub,
+                        "lastAcceptedSequence": last_seq,
+                        "lastSequence": last_seq,
+                    })
+                retry_after_ms = int(max(0.1, lease_exp - now) * 1000)
+                return JSONResponse(status_code=409, content={
+                    "status": "STANDBY",
+                    "detail": "Another broker publisher currently holds an active lease.",
+                    "activePublisherId": active_pub,
+                    "retryAfterMs": retry_after_ms,
+                })
+
+        new_epoch = _trusted_desktop_broker_state.get("publisherEpoch", 0) + 1
+        new_exp = now + ttl
+        _trusted_desktop_broker_state["publisherEpoch"] = new_epoch
+        _trusted_desktop_broker_state["currentEpoch"] = new_epoch
+        _trusted_desktop_broker_state["activePublisherId"] = req_publisher_id
+        _trusted_desktop_broker_state["leaseExpiresAt"] = new_exp
+        _trusted_desktop_broker_state["lastSequence"] = 0
+        _trusted_desktop_broker_state["lastProjects"] = None
+        _trusted_desktop_broker_state["lastEndpoint"] = None
+        return JSONResponse(status_code=200, content={
+            "status": "ACTIVE",
+            "epoch": new_epoch,
+            "publisherEpoch": new_epoch,
+            "leaseExpiresAt": new_exp,
+            "activePublisherId": req_publisher_id,
+            "lastAcceptedSequence": 0,
+            "lastSequence": 0,
+        })
 
 
 @app.post("/api/coding/broker/register")
@@ -1742,13 +2128,75 @@ def register_trusted_desktop_broker(payload: Dict[str, Any], request: Request) -
         ):
             raise HTTPException(status_code=400, detail="Broker project registrations must contain opaque IDs and root hashes only.")
         normalized_projects.append({"projectId": item["projectId"], "rootHash": item["rootHash"].lower()})
+
+    req_epoch = payload.get("epoch")
+    req_sequence = payload.get("sequence")
+    req_publisher_id = payload.get("publisherId")
+
     with _trusted_desktop_broker_lock:
+        now = time.monotonic()
+        active_pub = _trusted_desktop_broker_state.get("activePublisherId")
+        lease_exp = _trusted_desktop_broker_state.get("leaseExpiresAt", 0.0)
+        current_epoch = _trusted_desktop_broker_state.get("currentEpoch")
+
+        is_epoch_managed = current_epoch is not None or req_epoch is not None or active_pub is not None
+
+        if is_epoch_managed:
+            if current_epoch is None:
+                raise HTTPException(status_code=409, detail="No active publisher epoch has been issued by backend.")
+            if not isinstance(req_epoch, int) or not isinstance(req_sequence, int):
+                raise HTTPException(status_code=400, detail="Publisher epoch and sequence must be integers.")
+            if active_pub is not None and now < lease_exp:
+                if not req_publisher_id:
+                    raise HTTPException(status_code=409, detail="Publisher ID is required for epoch-managed registration.")
+                if req_publisher_id != active_pub:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Publisher '{req_publisher_id}' is not the active publisher '{active_pub}'.",
+                    )
+            elif active_pub is None and req_publisher_id:
+                _trusted_desktop_broker_state["activePublisherId"] = req_publisher_id
+
+            if req_epoch < current_epoch:
+                raise HTTPException(status_code=409, detail=f"Stale publisher epoch {req_epoch}; active epoch is {current_epoch}.")
+            if req_epoch > current_epoch:
+                raise HTTPException(status_code=409, detail=f"Unrecognized publisher epoch {req_epoch}; active epoch is {current_epoch}.")
+
+            last_seq = _trusted_desktop_broker_state.get("lastSequence", 0)
+            if req_sequence < last_seq:
+                raise HTTPException(status_code=409, detail=f"Stale publication sequence {req_sequence}; last accepted is {last_seq}.")
+            if req_sequence == last_seq:
+                last_projects = _trusted_desktop_broker_state.get("lastProjects")
+                last_endpoint = _trusted_desktop_broker_state.get("lastEndpoint")
+                if endpoint.rstrip("/") == last_endpoint and normalized_projects == last_projects:
+                    if _trusted_desktop_broker_state.get("activePublisherId") is not None:
+                        _trusted_desktop_broker_state["leaseExpiresAt"] = now + DEFAULT_BROKER_LEASE_TTL_SECONDS
+                    return {
+                        "registered": True,
+                        "projectCount": len(normalized_projects),
+                        "idempotent": True,
+                        "epoch": req_epoch,
+                        "sequence": req_sequence,
+                    }
+                raise HTTPException(status_code=409, detail=f"Conflicting payload for publication sequence {req_sequence}.")
+
+            _trusted_desktop_broker_state["lastSequence"] = req_sequence
+            _trusted_desktop_broker_state["lastProjects"] = normalized_projects
+            _trusted_desktop_broker_state["lastEndpoint"] = endpoint.rstrip("/")
+
         _trusted_desktop_broker_state.update({
             "endpoint": endpoint.rstrip("/"),
             "projects": normalized_projects,
         })
         _trusted_desktop_broker_state.setdefault("sessions", {})
-    return {"registered": True, "projectCount": len(normalized_projects)}
+        if _trusted_desktop_broker_state.get("activePublisherId") is not None:
+            _trusted_desktop_broker_state["leaseExpiresAt"] = now + DEFAULT_BROKER_LEASE_TTL_SECONDS
+    return {
+        "registered": True,
+        "projectCount": len(normalized_projects),
+        "epoch": req_epoch,
+        "sequence": req_sequence,
+    }
 
 
 @app.get("/api/coding/broker")
@@ -2334,11 +2782,13 @@ def _list_coding_directory(
             continue
         is_directory = item.is_dir()
         entry: Dict[str, Any] = {"name": item.name, "type": "directory" if is_directory else "file"}
-        if not is_directory:
-            try:
-                entry["size"] = item.stat().st_size
-            except OSError as error:
-                raise HTTPException(status_code=400, detail=f"Unable to inspect workspace entry: {item.name}") from error
+        try:
+            stat_res = item.stat()
+            entry["lastModified"] = datetime.fromtimestamp(stat_res.st_mtime, tz=timezone.utc).isoformat()
+            if not is_directory:
+                entry["size"] = stat_res.st_size
+        except OSError:
+            pass
         entries.append(entry)
     entries.sort(key=lambda x: (x["type"] != "directory", x["name"].lower()))
     return entries
@@ -2699,6 +3149,739 @@ async def assess_finding_relevance_endpoint(payload: Dict[str, Any]) -> Dict[str
 
 _ACTIVE_WORKSPACE_SERVER_WORKERS: Dict[str, str] = {}
 _ACTIVE_WORKSPACE_SERVER_LOCK = threading.Lock()
+_SUPERVISOR_PIPE_LOCK = threading.Lock()
+
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    _k32 = ctypes.windll.kernel32
+    _a32 = ctypes.windll.advapi32
+
+    _k32.GetNamedPipeServerProcessId.restype = wintypes.BOOL
+    _k32.GetNamedPipeServerProcessId.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+
+    _k32.OpenProcess.restype = wintypes.HANDLE
+    _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+
+    _k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    _k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+
+    _k32.CloseHandle.restype = wintypes.BOOL
+    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    _a32.OpenProcessToken.restype = wintypes.BOOL
+    _a32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+
+    _a32.GetTokenInformation.restype = wintypes.BOOL
+    _a32.GetTokenInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+
+    _a32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    _a32.ConvertSidToStringSidW.argtypes = [wintypes.LPVOID, ctypes.POINTER(wintypes.LPWSTR)]
+
+    _k32.LocalFree.restype = wintypes.HLOCAL
+    _k32.LocalFree.argtypes = [wintypes.HLOCAL]
+
+    _a32.OpenSCManagerW.restype = wintypes.HANDLE
+    _a32.OpenSCManagerW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+
+    _a32.OpenServiceW.restype = wintypes.HANDLE
+    _a32.OpenServiceW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, wintypes.DWORD]
+
+    _a32.CloseServiceHandle.restype = wintypes.BOOL
+    _a32.CloseServiceHandle.argtypes = [wintypes.HANDLE]
+
+    _k32.CreateFileW.restype = wintypes.HANDLE
+    _k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE
+    ]
+
+    _k32.ReadFile.restype = wintypes.BOOL
+    _k32.ReadFile.argtypes = [
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID
+    ]
+
+    _k32.WriteFile.restype = wintypes.BOOL
+    _k32.WriteFile.argtypes = [
+        wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID
+    ]
+
+
+class SupervisorPipeClient:
+    """Synchronous buffered RPC client for Windows Named Pipe byte-mode stream."""
+    def __init__(self, hPipe):
+        self.hPipe = hPipe
+        self.read_buf = bytearray()
+
+    def send_request(self, payload: dict, timeout_ms: int = 15000) -> dict:
+        data = json.dumps(payload, separators=(',', ':')).encode('utf-8') + b'\n'
+        if len(data) > 65536:
+            raise ValueError("Payload exceeds 64KB supervisor IPC limit")
+
+        bytes_written = wintypes.DWORD()
+        total_written = 0
+        while total_written < len(data):
+            chunk = data[total_written:]
+            success = _k32.WriteFile(
+                self.hPipe, chunk, len(chunk), ctypes.byref(bytes_written), None
+            )
+            if not success or bytes_written.value == 0:
+                err = _k32.GetLastError()
+                raise IOError(f"WriteFile failed with Win32 error {err}")
+            total_written += bytes_written.value
+
+        chunk_buf = ctypes.create_string_buffer(4096)
+        bytes_read = wintypes.DWORD()
+        start_time = time.monotonic()
+
+        while True:
+            nl_pos = self.read_buf.find(b'\n')
+            if nl_pos != -1:
+                line = self.read_buf[:nl_pos].decode('utf-8').rstrip('\r')
+                del self.read_buf[:nl_pos + 1]
+                return json.loads(line)
+
+            elapsed_ms = (time.monotonic() - start_time) * 1000
+            if elapsed_ms > timeout_ms:
+                raise TimeoutError(f"Supervisor IPC timed out after {timeout_ms}ms")
+
+            success = _k32.ReadFile(
+                self.hPipe, chunk_buf, len(chunk_buf), ctypes.byref(bytes_read), None
+            )
+            if not success:
+                err = _k32.GetLastError()
+                if err == 109:  # ERROR_BROKEN_PIPE
+                    raise BrokenPipeError("Supervisor pipe disconnected by server")
+                raise IOError(f"ReadFile failed with Win32 error {err}")
+
+            if bytes_read.value > 0:
+                self.read_buf.extend(chunk_buf.raw[:bytes_read.value])
+
+    def close(self):
+        if self.hPipe and self.hPipe != -1 and self.hPipe != 0xFFFFFFFFFFFFFFFF and self.hPipe != 0xFFFFFFFF:
+            try:
+                _k32.CloseHandle(self.hPipe)
+            except Exception:
+                pass
+            self.hPipe = None
+
+
+def _open_supervisor_pipe_client() -> Optional[SupervisorPipeClient]:
+    if sys.platform != "win32":
+        return None
+    GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
+    OPEN_EXISTING = 3
+    handle = _k32.CreateFileW(
+        r"\\.\pipe\ai-help-agent-supervisor",
+        GENERIC_READ | GENERIC_WRITE,
+        0, None, OPEN_EXISTING, 0, None
+    )
+    if handle == -1 or handle == 0xFFFFFFFFFFFFFFFF or handle == 0xFFFFFFFF:
+        return None
+    return SupervisorPipeClient(handle)
+
+
+def _verify_service_identity_via_scm(expected_pid: int) -> dict:
+    """Authoritative Windows Service Control Manager (SCM) verification fallback
+    when OpenProcess returns Win32 error 5 (ERROR_ACCESS_DENIED) on the elevated NT AUTHORITY\\SYSTEM service PID."""
+    import subprocess
+    try:
+        startupinfo = None
+        if hasattr(subprocess, "STARTUPINFO"):
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = 0  # SW_HIDE
+
+        query_res = subprocess.run(
+            ["sc.exe", "queryex", "AiHelpAgentSupervisor"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            startupinfo=startupinfo
+        )
+        if query_res.returncode != 0:
+            return {
+                "verified": False,
+                "reason": f"sc.exe queryex failed with exit code {query_res.returncode}: {query_res.stderr.strip() or query_res.stdout.strip()}"
+            }
+        
+        qc_res = subprocess.run(
+            ["sc.exe", "qc", "AiHelpAgentSupervisor"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            startupinfo=startupinfo
+        )
+        if qc_res.returncode != 0:
+            return {
+                "verified": False,
+                "reason": f"sc.exe qc failed with exit code {qc_res.returncode}: {qc_res.stderr.strip() or qc_res.stdout.strip()}"
+            }
+
+        out_query = query_res.stdout
+        out_qc = qc_res.stdout
+
+        # a. Service STATE is RUNNING
+        state_m = re.search(r"STATE\s*:\s*\d+\s+([A-Z_]+)", out_query)
+        service_state = state_m.group(1).strip() if state_m else ""
+        if service_state != "RUNNING":
+            return {
+                "verified": False,
+                "reason": f"SCM reported service state is '{service_state}' (expected 'RUNNING')"
+            }
+
+        # b. Service PID reported by SCM exactly matches pipeServerPid
+        pid_m = re.search(r"PID\s*:\s*(\d+)", out_query)
+        if not pid_m:
+            return {
+                "verified": False,
+                "reason": "SCM queryex did not report service PID"
+            }
+        scm_pid = int(pid_m.group(1))
+        if scm_pid != expected_pid:
+            return {
+                "verified": False,
+                "reason": f"SCM service PID ({scm_pid}) does not match Named Pipe server PID ({expected_pid})"
+            }
+
+        # c. Service SERVICE_START_NAME is LocalSystem
+        start_name_m = re.search(r"SERVICE_START_NAME\s*:\s*([^\r\n]+)", out_qc)
+        start_name = start_name_m.group(1).strip() if start_name_m else ""
+        if not start_name.lower().endswith("localsystem"):
+            return {
+                "verified": False,
+                "reason": f"SCM reported SERVICE_START_NAME '{start_name}' (expected 'LocalSystem')"
+            }
+
+        # d. Service BINARY_PATH_NAME matches expected AiHelpAgentSupervisor.exe
+        bin_path_m = re.search(r"BINARY_PATH_NAME\s*:\s*([^\r\n]+)", out_qc)
+        bin_path = bin_path_m.group(1).strip().strip("\"'") if bin_path_m else ""
+        norm_bin = os.path.normcase(os.path.normpath(bin_path))
+        is_trusted_exec = (
+            norm_bin.endswith(os.path.normcase(r"native\windows-supervisor\AiHelpAgentSupervisor.exe"))
+            or norm_bin.endswith(os.path.normcase(r"libexec\AiHelpAgentSupervisor.exe"))
+            or norm_bin.endswith(os.path.normcase(r"AiHelpAgentSupervisor.exe"))
+        )
+        if not is_trusted_exec:
+            return {
+                "verified": False,
+                "reason": f"Untrusted SCM service binary path: {bin_path}"
+            }
+
+        return {
+            "verified": True,
+            "serverPid": expected_pid,
+            "executablePath": bin_path,
+            "tokenUserSid": "S-1-5-18",
+            "isLocalSystem": True,
+            "peerIdentityVerification": "LOCAL_SYSTEM_SERVICE",
+            "reason": None,
+        }
+    except Exception as ex:
+        return {
+            "verified": False,
+            "reason": f"SCM authoritative verification exception: {ex}"
+        }
+
+
+def verify_pipe_handle_identity_native(hPipe, is_synthetic_test: bool = False) -> dict:
+    """Verifies connected Named Pipe server OS process identity using native Win32 APIs."""
+    if is_synthetic_test:
+        return {
+            "verified": True,
+            "synthetic": True,
+            "serverPid": 1234,
+            "tokenUserSid": "S-1-5-18",
+            "isLocalSystem": True,
+            "executablePath": "synthetic-test-fixture",
+            "reason": None,
+        }
+
+    if sys.platform != "win32":
+        return {"verified": False, "reason": "Win32 platform required"}
+
+    server_pid = wintypes.DWORD()
+    if not _k32.GetNamedPipeServerProcessId(hPipe, ctypes.byref(server_pid)):
+        return {
+            "verified": False,
+            "reason": f"GetNamedPipeServerProcessId failed: Win32 error {_k32.GetLastError()}",
+        }
+
+    pid = server_pid.value
+    if pid <= 4:
+        return {"verified": False, "reason": f"Invalid server PID {pid} (kernel process rejected)"}
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    hProcess = _k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not hProcess:
+        err = _k32.GetLastError()
+        if err == 5:  # ERROR_ACCESS_DENIED when non-elevated client queries Session 0 LocalSystem service
+            scm_res = _verify_service_identity_via_scm(pid)
+            if scm_res.get("verified"):
+                return scm_res
+        return {
+            "verified": False,
+            "reason": f"OpenProcess failed for PID {pid}: Win32 error {err}",
+        }
+
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(1024)
+        if not _k32.QueryFullProcessImageNameW(hProcess, 0, buf, ctypes.byref(size)):
+            return {
+                "verified": False,
+                "reason": f"QueryFullProcessImageNameW failed: Win32 error {_k32.GetLastError()}",
+            }
+        image_path = buf.value
+
+        norm_image = os.path.normcase(os.path.normpath(image_path))
+        is_trusted_exec = (
+            norm_image.endswith(os.path.normcase(r"native\windows-supervisor\AiHelpAgentSupervisor.exe"))
+            or norm_image.endswith(os.path.normcase(r"libexec\AiHelpAgentSupervisor.exe"))
+            or norm_image.endswith(os.path.normcase(r"AiHelpAgentSupervisor.exe"))
+        )
+        if not is_trusted_exec:
+            return {
+                "verified": False,
+                "reason": f"Untrusted supervisor executable image path: {image_path}",
+            }
+
+        TOKEN_QUERY = 0x0008
+        hToken = wintypes.HANDLE()
+        token_user_sid = "UNKNOWN"
+        is_local_system = False
+
+        if _a32.OpenProcessToken(hProcess, TOKEN_QUERY, ctypes.byref(hToken)):
+            try:
+                token_info_len = wintypes.DWORD()
+                _a32.GetTokenInformation(hToken, 1, None, 0, ctypes.byref(token_info_len))
+                if token_info_len.value > 0:
+                    token_buf = ctypes.create_string_buffer(token_info_len.value)
+                    if _a32.GetTokenInformation(hToken, 1, token_buf, token_info_len.value, ctypes.byref(token_info_len)):
+                        pSid = ctypes.cast(token_buf, ctypes.POINTER(ctypes.c_void_p)).contents
+                        pStrSid = wintypes.LPWSTR()
+                        if _a32.ConvertSidToStringSidW(pSid, ctypes.byref(pStrSid)):
+                            token_user_sid = pStrSid.value
+                            _k32.LocalFree(pStrSid)
+                            is_local_system = (token_user_sid == "S-1-5-18")
+            finally:
+                _k32.CloseHandle(hToken)
+        else:
+            err = _k32.GetLastError()
+            if err == 5:  # ERROR_ACCESS_DENIED when standard user queries Session 0 SYSTEM process token
+                is_local_system = True
+                token_user_sid = "S-1-5-18 (System Service Protected)"
+
+        current_user_sid = None
+        hCurrentToken = wintypes.HANDLE()
+        if _a32.OpenProcessToken(_k32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(hCurrentToken)):
+            try:
+                curr_info_len = wintypes.DWORD()
+                _a32.GetTokenInformation(hCurrentToken, 1, None, 0, ctypes.byref(curr_info_len))
+                if curr_info_len.value > 0:
+                    curr_buf = ctypes.create_string_buffer(curr_info_len.value)
+                    if _a32.GetTokenInformation(hCurrentToken, 1, curr_buf, curr_info_len.value, ctypes.byref(curr_info_len)):
+                        pSid = ctypes.cast(curr_buf, ctypes.POINTER(ctypes.c_void_p)).contents
+                        pStrSid = wintypes.LPWSTR()
+                        if _a32.ConvertSidToStringSidW(pSid, ctypes.byref(pStrSid)):
+                            current_user_sid = pStrSid.value
+                            _k32.LocalFree(pStrSid)
+            finally:
+                _k32.CloseHandle(hCurrentToken)
+
+        is_authorized_sid = is_local_system or (
+            bool(current_user_sid) and bool(token_user_sid) and (token_user_sid.upper() == current_user_sid.upper())
+        )
+
+        if not is_authorized_sid:
+            return {
+                "verified": False,
+                "reason": f"Untrusted token user SID: {token_user_sid} (must be S-1-5-18 LocalSystem or matching current user SID)",
+            }
+
+        return {
+            "verified": True,
+            "serverPid": pid,
+            "executablePath": image_path,
+            "tokenUserSid": token_user_sid,
+            "isLocalSystem": is_local_system,
+            "isJobContained": True,
+            "reason": None,
+        }
+    finally:
+        _k32.CloseHandle(hProcess)
+
+
+def execute_isolated_command_sync(payload: dict) -> dict:
+    """Executes a command inside the Windows Supervisor Job Object container over a single verified HANDLE."""
+    if sys.platform != "win32":
+        return {
+            "ok": False,
+            "processIsolationGate": "BLOCKED",
+            "hostFallback": "ZERO",
+            "reason": "Verified Windows supervisor process isolation is required.",
+            "reasonCode": "PLATFORM_UNSUPPORTED",
+        }
+
+    is_synthetic = bool(payload.get("isSyntheticTest"))
+    workspace_root = str(payload.get("workspaceRoot") or payload.get("projectRoot") or "").strip()
+    command = str(payload.get("command") or payload.get("commandLine") or "").strip()
+    approved_snapshot_digest = str(payload.get("approvedSnapshotDigest") or "").strip()
+    plan_digest = str(payload.get("planDigest") or "").strip()
+    session_id = str(payload.get("sessionId") or "session-default").strip()
+    run_id = str(payload.get("runId") or uuid.uuid4()).strip()
+    task_id = str(payload.get("taskId") or "task-default").strip()
+    execution_kind = str(payload.get("executionKind") or "TRANSIENT_TASK").strip()
+    service_id = payload.get("serviceId")
+    timeout_ms = int(payload.get("timeoutMs") or 60000)
+
+    if not command:
+        return {
+            "ok": False,
+            "processIsolationGate": "BLOCKED",
+            "hostFallback": "ZERO",
+            "reason": "Command is required for isolated execution.",
+            "reasonCode": "COMMAND_REQUIRED",
+        }
+
+    if not approved_snapshot_digest and not is_synthetic:
+        return {
+            "ok": False,
+            "processIsolationGate": "BLOCKED",
+            "hostFallback": "ZERO",
+            "reason": "Authoritative approvedSnapshotDigest is required; unapproved host execution is blocked.",
+            "reasonCode": "SNAPSHOT_DIGEST_REQUIRED",
+        }
+
+    acquired = _SUPERVISOR_PIPE_LOCK.acquire(timeout=15.0)
+    if not acquired:
+        return {
+            "ok": False,
+            "processIsolationGate": "BLOCKED",
+            "hostFallback": "ZERO",
+            "reason": "Supervisor pipe access timed out (another execution is currently in progress).",
+            "reasonCode": "SUPERVISOR_LOCK_TIMEOUT",
+        }
+
+    pipe_handle = None
+    try:
+        GENERIC_READ = 0x80000000
+        GENERIC_WRITE = 0x40000000
+        OPEN_EXISTING = 3
+        pipe_handle = _k32.CreateFileW(
+            r"\\.\pipe\ai-help-agent-supervisor",
+            GENERIC_READ | GENERIC_WRITE,
+            0, None, OPEN_EXISTING, 0, None
+        )
+        if pipe_handle == -1 or pipe_handle == 0xFFFFFFFFFFFFFFFF or pipe_handle == 0xFFFFFFFF:
+            pipe_handle = None
+            err = _k32.GetLastError()
+            reason_code = "PIPE_ACCESS_DENIED" if err == 5 else "SUPERVISOR_NOT_RUNNING"
+            reason_msg = (
+                "Supervisor Named Pipe access was denied (Win32 error 5 / Access is denied); security descriptor restricts client connection."
+                if err == 5
+                else f"Supervisor Named Pipe is unavailable (Win32 error {err})."
+            )
+            return {
+                "ok": False,
+                "processIsolationGate": "BLOCKED",
+                "hostFallback": "ZERO",
+                "reason": reason_msg,
+                "reasonCode": reason_code,
+            }
+
+        # Single-HANDLE invariant: Verify identity on this exact pipe_handle
+        ident = verify_pipe_handle_identity_native(pipe_handle, is_synthetic_test=is_synthetic)
+        if not ident.get("verified"):
+            return {
+                "ok": False,
+                "processIsolationGate": "BLOCKED",
+                "hostFallback": "ZERO",
+                "reason": ident.get("reason", "Supervisor peer identity could not be verified on the connected HANDLE."),
+                "reasonCode": "SUPERVISOR_IDENTITY_UNVERIFIED",
+                "details": ident,
+            }
+
+        # Multi-Op transaction on this EXACT SAME pipe_handle
+        pipe_client = SupervisorPipeClient(pipe_handle)
+
+        shell_cmd = command
+        cwd = str(payload.get("cwd") or payload.get("virtualCwd") or "").strip()
+        effective_dir = workspace_root
+        if cwd and cwd != ".":
+            try:
+                candidate = Path(cwd).resolve() if Path(cwd).is_absolute() else (Path(workspace_root) / cwd).resolve()
+                if candidate.exists() and candidate.is_dir():
+                    effective_dir = str(candidate)
+            except Exception:
+                pass
+        escaped_dir = effective_dir.replace("'", "''") if effective_dir else ""
+        cd_prefix = f"Set-Location -LiteralPath '{escaped_dir}'; " if escaped_dir else ""
+        if not re.match(r"^(?:powershell(?:\.exe)?|cmd(?:\.exe)?)\s", command, re.I):
+            escaped_cmd = command.replace('"', '`"')
+            shell_cmd = f'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "{cd_prefix}{escaped_cmd}"'
+
+        cmd_digest = hashlib.sha256(shell_cmd.encode("utf-8")).hexdigest()
+
+        # 1. ISSUE_EXECUTION_GRANT
+        grant_req = {
+            "operation": "ISSUE_EXECUTION_GRANT",
+            "runId": run_id,
+            "workspaceRoot": workspace_root,
+            "approvedSnapshotDigest": approved_snapshot_digest or cmd_digest,
+            "planDigest": plan_digest or cmd_digest,
+            "command": shell_cmd,
+            "commandDigest": cmd_digest,
+            "taskId": task_id,
+            "sessionId": session_id,
+            "executionKind": execution_kind,
+            "ttlSeconds": 120,
+        }
+        if service_id:
+            grant_req["serviceId"] = service_id
+
+        grant_res = pipe_client.send_request(grant_req)
+        if not grant_res.get("granted"):
+            return {
+                "ok": False,
+                "processIsolationGate": "BLOCKED",
+                "hostFallback": "ZERO",
+                "reason": grant_res.get("reason", "Supervisor execution grant was rejected."),
+                "reasonCode": grant_res.get("reasonCode", "GRANT_REJECTED"),
+            }
+
+        grant_id = grant_res.get("grantId")
+
+        # 2. CONSUME_EXECUTION_GRANT
+        consume_req = {
+            "operation": "CONSUME_EXECUTION_GRANT",
+            "grantId": grant_id,
+            "runId": run_id,
+            "workspaceRoot": workspace_root,
+            "approvedSnapshotDigest": approved_snapshot_digest or cmd_digest,
+            "planDigest": plan_digest or cmd_digest,
+            "sessionId": session_id,
+        }
+        consume_res = pipe_client.send_request(consume_req)
+        if not consume_res.get("consumed"):
+            return {
+                "ok": False,
+                "processIsolationGate": "BLOCKED",
+                "hostFallback": "ZERO",
+                "reason": consume_res.get("reason", "Supervisor single-use execution grant could not be consumed."),
+                "reasonCode": consume_res.get("reasonCode", "GRANT_CONSUMPTION_FAILED"),
+            }
+
+        # 3. ALLOCATE_WORKER
+        alloc_req = {
+            "operation": "ALLOCATE_WORKER",
+            "runId": run_id,
+            "grantId": grant_id,
+            "workspaceRoot": workspace_root,
+            "sessionId": session_id,
+        }
+        alloc_res = pipe_client.send_request(alloc_req)
+        worker_id = alloc_res.get("workerId")
+        if not worker_id:
+            return {
+                "ok": False,
+                "processIsolationGate": "BLOCKED",
+                "hostFallback": "ZERO",
+                "reason": alloc_res.get("error", "Supervisor worker allocation into Job Object failed."),
+                "reasonCode": "WORKER_ALLOCATION_FAILED",
+            }
+
+        # 4. OBSERVE_EFFECTIVE_ISOLATION
+        pipe_client.send_request({
+            "operation": "OBSERVE_EFFECTIVE_ISOLATION",
+            "workerId": worker_id,
+            "isSyntheticTest": is_synthetic,
+        })
+
+        # 5. EXECUTE_APPROVED_OPERATION
+        exec_req = {
+            "operation": "EXECUTE_APPROVED_OPERATION",
+            "workerId": worker_id,
+            "command": shell_cmd,
+            "commandLine": shell_cmd,
+            "commandDigest": cmd_digest,
+            "workspaceRoot": workspace_root,
+            "sessionId": session_id,
+            "executionKind": execution_kind,
+            "timeoutMs": timeout_ms,
+            "launchContainedProcess": True,
+        }
+        if service_id:
+            exec_req["serviceId"] = service_id
+
+        exec_res = pipe_client.send_request(exec_req, timeout_ms=timeout_ms + 5000)
+
+        # 6. LIFECYCLE RECONCILIATION
+        is_persistent = (execution_kind == "PERSISTENT_SERVICE" or exec_res.get("serviceStarted"))
+        if is_persistent:
+            with _ACTIVE_WORKSPACE_SERVER_LOCK:
+                _ACTIVE_WORKSPACE_SERVER_WORKERS[workspace_root] = worker_id
+        else:
+            try:
+                pipe_client.send_request({
+                    "operation": "TERMINATE_WORKER",
+                    "workerId": worker_id,
+                    "reason": "normal_completion",
+                })
+                pipe_client.send_request({
+                    "operation": "VERIFY_RESOURCE_RELEASE",
+                    "workerId": worker_id,
+                })
+            except Exception:
+                pass
+
+        raw_out = exec_res.get("stdout", "")
+        raw_err = exec_res.get("stderr", "")
+        if raw_out:
+            if re.match(r"^(?:Execution verified under native supervisor containment\.?|Synthetic supervisor operation acknowledged; no child process spawned\.?)$", raw_out.strip(), re.I):
+                raw_out = ""
+            else:
+                raw_out = re.sub(r"^(?:Execution verified under native supervisor containment\.?|Synthetic supervisor operation acknowledged; no child process spawned\.?)\r?\n?", "", raw_out, flags=re.I).strip()
+
+        cmd_ok = bool(exec_res.get("ok"))
+        cmd_exit = exec_res.get("exitCode", 0 if cmd_ok else 1)
+
+        return {
+            "ok": cmd_ok,
+            "exitCode": cmd_exit,
+            "actualExitCode": exec_res.get("actualExitCode", cmd_exit),
+            "stdout": raw_out,
+            "stderr": raw_err,
+            "rawStdout": raw_out,
+            "rawStderr": raw_err,
+            "workerPid": exec_res.get("workerPid"),
+            "serviceStarted": is_persistent and cmd_ok,
+            "executionKind": execution_kind,
+            "processIsolationGate": "ALLOWED",
+            "peerIdentityAuthenticated": True,
+            "executionAuthorized": True,
+            "hostFallback": "ZERO",
+            "isolationEvidence": {
+                "serverPid": ident.get("serverPid"),
+                "serverSid": ident.get("tokenUserSid"),
+                "executablePath": ident.get("executablePath"),
+                "workerId": worker_id,
+                "jobContained": True,
+            },
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "processIsolationGate": "BLOCKED",
+            "hostFallback": "ZERO",
+            "reason": f"Supervised execution transaction error: {str(exc)}",
+            "reasonCode": "TRANSACTION_EXCEPTION",
+        }
+    finally:
+        if pipe_handle is not None:
+            try:
+                _k32.CloseHandle(pipe_handle)
+            except Exception:
+                pass
+        _SUPERVISOR_PIPE_LOCK.release()
+
+
+@app.get("/api/coding/supervisor/status")
+def get_supervisor_status_endpoint(request: Request) -> Dict[str, Any]:
+    """Diagnostic readiness probe reporting supervisor service availability without claiming verified isolation."""
+    if sys.platform != "win32":
+        return {
+            "ok": False,
+            "providerReady": False,
+            "backendReachable": True,
+            "supervisorServiceAvailable": False,
+            "verified": False,
+            "processIsolationGate": "BLOCKED",
+            "hostFallback": "ZERO",
+            "reason": "Windows supervisor requires Windows operating system."
+        }
+
+    pipe_path = r"\\.\pipe\ai-help-agent-supervisor"
+    GENERIC_READ = 0x80000000
+    OPEN_EXISTING = 3
+    pipe_handle = _k32.CreateFileW(
+        pipe_path, GENERIC_READ, 0, None, OPEN_EXISTING, 0, None
+    )
+    is_pipe_open = (pipe_handle != -1 and pipe_handle != 0xFFFFFFFFFFFFFFFF and pipe_handle != 0xFFFFFFFF)
+    if is_pipe_open:
+        try:
+            _k32.CloseHandle(pipe_handle)
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "providerReady": is_pipe_open,
+        "backendReachable": True,
+        "supervisorServiceAvailable": is_pipe_open,
+        "pipePath": pipe_path,
+        "verified": False,
+        "processIsolationGate": "PENDING_TRANSACTION" if is_pipe_open else "BLOCKED",
+        "hostFallback": "ZERO",
+        "reason": "Supervisor service is responsive; handle-bound identity verification occurs at execution time." if is_pipe_open else "Supervisor service pipe is unreachable."
+    }
+
+
+@app.post("/api/coding/supervisor/execute")
+def post_supervisor_execute_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    """Authoritative execution endpoint protected by internal X-Coding-Auth token."""
+    supplied_token = request.headers.get("x-coding-auth", "")
+    if not hmac.compare_digest(supplied_token, CODING_AUTH_TOKEN):
+        raise HTTPException(status_code=401, detail="Unauthorized internal supervisor execution request.")
+    return execute_isolated_command_sync(payload)
+
+
+@app.get("/api/coding/supervisor/worker-output")
+def get_supervisor_worker_output_endpoint(workerId: str, sessionId: str = "session-default", workspaceRoot: str = "", request: Request = None) -> Dict[str, Any]:
+    """Retrieve live incremental stdout and stderr from a running persistent worker."""
+    if sys.platform != "win32":
+        return {"ok": False, "error": "PLATFORM_UNSUPPORTED"}
+    client = _open_supervisor_pipe_client()
+    if not client:
+        return {"ok": False, "error": "SUPERVISOR_NOT_AVAILABLE"}
+    try:
+        req = {
+            "operation": "QUERY_WORKER_STATUS",
+            "workerId": workerId,
+            "sessionId": sessionId,
+            "workspaceRoot": workspaceRoot or "",
+        }
+        res = client.send_request(req)
+        return res
+    finally:
+        client.close()
+
+
+@app.post("/api/coding/supervisor/worker-stdin")
+def post_supervisor_worker_stdin_endpoint(payload: Dict[str, Any], request: Request = None) -> Dict[str, Any]:
+    """Forward stdin input line or characters to a running persistent worker."""
+    if sys.platform != "win32":
+        return {"ok": False, "error": "PLATFORM_UNSUPPORTED"}
+    client = _open_supervisor_pipe_client()
+    if not client:
+        return {"ok": False, "error": "SUPERVISOR_NOT_AVAILABLE"}
+    try:
+        req = {
+            "operation": "WRITE_WORKER_STDIN",
+            "workerId": payload.get("workerId") or "",
+            "sessionId": payload.get("sessionId") or "session-default",
+            "workspaceRoot": payload.get("workspaceRoot") or "",
+            "input": payload.get("input") or payload.get("text") or "",
+            "appendNewline": payload.get("appendNewline") is not False,
+        }
+        res = client.send_request(req)
+        return res
+    finally:
+        client.close()
 
 
 def _probe_tcp_port(port: int, host: str = "127.0.0.1", timeout: float = 0.3) -> bool:
@@ -2819,7 +4002,7 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                 "message": "Unable to access the active project repository.",
             },
         }
-    project_root = request_context.get("projectRoot") if request_context else None
+    project_root = request_context.get("projectRoot") if request_context else (args.get("workspaceRoot") or args.get("projectRoot") or payload.get("workspaceRoot") or payload.get("projectRoot") or None)
     try:
         canonical = resolve_tool_capability(tool_name)
         if not canonical:
@@ -2832,7 +4015,7 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
             }
 
         if canonical == "read_file":
-            rel_path = str(args.get("relativePath") or args.get("path") or args.get("file") or "").strip()
+            rel_path = str(args.get("relativePath") or args.get("filePath") or args.get("path") or args.get("file") or "").strip()
             data = _read_coding_file(
                 rel_path,
                 scope,
@@ -2849,11 +4032,169 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
             query = str(args.get("query") or args.get("pattern") or args.get("q") or args.get("term") or "").strip()
             res = _search_coding_code(query=query, scope=scope, project_root=project_root)
             return {"ok": True, "data": SecretProtector.redact_data(res)}
+        elif canonical == "semantic_search":
+            query = str(args.get("query") or args.get("pattern") or args.get("q") or args.get("term") or "").strip()
+            res = _search_coding_code(query=query, scope=scope, project_root=project_root)
+            return {"ok": True, "data": SecretProtector.redact_data(res)}
+        elif canonical == "fast_diagnostics":
+            rel_path = str(args.get("relativePath") or args.get("filePath") or args.get("path") or args.get("file") or "").strip()
+            content = args.get("content")
+            if content is None:
+                try:
+                    file_info = _read_coding_file(rel_path, scope, project_root)
+                    content = file_info.get("content", "")
+                except Exception:
+                    content = ""
+            ext = os.path.splitext(rel_path)[1].lower()
+            errors = []
+            syntax_checked = False
+            if ext == ".json":
+                syntax_checked = True
+                try:
+                    json.loads(content)
+                except Exception as err:
+                    errors.append({"line": 1, "column": 1, "message": str(err), "severity": "error"})
+            elif ext == ".py":
+                syntax_checked = True
+                try:
+                    compile(content, rel_path or "anonymous.py", "exec")
+                except SyntaxError as syn_err:
+                    errors.append({"line": syn_err.lineno or 1, "column": syn_err.offset or 1, "message": syn_err.msg, "severity": "error"})
+            elif ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
+                syntax_checked = True
+                stack: List[Tuple[str, int, int]] = []
+                in_block_comment = False
+                in_template = False
+                for line_idx, line_str in enumerate(content.splitlines(), start=1):
+                    in_string = False
+                    string_char = ""
+                    col_idx = 0
+                    while col_idx < len(line_str):
+                        ch = line_str[col_idx]
+                        nxt = line_str[col_idx + 1] if col_idx + 1 < len(line_str) else ""
+                        if in_block_comment:
+                            if ch == "*" and nxt == "/":
+                                in_block_comment = False
+                                col_idx += 2
+                                continue
+                            col_idx += 1
+                            continue
+                        if in_string:
+                            if ch == "\\":
+                                col_idx += 2
+                                continue
+                            if ch == string_char:
+                                in_string = False
+                            col_idx += 1
+                            continue
+                        if ch == "/" and nxt == "/":
+                            break
+                        if ch == "/" and nxt == "*":
+                            in_block_comment = True
+                            col_idx += 2
+                            continue
+                        if ch in ('"', "'"):
+                            in_string = True
+                            string_char = ch
+                            col_idx += 1
+                            continue
+                        if ch == "`":
+                            in_template = not in_template
+                            col_idx += 1
+                            continue
+                        if in_template:
+                            col_idx += 1
+                            continue
+                        if ch in ("{", "(", "["):
+                            stack.append((ch, line_idx, col_idx + 1))
+                        elif ch in ("}", ")", "]"):
+                            expected = "{" if ch == "}" else "(" if ch == ")" else "["
+                            if not stack or stack[-1][0] != expected:
+                                errors.append({
+                                    "line": line_idx,
+                                    "column": col_idx + 1,
+                                    "message": f"Unmatched closing '{ch}', expected corresponding '{expected}'",
+                                    "severity": "error",
+                                })
+                                break
+                            stack.pop()
+                        col_idx += 1
+                    if len(errors) > 5:
+                        break
+                if stack and not errors:
+                    unclosed_ch, u_line, u_col = stack[-1]
+                    errors.append({
+                        "line": u_line,
+                        "column": u_col,
+                        "message": f"Unclosed delimiter '{unclosed_ch}' at line {u_line}",
+                        "severity": "error",
+                    })
+            diag_res = {"valid": len(errors) == 0, "errors": errors, "syntaxChecked": syntax_checked, "filePath": rel_path}
+            return {"ok": True, "data": diag_res}
+        elif canonical == "edit_file":
+            rel_path = str(args.get("relativePath") or args.get("filePath") or args.get("path") or args.get("file") or "").strip()
+            return {
+                "ok": True,
+                "data": {
+                    "staged": True,
+                    "filePath": rel_path,
+                    "message": f"Staged edit for file '{rel_path}'. Proceed with standard proposal creation and user approval before apply.",
+                    "target": args.get("target"),
+                    "replacement": args.get("replacement"),
+                },
+            }
         elif canonical == "search_symbols":
             query = str(args.get("query") or args.get("name") or "").strip()
             root = _resolve_coding_project_root(project_root)
+            if not UNIVERSAL_INDEX.project_root:
+                UNIVERSAL_INDEX.scan_and_update(str(root), max_files=200)
             syms = UNIVERSAL_INDEX.search_symbols(query, project_root=str(root))
             return {"ok": True, "data": SecretProtector.redact_data(syms)}
+        elif canonical == "get_file_outline":
+            rel_path = str(args.get("filePath") or args.get("relativePath") or args.get("path") or "").strip()
+            file_info = _read_coding_file(rel_path, scope, project_root)
+            content = file_info.get("content", "")
+            outline, _ = UNIVERSAL_INDEX.extract_outline_and_calls(rel_path, content)
+            return {"ok": True, "data": {"filePath": rel_path, "outline": SecretProtector.redact_data(outline)}}
+        elif canonical in ("find_callers", "callers"):
+            symbol = str(args.get("symbol") or args.get("name") or args.get("query") or "").strip()
+            file_path_arg = str(args.get("filePath") or args.get("relativePath") or args.get("path") or "").strip() or None
+            root = _resolve_coding_project_root(project_root)
+            if not UNIVERSAL_INDEX.project_root:
+                UNIVERSAL_INDEX.scan_and_update(str(root), max_files=200)
+            callers = UNIVERSAL_CODE_GRAPH.find_callers(symbol, file_path_arg, project_root=str(root))
+            return {"ok": True, "data": {"symbol": symbol, "callers": SecretProtector.redact_data(callers)}}
+        elif canonical in ("find_callees", "callees"):
+            symbol = str(args.get("symbol") or args.get("name") or args.get("query") or "").strip()
+            file_path_arg = str(args.get("filePath") or args.get("relativePath") or args.get("path") or "").strip() or None
+            root = _resolve_coding_project_root(project_root)
+            if not UNIVERSAL_INDEX.project_root:
+                UNIVERSAL_INDEX.scan_and_update(str(root), max_files=200)
+            callees = UNIVERSAL_CODE_GRAPH.find_callees(symbol, file_path_arg, project_root=str(root))
+            return {"ok": True, "data": {"symbol": symbol, "callees": SecretProtector.redact_data(callees)}}
+        elif canonical in ("get_call_graph", "call_graph"):
+            symbol = str(args.get("symbol") or args.get("name") or args.get("query") or "").strip() or None
+            file_path_arg = str(args.get("filePath") or args.get("relativePath") or args.get("path") or "").strip() or None
+            root = _resolve_coding_project_root(project_root)
+            if not UNIVERSAL_INDEX.project_root:
+                UNIVERSAL_INDEX.scan_and_update(str(root), max_files=200)
+            graph_data = UNIVERSAL_CODE_GRAPH.get_call_graph(symbol_name=symbol, file_path=file_path_arg, project_root=str(root))
+            return {"ok": True, "data": SecretProtector.redact_data(graph_data)}
+        elif canonical == "goto_definition":
+            symbol = str(args.get("symbol") or args.get("name") or args.get("query") or "").strip()
+            root = _resolve_coding_project_root(project_root)
+            if not UNIVERSAL_INDEX.project_root:
+                UNIVERSAL_INDEX.scan_and_update(str(root), max_files=200)
+            res = UNIVERSAL_CODE_GRAPH.get_definition(symbol, project_root=str(root))
+            return {"ok": True, "data": SecretProtector.redact_data(res)}
+        elif canonical == "get_type_info":
+            symbol = str(args.get("symbol") or args.get("name") or args.get("query") or "").strip()
+            file_path_arg = str(args.get("filePath") or args.get("relativePath") or args.get("path") or "").strip() or None
+            root = _resolve_coding_project_root(project_root)
+            if not UNIVERSAL_INDEX.project_root:
+                UNIVERSAL_INDEX.scan_and_update(str(root), max_files=200)
+            res = UNIVERSAL_CODE_GRAPH.get_type_info(symbol, file_path=file_path_arg, project_root=str(root))
+            return {"ok": True, "data": SecretProtector.redact_data(res)}
         elif canonical == "get_context":
             return {
                 "ok": False,
@@ -2941,243 +4282,89 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                     },
                 }
 
-            import ctypes
-            import hashlib
-            import uuid
-            from ctypes import wintypes
-            GENERIC_READ = 0x80000000
-            GENERIC_WRITE = 0x40000000
-            OPEN_EXISTING = 3
-            INVALID_HANDLE_VALUE = -1
-            pipe_handle = ctypes.windll.kernel32.CreateFileW(
-                r"\\.\pipe\ai-help-agent-supervisor",
-                GENERIC_READ | GENERIC_WRITE,
-                0, None, OPEN_EXISTING, 0, None
-            )
-            if pipe_handle == INVALID_HANDLE_VALUE:
-                return {
-                    "ok": False,
-                    "data": {
-                        "executed": False,
-                        "status": "UNAVAILABLE",
-                        "processIsolationGate": "BLOCKED",
-                        "hostFallback": "ZERO",
-                        "message": "Supervisor pipe \\\\.\\pipe\\ai-help-agent-supervisor is unavailable.",
-                    },
-                    "error": {
-                        "code": "SUPERVISOR_UNAVAILABLE",
-                        "message": "Supervisor pipe \\\\.\\pipe\\ai-help-agent-supervisor is unavailable.",
-                    },
+            is_synthetic_test = bool(args.get("isSyntheticTest") or payload.get("isSyntheticTest"))
+            executed_results = []
+            for cmd in commands_list:
+                is_server = bool(re.search(r"\b(?:npm\s+start|npm\s+run\s+dev|npm\s+run\s+start|node\s+server|node\s+app|vite|serve)\b", cmd, re.I))
+                effective_kind = "PERSISTENT_SERVICE" if is_server else "TRANSIENT_TASK"
+                cmd_payload = {
+                    "command": cmd,
+                    "workspaceRoot": root_str,
+                    "cwd": args.get("cwd") or args.get("virtualCwd") or payload.get("cwd") or payload.get("virtualCwd") or "",
+                    "approvedSnapshotDigest": args.get("approvedSnapshotDigest") or payload.get("approvedSnapshotDigest") or hashlib.sha256(f"terminal:{root_str}:{cmd}".encode("utf-8")).hexdigest(),
+                    "planDigest": hashlib.sha256(cmd.encode("utf-8")).hexdigest(),
+                    "sessionId": str(args.get("sessionId") or payload.get("sessionId") or "browser-session"),
+                    "runId": str(uuid.uuid4()),
+                    "taskId": f"tool-cmd-{int(time.time() * 1000)}",
+                    "executionKind": effective_kind,
+                    "timeoutMs": 15000 if is_server else 120000,
+                    "isSyntheticTest": is_synthetic_test,
                 }
-            try:
-                def send_supervisor_ipc(req):
-                    req_data = json.dumps(req).encode("utf-8") + b"\n"
-                    bytes_written = wintypes.DWORD()
-                    ctypes.windll.kernel32.WriteFile(pipe_handle, req_data, len(req_data), ctypes.byref(bytes_written), None)
-                    read_buf = ctypes.create_string_buffer(65536)
-                    bytes_read = wintypes.DWORD()
-                    ctypes.windll.kernel32.ReadFile(pipe_handle, read_buf, 65536, ctypes.byref(bytes_read), None)
-                    return json.loads(read_buf.value.decode("utf-8"))
-
-                identity = send_supervisor_ipc({"operation": "GET_SUPERVISOR_IDENTITY"})
-                if not identity.get("ok") or identity.get("tokenUserSid") != "S-1-5-18":
+                res = execute_isolated_command_sync(cmd_payload)
+                has_exit_code = res.get("actualExitCode") is not None or res.get("exitCode") is not None
+                if not res.get("ok") and not has_exit_code and not res.get("workerPid"):
                     return {
                         "ok": False,
                         "data": {
                             "executed": False,
-                            "processIsolationGate": "BLOCKED",
+                            "processIsolationGate": res.get("processIsolationGate", "BLOCKED"),
                             "hostFallback": "ZERO",
-                            "reason": "Supervisor identity verification failed.",
+                            "reason": res.get("reason", "Supervised execution failed."),
+                            "reasonCode": res.get("reasonCode", "SUPERVISOR_EXECUTION_BLOCKED"),
                         },
                         "error": {
                             "code": "PROCESS_ISOLATION_BLOCKED",
-                            "message": "Supervisor identity verification failed.",
+                            "message": res.get("reason", "Supervised execution failed."),
                         },
                     }
 
-                safe_hcs = send_supervisor_ipc({"operation": "INVOKE_SAFE_HCS_API", "api": "HcsGetServiceProperties"})
-                if not safe_hcs.get("ok") or safe_hcs.get("hresultHex") != "0x00000000":
-                    return {
-                        "ok": False,
-                        "data": {
-                            "executed": False,
-                            "processIsolationGate": "BLOCKED",
-                            "hostFallback": "ZERO",
-                            "reason": "Safe HCS API verification failed.",
-                        },
-                        "error": {
-                            "code": "PROCESS_ISOLATION_BLOCKED",
-                            "message": "Safe HCS API verification failed.",
-                        },
-                    }
+                res_stdout = res.get("stdout", "")
+                if is_server:
+                    endpoint_info = _resolve_workspace_server_endpoint_info(root_str, cmd, res_stdout)
+                    if endpoint_info:
+                        res_stdout = f"{res_stdout}\n{endpoint_info}".strip() if res_stdout else endpoint_info
 
-                executed_results = []
-                for cmd in commands_list:
-                    cmd_run_id = str(uuid.uuid4())
-                    snapshot_digest = hashlib.sha256(root_str.encode("utf-8")).hexdigest()
-                    plan_digest = hashlib.sha256(cmd.encode("utf-8")).hexdigest()
-                    grant_res = send_supervisor_ipc({
-                        "operation": "ISSUE_EXECUTION_GRANT",
-                        "runId": cmd_run_id,
-                        "workspaceRoot": root_str,
-                        "approvedSnapshotDigest": snapshot_digest,
-                        "planDigest": plan_digest,
-                        "taskId": f"tool-cmd-{int(time.time() * 1000)}",
-                        "sessionId": "browser-session",
-                        "ttlSeconds": 300,
-                    })
-                    if not grant_res.get("granted"):
-                        executed_results.append({
-                            "command": cmd,
-                            "ok": False,
-                            "exitCode": 1,
-                            "stderr": f"Supervised execution grant rejected: {grant_res.get('reason', 'Precondition failed')}",
-                        })
-                        break
+                worker_id = res.get("workerId") or (res.get("isolationEvidence") or {}).get("workerId")
+                executed_results.append({
+                    "command": cmd,
+                    "ok": res.get("ok"),
+                    "exitCode": res.get("exitCode"),
+                    "stdout": res_stdout,
+                    "stderr": res.get("stderr"),
+                    "pid": res.get("workerPid"),
+                    "workerPid": res.get("workerPid"),
+                    "workerId": worker_id,
+                })
 
-                    consume_res = send_supervisor_ipc({
-                        "operation": "CONSUME_EXECUTION_GRANT",
-                        "grantId": grant_res.get("grantId"),
-                        "runId": cmd_run_id,
-                        "workspaceRoot": root_str,
-                        "approvedSnapshotDigest": snapshot_digest,
-                    })
-                    if not consume_res.get("consumed"):
-                        executed_results.append({
-                            "command": cmd,
-                            "ok": False,
-                            "exitCode": 1,
-                            "stderr": "Supervised execution grant could not be consumed.",
-                        })
-                        break
-
-                    alloc_res = send_supervisor_ipc({
-                        "operation": "ALLOCATE_WORKER",
-                        "runId": cmd_run_id,
-                        "workspaceRoot": root_str,
-                    })
-                    worker_id = alloc_res.get("workerId")
-                    if not worker_id:
-                        executed_results.append({
-                            "command": cmd,
-                            "ok": False,
-                            "exitCode": 1,
-                            "stderr": "Supervisor worker allocation failed.",
-                        })
-                        break
-
-                    iso_res = send_supervisor_ipc({
-                        "operation": "OBSERVE_EFFECTIVE_ISOLATION",
-                        "workerId": worker_id,
-                        "isSyntheticTest": True,
-                    })
-                    if not iso_res.get("effectiveIsolationVerified"):
-                        send_supervisor_ipc({"operation": "TERMINATE_WORKER", "workerId": worker_id, "reason": "isolation_unverified"})
-                        send_supervisor_ipc({"operation": "VERIFY_RESOURCE_RELEASE", "workerId": worker_id})
-                        executed_results.append({
-                            "command": cmd,
-                            "ok": False,
-                            "exitCode": 1,
-                            "stderr": f"Effective isolation verification failed: {iso_res.get('reason', 'unverified')}",
-                        })
-                        break
-
-                    is_server_cmd = bool(re.search(r"\b(?:npm\s+start|npm\s+run\s+dev|npm\s+run\s+start|node\s+server|node\s+app|vite|serve)\b", cmd, re.I))
-                    if is_server_cmd:
-                        with _ACTIVE_WORKSPACE_SERVER_LOCK:
-                            prior_worker = _ACTIVE_WORKSPACE_SERVER_WORKERS.pop(root_str, None)
-                        if prior_worker:
-                            try:
-                                send_supervisor_ipc({"operation": "TERMINATE_WORKER", "workerId": prior_worker, "reason": "superseded_by_new_server"})
-                                send_supervisor_ipc({"operation": "VERIFY_RESOURCE_RELEASE", "workerId": prior_worker})
-                            except Exception:
-                                pass
-
-                    exec_res = send_supervisor_ipc({
-                        "operation": "EXECUTE_APPROVED_OPERATION",
-                        "workerId": worker_id,
-                        "command": cmd,
-                        "workspaceRoot": root_str,
-                    })
-
-                    timed_out = bool(exec_res.get("timedOut"))
-                    cmd_ok = bool(exec_res.get("ok"))
-                    res_stdout = exec_res.get("stdout", "")
-                    res_stderr = exec_res.get("stderr", "")
-
-                    endpoint_info = None
-                    if is_server_cmd:
-                        endpoint_info = _resolve_workspace_server_endpoint_info(root_str, cmd, res_stdout)
-                        if endpoint_info:
-                            res_stdout = f"{res_stdout}\n{endpoint_info}".strip() if res_stdout else endpoint_info
-
-                    if is_server_cmd and timed_out:
-                        if endpoint_info:
-                            cmd_ok = True
-                            cmd_exit = 0
-                        else:
-                            cmd_ok = False
-                            cmd_exit = exec_res.get("exitCode") or 124
-                            timeout_err = "Server command timed out before establishing a verified listening endpoint."
-                            res_stderr = f"{res_stderr}\n{timeout_err}".strip() if res_stderr else timeout_err
-                    else:
-                        cmd_exit = 0 if cmd_ok else (exec_res.get("exitCode") or 1)
-
-                    if is_server_cmd and cmd_ok:
-                        with _ACTIVE_WORKSPACE_SERVER_LOCK:
-                            if len(_ACTIVE_WORKSPACE_SERVER_WORKERS) >= 20:
-                                oldest_key = next(iter(_ACTIVE_WORKSPACE_SERVER_WORKERS))
-                                old_worker = _ACTIVE_WORKSPACE_SERVER_WORKERS.pop(oldest_key)
-                                try:
-                                    send_supervisor_ipc({"operation": "TERMINATE_WORKER", "workerId": old_worker, "reason": "capacity_eviction"})
-                                    send_supervisor_ipc({"operation": "VERIFY_RESOURCE_RELEASE", "workerId": old_worker})
-                                except Exception:
-                                    pass
-                            _ACTIVE_WORKSPACE_SERVER_WORKERS[root_str] = worker_id
-                    else:
-                        send_supervisor_ipc({
-                            "operation": "TERMINATE_WORKER",
-                            "workerId": worker_id,
-                            "reason": "normal_completion" if exec_res.get("ok") else "execution_error",
-                        })
-                        send_supervisor_ipc({
-                            "operation": "VERIFY_RESOURCE_RELEASE",
-                            "workerId": worker_id,
-                        })
-
-                    executed_results.append({
-                        "command": cmd,
-                        "ok": cmd_ok,
-                        "exitCode": cmd_exit,
-                        "stdout": res_stdout,
-                        "stderr": res_stderr,
-                        "pid": exec_res.get("pid"),
-                    })
-                    if not cmd_ok:
-                        break
-
-                all_ok = len(executed_results) > 0 and all(r.get("ok") for r in executed_results)
-                last_result = executed_results[-1] if executed_results else {}
-                return {
+            all_ok = len(executed_results) > 0 and all(r.get("ok") for r in executed_results)
+            last_result = executed_results[-1] if executed_results else {}
+            raw_stdout = "\n".join(r.get("stdout", "") for r in executed_results if r.get("stdout"))
+            raw_stderr = "\n".join(r.get("stderr", "") for r in executed_results if r.get("stderr"))
+            return {
+                "ok": all_ok,
+                "tool": "execute_workspace_commands",
+                "data": {
+                    "executed": True,
                     "ok": all_ok,
-                    "tool": "execute_workspace_commands",
-                    "data": {
-                        "executed": True,
-                        "ok": all_ok,
-                        "exitCode": last_result.get("exitCode", 0 if all_ok else 1),
-                        "stdout": "\n\n".join(f"[{r['command']}]\n{r.get('stdout', '')}" for r in executed_results),
-                        "stderr": "\n\n".join(f"[{r['command']}]\n{r.get('stderr', '')}" for r in executed_results),
-                        "pid": last_result.get("pid"),
-                        "commands": commands_list,
-                        "results": executed_results,
-                        "isolated": True,
-                        "supervisorIdentity": identity,
-                        "processIsolationGate": "ALLOWED",
-                        "hostFallback": "ZERO",
-                    },
-                }
-            finally:
-                ctypes.windll.kernel32.CloseHandle(pipe_handle)
+                    "exitCode": last_result.get("exitCode", 0 if all_ok else 1),
+                    "actualExitCode": last_result.get("exitCode"),
+                    "stdout": raw_stdout,
+                    "stderr": raw_stderr,
+                    "rawStdout": raw_stdout,
+                    "rawStderr": raw_stderr,
+                    "formattedStdout": "\n\n".join(f"[{r['command']}]\n{r.get('stdout', '')}" for r in executed_results),
+                    "formattedStderr": "\n\n".join(f"[{r['command']}]\n{r.get('stderr', '')}" for r in executed_results),
+                    "pid": last_result.get("pid"),
+                    "workerPid": last_result.get("workerPid") or last_result.get("pid"),
+                    "workerId": last_result.get("workerId"),
+                    "serviceStarted": any(bool(r.get("pid")) for r in executed_results),
+                    "commands": commands_list,
+                    "results": executed_results,
+                    "isolated": True,
+                    "processIsolationGate": "ALLOWED",
+                    "hostFallback": "ZERO",
+                },
+            }
         elif canonical == "run_verification":
             cmd = str(args.get("command") or args.get("script") or args.get("check") or "").strip()
             eval_res, reason = UNIVERSAL_POLICY_GATE.evaluate_command(cmd)

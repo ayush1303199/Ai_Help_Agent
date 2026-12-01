@@ -5405,7 +5405,14 @@ async function runVerifiedIsolationTests() {
     // =========================================================================
     console.log('  26.B: Testing LOCAL_NATIVE_IPC_TEST contract...');
     {
-      // 26.B.1: Native supervisor executable verification on disk
+      // 26.B.1: Clean up any stale diagnostic console supervisor before testing clean state
+      const preCheck = await queryNativeSupervisorStatus();
+      if (preCheck.running && preCheck.runningMode === 'INTERACTIVE_CONSOLE_DIAGNOSTIC') {
+        try {
+          await sendNativeSupervisorRequest({ operation: 'SHUTDOWN' }, { timeoutMs: 1000 });
+          await new Promise((r) => setTimeout(r, 200));
+        } catch (_) {}
+      }
       const initialStatus = await queryNativeSupervisorStatus();
       assert.equal(initialStatus.binaryPresent, true, 'Native supervisor executable must exist on disk.');
       assert.equal(typeof initialStatus.executablePath, 'string');

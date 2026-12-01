@@ -5,6 +5,7 @@ export interface WorkspaceDirectoryEntry {
   name: string;
   type: 'file' | 'directory';
   size?: number;
+  lastModified?: string;
 }
 
 export interface WorkspaceFileTreeNode extends WorkspaceDirectoryEntry {
@@ -34,6 +35,7 @@ export async function listWorkspaceDirectory(path: string): Promise<WorkspaceDir
           name: entry.name,
           type: entry.type,
           ...(typeof entry.size === 'number' && Number.isFinite(entry.size) ? { size: entry.size } : {}),
+          ...(typeof (entry as Record<string, unknown>).lastModified === 'string' ? { lastModified: (entry as Record<string, unknown>).lastModified as string } : {}),
         }]
       : []
   ));
@@ -54,10 +56,10 @@ export async function readWorkspaceFile(path: string): Promise<{ path: string; c
   return { path: value.path, content: value.content };
 }
 
-export async function loadWorkspaceFileTree(): Promise<{ nodes: WorkspaceFileTreeNode[]; truncated: boolean }> {
+export async function loadWorkspaceFileTree(startPath = '.'): Promise<{ nodes: WorkspaceFileTreeNode[]; truncated: boolean }> {
   const root: WorkspaceFileTreeNode[] = [];
   const pending: Array<{ path: string; nodes: WorkspaceFileTreeNode[]; depth: number }> = [
-    { path: '.', nodes: root, depth: 0 },
+    { path: startPath, nodes: root, depth: 0 },
   ];
   let visited = 0;
   let truncated = false;

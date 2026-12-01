@@ -128,6 +128,7 @@ function waitForTcp(port, timeoutMs = devServer.startupTimeoutMs) {
 async function shutdown(code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
+  process.exitCode = code;
   for (const child of children.slice().reverse()) {
     await stopChild(child);
   }

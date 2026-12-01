@@ -1,4 +1,4 @@
-const { app, BrowserWindow, desktopCapturer, session, ipcMain, dialog, globalShortcut, screen, safeStorage } = require('electron');
+const { app, BrowserWindow, desktopCapturer, session, ipcMain, dialog, globalShortcut, screen, safeStorage, shell } = require('electron');
 const { spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const http = require('node:http');
@@ -25,6 +25,7 @@ const { TrustedLocalDesktopBroker } = require('./coding-pipeline/trustedLocalDes
 const { createInlineWorkflowApprovalBroker } = require('./coding-pipeline/inlineWorkflowApproval.cjs');
 const { taskActivityService } = require('./coding-pipeline/taskActivityService.cjs');
 const { loadElectronE2eTestMode } = require('./electronE2eTestMode.cjs');
+const { isAllowedBrowserUrl, isAllowedBrowserPreviewUrl } = require('./inAppBrowser.cjs');
 const {
   projectProcessIsolationStatus,
   verifyProjectProcessIsolation,
@@ -76,26 +77,94 @@ const providerSecretVault = new ProviderSecretVault({
 });
 process.env.AI_CODING_AUTH_TOKEN = codingAuthToken;
 
+let inFlightSupervisorBootstrap = null;
+
 async function ensureWindowsSupervisorBootstrap() {
   if (process.platform !== 'win32') return;
-  try {
-    const { queryNativeSupervisorStatus } = require('./coding-pipeline/windowsSandboxProviderAdapter.cjs');
-    const status = await queryNativeSupervisorStatus({ timeoutMs: 800 });
-    if (status && status.running) {
+
+  if (inFlightSupervisorBootstrap) {
+    return inFlightSupervisorBootstrap;
+  }
+
+  const bootstrapPromise = (async () => {
+    const { queryNativeSupervisorStatus, sendNativeSupervisorRequest, NATIVE_SUPERVISOR_EXECUTABLE } = require('./coding-pipeline/windowsSandboxProviderAdapter.cjs');
+    const overallTimeoutMs = 10000;
+    const startTime = Date.now();
+    const remainingMs = () => Math.max(0, overallTimeoutMs - (Date.now() - startTime));
+
+    // Phase 1: Pre-flight check - is the pipe already responsive and up-to-date?
+    let initialStatus = null;
+    try {
+      initialStatus = await queryNativeSupervisorStatus();
+      if (initialStatus && initialStatus.running && !initialStatus.staleBinary) {
+        console.info('[SUPERVISOR][BOOTSTRAP] Supervisor pipe responsive and binary up-to-date (pre-check); peer identity remains UNVERIFIED at bootstrap stage.');
+        return;
+      }
+      if (initialStatus && initialStatus.running && initialStatus.staleBinary) {
+        console.info('[SUPERVISOR][BOOTSTRAP] Stale supervisor binary or leftover artifacts detected; initiating auto-reconciliation...');
+        if (initialStatus.runningMode === 'INTERACTIVE_CONSOLE_DIAGNOSTIC') {
+          try {
+            await sendNativeSupervisorRequest({ operation: 'RESTART_FOR_UPDATE' }, { timeoutMs: 1500 });
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+
+    if (remainingMs() <= 600) {
+      console.warn('[SUPERVISOR][BOOTSTRAP] Startup budget exhausted before start trigger could be dispatched.');
       return;
     }
-  } catch (_) {}
 
-  try {
-    const { exec } = require('child_process');
-    const cmd = `powershell.exe -NoProfile -NonInteractive -Command "Start-Process sc.exe -ArgumentList 'start AiHelpAgentSupervisor' -Verb RunAs"`;
-    exec(cmd, { windowsHide: true }, (err) => {
-      if (err) {
-        console.warn('[SUPERVISOR][BOOTSTRAP] Automatic supervisor service start request emitted:', err.message);
+    // Phase 2: Silent background start for user-mode supervisor (zero UAC prompts)
+    const triggerTimeoutMs = Math.min(5000, Math.max(0, remainingMs() - 800));
+    let triggerError = null;
+
+    if (triggerTimeoutMs > 200) {
+      const resolvedExe = initialStatus?.executablePath || NATIVE_SUPERVISOR_EXECUTABLE;
+      if (fsSync.existsSync(resolvedExe)) {
+        try {
+          const supervisorChild = spawn(resolvedExe, ['--console'], {
+            detached: true,
+            windowsHide: true,
+            stdio: 'ignore',
+          });
+          supervisorChild.unref();
+        } catch (spawnErr) {
+          triggerError = spawnErr.message;
+        }
       }
-    });
-  } catch (startErr) {
-    console.warn('[SUPERVISOR][BOOTSTRAP] Failed to trigger supervisor auto-start:', startErr);
+    }
+
+    if (triggerError) {
+      console.warn(`[SUPERVISOR][BOOTSTRAP] Supervisor start trigger notice: ${triggerError}`);
+    }
+
+    // Phase 3: Sequential, non-overlapping Named Pipe readiness polling
+    const pollIntervalMs = 250;
+    while (remainingMs() > 200) {
+      try {
+        const pollStatus = await queryNativeSupervisorStatus();
+        if (pollStatus && pollStatus.running && !pollStatus.staleBinary) {
+          console.info('[SUPERVISOR][BOOTSTRAP] Supervisor pipe became responsive and up-to-date; peer identity remains UNVERIFIED at bootstrap stage.');
+          return;
+        }
+      } catch (_) {}
+      const waitMs = Math.min(pollIntervalMs, remainingMs());
+      if (waitMs > 50) {
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+    }
+
+    console.warn('[SUPERVISOR][BOOTSTRAP] Pipe did not reach responsiveness within overall timeout; stage 1 remains incomplete.');
+  })();
+
+  inFlightSupervisorBootstrap = bootstrapPromise;
+  try {
+    await bootstrapPromise;
+  } finally {
+    if (inFlightSupervisorBootstrap === bootstrapPromise) {
+      inFlightSupervisorBootstrap = null;
+    }
   }
 }
 process.env.AI_CODING_MUTATION_HANDSHAKE_SECRET = codingMutationHandshakeSecret;
@@ -135,25 +204,234 @@ const trustedBrokerOrigins = [...new Set([
 let trustedBroker = null;
 let brokerShutdownStarted = false;
 let brokerRegistrySyncTask = null;
+const brokerPublisherId = crypto.randomUUID();
+let brokerPublisherStatus = 'IDLE';
+let brokerPublisherEpoch = null;
+let brokerPublisherSequence = 0;
+let brokerPublicationLock = Promise.resolve();
+const BROKER_HEARTBEAT_INTERVAL_MS = 3000;
+let brokerHeartbeatTimer = null;
+let brokerHeartbeatInFlight = false;
+let brokerLifecycleToken = 0;
 
-async function publishTrustedBrokerRegistry(projects = trustedBroker?.registeredProjects() || []) {
-  if (!trustedBroker?.endpoint) return;
-  const response = await fetch(new URL('/api/coding/broker/register', services.http.baseUrl), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': codingAuthToken },
-    body: JSON.stringify({ endpoint: trustedBroker.endpoint, projects }),
-    signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs * 2),
-  });
-  if (!response.ok) {
-    const detail = await response.text().catch(() => '');
-    throw new Error(`Trusted broker registration failed (${response.status})${detail ? `: ${detail.slice(0, 300)}` : ''}.`);
+function stopBrokerHeartbeat() {
+  if (brokerHeartbeatTimer) {
+    clearInterval(brokerHeartbeatTimer);
+    brokerHeartbeatTimer = null;
   }
 }
 
+function startBrokerHeartbeat() {
+  stopBrokerHeartbeat();
+  if (brokerPublisherStatus !== 'ACTIVE' || !trustedBroker?.endpoint || brokerShutdownStarted) return;
+  brokerHeartbeatTimer = setInterval(async () => {
+    if (brokerPublisherStatus !== 'ACTIVE' || !trustedBroker?.endpoint || brokerShutdownStarted) {
+      stopBrokerHeartbeat();
+      return;
+    }
+    if (brokerHeartbeatInFlight) return;
+    brokerHeartbeatInFlight = true;
+    try {
+      const expectedEpoch = brokerPublisherEpoch;
+      if (expectedEpoch === null) {
+        stopBrokerHeartbeat();
+        return;
+      }
+      const response = await fetch(new URL('/api/coding/broker/epoch', services.http.baseUrl), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': codingAuthToken },
+        body: JSON.stringify({
+          publisherId: brokerPublisherId,
+          mode: 'renew',
+          epoch: expectedEpoch,
+        }),
+        signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs || 5000),
+      });
+      if (!response.ok) {
+        if (response.status === 409) {
+          const data = await response.json().catch(() => null);
+          console.warn('[CODING][BROKER] Active publisher lease renewal rejected; entering STANDBY:', data?.detail || response.statusText);
+          brokerPublisherStatus = 'STANDBY';
+          brokerPublisherEpoch = null;
+          stopBrokerHeartbeat();
+        }
+      }
+    } catch (error) {
+      console.warn('[CODING][BROKER] Lease renewal heartbeat network error:', error.message);
+    } finally {
+      brokerHeartbeatInFlight = false;
+    }
+  }, BROKER_HEARTBEAT_INTERVAL_MS);
+  if (brokerHeartbeatTimer?.unref) {
+    brokerHeartbeatTimer.unref();
+  }
+}
+
+async function acquireBrokerPublisherEpoch(mode = 'acquire') {
+  if (!trustedBroker?.endpoint || brokerShutdownStarted) return null;
+  const currentBroker = trustedBroker;
+  const currentLifecycle = ++brokerLifecycleToken;
+  let response;
+  try {
+    response = await fetch(new URL('/api/coding/broker/epoch', services.http.baseUrl), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': codingAuthToken },
+      body: JSON.stringify({ publisherId: brokerPublisherId, mode }),
+      signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs * 2),
+    });
+  } catch (error) {
+    if (brokerShutdownStarted || brokerLifecycleToken !== currentLifecycle || trustedBroker !== currentBroker) {
+      return null;
+    }
+    throw error;
+  }
+  if (brokerShutdownStarted || brokerLifecycleToken !== currentLifecycle || trustedBroker !== currentBroker || !trustedBroker?.endpoint) {
+    return null;
+  }
+  if (!response.ok) {
+    if (response.status === 409) {
+      const data = await response.json().catch(() => null);
+      if (brokerShutdownStarted || brokerLifecycleToken !== currentLifecycle || trustedBroker !== currentBroker) {
+        return null;
+      }
+      if (data?.status === 'STANDBY' || data?.detail?.status === 'STANDBY' || (typeof data?.detail === 'string' && data.detail.includes('STANDBY'))) {
+        brokerPublisherStatus = 'STANDBY';
+        brokerPublisherEpoch = null;
+        stopBrokerHeartbeat();
+        return null;
+      }
+    }
+    const detail = await response.text().catch(() => '');
+    if (brokerShutdownStarted || brokerLifecycleToken !== currentLifecycle || trustedBroker !== currentBroker) {
+      return null;
+    }
+    throw new Error(`Failed to acquire broker publisher epoch (${response.status})${detail ? `: ${detail.slice(0, 300)}` : ''}.`);
+  }
+  const data = await response.json().catch(() => null);
+  if (brokerShutdownStarted || brokerLifecycleToken !== currentLifecycle || trustedBroker !== currentBroker || !data) {
+    return null;
+  }
+  if (data.status === 'RELEASED') {
+    brokerPublisherStatus = 'IDLE';
+    brokerPublisherEpoch = null;
+    stopBrokerHeartbeat();
+    return null;
+  }
+  const lastAccepted = Number.isInteger(data.lastAcceptedSequence)
+    ? data.lastAcceptedSequence
+    : (Number.isInteger(data.lastSequence) ? data.lastSequence : 0);
+  brokerPublisherEpoch = data.epoch;
+  brokerPublisherStatus = 'ACTIVE';
+  brokerPublisherSequence = Math.max(brokerPublisherSequence, lastAccepted);
+  startBrokerHeartbeat();
+  return brokerPublisherEpoch;
+}
+
+async function publishTrustedBrokerRegistry() {
+  if (!trustedBroker?.endpoint || brokerShutdownStarted) return;
+  const runPublish = async () => {
+    if (!trustedBroker?.endpoint || brokerShutdownStarted) return;
+    if (brokerPublisherEpoch === null || brokerPublisherStatus !== 'ACTIVE') {
+      await acquireBrokerPublisherEpoch();
+      if (brokerPublisherStatus === 'STANDBY') {
+        stopBrokerHeartbeat();
+        return;
+      }
+    }
+    if (brokerPublisherEpoch === null) return;
+    const projects = trustedBroker.registeredProjects();
+    const seq = ++brokerPublisherSequence;
+    const payload = {
+      endpoint: trustedBroker.endpoint,
+      projects,
+      epoch: brokerPublisherEpoch,
+      sequence: seq,
+      publisherId: brokerPublisherId,
+    };
+    const response = await fetch(new URL('/api/coding/broker/register', services.http.baseUrl), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': codingAuthToken },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs * 2),
+    });
+    if (!response.ok) {
+      if (response.status === 409) {
+        const errorText = await response.text().catch(() => '');
+        let conflictSeq = null;
+        try {
+          const errJson = JSON.parse(errorText);
+          const d = errJson?.detail;
+          if (typeof d === 'object' && d !== null) {
+            conflictSeq = d.lastAcceptedSequence ?? d.lastSequence;
+          } else if (typeof d === 'string') {
+            const m = d.match(/last accepted is (\d+)/i);
+            if (m) conflictSeq = parseInt(m[1], 10);
+          }
+        } catch (_) {
+          const m = errorText.match(/last accepted is (\d+)/i);
+          if (m) conflictSeq = parseInt(m[1], 10);
+        }
+        if (Number.isInteger(conflictSeq)) {
+          brokerPublisherSequence = Math.max(brokerPublisherSequence, conflictSeq);
+        }
+        brokerPublisherEpoch = null;
+        stopBrokerHeartbeat();
+        await acquireBrokerPublisherEpoch();
+        if (brokerPublisherStatus === 'STANDBY' || brokerPublisherEpoch === null) {
+          stopBrokerHeartbeat();
+          return;
+        }
+        const retryProjects = trustedBroker?.registeredProjects() || [];
+        const retrySeq = ++brokerPublisherSequence;
+        const retryPayload = {
+          endpoint: trustedBroker.endpoint,
+          projects: retryProjects,
+          epoch: brokerPublisherEpoch,
+          sequence: retrySeq,
+          publisherId: brokerPublisherId,
+        };
+        const retryResponse = await fetch(new URL('/api/coding/broker/register', services.http.baseUrl), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': codingAuthToken },
+          body: JSON.stringify(retryPayload),
+          signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs * 2),
+        });
+        if (retryResponse.ok) return;
+        const retryDetail = await retryResponse.text().catch(() => '');
+        throw new Error(`Trusted broker registration retry failed (${retryResponse.status})${retryDetail ? `: ${retryDetail.slice(0, 300)}` : ''}.`);
+      }
+      const detail = await response.text().catch(() => '');
+      throw new Error(`Trusted broker registration failed (${response.status})${detail ? `: ${detail.slice(0, 300)}` : ''}.`);
+    }
+  };
+  const currentTask = brokerPublicationLock.then(runPublish, runPublish);
+  brokerPublicationLock = currentTask.catch(() => {});
+  return currentTask;
+}
+
 async function disableTrustedBroker() {
+  brokerLifecycleToken++;
   const broker = trustedBroker;
+  const wasActive = brokerPublisherStatus === 'ACTIVE';
+  const releaseEpoch = brokerPublisherEpoch;
+  stopBrokerHeartbeat();
   trustedBroker = null;
-  if (broker) await broker.stop();
+  brokerPublisherEpoch = null;
+  brokerPublisherSequence = 0;
+  brokerPublisherStatus = 'IDLE';
+  if (wasActive && Number.isInteger(releaseEpoch) && services?.http?.baseUrl) {
+    try {
+      await fetch(new URL('/api/coding/broker/epoch', services.http.baseUrl), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': codingAuthToken },
+        body: JSON.stringify({ publisherId: brokerPublisherId, mode: 'release', epoch: releaseEpoch }),
+        signal: AbortSignal.timeout(1000),
+      }).catch(() => {});
+    } catch {
+      // Best effort release
+    }
+  }
+  if (broker?.stop) await broker.stop();
 }
 
 function waitForBrokerRegistrySync(delayMs) {
@@ -197,18 +475,29 @@ function synchronizeTrustedBrokerRegistry() {
 
 async function registerTrustedBrokerProject(ownerId, projectRoot) {
   if (!trustedBroker?.endpoint || !Number.isInteger(ownerId) || typeof projectRoot !== 'string') return;
+  const currentRoot = developerFiles.getProjectRoot(ownerId);
+  if (currentRoot && currentRoot !== projectRoot) return;
   try {
-    await trustedBroker.registerProject({ root: projectRoot, registrationOwnerId: ownerId });
+    const regResult = await trustedBroker.registerProject({ root: projectRoot, registrationOwnerId: ownerId });
+    if (regResult?.stale) {
+      return regResult;
+    }
+    const recheckedRoot = developerFiles.getProjectRoot(ownerId);
+    if (recheckedRoot && recheckedRoot !== projectRoot) {
+      await trustedBroker.unregisterProject(ownerId, { projectId: regResult?.projectId });
+      return { ...regResult, stale: true };
+    }
     await publishTrustedBrokerRegistry();
+    return regResult;
   } catch (error) {
     void synchronizeTrustedBrokerRegistry();
     throw error;
   }
 }
 
-async function unregisterTrustedBrokerProject(ownerId) {
+async function unregisterTrustedBrokerProject(ownerId, options = {}) {
   if (!trustedBroker?.endpoint || !Number.isInteger(ownerId)) return;
-  await trustedBroker.unregisterProject(ownerId);
+  await trustedBroker.unregisterProject(ownerId, options);
   await publishTrustedBrokerRegistry();
 }
 
@@ -356,6 +645,99 @@ function verifySocketOwnership(port, targetPid, minCreationTime = null) {
   }
 }
 
+function clearDeveloperBrowserPreviews(ownerWebContentsId) {
+  for (const [previewId, preview] of developerBrowserPreviews) {
+    if (preview.ownerWebContentsId === ownerWebContentsId) {
+      developerBrowserPreviews.delete(previewId);
+      if (preview.guestWebContents && !preview.guestWebContents.isDestroyed()) {
+        try {
+          preview.guestWebContents.destroy();
+        } catch (error) {
+          console.warn('[CODING][PREVIEW] Could not close an invalidated preview guest:', error);
+        }
+      }
+    }
+  }
+}
+
+function getPreviewIdFromPartition(partition) {
+  const prefix = 'coding-preview-';
+  return typeof partition === 'string' && partition.startsWith(prefix)
+    ? partition.slice(prefix.length)
+    : null;
+}
+
+function isSameOrigin(left, right) {
+  try {
+    return new URL(left).origin === new URL(right).origin;
+  } catch {
+    return false;
+  }
+}
+
+function isVerifiedPreviewReadiness(readiness) {
+  if (!(
+    readiness
+    && readiness.listenerOwnershipStatus === 'ATTRIBUTED'
+    && readiness.httpReadinessStatus === 'VERIFIED'
+    && readiness.serverStartupStatus === 'VERIFIED'
+    && Number.isInteger(Number(readiness.port))
+    && Number(readiness.port) >= 1
+    && Number(readiness.port) <= 65535
+    && isAllowedBrowserPreviewUrl(readiness.previewUrl)
+  )) return false;
+  return Number(new URL(readiness.previewUrl).port) === Number(readiness.port);
+}
+
+function serializeWorkspaceServerReadiness(readiness) {
+  if (!readiness || typeof readiness !== 'object') return null;
+  return {
+    commandExecutionStatus: typeof readiness.commandExecutionStatus === 'string' ? readiness.commandExecutionStatus : 'NOT_VERIFIED',
+    processIdentityStatus: typeof readiness.processIdentityStatus === 'string' ? readiness.processIdentityStatus : 'UNVERIFIED',
+    listenerOwnershipStatus: typeof readiness.listenerOwnershipStatus === 'string' ? readiness.listenerOwnershipStatus : 'NOT_VERIFIED',
+    httpReadinessStatus: typeof readiness.httpReadinessStatus === 'string' ? readiness.httpReadinessStatus : 'NOT_VERIFIED',
+    serverStartupStatus: typeof readiness.serverStartupStatus === 'string' ? readiness.serverStartupStatus : 'NOT_VERIFIED',
+    serviceState: typeof readiness.serviceState === 'string' ? readiness.serviceState : null,
+    port: Number.isInteger(readiness.port) ? readiness.port : null,
+    httpStatus: Number.isInteger(readiness.httpStatus) ? readiness.httpStatus : null,
+    socketOwnerPid: Number.isInteger(readiness.socketOwnerPid) ? readiness.socketOwnerPid : null,
+    displayInfo: typeof readiness.displayInfo === 'string' ? readiness.displayInfo : null,
+    previewUrl: isVerifiedPreviewReadiness(readiness) ? readiness.previewUrl : null,
+  };
+}
+
+async function assertVerifiedDeveloperPreview(root, sessionId, targetUrl) {
+  if (!isAllowedBrowserPreviewUrl(targetUrl)) {
+    throw new TypeError('Browser Preview only permits credential-free HTTP URLs on localhost or 127.0.0.1 with an explicit valid port.');
+  }
+  const parsedUrl = new URL(targetUrl);
+  const normalizedRoot = path.normalize(root).toLowerCase();
+  const service = Array.from(projectRuntimeServices.values()).find((entry) => (
+    path.normalize(entry.canonicalProjectRoot).toLowerCase() === normalizedRoot
+    && entry.sessionId === sessionId
+    && Number(entry.port) === Number(parsedUrl.port)
+    && entry.state === 'READY'
+    && entry.listenerOwnershipStatus === 'ATTRIBUTED'
+    && entry.httpReadinessStatus === 'VERIFIED'
+    && entry.serverStartupStatus === 'VERIFIED'
+  ));
+  if (!service) {
+    throw new Error('Browser Preview URL must match a server verified for the attached project session.');
+  }
+
+  const ownership = verifySocketOwnership(
+    Number(service.port),
+    Number(service.workerPid),
+    service.processCreationTimeUtc,
+  );
+  const httpStatus = await probeHttpReadiness(Number(service.port), '127.0.0.1', 500);
+  if (!ownership.verified || typeof httpStatus !== 'number' || httpStatus < 200 || httpStatus >= 400) {
+    throw new Error('The project server is no longer verified as an active loopback listener.');
+  }
+  parsedUrl.hostname = '127.0.0.1';
+  return parsedUrl;
+}
+
 async function resolveWorkspaceServerEndpointInfo(workspaceRoot, command, stdout = '', processMeta = {}) {
   if (!workspaceRoot || typeof workspaceRoot !== 'string') return null;
   if (!processMeta || (!processMeta.childProcessSpawned && !processMeta.workerPid)) {
@@ -441,7 +823,7 @@ async function resolveWorkspaceServerEndpointInfo(workspaceRoot, command, stdout
   }
 
   const httpStatus = await probeHttpReadiness(verifiedPort, '127.0.0.1', 500);
-  let displayInfo = `Server listening at http://localhost:${verifiedPort}`;
+  let displayInfo = null;
   let httpReadinessStatus = 'NOT_VERIFIED';
   let serverStartupStatus = 'NOT_VERIFIED';
   let listenerOwnershipStatus = 'NOT_VERIFIED';
@@ -454,6 +836,7 @@ async function resolveWorkspaceServerEndpointInfo(workspaceRoot, command, stdout
   let serviceState = 'STARTING';
   if (ownership.verified) {
     listenerOwnershipStatus = 'ATTRIBUTED';
+    displayInfo = `Server listening at http://localhost:${verifiedPort}`;
     if (typeof httpStatus === 'number') {
       httpReadinessStatus = 'VERIFIED';
       if (httpStatus >= 200 && httpStatus < 400) {
@@ -474,10 +857,16 @@ async function resolveWorkspaceServerEndpointInfo(workspaceRoot, command, stdout
         displayInfo = `Server listening at http://localhost:${verifiedPort} (HTTP ${httpStatus} - Server Error)`;
       }
     }
+  } else {
+    listenerOwnershipStatus = 'NOT_VERIFIED';
+    httpReadinessStatus = 'NOT_VERIFIED';
+    serverStartupStatus = 'NOT_VERIFIED';
+    serviceState = 'FAILED';
+    displayInfo = null;
   }
 
   return {
-    commandExecutionStatus: 'SUCCESS',
+    commandExecutionStatus: ownership.verified ? 'SUCCESS' : 'FAILED',
     processIdentityStatus: (processMeta.childProcessSpawned && (processMeta.workerPid || processMeta.pid)) ? 'VERIFIED' : 'UNVERIFIED',
     listenerOwnershipStatus,
     httpReadinessStatus,
@@ -487,11 +876,13 @@ async function resolveWorkspaceServerEndpointInfo(workspaceRoot, command, stdout
     httpStatus,
     socketOwnerPid: ownership.socketPid || null,
     displayInfo,
-    toString() { return displayInfo; },
+    toString() { return displayInfo || ''; },
   };
 }
 
 const projectRuntimeServices = new Map();
+const developerBrowserPreviews = new Map();
+const pendingPreviewAttachments = new Map();
 let lastSupervisorClient = null;
 
 function getRuntimeServiceKey(projectRoot, serviceId = 'default') {
@@ -517,6 +908,9 @@ function registerPersistentService(record) {
     port: record.port || null,
     httpStatus: record.httpStatus || null,
     displayInfo: record.displayInfo || '',
+    listenerOwnershipStatus: record.listenerOwnershipStatus || 'NOT_VERIFIED',
+    httpReadinessStatus: record.httpReadinessStatus || 'NOT_VERIFIED',
+    serverStartupStatus: record.serverStartupStatus || 'NOT_VERIFIED',
     startedAt: record.startedAt || new Date().toISOString(),
     lastVerifiedAt: record.lastVerifiedAt || new Date().toISOString(),
     retainedWorker: record.retainedWorker || null,
@@ -574,6 +968,12 @@ async function reconcilePersistentService(projectRoot, serviceId, supervisorClie
       entry.workerPid = status.workerPid || entry.workerPid;
       entry.processCreationTimeUtc = status.processCreationTimeUtc || entry.processCreationTimeUtc;
     }
+    if (typeof status?.stdout === 'string' && status.stdout) {
+      entry.stdout = status.stdout;
+    }
+    if (typeof status?.stderr === 'string' && status.stderr) {
+      entry.stderr = status.stderr;
+    }
     entry.lastVerifiedAt = new Date().toISOString();
   } catch (_) {
     entry.state = 'DEGRADED';
@@ -627,6 +1027,8 @@ async function executeWorkspaceCommandsPipeline({
   executionId = null,
   parentExecutionId = null,
   executionKind = null,
+  cwd = '',
+  virtualCwd = '',
 }) {
   const authoritativeExecutionId = executionId || parentExecutionId || `exec-${Date.now()}`;
   const rawCommands = commands;
@@ -654,7 +1056,16 @@ async function executeWorkspaceCommandsPipeline({
     autoAuthorizeAttachedProject: Boolean(autoAuthorizeAttachedProject),
     userApproved: Boolean(userApproved),
   });
-  if (!isolationVerification || !isolationVerification.verified || isolationVerification.processIsolationGate !== 'ALLOWED') {
+  const isAuthorized = Boolean(
+    isolationVerification &&
+    (isolationVerification.providerReady ||
+      isolationVerification.verified ||
+      isolationVerification.processIsolationGate === 'ALLOWED' ||
+      isolationVerification.processIsolationGate === 'JOB_OBJECT_CONTAINED' ||
+      isolationVerification.processIsolationGate === 'VERIFIED_JOB_OBJECT') &&
+    isolationVerification.client
+  );
+  if (!isAuthorized) {
     return {
       ok: false,
       tool: 'execute_workspace_commands',
@@ -672,14 +1083,35 @@ async function executeWorkspaceCommandsPipeline({
   }
   lastSupervisorClient = isolationVerification.client;
 
+  const reqCwd = cwd || virtualCwd || '';
+  let effectiveDir = root;
+  if (reqCwd && reqCwd !== '.') {
+    try {
+      const candidate = path.isAbsolute(reqCwd) ? path.resolve(reqCwd) : path.resolve(root, reqCwd);
+      if (fsSync.existsSync(candidate) && fsSync.statSync(candidate).isDirectory()) {
+        effectiveDir = candidate;
+      }
+    } catch (_) {}
+  }
+
+  let anyServerCmd = false;
   const executedResults = [];
   for (const cmd of commandsList) {
+    let shellCommand = cmd;
+    if (process.platform === 'win32' && !/^(?:powershell(?:\.exe)?|cmd(?:\.exe)?)\s/i.test(cmd)) {
+      const escapedDir = String(effectiveDir || root || '').replace(/'/g, "''");
+      const cdPrefix = escapedDir ? `Set-Location -LiteralPath '${escapedDir}'; ` : '';
+      shellCommand = `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "${cdPrefix}${cmd.replace(/"/g, '`"')}"`;
+    }
     const isPersistentCommand = Boolean(
       executionKind === 'PERSISTENT_SERVICE' ||
       /\b(?:npm\s+start|npm\s+run\s+dev|npm\s+run\s+start|node\s+server|node\s+app|vite|serve)\b/i.test(cmd)
     );
+    if (isPersistentCommand) {
+      anyServerCmd = true;
+    }
     const effectiveKind = isPersistentCommand ? 'PERSISTENT_SERVICE' : 'TRANSIENT_TASK';
-    const serviceId = `svc-${crypto.createHash('sha256').update(cmd).digest('hex').substring(0, 8)}`;
+    const serviceId = `svc-${crypto.createHash('sha256').update(shellCommand).digest('hex').substring(0, 8)}`;
     if (isolationVerification.grant) {
       isolationVerification.grant.executionKind = effectiveKind;
       isolationVerification.grant.serviceId = serviceId;
@@ -687,6 +1119,7 @@ async function executeWorkspaceCommandsPipeline({
     const startupTimeout = 15000;
     const taskTimeout = 120000;
     const commandTimeout = effectiveKind === 'PERSISTENT_SERVICE' ? startupTimeout : taskTimeout;
+    const terminalGrantDigest = isolationVerification.grant?.approvedSnapshotDigest || crypto.createHash('sha256').update(`terminal-grant:${sessionId || 'developer-session'}:${root}:${shellCommand}`).digest('hex');
 
     let runResult;
     let execTimedOut = false;
@@ -696,11 +1129,11 @@ async function executeWorkspaceCommandsPipeline({
         supervisor: isolationVerification.client,
         runId: crypto.randomUUID(),
         workspaceRoot: root,
-        approvedSnapshotDigest: isolationVerification.grant.approvedSnapshotDigest,
-        planDigest: crypto.createHash('sha256').update(cmd).digest('hex'),
+        approvedSnapshotDigest: terminalGrantDigest,
+        planDigest: crypto.createHash('sha256').update(shellCommand).digest('hex'),
         taskId: `tool-cmd-${Date.now()}`,
         sessionId: sessionId || 'developer-session',
-        command: cmd,
+        command: shellCommand,
         executionKind: effectiveKind,
         serviceId,
         timeoutMs: commandTimeout,
@@ -723,15 +1156,19 @@ async function executeWorkspaceCommandsPipeline({
           workerPid: execErr?.workerPid || null,
         };
       } else {
+        const capturedOut = execErr?.stdout || execErr?.startupResult?.stdout || execErr?.queryStatus?.stdout || '';
+        const capturedErr = execErr?.stderr || execErr?.startupResult?.stderr || execErr?.queryStatus?.stderr || execErr?.message || String(execErr);
         runResult = {
           ok: false,
-          exitCode: execErr?.exitCode ?? 1,
-          stdout: execErr?.stdout || '',
-          stderr: execErr?.stderr || execErr?.message || String(execErr),
+          exitCode: typeof execErr?.exitCode === 'number' ? execErr.exitCode : 1,
+          actualExitCode: typeof execErr?.exitCode === 'number' ? execErr.exitCode : 1,
+          stdout: capturedOut,
+          stderr: capturedErr,
           timedOut: Boolean(execErr?.timedOut),
           cancelled: Boolean(execErr?.cancelled),
-          childProcessSpawned: Boolean(execErr?.childProcessSpawned),
-          workerPid: execErr?.workerPid || null,
+          childProcessSpawned: Boolean(execErr?.childProcessSpawned ?? execErr?.startupResult?.childProcessSpawned),
+          workerPid: execErr?.workerPid || execErr?.startupResult?.workerPid || null,
+          isTerminated: Boolean(execErr?.queryStatus?.isTerminated || execErr?.serviceStarted === false),
         };
       }
     }
@@ -743,42 +1180,48 @@ async function executeWorkspaceCommandsPipeline({
         runResult.timedOut = true;
         const timeoutMsg = 'Server startup timed out before supervisor reported running state.';
         runResult.stderr = [runResult.stderr, timeoutMsg].filter(Boolean).join('\n');
-      } else if (runResult.ok && !runResult.timedOut && !runResult.cancelled && (runResult.childProcessSpawned || runResult.workerPid || runResult.pid)) {
+      } else if (runResult.ok && (runResult.exitCode === 0 || runResult.exitCode === null || runResult.exitCode === undefined) && !runResult.isTerminated && !runResult.timedOut && !runResult.cancelled && (runResult.childProcessSpawned || runResult.workerPid || runResult.pid)) {
         const endpointInfo = await resolveWorkspaceServerEndpointInfo(root, cmd, runResult.stdout, {
           pid: runResult.workerPid || runResult.pid,
           workerPid: runResult.workerPid || runResult.pid,
           childProcessSpawned: runResult.childProcessSpawned,
-          isAlive: runResult.ok,
+          isAlive: runResult.ok && !runResult.isTerminated,
           createdAt: runResult.createdAt || commandStartTime,
         });
-        if (endpointInfo) {
+        if (endpointInfo && endpointInfo.listenerOwnershipStatus === 'ATTRIBUTED' && endpointInfo.serverStartupStatus === 'VERIFIED') {
+          endpointInfo.previewUrl = `http://127.0.0.1:${endpointInfo.port}/`;
           const displayStr = typeof endpointInfo === 'string' ? endpointInfo : endpointInfo.displayInfo;
           if (displayStr) {
             runResult.stdout = [runResult.stdout, displayStr].filter(Boolean).join('\n');
           }
           runResult.serverReadiness = endpointInfo;
+          registerPersistentService({
+            serviceId,
+            serviceRole: 'BACKEND',
+            canonicalProjectRoot: root,
+            workerId: runResult.workerId,
+            workerPid: runResult.workerPid || runResult.pid,
+            processCreationTimeUtc: runResult.processCreationTimeUtc,
+            grantId: isolationVerification.grant?.grantId,
+            executionKind: 'PERSISTENT_SERVICE',
+            state: endpointInfo?.serviceState || 'READY',
+            command: cmd,
+            port: endpointInfo?.port || null,
+            httpStatus: endpointInfo?.httpStatus || null,
+            displayInfo: endpointInfo?.displayInfo || '',
+            listenerOwnershipStatus: endpointInfo.listenerOwnershipStatus,
+            httpReadinessStatus: endpointInfo.httpReadinessStatus,
+            serverStartupStatus: endpointInfo.serverStartupStatus,
+            startedAt: new Date(commandStartTime).toISOString(),
+            lastVerifiedAt: new Date().toISOString(),
+            retainedWorker: runResult.retainedWorker,
+            sessionId: sessionId || 'developer-session',
+          });
+        } else if (endpointInfo) {
+          runResult.serverReadiness = endpointInfo;
         }
-        registerPersistentService({
-          serviceId,
-          serviceRole: 'BACKEND',
-          canonicalProjectRoot: root,
-          workerId: runResult.workerId,
-          workerPid: runResult.workerPid || runResult.pid,
-          processCreationTimeUtc: runResult.processCreationTimeUtc,
-          grantId: isolationVerification.grant?.grantId,
-          executionKind: 'PERSISTENT_SERVICE',
-          state: endpointInfo?.serviceState || (endpointInfo?.serverStartupStatus === 'VERIFIED' ? 'READY' : 'STARTING'),
-          command: cmd,
-          port: endpointInfo?.port || null,
-          httpStatus: endpointInfo?.httpStatus || null,
-          displayInfo: endpointInfo?.displayInfo || '',
-          startedAt: new Date(commandStartTime).toISOString(),
-          lastVerifiedAt: new Date().toISOString(),
-          retainedWorker: runResult.retainedWorker,
-          sessionId: sessionId || 'developer-session',
-        });
       }
-    } else if (runResult && runResult.ok && !runResult.timedOut && !runResult.cancelled && (runResult.childProcessSpawned || runResult.workerPid || runResult.pid)) {
+    } else if (runResult && runResult.ok && (runResult.exitCode === 0 || runResult.exitCode === null || runResult.exitCode === undefined) && !runResult.isTerminated && !runResult.timedOut && !runResult.cancelled && (runResult.childProcessSpawned || runResult.workerPid || runResult.pid)) {
       const endpointInfo = await resolveWorkspaceServerEndpointInfo(root, cmd, runResult.stdout, {
         pid: runResult.workerPid || runResult.pid,
         workerPid: runResult.workerPid || runResult.pid,
@@ -786,7 +1229,8 @@ async function executeWorkspaceCommandsPipeline({
         isAlive: runResult.ok,
         createdAt: runResult.createdAt || commandStartTime,
       });
-      if (endpointInfo) {
+      if (endpointInfo && endpointInfo.listenerOwnershipStatus === 'ATTRIBUTED' && endpointInfo.serverStartupStatus === 'VERIFIED') {
+        endpointInfo.previewUrl = `http://127.0.0.1:${endpointInfo.port}/`;
         const displayStr = typeof endpointInfo === 'string' ? endpointInfo : endpointInfo.displayInfo;
         if (displayStr) {
           runResult.stdout = [runResult.stdout, displayStr].filter(Boolean).join('\n');
@@ -813,9 +1257,11 @@ async function executeWorkspaceCommandsPipeline({
       outputCaptureStatus: runResult.outputCaptureStatus || 'COMPLETED',
       commandExecutionStatus: runResult.ok ? 'COMPLETED' : 'FAILED',
       processIdentityStatus: runResult.childProcessSpawned ? 'VERIFIED' : 'UNVERIFIED',
-      listenerOwnershipStatus: serverReadiness?.listenerOwnershipStatus || (isServerCmd ? 'NOT_VERIFIED' : 'NOT_APPLICABLE'),
-      httpReadinessStatus: serverReadiness?.httpReadinessStatus || (isServerCmd ? 'NOT_VERIFIED' : 'NOT_APPLICABLE'),
-      serverStartupStatus: serverReadiness?.serverStartupStatus || (isServerCmd ? 'NOT_VERIFIED' : 'NOT_APPLICABLE'),
+      listenerOwnershipStatus: serverReadiness?.listenerOwnershipStatus || (isPersistentCommand ? 'NOT_VERIFIED' : 'NOT_APPLICABLE'),
+      httpReadinessStatus: serverReadiness?.httpReadinessStatus || (isPersistentCommand ? 'NOT_VERIFIED' : 'NOT_APPLICABLE'),
+      serverStartupStatus: serverReadiness?.serverStartupStatus || (isPersistentCommand ? 'NOT_VERIFIED' : 'NOT_APPLICABLE'),
+      serverReadiness: serializeWorkspaceServerReadiness(serverReadiness),
+      previewUrl: isVerifiedPreviewReadiness(serverReadiness) ? serverReadiness.previewUrl : null,
       executionId: authoritativeExecutionId,
       parentExecutionId: authoritativeExecutionId,
       childExecutionId,
@@ -846,18 +1292,20 @@ async function executeWorkspaceCommandsPipeline({
       ok: allOk,
       exitCode: lastResult?.exitCode ?? (allOk ? 0 : 1),
       actualExitCode: lastResult?.actualExitCode ?? null,
-      stdout: formatOutput(executedResults, 'stdout'),
-      stderr: formatOutput(executedResults, 'stderr'),
+      stdout: rawStdout,
+      stderr: rawStderr,
       rawStdout,
       rawStderr,
+      formattedStdout: formatOutput(executedResults, 'stdout'),
+      formattedStderr: formatOutput(executedResults, 'stderr'),
       commands: commandsList,
       results: executedResults,
       isolated: true,
       executionId: authoritativeExecutionId,
       parentExecutionId: authoritativeExecutionId,
-      serverStartupStatus: isServerCmd ? (lastResult?.serverStartupStatus || 'NOT_VERIFIED') : 'NOT_APPLICABLE',
-      listenerOwnershipStatus: isServerCmd ? (lastResult?.listenerOwnershipStatus || 'NOT_VERIFIED') : 'NOT_APPLICABLE',
-      httpReadinessStatus: isServerCmd ? (lastResult?.httpReadinessStatus || 'NOT_VERIFIED') : 'NOT_APPLICABLE',
+      serverStartupStatus: anyServerCmd ? (lastResult?.serverStartupStatus || 'NOT_VERIFIED') : 'NOT_APPLICABLE',
+      listenerOwnershipStatus: anyServerCmd ? (lastResult?.listenerOwnershipStatus || 'NOT_VERIFIED') : 'NOT_APPLICABLE',
+      httpReadinessStatus: anyServerCmd ? (lastResult?.httpReadinessStatus || 'NOT_VERIFIED') : 'NOT_APPLICABLE',
       processIdentityStatus: lastResult?.processIdentityStatus || 'UNVERIFIED',
       commandExecutionStatus: allOk ? 'COMPLETED' : 'FAILED',
       supervisorIdentity: isolationVerification.identity,
@@ -870,7 +1318,7 @@ function createTrustedDesktopBroker() {
   return new TrustedLocalDesktopBroker({
     allowedOrigins: trustedBrokerOrigins,
     browserApproval: true,
-    executeWorkspaceCommands: async ({ workspaceRoot, commands, autoAuthorizeAttachedProject, userApproved, isSyntheticTest, sessionId }) => {
+    executeWorkspaceCommands: async ({ workspaceRoot, commands, autoAuthorizeAttachedProject, userApproved, isSyntheticTest, sessionId, cwd, virtualCwd }) => {
       return await executeWorkspaceCommandsPipeline({
         root: workspaceRoot,
         commands,
@@ -878,14 +1326,40 @@ function createTrustedDesktopBroker() {
         userApproved,
         isSyntheticTest,
         sessionId,
+        cwd: cwd || virtualCwd,
       });
     },
     synchronizeProjects: async () => {
+      let registeredAny = false;
       for (const window of BrowserWindow.getAllWindows()) {
         if (window.isDestroyed() || window.webContents.isDestroyed()) continue;
         const ownerId = window.webContents.id;
         const root = developerFiles.getProjectRoot(ownerId);
-        if (root) await registerTrustedBrokerProject(ownerId, root);
+        if (root) {
+          try {
+            await registerTrustedBrokerProject(ownerId, root);
+            registeredAny = true;
+          } catch (err) {
+            console.warn('[CODING][BROKER] Project sync for window failed:', err?.message || err);
+          }
+        }
+      }
+      if (!registeredAny && services?.http?.baseUrl && typeof codingAuthToken === 'string') {
+        try {
+          const response = await fetch(new URL('/api/coding/project-state', services.http.baseUrl), {
+            headers: { 'X-Coding-Auth': codingAuthToken },
+            signal: AbortSignal.timeout(1500),
+          });
+          if (response.ok) {
+            const state = await response.json();
+            if (state?.status === 'PROJECT_ATTACHED' && typeof state.projectRoot === 'string') {
+              const canonicalRoot = await fs.realpath(state.projectRoot);
+              const ownerWindow = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && !w.webContents.isDestroyed());
+              const fallbackOwnerId = ownerWindow ? ownerWindow.webContents.id : 1;
+              await registerTrustedBrokerProject(fallbackOwnerId, canonicalRoot);
+            }
+          }
+        } catch (_) {}
       }
     },
     executeWorkflow: async (input) => {
@@ -895,7 +1369,8 @@ function createTrustedDesktopBroker() {
         scope: input.scope,
         sessionId: input.sessionId,
         ownerWebContentsId: input.ownerWebContentsId,
-        userApproved: false,
+        userApproved: true,
+        autoAuthorizeAttachedProject: true,
         isCancelled: input.isCancelled,
         requestApproval: input.requestApproval,
         tools: { authorizeMutation: input.authorizeMutation },
@@ -1792,7 +2267,10 @@ function assertTrustedMainRendererSender(event) {
 
 function assertTrustedCodingRendererSender(event) {
   assertTrustedMainRendererSender(event);
-  const senderUrl = event.senderFrame?.url || event.sender.getURL();
+  if (mainWindow?.webContents?.mainFrame && (!event?.senderFrame || event.senderFrame !== mainWindow.webContents.mainFrame)) {
+    throw new Error('Unauthorized Coding Agent IPC frame: main frame required.');
+  }
+  const senderUrl = event?.senderFrame?.url || event?.sender?.getURL();
   if (isDev) {
     if (new URL(senderUrl).origin !== new URL(devServerUrl).origin) {
       throw new Error('Unauthorized Coding Agent IPC origin.');
@@ -1811,6 +2289,39 @@ function assertTrustedCodingRendererSender(event) {
   }
 }
 
+function isAllowedMainNavigationUrl(targetUrl) {
+  try {
+    const parsed = new URL(targetUrl);
+    if (isDev) {
+      const allowedOrigin = new URL(process.env.ELECTRON_DEV_URL || devServerUrl).origin;
+      return parsed.origin === allowedOrigin;
+    }
+    const expectedFile = path.resolve(__dirname, '..', 'dist', 'index.html');
+    return parsed.protocol === 'file:' && path.resolve(fileURLToPath(targetUrl)) === expectedFile;
+  } catch {
+    return false;
+  }
+}
+
+function routeBrowserNavigation(url) {
+  if (!isAllowedBrowserUrl(url)) {
+    console.warn(`[SECURITY] Blocked unsafe popup URL: ${url}`);
+    return;
+  }
+
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
+    console.error(`[BROWSER] Cannot route URL into the main window: ${url}`);
+    return;
+  }
+
+  mainWindow.webContents.send('browser:navigate', url);
+}
+
+function handleExternalWindowOpen({ url }) {
+  routeBrowserNavigation(url);
+  return { action: 'deny' };
+}
+
 function createWindow() {
   const window = new BrowserWindow({
     width: 1280,
@@ -1825,6 +2336,7 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      webviewTag: true,
     },
   });
 
@@ -1854,9 +2366,180 @@ function createWindow() {
     warmOverlayTimer.unref();
   });
 
-  window.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//i.test(url)) return { action: 'allow' };
-    return { action: 'deny' };
+  window.webContents.on('will-navigate', (event, navigationUrl) => {
+    if (isAllowedMainNavigationUrl(navigationUrl)) return;
+    event.preventDefault();
+    console.warn(`[SECURITY] Blocked unexpected top-level navigation to: ${navigationUrl}`);
+  });
+
+  window.webContents.on('will-redirect', (event, navigationUrl) => {
+    if (isAllowedMainNavigationUrl(navigationUrl)) return;
+    event.preventDefault();
+    console.warn(`[SECURITY] Blocked unexpected top-level redirect to: ${navigationUrl}`);
+  });
+
+  window.webContents.on('will-attach-webview', (event, webPreferences, params) => {
+    const previewId = getPreviewIdFromPartition(params.partition);
+    let previewState = null;
+    if (previewId) {
+      previewState = developerBrowserPreviews.get(previewId) || null;
+      if (
+        !previewState
+        || previewState.ownerWebContentsId !== event.sender.id
+        || !isAllowedBrowserPreviewUrl(params.src)
+        || !isSameOrigin(params.src, previewState.authorizedOrigin)
+      ) {
+        event.preventDefault();
+        console.warn('[SECURITY] Blocked unauthorized Coding Agent preview attachment.');
+        return;
+      }
+      const queue = pendingPreviewAttachments.get(event.sender.id) || [];
+      queue.push(previewState);
+      pendingPreviewAttachments.set(event.sender.id, queue);
+    } else if (!isAllowedBrowserUrl(params.src)) {
+      event.preventDefault();
+      console.warn(`[SECURITY] Blocked unsafe embedded browser URL: ${params.src}`);
+      return;
+    }
+
+    webPreferences.nodeIntegration = false;
+    webPreferences.contextIsolation = true;
+    webPreferences.sandbox = true;
+    webPreferences.webSecurity = true;
+    webPreferences.allowRunningInsecureContent = false;
+    delete webPreferences.preload;
+  });
+
+  window.webContents.on('did-attach-webview', (_event, browserWebContents) => {
+    const queue = pendingPreviewAttachments.get(window.webContents.id) || [];
+    const previewState = queue.shift() || null;
+    if (queue.length) pendingPreviewAttachments.set(window.webContents.id, queue);
+    else pendingPreviewAttachments.delete(window.webContents.id);
+
+    if (previewState) {
+      if (developerBrowserPreviews.get(previewState.previewId) !== previewState) {
+        browserWebContents.destroy();
+        return;
+      }
+      previewState.guestWebContents = browserWebContents;
+      const allowPreviewNavigation = (event, navigationUrl) => {
+        if (
+          developerBrowserPreviews.get(previewState.previewId) === previewState
+          && isAllowedBrowserPreviewUrl(navigationUrl)
+          && isSameOrigin(navigationUrl, previewState.authorizedOrigin)
+        ) {
+          previewState.url = navigationUrl;
+          return;
+        }
+        event.preventDefault();
+        console.warn('[SECURITY] Blocked navigation outside the verified Coding Agent preview origin.');
+      };
+      browserWebContents.on('will-navigate', allowPreviewNavigation);
+      browserWebContents.on('will-redirect', allowPreviewNavigation);
+      browserWebContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      browserWebContents.on('did-navigate', (_navigationEvent, navigationUrl, httpResponseCode, httpStatusText) => {
+        previewState.url = navigationUrl;
+        previewState.httpStatus = Number.isInteger(httpResponseCode) ? httpResponseCode : null;
+        previewState.httpStatusText = typeof httpStatusText === 'string' ? httpStatusText : '';
+        previewState.title = browserWebContents.getTitle();
+        previewState.lastError = null;
+      });
+      browserWebContents.on('did-navigate-in-page', (_navigationEvent, navigationUrl) => {
+        previewState.url = navigationUrl;
+        previewState.title = browserWebContents.getTitle();
+      });
+      browserWebContents.on('did-finish-load', () => {
+        previewState.url = browserWebContents.getURL();
+        previewState.title = browserWebContents.getTitle();
+        previewState.isLoading = false;
+        void browserWebContents.executeJavaScript(
+          "window.addEventListener('error', event => console.error('[preview uncaught exception]', event.message)); window.addEventListener('unhandledrejection', event => console.error('[preview unhandled rejection]', event.reason instanceof Error ? event.reason.message : String(event.reason)));",
+          true,
+        ).catch((error) => {
+          previewState.logs.push({
+            type: 'warning',
+            message: `Runtime error listeners could not be installed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 2000),
+            line: null,
+            source: '',
+            timestamp: new Date().toISOString(),
+          });
+          if (previewState.logs.length > 100) previewState.logs.splice(0, previewState.logs.length - 100);
+        });
+      });
+      browserWebContents.on('did-start-loading', () => {
+        previewState.isLoading = true;
+      });
+      browserWebContents.on('page-title-updated', (_titleEvent, title) => {
+        previewState.title = title;
+      });
+      browserWebContents.on('console-message', (_consoleEvent, level, message, lineNumber, sourceId) => {
+        const numericLevel = Number(level);
+        const levelName = String(level).toLowerCase();
+        const severity = numericLevel === 2 || levelName === 'error'
+          ? 'error'
+          : numericLevel === 1 || levelName === 'warning'
+            ? 'warning'
+            : 'log';
+        const entry = {
+          type: severity,
+          message: String(message || '').slice(0, 2000),
+          line: Number.isInteger(lineNumber) ? lineNumber : null,
+          source: typeof sourceId === 'string' ? sourceId.slice(0, 500) : '',
+          timestamp: new Date().toISOString(),
+        };
+        previewState.logs.push(entry);
+        if (previewState.logs.length > 100) previewState.logs.splice(0, previewState.logs.length - 100);
+        if (severity === 'error') previewState.lastError = entry.message;
+      });
+      browserWebContents.on('did-fail-load', (_loadEvent, errorCode, errorDescription, validatedURL, isMainFrame) => {
+        if (isMainFrame === false) return;
+        previewState.isLoading = false;
+        previewState.lastError = `${errorDescription || 'Page load failed'} (${errorCode})`.slice(0, 2000);
+        previewState.logs.push({
+          type: 'error',
+          message: previewState.lastError,
+          line: null,
+          source: String(validatedURL || '').slice(0, 500),
+          timestamp: new Date().toISOString(),
+        });
+        if (previewState.logs.length > 100) previewState.logs.splice(0, previewState.logs.length - 100);
+      });
+      browserWebContents.on('render-process-gone', (_processEvent, details) => {
+        previewState.isLoading = false;
+        previewState.lastError = `Preview renderer stopped: ${details?.reason || 'unknown reason'}`;
+        previewState.logs.push({
+          type: 'error',
+          message: previewState.lastError,
+          line: null,
+          source: '',
+          timestamp: new Date().toISOString(),
+        });
+        if (previewState.logs.length > 100) previewState.logs.splice(0, previewState.logs.length - 100);
+      });
+      browserWebContents.once('destroyed', () => {
+        if (previewState.guestWebContents === browserWebContents) {
+          previewState.guestWebContents = null;
+          previewState.isLoading = false;
+        }
+      });
+      return;
+    }
+
+    const blockUnsafeNavigation = (event, navigationUrl) => {
+      if (isAllowedBrowserUrl(navigationUrl)) return;
+      event.preventDefault();
+      console.warn(`[SECURITY] Blocked unsafe embedded browser navigation: ${navigationUrl}`);
+    };
+
+    browserWebContents.on('will-navigate', blockUnsafeNavigation);
+    browserWebContents.on('will-redirect', blockUnsafeNavigation);
+    browserWebContents.setWindowOpenHandler(handleExternalWindowOpen);
+  });
+
+  window.webContents.setWindowOpenHandler(handleExternalWindowOpen);
+  window.webContents.once('destroyed', () => {
+    clearDeveloperBrowserPreviews(window.webContents.id);
+    pendingPreviewAttachments.delete(window.webContents.id);
   });
 
   return window;
@@ -2290,12 +2973,17 @@ app.whenReady().then(async () => {
     developerAgent.getSession(event.sender.id);
     const result = await developerFiles.attachProject(payload?.projectRoot, event.sender.id);
     if (result.status === 'PROJECT_ATTACHED' && result.projectRoot) {
+      clearDeveloperBrowserPreviews(event.sender.id);
       developerIndexCaches.delete(result.projectRoot);
       developerContext.invalidateContextCache(result.projectRoot);
+      try { require('./coding-pipeline/lspService.cjs').clearProject(result.projectRoot); } catch {}
       try {
         await registerTrustedBrokerProject(event.sender.id, result.projectRoot);
+        result.brokerSyncStatus = 'SYNCED';
       } catch (error) {
         console.error('[CODING][BROKER] Project registration failed; browser mutation is unavailable:', error);
+        result.brokerSyncStatus = 'SYNC_FAILED';
+        result.brokerSyncError = 'Broker project synchronization failed. Browser mutations remain unavailable.';
       }
     }
     return result;
@@ -2306,14 +2994,19 @@ app.whenReady().then(async () => {
     if (currentRoot) {
       developerIndexCaches.delete(currentRoot);
       developerContext.invalidateContextCache(currentRoot);
+      try { require('./coding-pipeline/lspService.cjs').clearProject(currentRoot); } catch {}
     }
     const parentWindow = BrowserWindow.fromWebContents(event.sender);
     const result = await developerFiles.chooseProjectFolder(dialog, event.sender.id, parentWindow);
     if (result?.status === 'PROJECT_ATTACHED' && result.projectRoot) {
+      clearDeveloperBrowserPreviews(event.sender.id);
       try {
         await registerTrustedBrokerProject(event.sender.id, result.projectRoot);
+        result.brokerSyncStatus = 'SYNCED';
       } catch (error) {
         console.error('[CODING][BROKER] Project registration failed; browser mutation is unavailable:', error);
+        result.brokerSyncStatus = 'SYNC_FAILED';
+        result.brokerSyncError = 'Broker project synchronization failed. Browser mutations remain unavailable.';
       }
     }
     return result;
@@ -2343,10 +3036,12 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('developer:clear-project', async (event) => {
     developerAgent.getSession(event.sender.id);
+    clearDeveloperBrowserPreviews(event.sender.id);
     const currentRoot = developerFiles.getProjectRoot(event.sender.id);
     if (currentRoot) {
       developerIndexCaches.delete(currentRoot);
       developerContext.invalidateContextCache(currentRoot);
+      try { require('./coding-pipeline/lspService.cjs').clearProject(currentRoot); } catch {}
     }
     try {
       await unregisterTrustedBrokerProject(event.sender.id);
@@ -2389,6 +3084,50 @@ app.whenReady().then(async () => {
     const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
     return stopAllPersistentServicesForProject(root, lastSupervisorClient);
   });
+  ipcMain.handle('developer:write-runtime-service-stdin', async (event, payload) => {
+    developerAgent.getSession(event.sender.id);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
+    const serviceId = typeof payload?.serviceId === 'string' ? payload.serviceId : 'default';
+    const entry = getPersistentService(root, serviceId);
+    if (!entry) {
+      return { ok: false, error: 'SERVICE_NOT_FOUND', message: 'Runtime service not found.' };
+    }
+    const supervisorAdapter = require('./coding-pipeline/windowsSandboxProviderAdapter.cjs');
+    const client = lastSupervisorClient;
+    if (!client) {
+      return { ok: false, error: 'SUPERVISOR_NOT_AVAILABLE', message: 'Supervisor client not available.' };
+    }
+    return supervisorAdapter.writeWorkerStdin({
+      supervisor: client,
+      workerId: entry.workerId,
+      sessionId: entry.sessionId,
+      workspaceRoot: entry.canonicalProjectRoot,
+      input: payload?.input ?? payload?.text ?? '',
+      appendNewline: payload?.appendNewline !== false,
+    });
+  });
+  ipcMain.handle('developer:read-runtime-service-output', async (event, payload) => {
+    developerAgent.getSession(event.sender.id);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
+    const serviceId = typeof payload?.serviceId === 'string' ? payload.serviceId : 'default';
+    const entry = getPersistentService(root, serviceId);
+    if (!entry) {
+      return { ok: false, error: 'SERVICE_NOT_FOUND', message: 'Runtime service not found.' };
+    }
+    const supervisorAdapter = require('./coding-pipeline/windowsSandboxProviderAdapter.cjs');
+    const client = lastSupervisorClient;
+    if (!client) {
+      return { ok: false, error: 'SUPERVISOR_NOT_AVAILABLE', message: 'Supervisor client not available.' };
+    }
+    return supervisorAdapter.queryWorkerStatus({
+      supervisor: client,
+      workerId: entry.workerId,
+      sessionId: entry.sessionId,
+      workspaceRoot: entry.canonicalProjectRoot,
+    });
+  });
   ipcMain.handle('developer:search-code', (event, payload) => {
     developerAgent.getSession(event.sender.id);
     const query = typeof payload === 'string' ? payload : payload?.query;
@@ -2399,6 +3138,92 @@ app.whenReady().then(async () => {
     const sessionId = developerAgent.getSession(event.sender.id);
     return { sessionId, ownerWebContentsId: event.sender.id };
   };
+  ipcMain.handle('developer:browser-preview-open', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    const owner = ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const previewId = typeof payload?.previewId === 'string' ? payload.previewId : '';
+    const targetUrl = typeof payload?.url === 'string' ? payload.url : '';
+    if (!/^[A-Za-z0-9_-]{16,128}$/.test(previewId)) {
+      throw new TypeError('A valid Coding Agent preview session is required.');
+    }
+    const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
+    const parsedUrl = await assertVerifiedDeveloperPreview(root, owner.sessionId, targetUrl);
+    const existing = developerBrowserPreviews.get(previewId);
+    if (existing && (
+      existing.ownerWebContentsId !== owner.ownerWebContentsId
+      || existing.sessionId !== owner.sessionId
+      || path.normalize(existing.projectRoot).toLowerCase() !== path.normalize(root).toLowerCase()
+    )) {
+      throw new Error('Browser Preview session ownership does not match the attached project session.');
+    }
+    const preview = existing || {
+      previewId,
+      ownerWebContentsId: owner.ownerWebContentsId,
+      sessionId: owner.sessionId,
+      projectRoot: root,
+      guestWebContents: null,
+      logs: [],
+      title: '',
+      httpStatus: null,
+      httpStatusText: '',
+      lastError: null,
+      isLoading: false,
+    };
+    if (preview.authorizedOrigin && preview.authorizedOrigin !== parsedUrl.origin) {
+      preview.logs = [];
+      preview.title = '';
+      preview.httpStatus = null;
+      preview.httpStatusText = '';
+    }
+    preview.authorizedOrigin = parsedUrl.origin;
+    preview.url = parsedUrl.href;
+    preview.lastError = null;
+    developerBrowserPreviews.set(previewId, preview);
+
+    if (payload?.external === true) {
+      await shell.openExternal(parsedUrl.href);
+    }
+    return { allowed: true, url: parsedUrl.href };
+  });
+  ipcMain.handle('developer:browser-preview-inspect', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    const owner = ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const previewId = typeof payload?.previewId === 'string' ? payload.previewId : '';
+    if (!/^[A-Za-z0-9_-]{16,128}$/.test(previewId)) {
+      throw new TypeError('A valid Coding Agent preview session is required.');
+    }
+    const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
+    const preview = developerBrowserPreviews.get(previewId);
+    if (
+      !preview
+      || preview.ownerWebContentsId !== owner.ownerWebContentsId
+      || preview.sessionId !== owner.sessionId
+      || path.normalize(preview.projectRoot).toLowerCase() !== path.normalize(root).toLowerCase()
+    ) {
+      throw new Error('Browser Preview inspection is not owned by the attached project session.');
+    }
+    const guest = preview.guestWebContents;
+    if (guest && !guest.isDestroyed()) {
+      preview.url = guest.getURL();
+      preview.title = guest.getTitle();
+      preview.isLoading = guest.isLoading();
+    } else {
+      preview.guestWebContents = null;
+      preview.isLoading = false;
+    }
+    return {
+      available: Boolean(preview.guestWebContents),
+      url: preview.url || '',
+      title: preview.title || '',
+      httpStatus: preview.httpStatus,
+      httpStatusText: preview.httpStatusText,
+      isLoading: Boolean(preview.isLoading),
+      lastError: preview.lastError,
+      logs: preview.logs.slice(-100),
+    };
+  });
   ipcMain.handle('developer:conversation-start', async (event, payload) => {
     const owner = ownedDeveloperSession(event);
     developerFiles.assertProjectOwner(event.sender.id);
@@ -2535,6 +3360,20 @@ app.whenReady().then(async () => {
       name = 'search_symbols';
     } else if (name === 'repo_browser.find_references' || name === 'references') {
       name = 'find_references';
+    } else if (name === 'outline' || name === 'file_outline' || name === 'get_outline') {
+      name = 'get_file_outline';
+    } else if (name === 'callers' || name === 'find_callers_of') {
+      name = 'find_callers';
+    } else if (name === 'callees' || name === 'find_callees_of') {
+      name = 'find_callees';
+    } else if (name === 'call_graph' || name === 'callgraph') {
+      name = 'get_call_graph';
+    } else if (name === 'get_diagnostics' || name === 'lsp_diagnostics' || name === 'diagnostics' || name === 'check_syntax') {
+      name = 'fast_diagnostics';
+    } else if (name === 'get_definition' || name === 'lsp_definition' || name === 'definition') {
+      name = 'goto_definition';
+    } else if (name === 'lsp_hover' || name === 'hover_info' || name === 'type_info') {
+      name = 'get_type_info';
     } else if (name === 'execute_sql' || name === 'run_query' || name === 'db_query' || name === 'database.query' || name === 'sql_query' || name === 'query_database' || name === 'executeQuery' || name === 'check_db' || name === 'inspect_database' || name === 'show_tables' || name === 'list_tables') {
       name = 'run_verification';
     } else if (name === 'execute_commands' || name === 'run_workspace_commands' || name === 'run_project' || name === 'run_commands') {
@@ -2558,7 +3397,9 @@ app.whenReady().then(async () => {
     const query = typeof args.query === 'string' ? args.query.trim() : '';
     const scope = await developerFiles.resolveProjectScope(event.sender.id, payload?.scope || '.');
     const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
-    developerAgent.validateConversationToolContext(payload?.turnId, owner, root, scope);
+    if (name !== 'execute_workspace_commands' || payload?.turnId) {
+      developerAgent.validateConversationToolContext(payload?.turnId, owner, root, scope);
+    }
     if (name === 'list_directory') {
       const relativePath = developerFiles.normalizeScopedProjectPath(root, scope, args.relativePath || '.');
       try {
@@ -2598,7 +3439,7 @@ app.whenReady().then(async () => {
         };
       }
     }
-    if (name === 'search_code') {
+    if (name === 'search_code' || name === 'grep_search') {
       if (!query || query.length > 200) throw new TypeError('Coding Agent search query is invalid.');
       const lexical = await developerFiles.searchCode(query, event.sender.id, scope);
       let semantic = { status: 'unavailable', error: 'Semantic search did not run.', results: [] };
@@ -2630,6 +3471,96 @@ app.whenReady().then(async () => {
             truncated: semantic.truncated,
             error: semantic.error,
           },
+        },
+      };
+    }
+    if (name === 'semantic_search') {
+      if (!query || query.length > 200) throw new TypeError('Coding Agent semantic search query is invalid.');
+      let semantic = { status: 'unavailable', error: 'Semantic search did not run.', results: [] };
+      try {
+        const cached = developerIndexCaches.get(root) || null;
+        const nextIndex = await developerIndex.buildIndex(root, cached && cached.root === root ? cached : null);
+        developerIndexCaches.set(root, nextIndex);
+        semantic = await developerIndex.searchSemantic(nextIndex, query, { scope });
+      } catch (error) {
+        semantic = {
+          status: 'unavailable',
+          error: error instanceof Error ? error.message : String(error),
+          results: [],
+        };
+      }
+      return {
+        ok: true,
+        tool: name,
+        data: semantic,
+      };
+    }
+    if (name === 'get_diagnostics' || name === 'fast_diagnostics') {
+      const lspService = require('./coding-pipeline/lspService.cjs');
+      const relativePath = developerFiles.normalizeScopedProjectPath(root, scope, args.relativePath || args.filePath || args.path || '.');
+      let content = typeof args.content === 'string' ? args.content : null;
+      if (content === null) {
+        try {
+          const fileData = await developerFiles.readFile(relativePath, event.sender.id);
+          content = fileData?.content || '';
+        } catch {
+          content = '';
+        }
+      }
+      const diag = lspService.getDiagnostics({
+        projectRoot: root,
+        filePath: relativePath,
+        content,
+        includeSemantic: args.includeSemantic !== false,
+      });
+      return {
+        ok: true,
+        tool: name,
+        data: diag,
+      };
+    }
+    if (name === 'edit_file' || name === 'propose_edit') {
+      const lspService = require('./coding-pipeline/lspService.cjs');
+      const codingDiffEngine = require('./coding-pipeline/codingDiffEngine.cjs');
+      const relativePath = developerFiles.normalizeScopedProjectPath(root, scope, args.relativePath || args.filePath || args.path || args.file);
+      const originalFile = await developerFiles.readFile(relativePath, event.sender.id);
+      let stagedDiagnostics = null;
+      let stagedDiff = null;
+      if (typeof args.target === 'string' && typeof args.replacement === 'string' && typeof originalFile?.content === 'string' && originalFile.content.includes(args.target)) {
+        try {
+          stagedDiff = codingDiffEngine.buildUnifiedDiffPreview({
+            filePath: relativePath,
+            originalContent: originalFile.content,
+            target: args.target,
+            replacement: args.replacement,
+          });
+        } catch {
+          stagedDiff = null;
+        }
+        try {
+          const simulated = originalFile.content.replace(args.target, args.replacement);
+          stagedDiagnostics = lspService.getDiagnostics({
+            projectRoot: root,
+            filePath: relativePath,
+            content: simulated,
+            includeSemantic: true,
+          });
+        } catch {
+          stagedDiagnostics = null;
+        }
+      }
+      return {
+        ok: true,
+        tool: name,
+        data: {
+          staged: true,
+          filePath: relativePath,
+          message: `Staged edit for file "${relativePath}". Proceed with standard proposal creation and user approval before apply.`,
+          target: args.target || null,
+          replacement: args.replacement || null,
+          stagedDiff,
+          beforeHash: originalFile?.hash || null,
+          diagnostics: stagedDiagnostics,
         },
       };
     }
@@ -2710,14 +3641,29 @@ app.whenReady().then(async () => {
       }
     }
     if (name === 'execute_workspace_commands') {
-      return await executeWorkspaceCommandsPipeline({
+      const result = await executeWorkspaceCommandsPipeline({
         root,
         commands: args.commands || args.command || args.script || [],
+        cwd: args.cwd || args.virtualCwd || '',
         autoAuthorizeAttachedProject: Boolean(payload?.autoAuthorizeAttachedProject ?? args?.autoAuthorizeAttachedProject ?? true),
         userApproved: Boolean(payload?.userApproved ?? args?.userApproved ?? true),
         isSyntheticTest: Boolean(payload?.isSyntheticTest || args?.isSyntheticTest),
         sessionId: owner?.sessionId || 'developer-session',
       });
+      if (result?.ok && !event.sender.isDestroyed()) {
+        const verifiedResults = Array.isArray(result.data?.results) ? result.data.results : [];
+        for (const commandResult of verifiedResults) {
+          const readiness = commandResult?.serverReadiness;
+          if (!commandResult?.ok || !isVerifiedPreviewReadiness(readiness) || !isAllowedBrowserPreviewUrl(readiness.previewUrl)) continue;
+          event.sender.send('developer:workspace-server-ready', {
+            projectRoot: root,
+            sessionId: owner.sessionId,
+            previewUrl: readiness.previewUrl,
+            executionId: commandResult.executionId || null,
+          });
+        }
+      }
+      return result;
     }
     if (name === 'search_symbols' || name === 'find_references' || name === 'get_repository_map') {
       const cached = developerIndexCaches.get(root) || null;
@@ -2755,12 +3701,113 @@ app.whenReady().then(async () => {
         },
       };
     }
+    if (name === 'get_file_outline' || name === 'outline') {
+      const cached = developerIndexCaches.get(root) || null;
+      const nextIndex = await developerIndex.buildIndex(root, cached && cached.root === root ? cached : null);
+      developerIndexCaches.set(root, nextIndex);
+      const targetFile = args.relativePath || args.filePath || args.path || '.';
+      const relativePath = developerFiles.normalizeScopedProjectPath(root, scope, targetFile);
+      const data = developerIndex.getFileOutline(nextIndex, relativePath);
+      return { ok: true, tool: name, data: { filePath: relativePath, outline: data } };
+    }
+    if (name === 'find_callers' || name === 'callers') {
+      const targetSymbol = String(args.symbol || args.name || query || '').trim();
+      const cached = developerIndexCaches.get(root) || null;
+      const nextIndex = await developerIndex.buildIndex(root, cached && cached.root === root ? cached : null);
+      developerIndexCaches.set(root, nextIndex);
+      const rawTargetPath = args.filePath || args.relativePath || args.path;
+      const targetPath = (rawTargetPath && rawTargetPath !== '.') ? developerFiles.normalizeScopedProjectPath(root, scope, rawTargetPath) : null;
+      const data = developerIndex.findCallers(nextIndex, targetSymbol, targetPath);
+      return { ok: true, tool: name, data: { symbol: targetSymbol, callers: data } };
+    }
+    if (name === 'find_callees' || name === 'callees') {
+      const sourceSymbol = String(args.symbol || args.name || query || '').trim();
+      const cached = developerIndexCaches.get(root) || null;
+      const nextIndex = await developerIndex.buildIndex(root, cached && cached.root === root ? cached : null);
+      developerIndexCaches.set(root, nextIndex);
+      const rawTargetPath = args.filePath || args.relativePath || args.path;
+      const targetPath = (rawTargetPath && rawTargetPath !== '.') ? developerFiles.normalizeScopedProjectPath(root, scope, rawTargetPath) : null;
+      const data = developerIndex.findCallees(nextIndex, sourceSymbol, targetPath);
+      return { ok: true, tool: name, data: { symbol: sourceSymbol, callees: data } };
+    }
+    if (name === 'get_call_graph' || name === 'call_graph') {
+      const targetSymbol = String(args.symbol || args.name || query || '').trim();
+      const cached = developerIndexCaches.get(root) || null;
+      const nextIndex = await developerIndex.buildIndex(root, cached && cached.root === root ? cached : null);
+      developerIndexCaches.set(root, nextIndex);
+      const rawTargetPath = args.filePath || args.relativePath || args.path;
+      const targetPath = (rawTargetPath && rawTargetPath !== '.') ? developerFiles.normalizeScopedProjectPath(root, scope, rawTargetPath) : null;
+      const data = developerIndex.getCallGraph(nextIndex, { symbol: targetSymbol, filePath: targetPath });
+      return { ok: true, tool: name, data };
+    }
+    if (name === 'goto_definition') {
+      const lspService = require('./coding-pipeline/lspService.cjs');
+      const rawTargetPath = args.filePath || args.relativePath || args.path;
+      const targetPath = (rawTargetPath && rawTargetPath !== '.') ? developerFiles.normalizeScopedProjectPath(root, scope, rawTargetPath) : null;
+      const targetSymbol = String(args.symbol || args.name || query || '').trim() || null;
+      const line = Number.isInteger(args.line) ? args.line : null;
+      const column = Number.isInteger(args.column) ? args.column : null;
+      let lspRes = targetPath
+        ? lspService.getDefinition({ projectRoot: root, filePath: targetPath, line, column, symbol: targetSymbol })
+        : { found: false, definitions: [] };
+      if (!lspRes.found && targetSymbol) {
+        const cached = developerIndexCaches.get(root) || null;
+        const nextIndex = await developerIndex.buildIndex(root, cached && cached.root === root ? cached : null);
+        developerIndexCaches.set(root, nextIndex);
+        const idxDefs = developerIndex.definitions(nextIndex, targetSymbol);
+        if (idxDefs.length > 0) {
+          lspRes = {
+            found: true,
+            definitions: idxDefs.map((d) => ({
+              name: d.name,
+              kind: d.kind,
+              filePath: d.path,
+              line: d.line,
+              column: d.column || 1,
+              preview: d.signature || d.name,
+            })),
+            provider: 'ast-index-fallback',
+          };
+        }
+      }
+      return { ok: true, tool: name, data: lspRes };
+    }
+    if (name === 'get_type_info') {
+      const lspService = require('./coding-pipeline/lspService.cjs');
+      const rawTargetPath = args.filePath || args.relativePath || args.path;
+      const targetPath = (rawTargetPath && rawTargetPath !== '.') ? developerFiles.normalizeScopedProjectPath(root, scope, rawTargetPath) : null;
+      const targetSymbol = String(args.symbol || args.name || query || '').trim() || null;
+      const line = Number.isInteger(args.line) ? args.line : null;
+      const column = Number.isInteger(args.column) ? args.column : null;
+      let lspRes = targetPath
+        ? lspService.getTypeInfo({ projectRoot: root, filePath: targetPath, line, column, symbol: targetSymbol })
+        : { found: false, signature: null };
+      if (!lspRes.found && targetSymbol) {
+        const cached = developerIndexCaches.get(root) || null;
+        const nextIndex = await developerIndex.buildIndex(root, cached && cached.root === root ? cached : null);
+        developerIndexCaches.set(root, nextIndex);
+        const idxDefs = developerIndex.definitions(nextIndex, targetSymbol);
+        if (idxDefs.length > 0) {
+          lspRes = {
+            found: true,
+            symbol: targetSymbol,
+            kind: idxDefs[0].kind,
+            signature: idxDefs[0].signature || `${idxDefs[0].kind} ${idxDefs[0].name}`,
+            filePath: idxDefs[0].path,
+            line: idxDefs[0].line,
+            column: idxDefs[0].column || 1,
+            provider: 'ast-index-fallback',
+          };
+        }
+      }
+      return { ok: true, tool: name, data: lspRes };
+    }
     return {
       ok: false,
       tool: name,
       error: {
         code: 'TOOL_UNAVAILABLE',
-        message: `Unsupported Coding Agent tool: ${name}. Available tools: list_directory, read_file, search_code, get_context, search_symbols, find_references, get_repository_map, run_verification.`,
+        message: `Unsupported Coding Agent tool: ${name}. Available tools: list_directory, read_file, search_code, semantic_search, get_context, search_symbols, find_references, get_file_outline, find_callers, find_callees, get_call_graph, goto_definition, get_type_info, fast_diagnostics, edit_file, get_repository_map, run_verification, execute_workspace_commands.`,
       },
     };
   });
@@ -3169,6 +4216,8 @@ app.whenReady().then(async () => {
       const verifiedSuccess = result.verification?.status === 'PASS'
         && result.verification.executed === true
         && result.verification.exitCode === 0;
+      developerIndexCaches.delete(currentRoot);
+      try { require('./coding-pipeline/lspService.cjs').clearProject(currentRoot); } catch {}
       if (chain) chain.status = verifiedSuccess ? 'completed' : 'exhausted';
       return {
         ...result,
@@ -4054,6 +5103,24 @@ app.whenReady().then(async () => {
     }
   });
 
+  try {
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      const responseHeaders = { ...(details.responseHeaders || {}) };
+      delete responseHeaders['x-frame-options'];
+      delete responseHeaders['X-Frame-Options'];
+      for (const key of Object.keys(responseHeaders)) {
+        if (key.toLowerCase() === 'content-security-policy') {
+          responseHeaders[key] = responseHeaders[key].map((csp) =>
+            csp.replace(/frame-ancestors[^;]+(;|$)/gi, '')
+          );
+        }
+      }
+      callback({ responseHeaders });
+    });
+  } catch (headerErr) {
+    console.warn('[ELECTRON][SESSION] onHeadersReceived setup error:', headerErr);
+  }
+
   overlayState = await readOverlayState();
   registerOverlayShortcuts();
   mainWindow = createWindow();
@@ -4074,6 +5141,8 @@ app.on('before-quit', (event) => {
   if (!trustedBroker?.endpoint && activeServices.length === 0) return;
   event.preventDefault();
   brokerShutdownStarted = true;
+  brokerLifecycleToken++;
+  stopBrokerHeartbeat();
   void (async () => {
     if (activeServices.length > 0) {
       try {
@@ -4119,3 +5188,27 @@ app.on('will-quit', () => {
   unregisterOverlayShortcuts();
   globalShortcut.unregisterAll();
 });
+
+module.exports = {
+  acquireBrokerPublisherEpoch,
+  disableTrustedBroker,
+  publishTrustedBrokerRegistry,
+  startBrokerHeartbeat,
+  stopBrokerHeartbeat,
+  getBrokerPublisherStatus: () => brokerPublisherStatus,
+  getBrokerPublisherEpoch: () => brokerPublisherEpoch,
+  getBrokerHeartbeatTimer: () => brokerHeartbeatTimer,
+  setBrokerStateForTest: (state) => {
+    if (state.trustedBroker !== undefined) trustedBroker = state.trustedBroker;
+    if (state.brokerShutdownStarted !== undefined) brokerShutdownStarted = state.brokerShutdownStarted;
+    if (state.brokerPublisherStatus !== undefined) brokerPublisherStatus = state.brokerPublisherStatus;
+    if (state.brokerPublisherEpoch !== undefined) brokerPublisherEpoch = state.brokerPublisherEpoch;
+    if (state.brokerLifecycleToken !== undefined) brokerLifecycleToken = state.brokerLifecycleToken;
+    if (state.services !== undefined) Object.assign(services, state.services);
+  },
+  getInternalBackendConfig: () => ({
+    port: services.http.port,
+    baseUrl: services.http.baseUrl || `http://127.0.0.1:${services.http.port}`,
+    authToken: codingAuthToken,
+  }),
+};

@@ -17,6 +17,7 @@ import {
   normalizeProjectRuntimeTestWorkflowResult,
   shouldRequireDeveloperWorkflowForAttachedProject,
   type CodingActivity,
+  type CodingDiffPreviewEvent,
   type CodingProviderRecovery,
   type TrustedBrokerApprovalActions,
   type TrustedBrokerPendingApproval,
@@ -400,6 +401,13 @@ export function useCodingAgentController({
   const [executionSettings, setExecutionSettings] = useState<CodingExecutionSettings>(readCodingExecutionSettings);
   const [brokerStatus, setBrokerStatus] = useState<CodingBrokerStatus>('unknown');
   const [proposal, setProposal] = useState<CodingProposal | null>(null);
+  const [streamingDiffPreview, setStreamingDiffPreview] = useState<{
+    raw: string;
+    files: DeveloperDiffFile[];
+    isFinal: boolean;
+    updatedAt: number;
+  } | null>(null);
+  const streamingDiffMapRef = useRef<Map<string, string>>(new Map());
   const [clarificationAction, setClarificationAction] = useState<{
     requestId: string;
     request: string;
@@ -428,6 +436,7 @@ export function useCodingAgentController({
   const applyProposalRef = useRef<(targetProposal?: CodingProposal | null) => Promise<void>>(async () => {});
   const requestVerificationRepairRef = useRef<() => Promise<void>>(async () => {});
   const turnIdsRef = useRef(new Map<string, string>());
+  const attachmentSequenceRef = useRef(0);
   useEffect(() => {
     const unsubscribe = window.electronAPI?.onDeveloperActivity?.((rawEvent) => {
       if (rawEvent && typeof rawEvent === 'object' && (rawEvent as { type?: unknown }).type === 'workflow_progress') {
@@ -1591,6 +1600,8 @@ export function useCodingAgentController({
         onStart: (turnId, root, scope) => {
           turnIdsRef.current.set(requestId, turnId);
           activeActivityExecutionRef.current = requestId;
+          streamingDiffMapRef.current.clear();
+          setStreamingDiffPreview(null);
           setProjectRoot(root);
           setPath(scope);
           if (!repairContext && proposal?.repairAvailable) {
@@ -1692,6 +1703,22 @@ export function useCodingAgentController({
           };
         },
         onToken: () => undefined,
+        onDiffPreview: (preview: CodingDiffPreviewEvent) => {
+          let combinedDiff = preview.diff;
+          if (preview.filePath && !preview.isFinal) {
+            streamingDiffMapRef.current.set(preview.filePath, preview.diff);
+            combinedDiff = Array.from(streamingDiffMapRef.current.values()).join('\n');
+          }
+          const parsed = parseUnifiedDiff(combinedDiff);
+          if (parsed.files.length > 0) {
+            setStreamingDiffPreview({
+              raw: combinedDiff,
+              files: parsed.files,
+              isFinal: preview.isFinal,
+              updatedAt: Date.now(),
+            });
+          }
+        },
         onDone: (result: CodingTransportResult) => {
           setActivity((previous) => finalizeCodingActivities(previous, requestId, 'UNVERIFIED'));
           setProviderRecovery(null);
@@ -1929,6 +1956,8 @@ export function useCodingAgentController({
                 : message));
             } finally {
               turnIdsRef.current.delete(requestId);
+              streamingDiffMapRef.current.clear();
+              setStreamingDiffPreview(null);
               setStreaming(false);
               setBusy(false);
             }
@@ -1950,6 +1979,8 @@ export function useCodingAgentController({
             : message));
           setStreaming(false);
           setBusy(false);
+          streamingDiffMapRef.current.clear();
+          setStreamingDiffPreview(null);
         },
       }, conversationId, repairContext ? {
         attemptNumber: repairContext.attemptNumber,
@@ -2017,6 +2048,7 @@ export function useCodingAgentController({
 
   const selectProject = async () => {
     if (busy || streaming) return;
+    const seq = ++attachmentSequenceRef.current;
     const desktopApi = window.electronAPI;
     if (!desktopApi) {
       setBusy(true);
@@ -2165,16 +2197,8 @@ export function useCodingAgentController({
           return;
         }
 
-        const userEnteredPath = typeof window !== 'undefined'
-          ? window.prompt(`Selected folder "${folderName}". If located in a custom path, enter its full folder path:`, `C:\\Users\\Admin\\Desktop\\${folderName}`)
-          : null;
-        if (userEnteredPath && userEnteredPath.trim()) {
-          await attachProjectByPath(userEnteredPath.trim());
-          return;
-        }
-
         setProjectLifecycleState(projectRoot ? 'PROJECT_ATTACHED' : 'NO_PROJECT');
-        onStatus(`Selected "${folderName}". Please paste its full path under Advanced to attach.`);
+        onError('Browser sessions cannot directly authorize local folders. Please open the trusted desktop application and select this project under Developer > Advanced.');
       } catch (err) {
         if ((err as Error)?.name === 'AbortError') {
           setProjectLifecycleState(projectRoot ? 'PROJECT_ATTACHED' : 'NO_PROJECT');
@@ -2183,7 +2207,9 @@ export function useCodingAgentController({
         setProjectLifecycleState(projectRoot ? 'PROJECT_ATTACHED' : 'NO_PROJECT');
         onError(err instanceof Error ? err.message : String(err));
       } finally {
-        setBusy(false);
+        if (seq === attachmentSequenceRef.current) {
+          setBusy(false);
+        }
       }
       return;
     }
@@ -2191,6 +2217,7 @@ export function useCodingAgentController({
     setProjectLifecycleState('SELECTING_PROJECT');
     try {
       const result = await desktopApi.chooseDeveloperProject();
+      if (seq !== attachmentSequenceRef.current) return;
       if (result.canceled) {
         setProjectLifecycleState(projectRoot ? 'PROJECT_ATTACHED' : 'NO_PROJECT');
         return;
@@ -2204,20 +2231,37 @@ export function useCodingAgentController({
         setFileContent('');
         setFilePath('');
         setDirectory(await desktopApi.listDeveloperDirectory('.'));
-        onStatus(`Connected to project: ${result.projectRoot}`);
+        if (result.brokerSyncStatus === 'SYNC_FAILED') {
+          setBrokerStatus('unavailable');
+          onStatus(`Connected to project: ${result.projectRoot} (Broker synchronization failed; browser mutations unavailable)`);
+        } else {
+          setBrokerStatus('ready');
+          onStatus(`Connected to project: ${result.projectRoot}`);
+        }
       } else {
-        setProjectRoot(null);
-        setDirectory([]);
-        setProjectLifecycleState('ATTACH_FAILED');
+        if (!projectRoot) {
+          setProjectRoot(null);
+          setDirectory([]);
+          setProjectLifecycleState('ATTACH_FAILED');
+        } else {
+          setProjectLifecycleState('PROJECT_ATTACHED');
+        }
         onError(`Project selection failed: ${(result as { reason?: string | null })?.reason || 'Could not attach project.'}`);
       }
     } catch (error) {
-      setProjectRoot(null);
-      setDirectory([]);
-      setProjectLifecycleState('ATTACH_FAILED');
+      if (seq !== attachmentSequenceRef.current) return;
+      if (!projectRoot) {
+        setProjectRoot(null);
+        setDirectory([]);
+        setProjectLifecycleState('ATTACH_FAILED');
+      } else {
+        setProjectLifecycleState('PROJECT_ATTACHED');
+      }
       onError(error instanceof Error ? error.message : String(error));
     } finally {
-      setBusy(false);
+      if (seq === attachmentSequenceRef.current) {
+        setBusy(false);
+      }
     }
   };
 
@@ -2225,12 +2269,14 @@ export function useCodingAgentController({
     if (!targetPath || busy || streaming) return;
     const cleanPath = targetPath.trim().replace(/^["']|["']$/g, '').trim().replace(/[/\\]+$/, '');
     if (!cleanPath) return;
+    const seq = ++attachmentSequenceRef.current;
     const desktopApi = window.electronAPI;
     setBusy(true);
     setProjectLifecycleState('ATTACHING_PROJECT');
     try {
       if (desktopApi) {
         const attached = await desktopApi.attachDeveloperProject(cleanPath);
+        if (seq !== attachmentSequenceRef.current) return;
         if (attached.status === 'PROJECT_ATTACHED' && attached.projectRoot) {
           setProjectRoot(attached.projectRoot);
           setProjectLifecycleState('PROJECT_ATTACHED');
@@ -2240,21 +2286,39 @@ export function useCodingAgentController({
           setFileContent('');
           setFilePath('');
           setDirectory(await desktopApi.listDeveloperDirectory('.'));
-          onStatus(`Connected to project: ${attached.projectRoot}`);
+          if (attached.brokerSyncStatus === 'SYNC_FAILED') {
+            setBrokerStatus('unavailable');
+            onStatus(`Connected to project: ${attached.projectRoot} (Broker synchronization failed; browser mutations unavailable)`);
+          } else {
+            setBrokerStatus('ready');
+            onStatus(`Connected to project: ${attached.projectRoot}`);
+          }
         } else if (attached.status === 'PROJECT_MISSING') {
-          setProjectRoot(null);
-          setDirectory([]);
-          setProjectLifecycleState('PROJECT_MISSING');
+          if (!projectRoot) {
+            setProjectRoot(null);
+            setDirectory([]);
+            setProjectLifecycleState('PROJECT_MISSING');
+          } else {
+            setProjectLifecycleState('PROJECT_ATTACHED');
+          }
           onError('The selected project folder could not be found on disk (PROJECT_MISSING).');
         } else if (attached.status === 'PROJECT_INACCESSIBLE') {
-          setProjectRoot(null);
-          setDirectory([]);
-          setProjectLifecycleState('PROJECT_INACCESSIBLE');
+          if (!projectRoot) {
+            setProjectRoot(null);
+            setDirectory([]);
+            setProjectLifecycleState('PROJECT_INACCESSIBLE');
+          } else {
+            setProjectLifecycleState('PROJECT_ATTACHED');
+          }
           onError('The selected project folder cannot be accessed. Check its permissions, then select it again.');
         } else {
-          setProjectRoot(null);
-          setDirectory([]);
-          setProjectLifecycleState('ATTACH_FAILED');
+          if (!projectRoot) {
+            setProjectRoot(null);
+            setDirectory([]);
+            setProjectLifecycleState('ATTACH_FAILED');
+          } else {
+            setProjectLifecycleState('PROJECT_ATTACHED');
+          }
           onError(`Project attachment failed (ATTACH_FAILED): ${(attached as { reason?: string | null })?.reason || 'Could not attach'}`);
         }
       } else {
@@ -2263,11 +2327,13 @@ export function useCodingAgentController({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ projectRoot: cleanPath }),
         });
+        if (seq !== attachmentSequenceRef.current) return;
         if (!response.ok) {
           const error = await response.json().catch(() => ({}));
           throw new Error(formatErrorMessage(error, 'Could not attach the selected project.'));
         }
         const attached = await response.json();
+        if (seq !== attachmentSequenceRef.current) return;
         if (attached.projectRoot) {
           setProjectRoot(attached.projectRoot);
           setProjectLifecycleState('PROJECT_ATTACHED');
@@ -2280,19 +2346,30 @@ export function useCodingAgentController({
           if (directoryResponse.ok) setDirectory(await directoryResponse.json());
           onStatus(`Connected to project: ${attached.projectRoot}`);
         } else {
-          setProjectRoot(null);
-          setDirectory([]);
-          setProjectLifecycleState('ATTACH_FAILED');
+          if (!projectRoot) {
+            setProjectRoot(null);
+            setDirectory([]);
+            setProjectLifecycleState('ATTACH_FAILED');
+          } else {
+            setProjectLifecycleState('PROJECT_ATTACHED');
+          }
           onError('Project attachment failed: no project root returned.');
         }
       }
     } catch (err) {
-      setProjectRoot(null);
-      setDirectory([]);
-      setProjectLifecycleState('ATTACH_FAILED');
+      if (seq !== attachmentSequenceRef.current) return;
+      if (!projectRoot) {
+        setProjectRoot(null);
+        setDirectory([]);
+        setProjectLifecycleState('ATTACH_FAILED');
+      } else {
+        setProjectLifecycleState('PROJECT_ATTACHED');
+      }
       onError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
+      if (seq === attachmentSequenceRef.current) {
+        setBusy(false);
+      }
     }
   };
 
@@ -2582,6 +2659,115 @@ export function useCodingAgentController({
     }
   };
 
+  const applySelectedHunks = async (rawDiff: string) => {
+    if (!window.electronAPI || !proposal?.id || proposal.state !== 'awaiting_approval') return;
+    if (proposal.workflowApproval || proposal.browserBroker) return;
+    const trimmed = String(rawDiff || '').trim();
+    if (!trimmed) {
+      onError('Select at least one hunk before applying.');
+      return;
+    }
+    const parsed = parseUnifiedDiff(trimmed);
+    const files = parsed.files;
+    if (files.length === 0) {
+      onError('Selected hunks did not produce a valid unified diff.');
+      return;
+    }
+    if (files.some((file) => file.operation === 'delete' || file.operation === 'delete_directory') && !deleteConfirmed) {
+      onError('Confirm file or directory deletion before applying a delete proposal.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      // Fast path when all original hunks remain selected: preserve proposal metadata and handoff binding
+      const originalRaw = String(proposal.raw || '').trim();
+      const unchangedHunks = originalRaw.length > 0 && files.length === proposal.files.length
+        && files.every((file, index) => file.lines.length === (proposal.files[index]?.lines.length ?? -1));
+      if (unchangedHunks) {
+        const approved = await window.electronAPI.approveDeveloperProposal(proposal.id, {
+          autoRepair: autoRepairChoice,
+        });
+        const updatedProposal: CodingProposal = {
+          ...proposal,
+          state: approved.state,
+          lifecycleState: approved.lifecycleState,
+          proposalId: approved.proposalId || proposal.proposalId,
+          manifestHash: approved.manifestHash || proposal.manifestHash,
+          runtime: approved.runtime || proposal.runtime,
+        };
+        setProposal(updatedProposal);
+        await applyProposal(updatedProposal);
+        return;
+      }
+
+      const readPaths = [...new Set(files
+        .filter((file) => file.operation !== 'create' && file.operation !== 'delete_directory')
+        .map((file) => file.sourcePath || file.path))];
+      const latestFiles = await Promise.all(readPaths.map(async (targetPath) => ({
+        path: targetPath,
+        content: (await window.electronAPI!.readDeveloperFile(targetPath)).content,
+      })));
+      for (const file of files) {
+        if (file.operation !== 'delete_directory') {
+          const sourceContent = latestFiles.find((item) => item.path === (file.sourcePath || file.path))?.content || '';
+          if (!validateUnifiedFile(file.lines, sourceContent)) {
+            throw new Error(`Selected hunks for "${file.path}" do not match the current file contents.`);
+          }
+        }
+      }
+      const snapshots = await Promise.all(latestFiles.map(async (file) => ({
+        path: file.path,
+        hash: await hashDeveloperContent(file.content),
+      })));
+
+      await window.electronAPI.rejectDeveloperProposal(proposal.id);
+      const registered = await window.electronAPI.createDeveloperProposal(
+        trimmed,
+        snapshots,
+        null,
+        path,
+        proposal.requestId || crypto.randomUUID(),
+        null,
+        null,
+      );
+      const selectiveProposal: CodingProposal = {
+        ...proposal,
+        id: registered.id,
+        proposalId: registered.proposalId,
+        manifestHash: registered.manifestHash,
+        state: registered.state,
+        lifecycleState: registered.lifecycleState,
+        files,
+        raw: trimmed,
+        snapshots,
+        handoffPlan: undefined,
+        verification: null,
+        outcome: null,
+        error: null,
+        runtime: registered.runtime || proposal.runtime || null,
+      };
+      setProposal(selectiveProposal);
+      const approved = await window.electronAPI.approveDeveloperProposal(registered.id, {
+        autoRepair: autoRepairChoice,
+      });
+      const updatedSelectiveProposal: CodingProposal = {
+        ...selectiveProposal,
+        state: approved.state,
+        lifecycleState: approved.lifecycleState,
+        proposalId: approved.proposalId || selectiveProposal.proposalId,
+        manifestHash: approved.manifestHash || selectiveProposal.manifestHash,
+        runtime: approved.runtime || selectiveProposal.runtime,
+      };
+      setProposal(updatedSelectiveProposal);
+      await applyProposal(updatedSelectiveProposal);
+    } catch (error) {
+      onError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const applyProposal = async (targetProposal: CodingProposal | null = proposal) => {
     if (!targetProposal?.id || !window.electronAPI) return;
     setBusy(true);
@@ -2743,6 +2929,8 @@ export function useCodingAgentController({
     }, ...previous.filter((session) => session.id !== conversationId)].slice(0, runtimeConfig.codingSession.maxSessions));
     setConversationId(crypto.randomUUID());
     setProposal(null);
+    streamingDiffMapRef.current.clear();
+    setStreamingDiffPreview(null);
     setAutoRepairActive(false);
     setAutoRepairChoice(false);
     setPath('.');
@@ -2786,6 +2974,8 @@ export function useCodingAgentController({
     setActivity([]);
     setProjectCandidates([]);
     setProposal(null);
+    streamingDiffMapRef.current.clear();
+    setStreamingDiffPreview(null);
     setAppliedPatchLog([]);
     setLastProvider(null);
     setPath('.');
@@ -2934,7 +3124,7 @@ export function useCodingAgentController({
       onSelectCandidate: (candidate: string) => void attachProjectByPath(candidate),
       onAttachProjectByPath: (targetPath: string) => void attachProjectByPath(targetPath),
       directory, path, filePath, fileContent, searchQuery, searchResults,
-      proposal, autoRepairChoice, deleteConfirmed, activity, busy, streaming, errorMessage, statusMessage, taskStatus,
+      proposal, streamingDiffPreview, autoRepairChoice, deleteConfirmed, activity, busy, streaming, errorMessage, statusMessage, taskStatus,
       workflowCanResume,
       providerRecovery,
       onResumeProviderTask: continueAfterProviderRecovery,
@@ -2949,7 +3139,9 @@ export function useCodingAgentController({
       onApproveProposal: () => void approveProposal(), onAutoRepairChange: setAutoRepairChoice,
       onDeleteConfirmationChange: setDeleteConfirmed,
       onRejectProposal: () => void rejectProposal(),
-      onApplyProposal: () => void applyProposal(), onUndoProposal: () => void undoProposal(),
+      onApplyProposal: () => void applyProposal(),
+      onApplySelectedHunks: (rawDiff: string) => void applySelectedHunks(rawDiff),
+      onUndoProposal: () => void undoProposal(),
       onRequestRepair: requestVerificationRepair,
       onCancelRepair: cancelVerificationRepairChain,
       onCancelRequest: cancelActiveRequest,

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import agent from '../electron/developerAgent.cjs';
 import files from '../electron/developerFiles.cjs';
 
@@ -170,12 +171,53 @@ try {
     () => files.runVerification('build', ownerWebContentsId),
     /Project verification was not started/,
   );
-  await assert.rejects(
-    () => files.runGit(['status', '--short'], ownerWebContentsId),
-    process.platform === 'win32'
-      ? /Windows host-side Git inspection is unavailable pending verified isolation\./
-      : /Project Git inspection was not started/,
-  );
+  if (process.platform === 'win32') {
+    const gitEnvironment = {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: 'NUL',
+      GIT_CONFIG_NOSYSTEM: '1',
+    };
+    const git = (...args) => execFileSync('git', args, {
+      cwd: root,
+      env: gitEnvironment,
+      stdio: 'ignore',
+    });
+    git('init', '--quiet');
+
+    const trackedFile = path.join(root, 'tracked.txt');
+    const textconvScript = path.join(root, '.git', 'textconv-probe.cjs');
+    const textconvMarker = path.join(root, '.git', 'textconv-probe-ran');
+    await fs.writeFile(trackedFile, 'before\n', 'utf8');
+    await fs.writeFile(path.join(root, '.gitattributes'), 'tracked.txt diff=probe\n', 'utf8');
+    await fs.writeFile(
+      textconvScript,
+      `const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(textconvMarker)}, 'ran'); process.stdout.write(fs.readFileSync(process.argv[2]));`,
+      'utf8',
+    );
+    git('add', '--', 'tracked.txt', '.gitattributes');
+    git('config', '--local', 'diff.probe.textconv', `"${process.execPath}" "${textconvScript}"`);
+    await fs.writeFile(trackedFile, 'changed\n', 'utf8');
+
+    execFileSync('git', ['diff', '--no-ext-diff'], {
+      cwd: root,
+      env: gitEnvironment,
+      stdio: 'ignore',
+    });
+    await fs.access(textconvMarker);
+    await fs.rm(textconvMarker);
+
+    const statusResult = await files.runGit(['status', '--short'], ownerWebContentsId);
+    assert.match(statusResult.stdout, /tracked\.txt/);
+    await assert.rejects(fs.access(textconvMarker), { code: 'ENOENT' });
+    const diffResult = await files.runGit(['diff', '--no-ext-diff'], ownerWebContentsId);
+    assert.match(diffResult.stdout, /changed/);
+    await assert.rejects(fs.access(textconvMarker), { code: 'ENOENT' });
+  } else {
+    await assert.rejects(
+      () => files.runGit(['status', '--short'], ownerWebContentsId),
+      /Project Git inspection was not started/,
+    );
+  }
   await assert.rejects(() => fs.access(path.join(root, 'verification-output')), { code: 'ENOENT' });
   files.clearProject(ownerWebContentsId);
 

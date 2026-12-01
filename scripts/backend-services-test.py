@@ -11816,6 +11816,159 @@ class CodingProjectIdentityTests(unittest.TestCase):
             self.assertEqual(DatabaseTargetRegistry.get_targets(), [])
 
 
+class BrowserGoogleSearchEndpointTests(unittest.TestCase):
+    def test_browser_search_requires_coding_authentication(self):
+        import index
+        from fastapi.testclient import TestClient
+
+        with TestClient(index.app) as client:
+            response = client.post("/api/browser/search", json={"query": "example"})
+            untrusted_origin = client.post(
+                "/api/browser/search",
+                headers={
+                    "Origin": "https://untrusted.example",
+                    "X-Coding-Auth": index.CODING_AUTH_TOKEN,
+                },
+                json={"query": "example"},
+            )
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(untrusted_origin.status_code, 401)
+
+    def test_browser_search_reports_missing_server_credentials(self):
+        import index
+        from fastapi.testclient import TestClient
+
+        with patch.dict(
+            "os.environ",
+            {"GOOGLE_CSE_API_KEY": "", "GOOGLE_CSE_CX": ""},
+        ):
+            with TestClient(index.app) as client:
+                response = client.post(
+                    "/api/browser/search",
+                    headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+                    json={"query": "real results"},
+                )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.json()["detail"]["code"],
+            "GOOGLE_SEARCH_NOT_CONFIGURED",
+        )
+
+    def test_browser_search_normalizes_results_and_filters_unsafe_urls(self):
+        import index
+        from fastapi.testclient import TestClient
+
+        original_async_client = index.httpx.AsyncClient
+        captured_requests = []
+
+        def mock_google_search(request):
+            captured_requests.append(request)
+            return httpx.Response(
+                200,
+                json={
+                    "searchInformation": {"totalResults": "42"},
+                    "items": [
+                        {
+                            "title": "Useful result",
+                            "link": "https://example.com/article",
+                            "snippet": "A real search result.",
+                        },
+                        {
+                            "title": "Unsafe scheme",
+                            "link": "javascript:alert(1)",
+                            "snippet": "Must be filtered.",
+                        },
+                        {
+                            "title": "Credentials in URL",
+                            "link": "https://user:pass@example.com/private",
+                            "snippet": "Must also be filtered.",
+                        },
+                    ],
+                    "queries": {
+                        "nextPage": [{"startIndex": 21}],
+                        "previousPage": [{"startIndex": 1}],
+                    },
+                },
+                request=request,
+            )
+
+        def mocked_async_client(*args, **kwargs):
+            return original_async_client(
+                *args,
+                transport=httpx.MockTransport(mock_google_search),
+                **kwargs,
+            )
+
+        with patch.dict(
+            "os.environ",
+            {
+                "GOOGLE_CSE_API_KEY": "server-only-test-key",
+                "GOOGLE_CSE_CX": "test-search-engine",
+            },
+        ), patch.object(index.httpx, "AsyncClient", side_effect=mocked_async_client):
+            with TestClient(index.app) as client:
+                response = client.post(
+                    "/api/browser/search",
+                    headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+                    json={"query": "dynamic search", "start": 11},
+                )
+
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertEqual(result["totalResults"], 42)
+        self.assertEqual(result["startIndex"], 11)
+        self.assertEqual(result["nextStartIndex"], 21)
+        self.assertEqual(result["previousStartIndex"], 1)
+        self.assertEqual(len(result["results"]), 1)
+        self.assertEqual(result["results"][0]["url"], "https://example.com/article")
+        self.assertEqual(result["results"][0]["displayUrl"], "example.com")
+        self.assertEqual(captured_requests[0].url.params["key"], "server-only-test-key")
+        self.assertNotIn("server-only-test-key", response.text)
+
+    def test_browser_search_sanitizes_upstream_errors(self):
+        import index
+        from fastapi.testclient import TestClient
+
+        original_async_client = index.httpx.AsyncClient
+
+        def mock_google_search(request):
+            return httpx.Response(
+                429,
+                json={"error": {"message": "server-only-test-key quota details"}},
+                request=request,
+            )
+
+        def mocked_async_client(*args, **kwargs):
+            return original_async_client(
+                *args,
+                transport=httpx.MockTransport(mock_google_search),
+                **kwargs,
+            )
+
+        with patch.dict(
+            "os.environ",
+            {
+                "GOOGLE_CSE_API_KEY": "server-only-test-key",
+                "GOOGLE_CSE_CX": "test-search-engine",
+            },
+        ), patch.object(index.httpx, "AsyncClient", side_effect=mocked_async_client):
+            with TestClient(index.app) as client:
+                response = client.post(
+                    "/api/browser/search",
+                    headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+                    json={"query": "quota test"},
+                )
+
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(
+            response.json()["detail"]["code"],
+            "GOOGLE_SEARCH_QUOTA_EXCEEDED",
+        )
+        self.assertNotIn("server-only-test-key", response.text)
+
+
 class CodingRequestAuthenticationTests(unittest.TestCase):
     def test_file_mutation_policy_route_requires_coding_auth_and_returns_gate_decision(self):
         import index
@@ -12057,6 +12210,206 @@ class CodingRequestAuthenticationTests(unittest.TestCase):
         self.assertEqual(untrusted_origin, 401)
         self.assertEqual(other_protected_route, 401)
         self.assertEqual(disabled, 401)
+
+    def test_cors_preflight_allows_approved_headers_and_rejects_unapproved(self):
+        import index
+        from starlette.datastructures import Headers
+
+        stack = index.app.build_middleware_stack()
+        cors = stack
+        while cors and cors.__class__.__name__ != "CORSMiddleware":
+            cors = getattr(cors, "app", None)
+        self.assertIsNotNone(cors, "CORSMiddleware must be present in application middleware stack.")
+
+        trusted_origin = next(
+            origin for origin in index.TRUSTED_RENDERER_ORIGINS if origin != "null"
+        )
+        approved_req = Headers({
+            "origin": trusted_origin,
+            "access-control-request-method": "POST",
+            "access-control-request-headers": "content-type,x-coding-auth,x-coding-browser-session,x-coding-browser-access,x-coding-mutation-proof",
+        })
+        approved_res = cors.preflight_response(approved_req)
+        self.assertEqual(approved_res.status_code, 200)
+        self.assertEqual(approved_res.headers.get("access-control-allow-origin"), trusted_origin)
+        self.assertIn("x-coding-browser-session", approved_res.headers.get("access-control-allow-headers", "").lower())
+        self.assertIn("x-coding-mutation-proof", approved_res.headers.get("access-control-allow-headers", "").lower())
+
+        unapproved_req = Headers({
+            "origin": trusted_origin,
+            "access-control-request-method": "POST",
+            "access-control-request-headers": "content-type,x-unapproved-header",
+        })
+        unapproved_res = cors.preflight_response(unapproved_req)
+        self.assertEqual(unapproved_res.status_code, 400)
+
+    def test_cors_origin_policy_rejects_unconfigured_and_untrusted_ports(self):
+        import index
+        from starlette.datastructures import Headers
+        from starlette.requests import Request
+        from starlette.responses import Response
+
+        stack = index.app.build_middleware_stack()
+        cors = stack
+        while cors and cors.__class__.__name__ != "CORSMiddleware":
+            cors = getattr(cors, "app", None)
+        self.assertIsNotNone(cors)
+
+        unconfigured_origins = ["http://localhost:3000", "http://127.0.0.1:5173", "http://localhost:9999", "https://malicious.example"]
+        for unconf in unconfigured_origins:
+            req = Headers({
+                "origin": unconf,
+                "access-control-request-method": "GET",
+            })
+            res = cors.preflight_response(req)
+            self.assertEqual(res.status_code, 400)
+            self.assertNotIn("access-control-allow-origin", res.headers)
+
+            request_obj = Request({
+                "type": "http",
+                "method": "GET",
+                "path": "/api/coding/project-state",
+                "headers": [(b"origin", unconf.encode("ascii"))],
+                "client": ("127.0.0.1", 43210),
+                "server": ("127.0.0.1", 3001),
+                "scheme": "http",
+                "query_string": b"",
+            })
+            async def call_next(_r): return Response(status_code=200)
+            coro = index.authenticate_coding_requests(request_obj, call_next)
+            try: coro.send(None)
+            except StopIteration as e: auth_res = e.value
+            self.assertEqual(auth_res.status_code, 401)
+            self.assertNotIn("access-control-allow-origin", auth_res.headers)
+
+    def test_cors_origin_null_requires_authenticated_desktop_token(self):
+        import index
+        from starlette.requests import Request
+        from starlette.responses import Response
+
+        async def call_next(_r): return Response(status_code=204)
+
+        # 1. Origin null on loopback WITHOUT token -> MUST be 401 and must NOT emit allow-origin: null
+        req_no_token = Request({
+            "type": "http",
+            "method": "GET",
+            "path": "/api/coding/project-state",
+            "headers": [(b"origin", b"null")],
+            "client": ("127.0.0.1", 43210),
+            "server": ("127.0.0.1", 3001),
+            "scheme": "http",
+            "query_string": b"",
+        })
+        coro = index.authenticate_coding_requests(req_no_token, call_next)
+        try: coro.send(None)
+        except StopIteration as e: res_no_token = e.value
+        self.assertEqual(res_no_token.status_code, 401)
+        self.assertNotIn("access-control-allow-origin", res_no_token.headers)
+
+        # 2. Origin null on loopback WITH valid token (genuine Electron production) -> MUST be 204
+        req_with_token = Request({
+            "type": "http",
+            "method": "GET",
+            "path": "/api/coding/project-state",
+            "headers": [(b"origin", b"null"), (b"x-coding-auth", index.CODING_AUTH_TOKEN.encode("ascii"))],
+            "client": ("127.0.0.1", 43210),
+            "server": ("127.0.0.1", 3001),
+            "scheme": "http",
+            "query_string": b"",
+        })
+        coro = index.authenticate_coding_requests(req_with_token, call_next)
+        try: coro.send(None)
+        except StopIteration as e: res_with_token = e.value
+        self.assertEqual(res_with_token.status_code, 204)
+
+        # 3. Origin null on non-loopback WITH valid token -> MUST be 401
+        req_remote = Request({
+            "type": "http",
+            "method": "GET",
+            "path": "/api/coding/project-state",
+            "headers": [(b"origin", b"null"), (b"x-coding-auth", index.CODING_AUTH_TOKEN.encode("ascii"))],
+            "client": ("192.168.1.50", 43210),
+            "server": ("127.0.0.1", 3001),
+            "scheme": "http",
+            "query_string": b"",
+        })
+        coro = index.authenticate_coding_requests(req_remote, call_next)
+        try: coro.send(None)
+        except StopIteration as e: res_remote = e.value
+        self.assertEqual(res_remote.status_code, 401)
+        self.assertNotIn("access-control-allow-origin", res_remote.headers)
+
+    def test_dynamic_bind_address_resolves_wildcard_to_loopback_origins_only(self):
+        import index
+
+        with patch.dict("os.environ", {"AI_DEV_SERVER_HOST": "0.0.0.0", "AI_DEV_SERVER_PORT": "4000"}):
+            origins = index._resolve_trusted_renderer_origins()
+            self.assertIn("http://localhost:4000", origins)
+            self.assertIn("http://127.0.0.1:4000", origins)
+            self.assertIn("http://[::1]:4000", origins)
+            self.assertIn("null", origins)
+            self.assertNotIn("http://0.0.0.0:4000", origins)
+            for orig in origins:
+                self.assertNotIn("0.0.0.0", orig)
+
+    def test_websocket_origin_null_rejects_browser_dev_access_without_token(self):
+        import coding_websocket
+
+        permitted = {"http://localhost:5173", "null"}
+
+        # 1. Origin: null MUST return False for browser_development_access even with AI_CODING_BROWSER_ACCESS=1
+        with patch.dict("os.environ", {"AI_CODING_BROWSER_ACCESS": "1"}):
+            self.assertFalse(
+                coding_websocket.check_websocket_browser_development_access("null", "127.0.0.1", permitted)
+            )
+            # Legitimate browser dev origin on loopback returns True
+            self.assertTrue(
+                coding_websocket.check_websocket_browser_development_access("http://localhost:5173", "127.0.0.1", permitted)
+            )
+            # Remote IP returns False
+            self.assertFalse(
+                coding_websocket.check_websocket_browser_development_access("http://localhost:5173", "192.168.1.100", permitted)
+            )
+
+        # 2. When AI_CODING_BROWSER_ACCESS is 0 or unset, always False
+        import os
+        with patch.dict("os.environ", {"AI_CODING_BROWSER_ACCESS": "0"}):
+            self.assertFalse(
+                coding_websocket.check_websocket_browser_development_access("http://localhost:5173", "127.0.0.1", permitted)
+            )
+        env_without_flag = os.environ.copy()
+        env_without_flag.pop("AI_CODING_BROWSER_ACCESS", None)
+        with patch.dict("os.environ", env_without_flag, clear=False):
+            self.assertFalse(
+                coding_websocket.check_websocket_browser_development_access("http://localhost:5173", "127.0.0.1", permitted)
+            )
+
+    def test_websocket_server_startup_fails_closed_without_token(self):
+        import coding_websocket
+
+        coro_none = coding_websocket.run_coding_websocket_server(
+            port=0,
+            registry=None,
+            config_path="",
+            auth_token=None,
+        )
+        with self.assertRaises(RuntimeError):
+            try:
+                coro_none.send(None)
+            finally:
+                coro_none.close()
+
+        coro_empty = coding_websocket.run_coding_websocket_server(
+            port=0,
+            registry=None,
+            config_path="",
+            auth_token="",
+        )
+        with self.assertRaises(RuntimeError):
+            try:
+                coro_empty.send(None)
+            finally:
+                coro_empty.close()
 
 
 class CodingWebSocketAuthenticationTests(unittest.IsolatedAsyncioTestCase):

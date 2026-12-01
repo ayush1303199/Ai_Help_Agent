@@ -9,6 +9,13 @@ import { ProjectFileTreeExplorer } from './ProjectFileTreeExplorer';
 import { WorkspaceTerminalPanel } from './WorkspaceTerminalPanel';
 import { TaskActivityPanel } from './TaskActivityPanel';
 import { ClarificationActionCard } from './ClarificationActionCard';
+import { CodingWorkspaceLayout } from './workspace/layout/CodingWorkspaceLayout';
+import { WorkspaceDock } from './workspace/layout/WorkspaceDock';
+import { useWorkspaceLayout } from './workspace/layout/useWorkspaceLayout';
+import { useWorkspaceFileViewer } from './workspace/viewer/useWorkspaceFileViewer';
+import { WorkspaceFileViewerPanel } from './workspace/viewer/WorkspaceFileViewerPanel';
+import { WorkspaceReviewDiffPanel } from './workspace/review/WorkspaceReviewDiffPanel';
+import { WorkspaceBrowserPreviewPanel } from './workspace/browser/WorkspaceBrowserPreviewPanel';
 
 type WorkspaceResolution = 'UPDATE_AND_INTEGRATE' | 'REPLACE_TARGETS' | 'KEEP_AND_SCAFFOLD';
 
@@ -104,6 +111,26 @@ function codingActivityStatus(item: Extract<CodingActivity, { event: 'activity_e
     case 'UNCERTAIN': return { icon: '⚠', label: 'Uncertain · not established', className: 'text-amber-300' };
     case 'NOT_ESTABLISHED': return { icon: '⚠', label: 'Not established', className: 'text-amber-300' };
     default: return { icon: '●', label: String(item.status || 'Active'), className: 'text-sky-300' };
+  }
+}
+
+function normalizePreviewProjectRoot(root: string): string {
+  return root.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function isLoopbackPreviewUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    const port = Number(url.port);
+    return url.protocol === 'http:'
+      && ['localhost', '127.0.0.1'].includes(url.hostname)
+      && Number.isInteger(port)
+      && port >= 1
+      && port <= 65535
+      && !url.username
+      && !url.password;
+  } catch {
+    return false;
   }
 }
 
@@ -486,6 +513,12 @@ interface CodingAgentWorkspaceProps {
   searchQuery: string;
   searchResults: SearchResult[];
   proposal: Proposal | null;
+  streamingDiffPreview?: {
+    raw: string;
+    files: DeveloperDiffFile[];
+    isFinal: boolean;
+    updatedAt: number;
+  } | null;
   clarificationAction: {
     requestId: string;
     prompt: string;
@@ -514,6 +547,7 @@ interface CodingAgentWorkspaceProps {
   onDeleteConfirmationChange: (confirmed: boolean) => void;
   onRejectProposal: () => void;
   onApplyProposal: () => void;
+  onApplySelectedHunks?: (rawDiff: string) => void;
   onUndoProposal: () => void;
   onRequestRepair: () => void;
   onCancelRepair: () => void;
@@ -697,6 +731,7 @@ export function CodingAgentWorkspace({
   searchQuery,
   searchResults,
   proposal,
+  streamingDiffPreview = null,
   clarificationAction,
   onChooseWorkspaceResolution,
   autoRepairChoice,
@@ -721,6 +756,7 @@ export function CodingAgentWorkspace({
   onDeleteConfirmationChange,
   onRejectProposal,
   onApplyProposal,
+  onApplySelectedHunks,
   onUndoProposal,
   onRequestRepair,
   onCancelRepair,
@@ -749,11 +785,77 @@ export function CodingAgentWorkspace({
     && window.location.port === String(runtimeConfig.services.devServer.port)
   );
   const isBrowserDevelopment = !isTrustedDesktop && canSelectProject;
+  const workspaceLayout = useWorkspaceLayout();
+  const { toggleCollapse } = workspaceLayout;
+  const [showProjectBar, setShowProjectBar] = useState(false);
+  const [terminalSessions, setTerminalSessions] = useState<Array<{ id: string; name: string }>>([
+    { id: 'term-1', name: '1: powershell' },
+  ]);
+  const [activeTerminalId, setActiveTerminalId] = useState<string>('term-1');
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPreviewUrl(null);
+  }, [projectRoot]);
+
+  useEffect(() => {
+    if (!projectRoot || !window.electronAPI?.onDeveloperWorkspaceServerReady) return undefined;
+    return window.electronAPI.onDeveloperWorkspaceServerReady((event) => {
+      if (
+        normalizePreviewProjectRoot(event.projectRoot) === normalizePreviewProjectRoot(projectRoot)
+        && isLoopbackPreviewUrl(event.previewUrl)
+      ) {
+        setPreviewUrl(event.previewUrl);
+      }
+    });
+  }, [projectRoot]);
+
+  const handleNewTerminal = () => {
+    const nextNum = terminalSessions.length + 1;
+    const newId = `term-${Date.now()}`;
+    setTerminalSessions((prev) => [
+      ...prev,
+      { id: newId, name: `${nextNum}: powershell` },
+    ]);
+    setActiveTerminalId(newId);
+  };
+
+  const handleDeleteTerminal = (idToDelete?: string) => {
+    if (terminalSessions.length <= 1) return;
+    const targetId = idToDelete || activeTerminalId;
+    const remaining = terminalSessions.filter((s) => s.id !== targetId);
+    setTerminalSessions(remaining);
+    if (activeTerminalId === targetId) {
+      setActiveTerminalId(remaining[remaining.length - 1]?.id || 'term-1');
+    }
+  };
+
+  const fileViewer = useWorkspaceFileViewer(projectRoot);
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        toggleCollapse();
+      }
+    };
+    const handleToggleEvent = () => {
+      toggleCollapse();
+    };
+    const handleToggleProject = () => {
+      setShowProjectBar((prev) => !prev);
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('coding:toggle-dock', handleToggleEvent);
+    window.addEventListener('coding:toggle-project-bar', handleToggleProject);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('coding:toggle-dock', handleToggleEvent);
+      window.removeEventListener('coding:toggle-project-bar', handleToggleProject);
+    };
+  }, [toggleCollapse]);
   const proposalNeedsDecision = Boolean(proposal && ['awaiting_approval', 'approved', 'applying', 'verifying'].includes(proposal.state || ''));
   const [showAllMessages, setShowAllMessages] = useState(false);
   const [copyError, setCopyError] = useState('');
-  const [terminalOpen, setTerminalOpen] = useState(true);
-  const [taskActivityOpen, setTaskActivityOpen] = useState(true);
   const [projectPathInput, setProjectPathInput] = useState('');
   const lastConversationId = useRef(activeConversationId);
   const olderConversationStates = conversations
@@ -779,154 +881,75 @@ export function CodingAgentWorkspace({
 
   return (
     <>
-      {errorMessage && (
-        <p role="alert" className="mb-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
-          {errorMessage !== '[object Object]' ? errorMessage : 'An unexpected error occurred while processing the project request.'}
-        </p>
-      )}
-      {statusMessage && <p role="status" className="mb-3 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">{statusMessage}</p>}
-      <section aria-label="Live acceptance readiness" className="mb-3 rounded-lg border border-slate-700 bg-slate-950/40 px-3 py-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className="text-xs font-semibold text-slate-200">Live acceptance readiness</p>
-          <button
-            type="button"
-            onClick={onRefreshAcceptancePreflight}
-            disabled={acceptancePreflightBusy || !onRefreshAcceptancePreflight}
-            className="rounded border border-slate-600 px-2 py-1 text-[11px] text-slate-300 hover:border-sky-400 disabled:opacity-50"
-          >
-            {acceptancePreflightBusy ? 'Checking…' : 'Check prerequisites'}
-          </button>
-        </div>
-        {!acceptancePreflight && <p className="mt-1 text-[11px] text-slate-400">Read-only check; it does not run project commands or change files.</p>}
-        {acceptancePreflight && (
-          <>
-            <p role="status" className={`mt-1 text-[11px] ${acceptancePreflight.canRunProjectCommands ? 'text-emerald-300' : 'text-amber-200'}`}>
-              {acceptancePreflight.canRunProjectCommands
-                ? 'Windows supervisor process isolation is VERIFIED and ALLOWED (NT AUTHORITY\\SYSTEM).'
-                : 'Project command execution remains blocked by the shared execution gate; this preflight is informational only.'}
-            </p>
-            <p className="mt-1 text-[10px] text-slate-400">
-              Project identity: {acceptancePreflight.projectIdentity} · Read-only source inspection: {acceptancePreflight.canInspectProject ? 'available' : 'unavailable'}
-            </p>
-            {acceptancePreflight.blockers.length > 0 && (
-              <ul className="mt-1 list-disc space-y-1 pl-5 text-[11px] text-amber-100">
-                {acceptancePreflight.blockers.map((blocker) => <li key={blocker.code}>{blocker.message}</li>)}
-              </ul>
-            )}
-            <p className="mt-1 text-[10px] text-slate-500">
-              Provider: {acceptancePreflight.providerConfigured ? 'configured' : 'missing/unavailable'} · Project: {acceptancePreflight.projectStatus} · Sandbox: {acceptancePreflight.canRunProjectCommands ? 'VERIFIED (win32, ALLOWED)' : `blocked by the shared execution gate (${acceptancePreflight.sandbox.platform})`}
-            </p>
-            {acceptancePreflight.sandbox.capabilityStates && (
-              <p className="mt-1 break-words text-[10px] text-slate-500">
-                Reported isolation capabilities ({acceptancePreflight.canRunProjectCommands ? 'live supervisor' : 'descriptive, not verification'}): {Object.entries(acceptancePreflight.sandbox.capabilityStates)
-                  .map(([capability, state]) => `${capability}: ${state}`).join(' · ')}
-              </p>
-            )}
-          </>
-        )}
-      </section>
-      {projectRoot && (
-        <div className="mb-4 space-y-3">
-          <ProjectFileTreeExplorer
-            projectRoot={projectRoot}
-            refreshVersion={`${projectStatus || ''}:${appliedPatchLog?.length || 0}`}
-            appliedFiles={(appliedPatchLog || [])
-              .filter((record) => record.state === 'completed')
-              .slice(-1)
-              .flatMap((record) => record.files.map((path) => ({ path })))}
-          />
-          <section className="rounded-lg border border-slate-700 bg-slate-950/30">
-            <div className="flex items-center justify-between px-3 py-2">
-              <p className="text-xs font-semibold text-slate-200">Workspace terminal</p>
-              <button
-                type="button"
-                aria-expanded={terminalOpen}
-                onClick={() => setTerminalOpen((open) => !open)}
-                className="rounded border border-slate-600 px-2 py-1 text-[10px] text-slate-300"
-              >
-                {terminalOpen ? 'Collapse' : 'Open'}
-              </button>
-            </div>
-            {terminalOpen && (
-              <div className="px-3 pb-3">
-                <WorkspaceTerminalPanel
-                  activity={activity}
-                  projectRoot={projectRoot}
-                  projectStatus={projectStatus}
-                  brokerStatus={brokerStatus}
-                  onSynchronizeBroker={onSynchronizeBroker}
-                />
-              </div>
-            )}
-          </section>
-          <section className="rounded-lg border border-slate-700 bg-slate-950/30">
-            <div className="flex items-center justify-between px-3 py-2">
+      <CodingWorkspaceLayout
+        isLeftSidebarOpen={showProjectBar}
+        isDockExpanded={workspaceLayout.isExpanded}
+        leftSidebarArea={
+          <div className="flex flex-col space-y-3 text-xs">
+            <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
               <div className="flex items-center gap-2">
-                <span className="h-2 w-2 rounded-full bg-sky-400 animate-pulse" />
-                <p className="text-xs font-semibold text-slate-200">Task Activity & Persistent History</p>
+                <span className="text-sm">📁</span>
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-sky-300">Projects & Workspace</h3>
               </div>
               <button
                 type="button"
-                aria-expanded={taskActivityOpen}
-                onClick={() => setTaskActivityOpen((open) => !open)}
-                className="rounded border border-slate-600 px-2 py-1 text-[10px] text-slate-300 hover:border-slate-500"
+                onClick={() => setShowProjectBar(false)}
+                title="Hide Project Sidebar"
+                aria-label="Hide Project Sidebar"
+                className="rounded-lg border border-slate-700 bg-slate-800 p-1 text-slate-400 hover:text-slate-200 transition-colors"
               >
-                {taskActivityOpen ? 'Collapse' : 'Open'}
+                <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <rect width="18" height="18" x="3" y="3" rx="2" />
+                  <path d="M9 3v18" />
+                </svg>
               </button>
             </div>
-            {taskActivityOpen && (
-              <div className="px-3 pb-3">
-                <TaskActivityPanel
-                  projectRoot={projectRoot}
-                  activeTaskId={proposal?.id}
-                />
-              </div>
-            )}
-          </section>
-        </div>
-      )}
-      {!canSelectProject && (
-        <p role="status" className="mb-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-          Project selection and Coding Agent access require the trusted desktop app. Open it to select a folder; browser folder picks cannot be attached.
-        </p>
-      )}
-      <header className="mb-4 flex items-center justify-between gap-3 border-b border-slate-700 pb-4">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">Coding Agent</p>
-            {projectStatus && projectStatus !== 'NO_PROJECT' && (
-              <span className={`rounded px-1.5 py-0.5 text-[9px] font-mono font-semibold uppercase tracking-wider ${
-                projectStatus === 'PROJECT_ATTACHED'
-                  ? 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                  : projectStatus === 'PROJECT_MISSING' || projectStatus === 'PROJECT_INACCESSIBLE' || projectStatus === 'ATTACH_FAILED'
-                  ? 'border border-rose-500/40 bg-rose-500/10 text-rose-300'
-                  : projectStatus === 'PROJECT_DETACHED'
-                  ? 'border border-amber-500/40 bg-amber-500/10 text-amber-300'
-                  : projectStatus === 'PROJECT_UNVERIFIED' || projectStatus === 'PROJECT_UNAVAILABLE'
-                  ? 'border border-amber-500/40 bg-amber-500/10 text-amber-300'
-                  : 'border border-sky-500/40 bg-sky-500/10 text-sky-300'
-              }`}>
-                {projectStatus}
-              </span>
-            )}
-          </div>
-          <p className="mt-1 truncate text-xs text-slate-400">
-            {projectRoot || (!canSelectProject ? 'Open the trusted desktop app to select and authorize a project.' : projectStatus === 'SELECTING_PROJECT' ? 'Selecting folder…' : projectStatus === 'ATTACHING_PROJECT' ? 'Attaching project…' : isTrustedDesktop ? 'Mention the project folder in chat for automatic discovery, or select it under Advanced.' : 'Click Select project folder or enter folder path under Advanced.')}
-          </p>
-          {projectRoot && <p className="mt-1 text-[11px] text-sky-300">Scope: {path || '.'}</p>}
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          {canSelectProject && (
+
+            {/* Antigravity + New Conversation button */}
             <button
               type="button"
-              onClick={onSelectProject}
-              disabled={busy || streaming}
-              className="rounded-md border border-sky-500/50 px-3 py-2 text-xs text-sky-300 hover:border-sky-400 disabled:opacity-40"
+              onClick={onClearMessages}
+              disabled={busy || streaming || proposalNeedsDecision}
+              title={proposalNeedsDecision ? 'Finish the pending proposal before starting a new conversation.' : 'Start new conversation'}
+              className="w-full flex items-center justify-center gap-2 rounded-xl border border-slate-700/80 bg-slate-800/80 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700/80 hover:border-sky-500/50 hover:text-sky-200 transition-colors disabled:opacity-40 shadow-sm"
             >
-              {projectStatus === 'SELECTING_PROJECT' ? 'Selecting folder…' : 'Select project folder'}
+              <span className="text-sm font-semibold">+</span>
+              <span>New Conversation</span>
             </button>
-          )}
-          <details className="relative">
+
+            {/* Active Project Details Card */}
+            <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-1">
+                <span className="font-semibold text-xs text-slate-200 truncate" title={projectRoot || 'No project selected'}>
+                  {projectRoot ? projectRoot.split(/[\\/]/).filter(Boolean).pop() || projectRoot : 'No Project Selected'}
+                </span>
+                {projectStatus && projectStatus !== 'NO_PROJECT' && (
+                  <span className={`rounded px-1.5 py-0.5 text-[9px] font-mono font-semibold uppercase tracking-wider ${
+                    projectStatus === 'PROJECT_ATTACHED'
+                      ? 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                      : 'border border-amber-500/40 bg-amber-500/10 text-amber-300'
+                  }`}>
+                    {projectStatus}
+                  </span>
+                )}
+              </div>
+              <p className="truncate text-[11px] text-slate-400">
+                {projectRoot || (!canSelectProject ? 'Open the trusted desktop app to select and authorize a project.' : projectStatus === 'SELECTING_PROJECT' ? 'Selecting folder…' : projectStatus === 'ATTACHING_PROJECT' ? 'Attaching project…' : isTrustedDesktop ? 'Mention the project folder in chat for automatic discovery, or select it under Advanced.' : 'Click Select project folder or enter folder path under Advanced.')}
+              </p>
+              {projectRoot && <p className="text-[10px] text-sky-400">Scope: {path || '.'}</p>}
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                {canSelectProject && (
+                  <button
+                    type="button"
+                    onClick={onSelectProject}
+                    disabled={busy || streaming}
+                    className="flex-1 flex items-center justify-center gap-1.5 rounded-lg border border-sky-500/50 bg-sky-500/10 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 hover:border-sky-400 disabled:opacity-40 transition-colors"
+                  >
+                    <span>📂</span>
+                    <span>{projectStatus === 'SELECTING_PROJECT' ? 'Selecting folder…' : 'Select project folder'}</span>
+                  </button>
+                )}
+                <details className="relative">
             <summary className="cursor-pointer list-none rounded-md border border-slate-600 px-3 py-2 text-xs text-slate-300 hover:border-sky-400">
               Advanced
             </summary>
@@ -1031,10 +1054,72 @@ export function CodingAgentWorkspace({
             </div>
           </div>
           </details>
-        </div>
-      </header>
+              </div>
+            </div>
 
-      {olderConversationStates.length > 0 && (
+            {/* Broker status banner */}
+            {brokerStatus && (
+              <div className="rounded-lg border border-sky-900/40 bg-sky-950/20 px-2.5 py-1.5 text-[11px] text-sky-300">
+                The attached workspace is synchronized with the trusted broker.
+              </div>
+            )}
+
+            <section aria-label="Live acceptance readiness" className="mb-3 rounded-lg border border-slate-700 bg-slate-950/40 px-3 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs font-semibold text-slate-200">Live acceptance readiness</p>
+          <button
+            type="button"
+            onClick={onRefreshAcceptancePreflight}
+            disabled={acceptancePreflightBusy || !onRefreshAcceptancePreflight}
+            className="rounded border border-slate-600 px-2 py-1 text-[11px] text-slate-300 hover:border-sky-400 disabled:opacity-50"
+          >
+            {acceptancePreflightBusy ? 'Checking…' : 'Check prerequisites'}
+          </button>
+        </div>
+        {!acceptancePreflight && <p className="mt-1 text-[11px] text-slate-400">Read-only check; it does not run project commands or change files.</p>}
+        {acceptancePreflight && (
+          <>
+            <p role="status" className={`mt-1 text-[11px] ${acceptancePreflight.canRunProjectCommands ? 'text-emerald-300' : 'text-amber-200'}`}>
+              {acceptancePreflight.canRunProjectCommands
+                ? 'Windows supervisor process isolation is VERIFIED and ALLOWED (NT AUTHORITY\\SYSTEM).'
+                : 'Project command execution remains blocked by the shared execution gate; this preflight is informational only.'}
+            </p>
+            <p className="mt-1 text-[10px] text-slate-400">
+              Project identity: {acceptancePreflight.projectIdentity} · Read-only source inspection: {acceptancePreflight.canInspectProject ? 'available' : 'unavailable'}
+            </p>
+            {acceptancePreflight.blockers.length > 0 && (
+              <ul className="mt-1 list-disc space-y-1 pl-5 text-[11px] text-amber-100">
+                {acceptancePreflight.blockers.map((blocker) => <li key={blocker.code}>{blocker.message}</li>)}
+              </ul>
+            )}
+            <p className="mt-1 text-[10px] text-slate-500">
+              Provider: {acceptancePreflight.providerConfigured ? 'configured' : 'missing/unavailable'} · Project: {acceptancePreflight.projectStatus} · Sandbox: {acceptancePreflight.canRunProjectCommands ? 'VERIFIED (win32, ALLOWED)' : `blocked by the shared execution gate (${acceptancePreflight.sandbox.platform})`}
+            </p>
+            {acceptancePreflight.sandbox.capabilityStates && (
+              <p className="mt-1 break-words text-[10px] text-slate-500">
+                Reported isolation capabilities ({acceptancePreflight.canRunProjectCommands ? 'live supervisor' : 'descriptive, not verification'}): {Object.entries(acceptancePreflight.sandbox.capabilityStates)
+                  .map(([capability, state]) => `${capability}: ${state}`).join(' · ')}
+              </p>
+            )}
+          </>
+        )}
+      </section>
+
+            {errorMessage && (
+        <p role="alert" className="mb-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+          {errorMessage !== '[object Object]' ? errorMessage : 'An unexpected error occurred while processing the project request.'}
+        </p>
+      )}
+
+            {statusMessage && <p role="status" className="mb-3 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">{statusMessage}</p>}
+
+            {!canSelectProject && (
+        <p role="status" className="mb-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+          Project selection and Coding Agent access require the trusted desktop app. Open it to select a folder; browser folder picks cannot be attached.
+        </p>
+      )}
+
+            {olderConversationStates.length > 0 && (
         <details className="mb-3 rounded-lg border border-slate-700 bg-slate-950/50">
           <summary className="cursor-pointer list-none px-3 py-2 text-xs font-medium text-slate-300 hover:text-sky-200">
             Older Coding conversations <span className="text-slate-500">({olderConversationStates.length})</span>
@@ -1069,8 +1154,68 @@ export function CodingAgentWorkspace({
           </div>
         </details>
       )}
+          </div>
+        }
+        chatArea={
+          <div className="flex flex-col flex-1 min-h-0 h-full overflow-hidden p-2 sm:p-3">
+            {/* Slim Antigravity Header Bar */}
+            <header className="mb-2 flex items-center justify-between gap-3 border-b border-slate-800 bg-[#0f1117] px-3 py-1.5 rounded-xl border border-slate-800/80 select-none shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setShowProjectBar((prev) => !prev)}
+                  title={showProjectBar ? 'Hide Project Sidebar' : 'Show Project Sidebar'}
+                  aria-label="Toggle Project Sidebar"
+                  aria-expanded={showProjectBar}
+                  className={`flex items-center justify-center rounded-lg border p-1.5 transition-colors ${
+                    showProjectBar
+                      ? 'border-sky-500/50 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
+                      : 'border-slate-700 bg-slate-800 text-slate-400 hover:border-slate-600 hover:text-slate-200'
+                  }`}
+                >
+                  <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <rect width="18" height="18" x="3" y="3" rx="2" />
+                    <path d="M9 3v18" />
+                  </svg>
+                </button>
+                <span className="text-sm">📁</span>
+                <span className="font-semibold text-xs text-slate-200 truncate max-w-[220px] sm:max-w-[360px]" title={projectRoot || 'No project selected'}>
+                  {projectRoot ? projectRoot.split(/[\\/]/).filter(Boolean).pop() || projectRoot : 'No Project Attached'}
+                  {messages.length > 0 && <span className="text-slate-400 font-normal"> / {messages[0]?.content.slice(0, 24) || 'Conversation'}</span>}
+                </span>
+                {projectStatus && projectStatus !== 'NO_PROJECT' && (
+                  <span className={`rounded px-1.5 py-0.5 text-[9px] font-mono font-semibold uppercase tracking-wider ${
+                    projectStatus === 'PROJECT_ATTACHED'
+                      ? 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                      : 'border border-amber-500/40 bg-amber-500/10 text-amber-300'
+                  }`}>
+                    {projectStatus}
+                  </span>
+                )}
+                {projectRoot && <span className="hidden sm:inline text-[11px] text-slate-500">· Scope: {path || '.'}</span>}
+              </div>
 
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={toggleCollapse}
+                  aria-expanded={!workspaceLayout.isCollapsed}
+                  title={workspaceLayout.isCollapsed ? 'Show Workspace Dock (Ctrl+B)' : 'Collapse Workspace Dock (Ctrl+B)'}
+                  className={`flex items-center justify-center rounded-lg border p-1.5 transition-colors ${
+                    !workspaceLayout.isCollapsed
+                      ? 'border-sky-500/50 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
+                      : 'border-slate-700 bg-slate-800 text-slate-400 hover:border-slate-600 hover:text-slate-200'
+                  }`}
+                >
+                  <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <rect width="18" height="18" x="3" y="3" rx="2" />
+                    <path d="M15 3v18" />
+                  </svg>
+                </button>
+              </div>
+            </header>
+
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <p className="text-[11px] text-slate-500">{messages.length ? `${messages.length} messages in this conversation` : 'New conversation'}</p>
         {messages.length > 0 && (
           <div className="flex items-center gap-2">
@@ -1244,7 +1389,7 @@ export function CodingAgentWorkspace({
         </button>}
       </div>}
       <div className="mt-4 flex items-end gap-2 rounded-2xl border border-slate-700 bg-slate-950/80 p-2 shadow-lg">
-        <textarea value={input} onChange={(event) => onInputChange(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); onSendMessage(); } }} placeholder="Ask about the project or describe a change…" rows={2} className="min-w-0 flex-1 resize-y bg-transparent px-2 py-2 text-sm text-slate-100 outline-none placeholder:text-slate-500" />
+        <textarea value={input} onChange={(event) => onInputChange(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); onSendMessage(); } }} placeholder="Ask anything, @ to mention, / for actions" rows={2} className="min-w-0 flex-1 resize-y bg-transparent px-2 py-2 text-sm text-slate-100 outline-none placeholder:text-slate-500" />
         {streaming
           ? <button onClick={onCancelRequest} className="rounded-xl border border-rose-400/50 px-4 py-2.5 text-sm font-semibold text-rose-200 hover:bg-rose-500/10">Stop</button>
           : <>
@@ -1274,6 +1419,116 @@ export function CodingAgentWorkspace({
             </>}
       </div>
       {messages.length > 0 && <button onClick={onClearMessages} disabled={busy || streaming || proposalNeedsDecision} title={proposalNeedsDecision ? 'Finish the pending proposal before starting a new conversation.' : undefined} className="mt-2 self-start text-xs text-slate-400 hover:text-slate-200 disabled:opacity-40">New Coding conversation</button>}
+          </div>
+        }
+        dockArea={
+          <WorkspaceDock
+            activeTab={workspaceLayout.activeTab}
+            onSelectTab={workspaceLayout.setActiveTab}
+            terminalTabs={terminalSessions}
+            activeTerminalId={activeTerminalId}
+            onSelectTerminal={(id) => setActiveTerminalId(id)}
+            onNewTerminal={handleNewTerminal}
+            onDeleteTerminal={handleDeleteTerminal}
+            previewUrl={previewUrl}
+            isCollapsed={workspaceLayout.isCollapsed}
+            onToggleCollapse={workspaceLayout.toggleCollapse}
+            isExpanded={workspaceLayout.isExpanded}
+            onToggleExpand={workspaceLayout.toggleExpand}
+            width={workspaceLayout.dockWidth}
+            onStartResize={workspaceLayout.startResizing}
+            explorerContent={
+              projectRoot ? (
+                <ProjectFileTreeExplorer
+                  projectRoot={projectRoot}
+                  refreshVersion={`${projectStatus || ''}:${appliedPatchLog?.length || 0}`}
+                  appliedFiles={(appliedPatchLog || [])
+                    .filter((record) => record.state === 'completed')
+                    .slice(-1)
+                    .flatMap((record) => record.files.map((path) => ({ path })))}
+                  onOpenFile={(filePath) => {
+                    void fileViewer.openFile(filePath);
+                  }}
+                  viewerProps={{
+                    openTabs: fileViewer.openTabs,
+                    activeTab: fileViewer.activeTab,
+                    onSelectTab: fileViewer.selectTab,
+                    onCloseTab: fileViewer.closeTab,
+                    onCloseAllTabs: fileViewer.closeAllTabs,
+                    onRetry: fileViewer.retryActiveFile,
+                  }}
+                />
+              ) : (
+                <div className="rounded-lg border border-dashed border-slate-700 p-6 text-center text-xs text-slate-500">
+                  No project attached. Mention or select a project to inspect files.
+                </div>
+              )
+            }
+            viewerContent={
+              <WorkspaceFileViewerPanel
+                openTabs={fileViewer.openTabs}
+                activeTab={fileViewer.activeTab}
+                onSelectTab={fileViewer.selectTab}
+                onCloseTab={fileViewer.closeTab}
+                onCloseAllTabs={fileViewer.closeAllTabs}
+                onRetry={fileViewer.retryActiveFile}
+                onBackToTools={() => workspaceLayout.setActiveTab('home')}
+                diffFiles={streamingDiffPreview?.files || proposal?.files}
+                isStreamingDiff={Boolean(streamingDiffPreview && !proposal)}
+              />
+            }
+            terminalContent={
+              projectRoot ? (
+                <div className="h-full w-full flex-1 min-h-0 min-w-0 relative">
+                  {terminalSessions.map((session) => (
+                    <div
+                      key={session.id}
+                      className={`h-full w-full flex-1 flex-col min-h-0 ${
+                        session.id === activeTerminalId ? 'flex' : 'hidden'
+                      }`}
+                    >
+                      <WorkspaceTerminalPanel
+                        key={`${projectRoot}-${session.id}`}
+                        activity={activity}
+                        projectRoot={projectRoot}
+                        projectStatus={projectStatus}
+                        brokerStatus={brokerStatus}
+                        onSynchronizeBroker={onSynchronizeBroker}
+                        onPreviewReady={setPreviewUrl}
+                      />
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="rounded-lg border border-dashed border-slate-700 p-6 text-center text-xs text-slate-500">
+                  Workspace terminal requires an attached project.
+                </div>
+              )
+            }
+            historyContent={
+              <TaskActivityPanel
+                projectRoot={projectRoot}
+                activeTaskId={proposal?.id}
+              />
+            }
+            previewContent={
+              <WorkspaceBrowserPreviewPanel
+                projectRoot={projectRoot}
+                detectedUrl={previewUrl}
+              />
+            }
+            reviewContent={
+              <WorkspaceReviewDiffPanel
+                projectRoot={projectRoot}
+                proposal={proposal}
+                streamingDiffPreview={streamingDiffPreview}
+                onApplySelectedHunks={onApplySelectedHunks}
+                applyBusy={busy}
+              />
+            }
+          />
+        }
+      />
     </>
   );
 }

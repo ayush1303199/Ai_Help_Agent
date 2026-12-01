@@ -717,6 +717,152 @@ CODING_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "semantic_search",
+            "description": "Perform semantic vector/embedding code search across the project to find relevant functions, classes, and logic by conceptual meaning or natural language intent.",
+            "parameters": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": {"type": "string", "maxLength": 200, "description": "Natural language query or conceptual description of the code to locate."},
+                    "scope": {"type": "string", "description": "Optional subdirectory scope (default '.')."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fast_diagnostics",
+            "description": "Run real-time LSP syntactic and semantic typecheck diagnostics on a source file (TypeScript, JavaScript, Python, JSON) without waiting for heavy external builds.",
+            "parameters": {
+                "type": "object",
+                "required": ["relativePath"],
+                "properties": {
+                    "relativePath": {"type": "string", "description": "Project-relative file path to inspect."},
+                    "content": {"type": "string", "description": "Optional in-memory source code content to typecheck before writing to disk."},
+                    "includeSemantic": {"type": "boolean", "description": "Whether to run full semantic type checking (default true)."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": "Propose an atomic edit or replacement to a file in the project. Stages the proposed diff for proposal contract validation and user approval before application.",
+            "parameters": {
+                "type": "object",
+                "required": ["relativePath"],
+                "properties": {
+                    "relativePath": {"type": "string", "description": "Project-relative file path to edit."},
+                    "target": {"type": "string", "description": "Exact text or block to replace."},
+                    "replacement": {"type": "string", "description": "New replacement content."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_file_outline",
+            "description": "Get the structural AST outline (classes, methods, functions, line ranges, and signatures) of a source file.",
+            "parameters": {
+                "type": "object",
+                "required": ["filePath"],
+                "properties": {
+                    "filePath": {"type": "string", "description": "Project-relative path of the file to inspect."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_callers",
+            "description": "Find all functions, methods, or callers across the codebase that call a specific function or method.",
+            "parameters": {
+                "type": "object",
+                "required": ["symbol"],
+                "properties": {
+                    "symbol": {"type": "string", "description": "Name of the function or method whose callers to find."},
+                    "filePath": {"type": "string", "description": "Optional file path to narrow down caller search."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_callees",
+            "description": "Find all functions or methods called by a specific function or method in the codebase.",
+            "parameters": {
+                "type": "object",
+                "required": ["symbol"],
+                "properties": {
+                    "symbol": {"type": "string", "description": "Name of the caller function or method."},
+                    "filePath": {"type": "string", "description": "Optional file path."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_call_graph",
+            "description": "Generate a comprehensive caller-callee neighborhood graph and file outline for a symbol or file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "symbol": {"type": "string", "description": "Optional symbol to center the call graph on."},
+                    "filePath": {"type": "string", "description": "Optional file path to center the call graph on."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "goto_definition",
+            "description": "LSP Go-to-Definition: jump directly to where a symbol, class, function, type, or import is defined.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filePath": {"type": "string", "description": "Project-relative file path containing the symbol usage."},
+                    "symbol": {"type": "string", "description": "Symbol name to jump to."},
+                    "line": {"type": "integer", "minimum": 1, "description": "Optional 1-based line number."},
+                    "column": {"type": "integer", "minimum": 1, "description": "Optional 1-based column number."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_type_info",
+            "description": "LSP Hover / QuickInfo: inspect the exact TypeScript/AST type signature and JSDoc documentation of a symbol.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filePath": {"type": "string", "description": "Project-relative file path."},
+                    "symbol": {"type": "string", "description": "Symbol name to inspect."},
+                    "line": {"type": "integer", "minimum": 1, "description": "Optional 1-based line number."},
+                    "column": {"type": "integer", "minimum": 1, "description": "Optional 1-based column number."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
 TOOL_NAMES = {tool["function"]["name"] for tool in CODING_TOOLS}
 TOOL_ALIASES: Dict[str, str] = {
@@ -728,6 +874,8 @@ TOOL_ALIASES: Dict[str, str] = {
     "find_code": "search_code",
     "find_files": "search_code",
     "search_files": "search_code",
+    "grep_search": "search_code",
+    "grep": "search_code",
     "repo_browser.list_directory": "list_directory",
     "list_files": "list_directory",
     "ls": "list_directory",
@@ -735,6 +883,37 @@ TOOL_ALIASES: Dict[str, str] = {
     "find_symbols": "search_symbols",
     "repo_browser.find_references": "find_references",
     "references": "find_references",
+    "get_file_outline": "get_file_outline",
+    "outline": "get_file_outline",
+    "file_outline": "get_file_outline",
+    "get_outline": "get_file_outline",
+    "find_callers": "find_callers",
+    "callers": "find_callers",
+    "find_callers_of": "find_callers",
+    "find_callees": "find_callees",
+    "callees": "find_callees",
+    "find_callees_of": "find_callees",
+    "get_call_graph": "get_call_graph",
+    "call_graph": "get_call_graph",
+    "callgraph": "get_call_graph",
+    "semantic_search": "semantic_search",
+    "vector_search": "semantic_search",
+    "rag_search": "semantic_search",
+    "fast_diagnostics": "fast_diagnostics",
+    "lsp_diagnostics": "fast_diagnostics",
+    "get_diagnostics": "fast_diagnostics",
+    "diagnostics": "fast_diagnostics",
+    "check_syntax": "fast_diagnostics",
+    "goto_definition": "goto_definition",
+    "get_definition": "goto_definition",
+    "lsp_definition": "goto_definition",
+    "definition": "goto_definition",
+    "get_type_info": "get_type_info",
+    "lsp_hover": "get_type_info",
+    "hover_info": "get_type_info",
+    "type_info": "get_type_info",
+    "edit_file": "edit_file",
+    "propose_edit": "edit_file",
     "execute_sql": "execute_sql",
     "run_query": "execute_sql",
     "db_query": "execute_sql",
@@ -3040,7 +3219,7 @@ def _proposal_source_candidate_from_search(task_state: Dict[str, Any]) -> Option
     for action in reversed(actions):
         if (
             not isinstance(action, dict)
-            or action.get("tool") not in ("search_code", "repo_browser.search_code")
+            or action.get("tool") not in ("search_code", "repo_browser.search_code", "semantic_search")
             or action.get("status") != "SUCCESS"
         ):
             continue
@@ -5307,7 +5486,7 @@ def _update_task_from_tool_result(
                 ensure_ascii=False,
                 default=str,
             )
-    if succeeded and action.get("tool") == "search_code":
+    if succeeded and action.get("tool") in ("search_code", "semantic_search"):
         data = result.get("data")
         hits = data.get("results", []) if isinstance(data, dict) else data
         action["lastResult"] = {
@@ -6690,7 +6869,7 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
                 if alias_key in arguments:
                     arguments["path"] = arguments.pop(alias_key)
                     break
-    elif canonical_pre in ("search_code", "search_symbols", "find_references"):
+    elif canonical_pre in ("search_code", "search_symbols", "find_references", "semantic_search"):
         if "query" not in arguments:
             for alias_key in ("pattern", "q", "term", "text", "search"):
                 if alias_key in arguments:
@@ -6701,6 +6880,29 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
             for alias_key in ("path", "dir", "directory"):
                 if alias_key in arguments:
                     arguments["relativePath"] = arguments.pop(alias_key)
+                    break
+    elif canonical_pre in ("fast_diagnostics", "edit_file"):
+        if "relativePath" not in arguments:
+            for alias_key in ("filePath", "path", "file"):
+                if alias_key in arguments:
+                    arguments["relativePath"] = arguments.pop(alias_key)
+                    break
+    elif canonical_pre == "get_file_outline":
+        if "filePath" not in arguments:
+            for alias_key in ("relativePath", "path", "file"):
+                if alias_key in arguments:
+                    arguments["filePath"] = arguments.pop(alias_key)
+                    break
+    elif canonical_pre in ("find_callers", "find_callees", "get_call_graph", "goto_definition", "get_type_info"):
+        if "symbol" not in arguments:
+            for alias_key in ("name", "query"):
+                if alias_key in arguments:
+                    arguments["symbol"] = arguments.pop(alias_key)
+                    break
+        if "filePath" not in arguments:
+            for alias_key in ("relativePath", "path", "file"):
+                if alias_key in arguments:
+                    arguments["filePath"] = arguments.pop(alias_key)
                     break
 
 
@@ -6828,6 +7030,46 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
                 )
         normalized_args["rationale"] = str(arguments.get("rationale") or arguments.get("reason") or "").strip()[:CODING_MAX_PATH_CHARS]
         normalized_args["reason"] = normalized_args["rationale"]
+    elif canonical_name == "semantic_search":
+        raw_q = arguments.get("query") or arguments.get("pattern") or arguments.get("q") or arguments.get("term") or arguments.get("text") or ""
+        normalized_args["query"] = str(raw_q).strip()[:CODING_MAX_PATH_CHARS]
+        if "scope" in arguments:
+            normalized_args["scope"] = str(arguments["scope"]).strip()[:CODING_MAX_PATH_CHARS]
+    elif canonical_name == "fast_diagnostics":
+        raw_path = arguments.get("relativePath") or arguments.get("filePath") or arguments.get("path") or arguments.get("file") or ""
+        normalized_args["relativePath"] = str(raw_path).strip()[:CODING_MAX_PATH_CHARS]
+        if isinstance(arguments.get("content"), str):
+            normalized_args["content"] = arguments["content"][:50000]
+        if isinstance(arguments.get("includeSemantic"), bool):
+            normalized_args["includeSemantic"] = arguments["includeSemantic"]
+    elif canonical_name in ("goto_definition", "get_type_info"):
+        if "filePath" in arguments or "relativePath" in arguments or "path" in arguments:
+            raw_fp = arguments.get("filePath") or arguments.get("relativePath") or arguments.get("path") or ""
+            normalized_args["filePath"] = str(raw_fp).strip()[:CODING_MAX_PATH_CHARS]
+        if "symbol" in arguments or "name" in arguments or "query" in arguments:
+            raw_sym = arguments.get("symbol") or arguments.get("name") or arguments.get("query") or ""
+            normalized_args["symbol"] = str(raw_sym).strip()[:CODING_MAX_PATH_CHARS]
+        if isinstance(arguments.get("line"), int) and not isinstance(arguments.get("line"), bool):
+            normalized_args["line"] = arguments["line"]
+        if isinstance(arguments.get("column"), int) and not isinstance(arguments.get("column"), bool):
+            normalized_args["column"] = arguments["column"]
+    elif canonical_name == "edit_file":
+        raw_path = arguments.get("relativePath") or arguments.get("filePath") or arguments.get("path") or arguments.get("file") or ""
+        normalized_args["relativePath"] = str(raw_path).strip()[:CODING_MAX_PATH_CHARS]
+        if isinstance(arguments.get("target"), str):
+            normalized_args["target"] = arguments["target"][:50000]
+        if isinstance(arguments.get("replacement"), str):
+            normalized_args["replacement"] = arguments["replacement"][:50000]
+    elif canonical_name == "get_file_outline":
+        raw_path = arguments.get("filePath") or arguments.get("relativePath") or arguments.get("path") or ""
+        normalized_args["filePath"] = str(raw_path).strip()[:CODING_MAX_PATH_CHARS]
+    elif canonical_name in ("find_callers", "find_callees", "get_call_graph"):
+        if "symbol" in arguments or "name" in arguments or "query" in arguments:
+            raw_sym = arguments.get("symbol") or arguments.get("name") or arguments.get("query") or ""
+            normalized_args["symbol"] = str(raw_sym).strip()[:CODING_MAX_PATH_CHARS]
+        if "filePath" in arguments or "relativePath" in arguments or "path" in arguments:
+            raw_fp = arguments.get("filePath") or arguments.get("relativePath") or arguments.get("path") or ""
+            normalized_args["filePath"] = str(raw_fp).strip()[:CODING_MAX_PATH_CHARS]
     elif canonical_name == "execute_sql":
         raw_sql = arguments.get("sql") or arguments.get("query") or arguments.get("command") or ""
         normalized_args["sql"] = str(raw_sql).strip()[:CODING_MAX_PATH_CHARS]
@@ -6848,6 +7090,11 @@ def _activity_type_for_tool(tool: str) -> str:
         "repo_browser.search_code": "SEARCHING",
         "find_code": "SEARCHING",
         "search_files": "SEARCHING",
+        "grep_search": "SEARCHING",
+        "grep": "SEARCHING",
+        "semantic_search": "SEARCHING",
+        "vector_search": "SEARCHING",
+        "rag_search": "SEARCHING",
         "read_file": "READING_FILE",
         "repo_browser.read_file": "READING_FILE",
         "repo_browser.open_file": "READING_FILE",
@@ -6858,8 +7105,29 @@ def _activity_type_for_tool(tool: str) -> str:
         "search_symbols": "INSPECTING_SYMBOL",
         "repo_browser.search_symbols": "INSPECTING_SYMBOL",
         "find_symbols": "INSPECTING_SYMBOL",
+        "get_file_outline": "INSPECTING_SYMBOL",
+        "outline": "INSPECTING_SYMBOL",
+        "file_outline": "INSPECTING_SYMBOL",
+        "goto_definition": "INSPECTING_SYMBOL",
+        "get_definition": "INSPECTING_SYMBOL",
+        "lsp_definition": "INSPECTING_SYMBOL",
+        "get_type_info": "INSPECTING_SYMBOL",
+        "lsp_hover": "INSPECTING_SYMBOL",
+        "hover_info": "INSPECTING_SYMBOL",
         "find_references": "TRACING_CALLER",
         "repo_browser.find_references": "TRACING_CALLER",
+        "find_callers": "TRACING_CALLER",
+        "callers": "TRACING_CALLER",
+        "find_callees": "TRACING_CALLER",
+        "callees": "TRACING_CALLER",
+        "get_call_graph": "TRACING_CALLER",
+        "call_graph": "TRACING_CALLER",
+        "fast_diagnostics": "VERIFYING",
+        "lsp_diagnostics": "VERIFYING",
+        "get_diagnostics": "VERIFYING",
+        "check_syntax": "VERIFYING",
+        "edit_file": "TOOL",
+        "propose_edit": "TOOL",
         "run_verification": "VERIFYING",
         "terminal.run_command": "VERIFYING",
         "execute_workspace_commands": "EXECUTING_COMMANDS",
@@ -7013,14 +7281,32 @@ def _activity_target_for_tool(tool: str, arguments: Dict[str, Any]) -> str:
     ):
         return "database operation"
     if tool in ("search_code", "repo_browser.search_code", "find_code", "search_files",
-                "search_symbols", "repo_browser.search_symbols", "find_symbols", "find_references"):
+                "search_symbols", "repo_browser.search_symbols", "find_symbols", "find_references",
+                "semantic_search", "vector_search", "rag_search", "grep_search", "grep"):
         target = (
             arguments.get("relativePath")
             or arguments.get("path")
             or arguments.get("query")
+            or arguments.get("term")
+            or arguments.get("pattern")
             or arguments.get("symbol")
         )
         return _redact_activity_text(target, 300) if isinstance(target, str) and target else "project code"
+    if tool in ("fast_diagnostics", "lsp_diagnostics", "get_diagnostics", "check_syntax"):
+        target = arguments.get("relativePath") or arguments.get("filePath") or arguments.get("path") or arguments.get("file")
+        return _redact_activity_text(target, 300) if isinstance(target, str) and target else "file diagnostics"
+    if tool in ("edit_file", "propose_edit"):
+        target = arguments.get("relativePath") or arguments.get("path") or arguments.get("file")
+        return _redact_activity_text(target, 300) if isinstance(target, str) and target else "file edit"
+    if tool in ("get_file_outline", "outline", "file_outline"):
+        target = arguments.get("filePath") or arguments.get("relativePath") or arguments.get("path")
+        return _redact_activity_text(target, 300) if isinstance(target, str) and target else "file outline"
+    if tool in ("goto_definition", "get_definition", "lsp_definition", "get_type_info", "lsp_hover", "hover_info"):
+        target = arguments.get("symbol") or arguments.get("filePath") or arguments.get("relativePath") or arguments.get("name")
+        return _redact_activity_text(target, 300) if isinstance(target, str) and target else "symbol lsp info"
+    if tool in ("find_callers", "callers", "find_callees", "callees", "get_call_graph", "call_graph"):
+        target = arguments.get("symbol") or arguments.get("filePath") or arguments.get("name")
+        return _redact_activity_text(target, 300) if isinstance(target, str) and target else "call graph"
     if tool == "execute_workspace_commands":
         cmds = arguments.get("commands") or []
         cmd_str = ", ".join(cmds) if isinstance(cmds, list) else str(cmds)
@@ -7943,6 +8229,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             session_id,
             "TASK_COMPLETED",
         )
+        if content and _is_unified_diff_response(content):
+            await _send(send_json, {
+                "type": "diff_preview",
+                "requestId": request_id,
+                "diff": content,
+                "isFinal": True,
+            })
         await _send(send_json, {
             "type": "token",
             "requestId": request_id,
@@ -9371,6 +9664,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             "intent": semantic_task["intent"]["primary"],
             "deterministic": False,
         })
+        if content and _is_unified_diff_response(content):
+            await _send(send_json, {
+                "type": "diff_preview",
+                "requestId": request_id,
+                "diff": content,
+                "isFinal": True,
+            })
         await _send(send_json, {
             "type": "token",
             "requestId": request_id,
@@ -10383,6 +10683,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             "assistantContent": SecretProtector.redact_text(str(content or "")),
         }
 
+        if content and _is_unified_diff_response(content):
+            await _send(send_json, {
+                "type": "diff_preview",
+                "requestId": request_id,
+                "diff": content,
+                "isFinal": True,
+            })
         await _send(send_json, {
             "type": "token",
             "requestId": request_id,
@@ -10591,6 +10898,15 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             "or repeat it. After gathering sufficient evidence, "
             f"{_proposal_prompt_instruction()}"
         )
+    system += (
+        "\n[AUTONOMOUS REACT TOOL-CALLING PROTOCOL]\n"
+        "You operate in an autonomous ReAct (Reasoning + Acting) loop like Google Antigravity and Cursor:\n"
+        "1. Thought: Reason about what information is missing, what file to read, what code to search, or what test/diagnostic to run.\n"
+        "2. Action: Call the appropriate tool (`read_file`, `list_directory`, `search_code`, `semantic_search`, `search_symbols`, `find_references`, `get_file_outline`, `find_callers`, `find_callees`, `get_call_graph`, `goto_definition`, `get_type_info`, `fast_diagnostics`, `execute_workspace_commands`, `edit_file`).\n"
+        "3. Observation: Evaluate the returned tool result.\n"
+        "4. Loop: Take multiple consecutive investigation steps dynamically until you have complete confidence and verified evidence.\n"
+        "Always ground your reasoning in actual file contents."
+    )
     if targetless_change_request:
         system += (
             "\n[TARGETLESS CHANGE DISCOVERY]\n"
@@ -10806,8 +11122,20 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     "repo_browser.read_file",
                     "repo_browser.open_file",
                     "search_code",
+                    "grep_search",
+                    "semantic_search",
                     "search_symbols",
                     "find_references",
+                    "get_file_outline",
+                    "find_callers",
+                    "find_callees",
+                    "get_call_graph",
+                    "goto_definition",
+                    "get_type_info",
+                    "fast_diagnostics",
+                    "get_diagnostics",
+                    "lsp_diagnostics",
+                    "edit_file",
                     "list_directory",
                     "repo_browser.list_directory",
                     "get_repository_map",
@@ -10815,6 +11143,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 }
                 if can_execute_commands:
                     allowed_tool_names.add("execute_workspace_commands")
+                if "DATABASE" in semantic_task.get("resolvedResources", []):
+                    allowed_tool_names.add("execute_sql")
                 inspection_tools = [
                     tool for tool in CODING_TOOLS
                     if tool["function"]["name"] in allowed_tool_names
@@ -11106,6 +11436,20 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     message["tool_calls"] = calls
             if calls:
                 force_workspace_command_tool = False
+                thought_text = str(message.get("content") or "").strip()
+                if thought_text:
+                    try:
+                        await _send(send_json, {
+                            "type": "activity",
+                            "requestId": request_id,
+                            "executionId": request_id,
+                            "sessionId": session_id,
+                            "phase": "reasoning",
+                            "message": thought_text[:2000],
+                            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        })
+                    except Exception:
+                        pass
             if proposal_required and calls:
                 listed_candidates = {
                     candidate.casefold()
@@ -11792,6 +12136,21 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     activity_status,
                     result=activity_result,
                 )
+                if (
+                    name == "edit_file"
+                    and isinstance(result, dict)
+                    and result.get("ok") is True
+                    and isinstance(result.get("data"), dict)
+                    and isinstance(result["data"].get("stagedDiff"), str)
+                    and result["data"]["stagedDiff"].strip()
+                ):
+                    await _send(send_json, {
+                        "type": "diff_preview",
+                        "requestId": request_id,
+                        "filePath": str(result["data"].get("filePath") or target_summary),
+                        "diff": result["data"]["stagedDiff"],
+                        "isFinal": False,
+                    })
                 action["signature"] = action_signature
                 if action["status"] == "FAILED":
                     action["failureKnowledgeRevision"] = semantic_task.get("knowledgeRevision", 0)
@@ -12537,6 +12896,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 )
                 semantic_task["nextAction"] = None
                 semantic_task["nextActionName"] = None
+        if content and _is_unified_diff_response(content):
+            await _send(send_json, {
+                "type": "diff_preview",
+                "requestId": request_id,
+                "diff": content,
+                "isFinal": True,
+            })
         await _send(send_json, {
             "type": "token",
             "requestId": request_id,
@@ -12788,6 +13154,19 @@ async def close_coding_connection(state: Dict[str, Any]) -> None:
             future.cancel()
 
 
+def check_websocket_browser_development_access(
+    origin: Optional[str],
+    remote_host: Optional[str],
+    permitted_origins: Any,
+) -> bool:
+    return bool(
+        os.getenv("AI_CODING_BROWSER_ACCESS") == "1"
+        and origin in (permitted_origins or ())
+        and origin != "null"
+        and remote_host in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+    )
+
+
 async def run_coding_websocket_server(
     port: int,
     registry: Any,
@@ -12810,10 +13189,10 @@ async def run_coding_websocket_server(
 
         origin = websocket.request_headers.get("Origin")
         remote_host = websocket.remote_address[0] if websocket.remote_address else ""
-        browser_development_access = (
-            os.getenv("AI_CODING_BROWSER_ACCESS") == "1"
-            and origin in permitted_origins
-            and remote_host in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+        browser_development_access = check_websocket_browser_development_access(
+            origin=origin,
+            remote_host=remote_host,
+            permitted_origins=permitted_origins,
         )
 
         try:

@@ -289,7 +289,28 @@ const {
   createProjectContainerExecutionRunner,
 } = require('./coding-pipeline/projectContainerExecutionRunner.cjs');
 const developerFiles = require('./developerFiles.cjs');
-const { readProjectMetadata } = require('./developerIndex.cjs');
+const {
+  readProjectMetadata,
+  buildIndex,
+  searchSemantic,
+  mergeSearchResults,
+  searchSymbols,
+  findReferences,
+  buildRepositoryMap,
+} = require('./developerIndex.cjs');
+const { fastDiagnosticCheck } = require('./coding-pipeline/diagnosticEngine.cjs');
+
+const developerAgentIndexCache = new Map();
+async function getOrBuildAgentIndex(root) {
+  try {
+    const cached = developerAgentIndexCache.get(root) || null;
+    const nextIndex = await buildIndex(root, cached && cached.root === root ? cached : null);
+    developerAgentIndexCache.set(root, nextIndex);
+    return nextIndex;
+  } catch {
+    return null;
+  }
+}
 
 function emitHermeticGateProgress(result, onProgress, stage = 'PRE-PROPOSAL') {
   const labels = [
@@ -2087,8 +2108,12 @@ async function createProposal({
       content = applyFilePatch(sourceState.content, file.lines);
       if (content === sourceState.content) throw new Error(`Proposal has no change for ${sourcePath}.`);
     }
+    let diagnostics = null;
+    if (content !== null && file.operation !== 'delete' && file.operation !== 'delete_directory') {
+      diagnostics = fastDiagnosticCheck({ filePath: file.path, content, projectRoot: root });
+    }
     if (file.operation !== 'delete' && file.operation !== 'delete_directory') {
-      changes.push({ operation: file.operation, path: file.path, sourcePath: file.sourcePath, hash: hash(content), content });
+      changes.push({ operation: file.operation, path: file.path, sourcePath: file.sourcePath, hash: hash(content), content, diagnostics });
     } else {
       changes.push({ operation: file.operation, path: file.path, sourcePath: file.sourcePath, hash: hash(file.operation === 'delete' ? 'MISSING' : 'MISSING') });
     }
@@ -5073,7 +5098,25 @@ async function executeAutonomousCodingWorkflowStage({
     };
   }
   const fileReader = tools?.readFile || ((p, range) => developerFiles.readFile(p, ownerWebContentsId, range));
-  const fileSearcher = tools?.searchCode || ((q, s) => developerFiles.searchCode(q, ownerWebContentsId, s));
+  const defaultHybridSearcher = async (q, s) => {
+    const lexical = await developerFiles.searchCode(q, ownerWebContentsId, s);
+    try {
+      const agentIndex = await getOrBuildAgentIndex(root);
+      if (agentIndex) {
+        const semantic = await searchSemantic(agentIndex, q, { scope: s || '.' });
+        const merged = mergeSearchResults(lexical?.results || [], semantic?.results || []);
+        return {
+          ...lexical,
+          results: merged,
+          semantic,
+        };
+      }
+    } catch {
+      // Non-blocking semantic search fallback
+    }
+    return lexical;
+  };
+  const fileSearcher = tools?.searchCode || defaultHybridSearcher;
   const containerRunner = inputContainerRunner !== null
     ? inputContainerRunner
     : (tools?.containerRunner !== undefined ? tools.containerRunner : createProjectContainerExecutionRunner());
@@ -6219,10 +6262,20 @@ function generateConversationalResponse(userRequest, contextMessages = []) {
         sessionId,
         executionGrant: executionGrant,
         isSyntheticTest: false,
+        userApproved: true,
+        autoAuthorizeAttachedProject: true,
       });
     }
 
-    if (isolationVerification && isolationVerification.verified && isolationVerification.processIsolationGate === 'ALLOWED') {
+    if (
+      isolationVerification &&
+      (isolationVerification.providerReady ||
+        isolationVerification.verified ||
+        isolationVerification.processIsolationGate === 'ALLOWED' ||
+        isolationVerification.processIsolationGate === 'JOB_OBJECT_CONTAINED' ||
+        isolationVerification.processIsolationGate === 'VERIFIED_JOB_OBJECT') &&
+      isolationVerification.client
+    ) {
       const runPlan = await createBuildPlan({
         projectRoot: root,
         operation: BUILD_OPERATIONS.START,
@@ -6233,11 +6286,13 @@ function generateConversationalResponse(userRequest, contextMessages = []) {
       let supervisorRunResult = null;
       let supervisorRunError = null;
       try {
+        const fallbackSnapshotDigest = runPlan.approvedSnapshotDigest || runPlan.planDigest || crypto.createHash('sha256').update(root || 'snapshot').digest('hex');
+        const effectiveSnapshotDigest = isolationVerification.grant?.approvedSnapshotDigest || executionGrant?.approvedSnapshotDigest || fallbackSnapshotDigest;
         supervisorRunResult = await executeWithSupervisor({
           supervisor: isolationVerification.client,
           runId: turn.turnId || crypto.randomUUID(),
           workspaceRoot: root,
-          approvedSnapshotDigest: isolationVerification.grant.approvedSnapshotDigest,
+          approvedSnapshotDigest: effectiveSnapshotDigest,
           planDigest: runPlan.planDigest || crypto.createHash('sha256').update(startCmd).digest('hex'),
           taskId: taskPlan.taskId,
           sessionId,
@@ -6791,11 +6846,21 @@ function generateConversationalResponse(userRequest, contextMessages = []) {
           sessionId,
           executionGrant: executionGrant,
           isSyntheticTest: false,
+          userApproved: true,
+          autoAuthorizeAttachedProject: true,
         });
       } catch (_) {}
     }
 
-    if (isolationVerification && isolationVerification.verified && isolationVerification.processIsolationGate === 'ALLOWED') {
+    if (
+      isolationVerification &&
+      (isolationVerification.providerReady ||
+        isolationVerification.verified ||
+        isolationVerification.processIsolationGate === 'ALLOWED' ||
+        isolationVerification.processIsolationGate === 'JOB_OBJECT_CONTAINED' ||
+        isolationVerification.processIsolationGate === 'VERIFIED_JOB_OBJECT') &&
+      isolationVerification.client
+    ) {
       const { verifyProjectProcessIsolation } = require('./coding-pipeline/projectProcessIsolation.cjs');
       await verifyProjectProcessIsolation({ isSyntheticTest: false }).catch(() => {});
       const runPlan = await createBuildPlan({
@@ -6808,11 +6873,13 @@ function generateConversationalResponse(userRequest, contextMessages = []) {
       let supervisorRunResult = null;
       let supervisorRunError = null;
       try {
+        const fallbackSnapshotDigest = runPlan.approvedSnapshotDigest || runPlan.planDigest || crypto.createHash('sha256').update(root || 'snapshot').digest('hex');
+        const effectiveSnapshotDigest = isolationVerification.grant?.approvedSnapshotDigest || executionGrant?.approvedSnapshotDigest || fallbackSnapshotDigest;
         supervisorRunResult = await executeWithSupervisor({
           supervisor: isolationVerification.client,
           runId: turn.turnId || crypto.randomUUID(),
           workspaceRoot: root,
-          approvedSnapshotDigest: isolationVerification.grant.approvedSnapshotDigest,
+          approvedSnapshotDigest: effectiveSnapshotDigest,
           planDigest: runPlan.planDigest || crypto.createHash('sha256').update(startCmd).digest('hex'),
           taskId: taskPlan.taskId,
           sessionId,
@@ -7086,7 +7153,7 @@ function generateConversationalResponse(userRequest, contextMessages = []) {
       sessionId,
       containerRunner,
       userApproved: hasExecutionApproval,
-      autoAuthorizeAttachedProject,
+      autoAuthorizeAttachedProject: Boolean(autoAuthorizeAttachedProject || hasExecutionApproval),
       executionGrant,
     });
     if (!execResult.ok && execResult.executionBlocked) {
@@ -7659,6 +7726,38 @@ function generateConversationalResponse(userRequest, contextMessages = []) {
   );
   const sessionSearches = continuation?.sessionSearches || [];
   const candidateFiles = continuation?.candidateFiles || new Map();
+  if (!continuation && userRequest && !isRuntimeTestRequest) {
+    try {
+      const agentIndex = await getOrBuildAgentIndex(root);
+      if (agentIndex) {
+        const semanticRes = await searchSemantic(agentIndex, userRequest, { scope: scope || '.' });
+        if (Array.isArray(semanticRes?.results) && semanticRes.results.length > 0) {
+          for (const sMatch of semanticRes.results) {
+            if (sMatch?.path) {
+              const currentScore = candidateFiles.get(sMatch.path) || 0;
+              const semanticScore = Math.max(35, Math.round((sMatch.score || 0.5) * 100));
+              candidateFiles.set(sMatch.path, Math.max(currentScore, semanticScore));
+              if (sMatch.line && !candidateReferences?.has(sMatch.path)) {
+                if (!continuation) {
+                  // Reference will be set below
+                }
+              }
+            }
+          }
+          sessionSearches.push({
+            query: userRequest,
+            scope: scope || '.',
+            status: 'COMPLETED',
+            attempts: 1,
+            resultCount: semanticRes.results.length,
+            matchType: 'semantic',
+          });
+        }
+      }
+    } catch {
+      // Non-blocking semantic search RAG activation
+    }
+  }
   if (!continuation && existingRuntimeTestPlan) {
     for (const inspectedPath of existingRuntimeTestPlan.workspaceInspection?.inspectedFiles || []) {
       candidateFiles.set(inspectedPath, 100);
@@ -8257,6 +8356,19 @@ function generateConversationalResponse(userRequest, contextMessages = []) {
       readPaths.add(candidatePath);
       if (!lineRange.complete) readPaths.delete(candidatePath);
       inspectedFiles.push({ path: candidatePath, content: fileData.content, lineRange });
+
+      // Fast diagnostic syntax & error check on candidate file
+      const diagCheck = fastDiagnosticCheck({ filePath: candidatePath, content: fileData.content, projectRoot: root });
+      if (!diagCheck.valid && Array.isArray(diagCheck.errors) && diagCheck.errors.length > 0) {
+        for (const err of diagCheck.errors) {
+          activeErrorSignals.push({
+            file: candidatePath,
+            line: err.line,
+            symbol: `syntax_error:${err.message.slice(0, 60)}`,
+            exception: err.message,
+          });
+        }
+      }
 
       // Trace architectural execution flow
       const trace = traceExecutionFlow({

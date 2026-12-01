@@ -264,6 +264,32 @@ interface MeetingOverlayCommandResult {
   message?: string;
 }
 
+interface DeveloperBrowserPreviewLog {
+  type: 'log' | 'warning' | 'error';
+  message: string;
+  line: number | null;
+  source: string;
+  timestamp: string;
+}
+
+interface DeveloperBrowserPreviewInspection {
+  available: boolean;
+  url: string;
+  title: string;
+  httpStatus: number | null;
+  httpStatusText: string;
+  isLoading: boolean;
+  lastError: string | null;
+  logs: DeveloperBrowserPreviewLog[];
+}
+
+interface DeveloperWorkspaceServerReadyEvent {
+  projectRoot: string;
+  sessionId: string;
+  previewUrl: string;
+  executionId: string | null;
+}
+
 interface Window {
   electronAPI?: {
     openOverlay: () => Promise<OverlayRendererState>;
@@ -293,7 +319,8 @@ interface Window {
     focusOverlayAnswer: () => Promise<OverlayRendererState>;
     captureScreen: () => Promise<string>;
     onScreenReadShortcut: (callback: () => void) => () => void;
-    chooseDeveloperProject: () => Promise<{ canceled: boolean; projectRoot: string | null; reason?: string | null }>;
+    onBrowserNavigation?: (callback: (url: string) => void) => () => void;
+    chooseDeveloperProject: () => Promise<{ canceled: boolean; projectRoot: string | null; reason?: string | null; brokerSyncStatus?: string; brokerSyncError?: string | null }>;
     discoverDeveloperProject: (projectName: string) => Promise<{ matches: string[]; projectRoot: string | null }>;
     getDeveloperProjectState: () => Promise<{ status: 'PROJECT_ATTACHED' | 'PROJECT_DETACHED' | 'PROJECT_MISSING' | 'PROJECT_INACCESSIBLE' | 'PROJECT_NOT_ATTACHED' | 'PROJECT_STALE' | 'PROJECT_SESSION_RECONNECTING'; projectRoot: string | null; reason?: string | null }>;
     getDeveloperAcceptancePreflight: () => Promise<{
@@ -314,7 +341,7 @@ interface Window {
     }>;
     getDeveloperBackendAuthToken: () => Promise<string>;
     registerDeveloperMutationConnection: (connectionId: string) => Promise<{ registered: boolean }>;
-    attachDeveloperProject: (projectRoot: string) => Promise<{ status: string; projectRoot: string | null; reason?: string | null }>;
+    attachDeveloperProject: (projectRoot: string) => Promise<{ status: string; projectRoot: string | null; reason?: string | null; brokerSyncStatus?: string; brokerSyncError?: string | null }>;
     clearDeveloperProject: () => Promise<void>;
     listDeveloperDirectory: (relativePath?: string) => Promise<Array<{ name: string; type: 'file' | 'directory'; size?: number }>>;
     readDeveloperFile: (relativePath: string) => Promise<{ path: string; content: string }>;
@@ -703,6 +730,14 @@ interface Window {
     getDeveloperSession: () => Promise<{ sessionId: string }>;
     resumeDeveloperSession: (sessionId: string) => Promise<{ sessionId: string }>;
     cancelDeveloperTask: () => Promise<void>;
+    listDeveloperRuntimeServices?: () => Promise<Array<Record<string, unknown>>>;
+    openDeveloperBrowserPreview?: (previewId: string, url: string, external?: boolean) => Promise<{ allowed: boolean; url: string }>;
+    inspectDeveloperBrowserPreview?: (previewId: string) => Promise<DeveloperBrowserPreviewInspection>;
+    onDeveloperWorkspaceServerReady?: (callback: (event: DeveloperWorkspaceServerReadyEvent) => void) => () => void;
+    stopDeveloperRuntimeService?: (serviceId: string) => Promise<Record<string, unknown>>;
+    stopAllDeveloperRuntimeServices?: () => Promise<Record<string, unknown>>;
+    readDeveloperRuntimeServiceOutput?: (serviceId: string) => Promise<Record<string, unknown>>;
+    writeDeveloperRuntimeServiceStdin?: (serviceId: string, input: string, appendNewline?: boolean) => Promise<Record<string, unknown>>;
     pauseDeveloperTask?: (taskId: string) => Promise<Record<string, unknown>>;
     resumeDeveloperTask?: (taskId: string, targetPhase?: string) => Promise<Record<string, unknown>>;
     steerDeveloperTask?: (taskId: string, payload: { action: string; direction?: string; newGoal?: string }) => Promise<Record<string, unknown>>;
@@ -917,4 +952,31 @@ interface Window {
     setGeneralLoginStatus: (taskId: string, status: 'LOGIN_SUCCESS' | 'LOGIN_FAILED') => Promise<GeneralTaskState>;
     completeGeneralTask: (taskId: string, status: 'COMPLETED' | 'COMPLETED_WITH_LIMITATIONS', evidence: string) => Promise<GeneralTaskState>;
   };
+}
+
+interface ElectronBrowserViewElement extends HTMLElement {
+  getURL: () => string;
+  getTitle: () => string;
+  canGoBack: () => boolean;
+  goBack: () => void;
+  canGoForward: () => boolean;
+  goForward: () => void;
+  isLoading: () => boolean;
+  loadURL: (url: string) => Promise<void>;
+  executeJavaScript: (code: string, userGesture?: boolean) => Promise<unknown>;
+  reload: () => void;
+  reload: () => void;
+}
+
+declare namespace JSX {
+  interface IntrinsicElements {
+    webview: React.DetailedHTMLProps<
+      React.HTMLAttributes<ElectronBrowserViewElement>,
+      ElectronBrowserViewElement
+    > & {
+      src?: string;
+      allowpopups?: string;
+      partition?: string;
+    };
+  }
 }

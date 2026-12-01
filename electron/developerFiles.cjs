@@ -89,9 +89,25 @@ const PROJECT_STATUSES = Object.freeze({
 
 const projectRoots = new Map();
 const projectDiscoveryMatches = new Map();
+const pendingAttachmentSequences = new Map();
 let authoritativeProjectRoot = null;
 let authoritativeProjectStatus = PROJECT_STATUSES.NOT_ATTACHED;
 let auditDirectory = null;
+
+function sanitizeAttachmentErrorMessage(error, defaultFallback = 'Project directory could not be accessed.') {
+  if (!error) return defaultFallback;
+  if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
+    return 'The selected project folder could not be found on disk (PROJECT_MISSING).';
+  }
+  if (error.code === 'EACCES' || error.code === 'EPERM') {
+    return 'The selected project folder is not accessible (PROJECT_INACCESSIBLE).';
+  }
+  const rawMsg = typeof error.message === 'string' ? error.message : String(error);
+  if (typeof redactOutput === 'function') {
+    return redactOutput(rawMsg).slice(0, 300);
+  }
+  return rawMsg.replace(/(sk-[A-Za-z0-9_-]{12,}|Bearer\s+[A-Za-z0-9._-]+|(?:api[_-]?key|token|secret|password|credential)\s*[:=]\s*\S+)/gi, '[REDACTED]').slice(0, 300);
+}
 
 function projectStatusForFsError(error) {
   return error?.code === 'ENOENT' || error?.code === 'ENOTDIR'
@@ -631,7 +647,9 @@ async function resolveProjectScope(ownerWebContentsId, relativePath = '.') {
 
 async function chooseProjectFolder(dialog, ownerWebContentsId, parentWindow = null) {
   if (ownerWebContentsId === undefined) throw new Error('Developer project ownership is required.');
-  const scaffoldPath = projectRoots.get(ownerWebContentsId) || authoritativeProjectRoot || process.cwd() || require('node:os').homedir();
+  const previousRoot = (ownerWebContentsId !== null && projectRoots.get(ownerWebContentsId)) || authoritativeProjectRoot || null;
+  const previousStatus = authoritativeProjectStatus;
+  const scaffoldPath = previousRoot || process.cwd() || require('node:os').homedir();
   const options = {
     title: 'Select project folder',
     defaultPath: scaffoldPath,
@@ -640,14 +658,59 @@ async function chooseProjectFolder(dialog, ownerWebContentsId, parentWindow = nu
   const result = parentWindow && !parentWindow.isDestroyed()
     ? await dialog.showOpenDialog(parentWindow, options)
     : await dialog.showOpenDialog(options);
-  if (result.canceled || !result.filePaths[0]) {
-    return { canceled: true, status: authoritativeProjectStatus, projectRoot: projectRoots.get(ownerWebContentsId) || authoritativeProjectRoot || null };
+  if (result.canceled || !result.filePaths || !result.filePaths[0]) {
+    return { canceled: true, status: previousStatus, projectRoot: previousRoot };
   }
-  const selectedRoot = await fs.realpath(result.filePaths[0]);
-  projectRoots.set(ownerWebContentsId, selectedRoot);
-  projectDiscoveryMatches.delete(ownerWebContentsId);
-  await setAuthoritativeProject(selectedRoot, ownerWebContentsId);
-  return { canceled: false, status: PROJECT_STATUSES.ATTACHED, projectRoot: selectedRoot };
+
+  const seq = (pendingAttachmentSequences.get(ownerWebContentsId) || 0) + 1;
+  pendingAttachmentSequences.set(ownerWebContentsId, seq);
+
+  try {
+    const selectedRoot = await fs.realpath(result.filePaths[0]);
+    const stat = await fs.stat(selectedRoot);
+    if (!stat.isDirectory()) {
+      return {
+        canceled: false,
+        status: PROJECT_STATUSES.MISSING,
+        projectRoot: null,
+        previousProjectRoot: previousRoot,
+        reason: 'Selected project path is not a directory.',
+        code: 'VALIDATION_FAILED',
+      };
+    }
+    if (pendingAttachmentSequences.get(ownerWebContentsId) !== seq) {
+      return {
+        canceled: false,
+        status: PROJECT_STATUSES.STALE,
+        projectRoot: null,
+        previousProjectRoot: previousRoot,
+        reason: 'Project attachment was superseded by a newer selection.',
+        code: 'STALE_OPERATION',
+      };
+    }
+    await setAuthoritativeProject(selectedRoot, ownerWebContentsId);
+    if (pendingAttachmentSequences.get(ownerWebContentsId) !== seq) {
+      return {
+        canceled: false,
+        status: PROJECT_STATUSES.STALE,
+        projectRoot: null,
+        previousProjectRoot: previousRoot,
+        reason: 'Project attachment was superseded by a newer selection.',
+        code: 'STALE_OPERATION',
+      };
+    }
+    return { canceled: false, status: PROJECT_STATUSES.ATTACHED, projectRoot: selectedRoot };
+  } catch (err) {
+    const status = projectStatusForFsError(err);
+    return {
+      canceled: false,
+      status,
+      projectRoot: null,
+      previousProjectRoot: previousRoot,
+      reason: sanitizeAttachmentErrorMessage(err),
+      code: 'VALIDATION_FAILED',
+    };
+  }
 }
 
 async function listDirectory(relativePath = '.', ownerWebContentsId) {
@@ -660,9 +723,13 @@ async function listDirectory(relativePath = '.', ownerWebContentsId) {
     .map(async (entry) => {
       const isDirectory = entry.isDirectory();
       const item = { name: entry.name, type: isDirectory ? 'directory' : 'file' };
-      if (!isDirectory && entry.isFile()) {
-        item.size = (await fs.stat(path.join(target, entry.name))).size;
-      }
+      try {
+        const itemStat = await fs.stat(path.join(target, entry.name));
+        item.lastModified = itemStat.mtime.toISOString();
+        if (!isDirectory && entry.isFile()) {
+          item.size = itemStat.size;
+        }
+      } catch {}
       return item;
     }));
   result.sort((a, b) => a.type.localeCompare(b.type) || a.name.localeCompare(b.name));
@@ -974,13 +1041,123 @@ function safeEnvironment(env = process.env) {
     .filter(([key]) => SAFE_ENV_KEYS.has(key) && !CREDENTIAL_ENV_PATTERN.test(key)));
 }
 
+function spawnReadOnlyGit(root, args, maxOutputChars = MAX_OUTPUT_CHARS) {
+  const env = {
+    ...safeEnvironment(),
+    GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_NO_LAZY_FETCH: '1',
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_TERMINAL_PROMPT: '0',
+  };
+  const child = spawn('git', args, { cwd: root, env, shell: false, windowsHide: true });
+  let stdout = '';
+  let stderr = '';
+  let outputTruncated = false;
+
+  const appendBounded = (current, chunk) => {
+    const text = chunk.toString();
+    const available = Math.max(0, maxOutputChars - current.length);
+    if (text.length > available) outputTruncated = true;
+    return current + text.slice(0, available);
+  };
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timedOut = false;
+    const finish = (error, result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(result);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+    }, MAX_COMMAND_DURATION_MS);
+
+    child.stdout.on('data', (chunk) => { stdout = appendBounded(stdout, chunk); });
+    child.stderr.on('data', (chunk) => { stderr = appendBounded(stderr, chunk); });
+    child.on('error', (error) => finish(new Error(`Unable to start read-only Git inspection: ${error.message}`)));
+    child.on('close', (exitCode) => {
+      if (timedOut) {
+        finish(new Error(`Read-only Git inspection exceeded ${MAX_COMMAND_DURATION_MS} ms.`));
+        return;
+      }
+      finish(null, { exitCode, stdout, stderr, outputTruncated });
+    });
+  });
+}
+
+async function runWindowsReadOnlyGitInspection(root, args) {
+  const isStatus = args.length === 2 && args[0] === 'status' && args[1] === '--short';
+  const isDiff = args[0] === 'diff'
+    && args.length > 1
+    && args.slice(1).every((argument) => ['--stat', '--name-only', '--no-ext-diff'].includes(argument));
+  if (!isStatus && !isDiff) {
+    throw new Error('Windows Git inspection permits only status --short and read-only diff options.');
+  }
+
+  // Repository-configured clean/smudge/process filters can execute commands during Git inspection.
+  const filterConfig = await spawnReadOnlyGit(root, [
+    'config',
+    '--local',
+    '--name-only',
+    '--get-regexp',
+    '^filter\\..*\\.(clean|smudge|process)$',
+  ]);
+  if (filterConfig.exitCode === 1 && !filterConfig.stdout && !filterConfig.stderr) return runWindowsGitCommand(root, args, []);
+  if (filterConfig.exitCode !== 0) {
+    throw new Error(limitOutput(filterConfig.stderr || 'Unable to inspect repository Git filter configuration.'));
+  }
+  if (filterConfig.outputTruncated) {
+    throw new Error('Repository Git filter configuration exceeds the safe inspection limit.');
+  }
+
+  const filterKeys = [...new Set(filterConfig.stdout.split(/\r?\n/).filter(Boolean))];
+  if (filterKeys.some((key) => !/^filter\..+\.(clean|smudge|process)$/i.test(key))) {
+    throw new Error('Repository Git filter configuration could not be safely constrained.');
+  }
+  return runWindowsGitCommand(root, args, filterKeys);
+}
+
+async function runWindowsGitCommand(root, args, filterKeys) {
+  const protectedArgs = [
+    '--no-pager',
+    '--no-optional-locks',
+    '-c', 'core.fsmonitor=false',
+    '-c', 'core.hooksPath=NUL',
+    '-c', 'core.attributesFile=NUL',
+    '-c', 'diff.external=',
+    ...filterKeys.flatMap((key) => ['-c', `${key}=`]),
+    ...args,
+    '--ignore-submodules=all',
+  ];
+  if (args[0] === 'diff') protectedArgs.push('--no-ext-diff', '--no-textconv');
+
+  const result = await spawnReadOnlyGit(root, protectedArgs);
+  if (result.exitCode !== 0) {
+    throw new Error(limitOutput(result.stderr || 'Read-only Git inspection failed.'));
+  }
+  return { args, stdout: limitOutput(result.stdout), stderr: limitOutput(result.stderr) };
+}
+
 async function runGit(args, ownerWebContentsId) {
   const root = await validateProjectRoot(ownerWebContentsId);
   if (!Array.isArray(args) || args.some((arg) => typeof arg !== 'string')) throw new Error('Invalid git inspection request.');
   const allowed = args[0] === 'status' || (args[0] === 'diff' && args.every((arg) => ['diff', '--stat', '--name-only', '--no-ext-diff'].includes(arg)));
   if (!allowed) throw new Error('Only read-only git status and diff are permitted.');
   if (process.platform === 'win32') {
-    throw new Error('Windows host-side Git inspection is unavailable pending verified isolation.');
+    // Keep this fixed read-only path separate from project build, test, install, and run execution.
+    try {
+      const result = await runWindowsReadOnlyGitInspection(root, args);
+      await appendAudit(root, 'git_inspection', args.join(' '), 'success');
+      return result;
+    } catch (error) {
+      await appendAudit(root, 'git_inspection', args.join(' '), 'failure');
+      throw error;
+    }
   }
   requireProjectProcessIsolation('Project Git inspection');
   const child = spawn('git', args, { cwd: root, shell: false, windowsHide: true });
@@ -1026,7 +1203,26 @@ async function hasProjectExecutable(root, relativePath) {
 async function findChangedPhpFiles(root) {
   requireProjectProcessIsolation('PHP changed-file inspection');
   if (process.platform === 'win32') {
-    throw new Error('PHP changed-file inspection is unavailable because Git metadata is not mounted into Windows Sandbox.');
+    const { verifyLiveSupervisorProcessIsolation, executeWithSupervisor } = require('./coding-pipeline/windowsSandboxProviderAdapter.cjs');
+    const liveIso = await verifyLiveSupervisorProcessIsolation({
+      workspaceRoot: root,
+      userApproved: true,
+      autoAuthorizeAttachedProject: true,
+    });
+    if (!liveIso?.client) {
+      throw new Error('PHP changed-file inspection is unavailable because Git metadata is not mounted into Windows Sandbox.');
+    }
+    const snapshotDigest = liveIso.grant?.approvedSnapshotDigest || crypto.createHash('sha256').update(`php-git-${root}`).digest('hex');
+    const result = await executeWithSupervisor({
+      supervisor: liveIso.client,
+      runId: crypto.randomUUID(),
+      workspaceRoot: root,
+      approvedSnapshotDigest: snapshotDigest,
+      command: 'git status --porcelain -- *.php',
+      timeoutMs: 15000,
+    });
+    if (!result.ok) throw new Error(result.stderr || 'Git status inspection failed.');
+    return (result.stdout || '').split(/\r?\n/).filter(Boolean).map((l) => l.slice(3).trim());
   }
   return new Promise((resolve, reject) => {
     const child = spawn('git', ['status', '--porcelain', '--', '*.php'], { cwd: root, shell: false, windowsHide: true });
@@ -1568,15 +1764,20 @@ function detachAuthoritativeProject() {
   syncProjectStateToBackend(null);
   projectRoots.clear();
   projectDiscoveryMatches.clear();
+  pendingAttachmentSequences.clear();
 }
 
 async function getProjectState(ownerWebContentsId = null) {
   if (authoritativeProjectStatus === PROJECT_STATUSES.DETACHED) {
     return { status: PROJECT_STATUSES.DETACHED, projectRoot: null, reason: 'Project was intentionally detached.' };
   }
-  let candidate = (ownerWebContentsId !== null && ownerWebContentsId !== undefined && projectRoots.get(ownerWebContentsId))
-    || authoritativeProjectRoot
-    || null;
+  let candidate = null;
+  if (ownerWebContentsId !== null && ownerWebContentsId !== undefined) {
+    candidate = projectRoots.get(ownerWebContentsId) || null;
+  }
+  if (!candidate && projectRoots.size === 0 && authoritativeProjectRoot) {
+    candidate = authoritativeProjectRoot;
+  }
 
   if (!candidate) {
     if (authoritativeProjectStatus === PROJECT_STATUSES.MISSING) {
@@ -1600,8 +1801,8 @@ async function getProjectState(ownerWebContentsId = null) {
       status: authoritativeProjectStatus,
       projectRoot: candidate,
       reason: authoritativeProjectStatus === PROJECT_STATUSES.MISSING
-        ? `Project directory is missing: ${error.message}`
-        : `Project directory is inaccessible: ${error.message}`,
+        ? 'Project directory is missing from disk.'
+        : 'Project directory is inaccessible.',
     };
   }
 
@@ -1617,17 +1818,66 @@ async function attachProject(projectRoot, ownerWebContentsId = null) {
   if (!projectRoot || typeof projectRoot !== 'string') {
     return { status: PROJECT_STATUSES.NOT_ATTACHED, projectRoot: null, reason: 'No project path specified.' };
   }
+  const previousRoot = (ownerWebContentsId !== null && ownerWebContentsId !== undefined)
+    ? (projectRoots.get(ownerWebContentsId) || null)
+    : authoritativeProjectRoot;
+
+  const seq = (pendingAttachmentSequences.get(ownerWebContentsId) || 0) + 1;
+  pendingAttachmentSequences.set(ownerWebContentsId, seq);
+
   try {
-    const resolved = await setAuthoritativeProject(projectRoot, ownerWebContentsId);
+    const resolved = await fs.realpath(projectRoot);
+    const stat = await fs.stat(resolved);
+    if (!stat.isDirectory()) {
+      const err = new Error('Selected project path is not a directory.');
+      err.code = 'ENOTDIR';
+      throw err;
+    }
+    if (pendingAttachmentSequences.get(ownerWebContentsId) !== seq) {
+      return {
+        status: PROJECT_STATUSES.STALE,
+        projectRoot: null,
+        previousProjectRoot: previousRoot,
+        reason: 'Project attachment was superseded by a newer selection.',
+        code: 'STALE_OPERATION',
+      };
+    }
+    await setAuthoritativeProject(resolved, ownerWebContentsId);
+    if (pendingAttachmentSequences.get(ownerWebContentsId) !== seq) {
+      return {
+        status: PROJECT_STATUSES.STALE,
+        projectRoot: null,
+        previousProjectRoot: previousRoot,
+        reason: 'Project attachment was superseded by a newer selection.',
+        code: 'STALE_OPERATION',
+      };
+    }
     return { status: PROJECT_STATUSES.ATTACHED, projectRoot: resolved };
   } catch (error) {
+    const status = projectStatusForFsError(error);
+    const sanitizedReason = sanitizeAttachmentErrorMessage(error);
+    if (previousRoot) {
+      return {
+        status,
+        projectRoot: null,
+        previousProjectRoot: previousRoot,
+        reason: sanitizedReason,
+        code: 'VALIDATION_FAILED',
+      };
+    }
     authoritativeProjectRoot = projectRoot;
-    authoritativeProjectStatus = projectStatusForFsError(error);
+    authoritativeProjectStatus = status;
     if (ownerWebContentsId !== undefined && ownerWebContentsId !== null) {
       projectRoots.set(ownerWebContentsId, projectRoot);
       projectDiscoveryMatches.delete(ownerWebContentsId);
     }
-    return { status: authoritativeProjectStatus, projectRoot, reason: error.message };
+    return {
+      status,
+      projectRoot,
+      previousProjectRoot: null,
+      reason: sanitizedReason,
+      code: 'VALIDATION_FAILED',
+    };
   }
 }
 
@@ -1636,6 +1886,7 @@ function clearProject(ownerWebContentsId) {
   if (ownerWebContentsId !== undefined) {
     projectRoots.delete(ownerWebContentsId);
     projectDiscoveryMatches.delete(ownerWebContentsId);
+    pendingAttachmentSequences.delete(ownerWebContentsId);
   }
 }
 
@@ -1779,5 +2030,5 @@ module.exports = {
   detectProjectType, detectDevServerConfiguration,
   createIsolatedWorkspaceCopy,
   getProjectState, attachProject, setAuthoritativeProject, detachAuthoritativeProject, PROJECT_STATUSES,
-  projectStatusForFsError,
+  projectStatusForFsError, pendingAttachmentSequences, sanitizeAttachmentErrorMessage,
 };

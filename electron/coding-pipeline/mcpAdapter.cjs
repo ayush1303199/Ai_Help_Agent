@@ -155,6 +155,80 @@ class McpToolAdapter {
     for (const [name, def] of Object.entries(DEFAULT_MCP_TOOLS)) {
       this.registerTool(def);
     }
+
+    // Register authorized git status handler
+    this.registerHandler('mcp_git_status', async (params, context = {}) => {
+      // 1. Authoritative project root resolution from task context or verified session
+      const task = context.taskContext;
+      const ownerWebContentsId = context.ownerWebContentsId || task?.ownerWebContentsId;
+      const attachedRoot = context.projectRoot || task?.projectRoot;
+
+      const developerFiles = require('../developerFiles.cjs');
+
+      // Caller cannot supply an arbitrary authorized repoPath
+      if (params.repoPath && attachedRoot) {
+        let isAuthorized = false;
+        try {
+          // Resolve canonical filesystem realpaths; fail closed if either path cannot be canonicalized
+          const canonicalParam = await fs.realpath(params.repoPath);
+          const canonicalAttached = await fs.realpath(attachedRoot);
+
+          // Platform-aware identity comparison
+          if (process.platform === 'win32') {
+            const normParam = canonicalParam.toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '');
+            const normAttached = canonicalAttached.toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '');
+            isAuthorized = normParam === normAttached;
+          } else {
+            isAuthorized = canonicalParam === canonicalAttached;
+          }
+        } catch {
+          // Inaccessible, non-existent, unresolvable or escaping paths must fail closed
+          isAuthorized = false;
+        }
+
+        if (!isAuthorized) {
+          throw new Error(`Unauthorized repository path: ${params.repoPath}. Access is restricted to the attached project root.`);
+        }
+      }
+
+      // If we have an ownerWebContentsId, delegate to developerFiles.runGit which enforces project ownership
+      if (ownerWebContentsId !== undefined && ownerWebContentsId !== null) {
+        const res = await developerFiles.runGit(['status', '--short'], ownerWebContentsId);
+        const lines = (res.stdout || '').split(/\r?\n/).filter(Boolean);
+        return {
+          executed: true,
+          toolName: 'mcp_git_status',
+          category: 'git',
+          status: 'ok',
+          rawOutput: res.stdout,
+          changedFilesCount: lines.length,
+          files: lines.map((line) => {
+            const statusCode = line.slice(0, 2).trim();
+            const filePath = line.slice(3).trim();
+            return { statusCode, filePath };
+          }),
+        };
+      }
+
+      // If no valid project session or ownership exists, fail closed
+      if (!attachedRoot) {
+        throw new Error('No attached project root or developer session available for Git inspection.');
+      }
+
+      // Check if developerFiles provides getProjectRoot
+      const currentRoot = developerFiles.getProjectRoot ? developerFiles.getProjectRoot() : null;
+      if (!currentRoot || path.resolve(currentRoot) !== path.resolve(attachedRoot)) {
+        throw new Error('Project ownership or attached root verification failed.');
+      }
+
+      throw new Error('Direct Git execution requires an active authenticated developer session.');
+    });
+  }
+
+  registerHandler(toolName, handler) {
+    if (typeof handler === 'function') {
+      this._handlers.set(toolName, handler);
+    }
   }
 
   registerTool(toolDef, handler = null) {

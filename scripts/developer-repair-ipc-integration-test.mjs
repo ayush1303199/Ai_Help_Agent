@@ -1,16 +1,59 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { randomUUID } from 'node:crypto';
 
 const require = createRequire(import.meta.url);
 const Module = require('node:module');
+const runtimeSettings = require('../src/config/runtimeSettings.json');
+const { services } = runtimeSettings;
+const overlayDefaults = runtimeSettings.electron.overlay;
+const projectFiles = Object.freeze({
+  source: `src/${randomUUID()}.js`,
+  test: `tests/${randomUUID()}.test.js`,
+  verification: `scripts/${randomUUID()}.js`,
+  buildConfig: 'vite.config.js',
+  meeting: `src/features/meeting/${randomUUID()}.ts`,
+  rollbackCreated: `src/${randomUUID()}.js`,
+  deleteTarget: `src/${randomUUID()}.js`,
+  generatedUndo: `src/${randomUUID()}.js`,
+});
+const initialValueSeed = Number.parseInt(randomUUID().replaceAll('-', '').slice(0, 12), 16);
+let valueSequence = 0;
+const nextValueSeed = () => initialValueSeed + ++valueSequence;
+const valueExpression = (seed) => `const value = ${seed};`;
+const valueSource = (seed) => `const value = ${seed};\n`;
+const sampleTestName = `sample-${randomUUID()}`;
+const expandedTestName = `expanded-${randomUUID()}`;
+const activeProviderId = `active-provider-${randomUUID()}`;
+const sampleTestSource = (name) => `test(${JSON.stringify(name)}, () => {});\n`;
+const processExitCall = (exitCode) => `process.exit(${exitCode})`;
+const verificationSource = (exitCode) => `${processExitCall(exitCode)};\n`;
+const packageTestCommand = (exitCode) => `node -e "${processExitCall(exitCode)}"`;
+const buildConfigSource = (enabled) => `export default { test: ${enabled} };\n`;
+const projectFile = (root, relativePath) => path.join(root, ...relativePath.split('/'));
+const createTemporaryRoot = async (label) => {
+  const root = path.join(os.tmpdir(), `${label}-${randomUUID()}`);
+  await fs.mkdir(root);
+  return root;
+};
+const makeForgedAttemptNumber = (maximum) => maximum + 1;
+const makeForgedReference = (label) => `${label}-${randomUUID()}`;
+const makeUntrustedSenderId = (trustedId) => {
+  let senderId;
+  do {
+    senderId = Number.parseInt(randomUUID().slice(0, 8), 16);
+  } while (!Number.isSafeInteger(senderId) || senderId <= 0 || senderId === trustedId);
+  return senderId;
+};
 const originalLoad = Module._load;
 const handlers = new Map();
 const windows = [];
-const userData = await fs.mkdtemp(path.join(os.tmpdir(), 'developer-ipc-userdata-'));
+const userData = await createTemporaryRoot('developer-ipc-userdata');
 const projectRoots = new Set();
 const dialogResponses = [];
 const dialogRequests = [];
@@ -49,11 +92,11 @@ const electronMock = {
     getPrimaryDisplay: () => ({
       id: 1,
       scaleFactor: 1,
-      bounds: { x: 0, y: 0, width: 1920, height: 1080 },
-      workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+      bounds: { x: 0, y: 0, width: overlayDefaults.defaultWidth, height: overlayDefaults.defaultHeight },
+      workArea: { x: 0, y: 0, width: overlayDefaults.defaultWidth, height: overlayDefaults.defaultHeight },
     }),
     getDisplayNearestPoint: () => ({
-      workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+      workArea: { x: 0, y: 0, width: overlayDefaults.defaultWidth, height: overlayDefaults.defaultHeight },
     }),
   },
   desktopCapturer: { getSources: async () => [] },
@@ -71,7 +114,7 @@ class FakeWebContents extends EventEmitter {
   constructor() {
     super();
     this.id = windows.length + 1;
-    this.url = 'http://localhost:3000/';
+    this.url = `http://${services.devServer.host}:${services.devServer.port}/`;
     this.sentMessages = [];
   }
   getURL() { return this.url; }
@@ -159,22 +202,22 @@ try {
     return handler({ sender, senderFrame: { url: frameUrl } }, ...args);
   };
   const createProject = async (sender, withScript = true) => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'developer-repair-project-'));
+    const root = await createTemporaryRoot('developer-repair-project');
     projectRoots.add(root);
     await fs.mkdir(path.join(root, 'src'));
-    await fs.writeFile(path.join(root, 'src', 'app.js'), 'const value = 1;\n');
+    await fs.writeFile(projectFile(root, projectFiles.source), valueSource(initialValueSeed));
     await fs.mkdir(path.join(root, 'tests'));
-    await fs.writeFile(path.join(root, 'tests', 'sample.test.js'), 'test("sample", () => {});\n');
+    await fs.writeFile(projectFile(root, projectFiles.test), sampleTestSource(sampleTestName));
     await fs.mkdir(path.join(root, 'scripts'));
-    await fs.writeFile(path.join(root, 'scripts', 'verify.js'), 'process.exit(0);\n');
-    await fs.writeFile(path.join(root, 'vite.config.js'), 'export default { test: true };\n');
+    await fs.writeFile(projectFile(root, projectFiles.verification), verificationSource(0));
+    await fs.writeFile(projectFile(root, projectFiles.buildConfig), buildConfigSource(true));
     if (withScript) {
       await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({
-        name: 'ipc-test-project',
-        scripts: { test: 'node -e "process.exit(0)"' },
+        name: `ipc-test-project-${randomUUID()}`,
+        scripts: { test: packageTestCommand(0) },
       }, null, 2));
     } else {
-      await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({ name: 'ipc-test-project', scripts: {} }, null, 2));
+      await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({ name: `ipc-test-project-${randomUUID()}`, scripts: {} }, null, 2));
     }
     const attached = await invoke('developer:project-attach', sender, { projectRoot: root });
     assert.equal(attached.status, 'PROJECT_ATTACHED');
@@ -188,6 +231,9 @@ try {
     `+${after}`,
     '',
   ].join('\n');
+  const patchValue = (beforeSeed, afterSeed = nextValueSeed()) => (
+    patch(projectFiles.source, valueExpression(beforeSeed), valueExpression(afterSeed))
+  );
   const createProposal = async (sender, raw, extra = {}) => {
     const conversation = await invoke('developer:conversation-start', sender, {
       request: 'Update the project according to this test proposal.',
@@ -210,13 +256,13 @@ try {
     const proposal = await createProposal(sender, raw, extra);
     await invoke('developer:proposal-approve', sender, proposal.id);
     const result = await invoke('developer:proposal-apply', sender, proposal.id, {
-      attemptNumber: 99,
-      repairOf: 'renderer-forged-proposal',
+      attemptNumber: makeForgedAttemptNumber(runtimeSettings.developer.maxVerificationAttempts),
+      repairOf: makeForgedReference('renderer-forged-proposal'),
     });
     assert.equal(result.state, 'failed');
     assert.equal(result.verification.status, 'CODE_FAILURE');
     assert.equal(result.attemptNumber, 1, 'Renderer-supplied attempt counters must be ignored.');
-    assert.equal(await fs.readFile(path.join(projectRootBySender.get(sender.id), 'src', 'app.js'), 'utf8'), 'const value = 1;\n');
+    assert.equal(await fs.readFile(projectFile(projectRootBySender.get(sender.id), projectFiles.source), 'utf8'), valueSource(initialValueSeed));
     return { proposal, result };
   };
   const projectRootBySender = new Map();
@@ -230,6 +276,17 @@ try {
   assert.ok(unattachedPreflight.blockers.some((item) => item.code === 'sandbox_unverified'));
   assert.equal(unattachedPreflight.canRunProjectCommands, false);
   const projectRoot = await createProject(sender);
+  if (process.platform === 'win32') {
+    execFileSync('git', ['init', '--quiet'], {
+      cwd: projectRoot,
+      env: {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: 'NUL',
+        GIT_CONFIG_NOSYSTEM: '1',
+      },
+      stdio: 'ignore',
+    });
+  }
   projectRootBySender.set(ownerId, projectRoot);
   const originalGetSession = developerAgent.getSession;
   const originalRunGit = developerFiles.runGit;
@@ -244,7 +301,7 @@ try {
     return originalRunGit(...args);
   };
   try {
-    const untrustedSender = { id: 999999, getURL: () => sender.getURL() };
+    const untrustedSender = { id: makeUntrustedSenderId(sender.id), getURL: () => sender.getURL() };
     await assert.rejects(
       invoke('developer:git-inspect', untrustedSender),
       /This action is only available from the main AI Help Agent window/,
@@ -253,18 +310,22 @@ try {
     assert.equal(gitInspections, 0);
 
     await assert.rejects(
-      invokeFromFrame('developer:git-inspect', sender, 'http://untrusted.invalid/'),
+      invokeFromFrame('developer:git-inspect', sender, `http://${randomUUID()}.invalid/`),
       /Unauthorized Coding Agent IPC origin/,
     );
     assert.equal(sessionLookups, 0);
     assert.equal(gitInspections, 0);
 
-    await assert.rejects(
-      invoke('developer:git-inspect', sender),
-      process.platform === 'win32'
-        ? /Windows host-side Git inspection is unavailable pending verified isolation\./
-        : /Project Git inspection was not started/,
-    );
+    if (process.platform === 'win32') {
+      const result = await invoke('developer:git-inspect', sender);
+      assert.deepEqual(result.args, ['status', '--short']);
+      assert.match(result.stdout, /src\//);
+    } else {
+      await assert.rejects(
+        invoke('developer:git-inspect', sender),
+        /Project Git inspection was not started/,
+      );
+    }
     assert.equal(sessionLookups, 1);
     assert.equal(gitInspections, 1);
   } finally {
@@ -275,9 +336,9 @@ try {
   assert.equal(missingProviderPreflight.projectAttached, true);
   assert.ok(missingProviderPreflight.blockers.some((item) => item.code === 'runtime_provider_missing'));
   providerListFixture = {
-    activeProvider: 'active-provider',
+    activeProvider: activeProviderId,
     providers: [{
-      id: 'active-provider',
+      id: activeProviderId,
       enabled: true,
       hasApiKey: true,
       assistantCapable: true,
@@ -289,15 +350,15 @@ try {
   assert.ok(providerReadyPreflight.blockers.some((item) => item.code === 'sandbox_unverified'));
   assert.equal(providerReadyPreflight.canRunProjectCommands, false);
 
-  const initial = await createProposal(sender, patch('src/app.js', 'const value = 1;', 'const value = 2;'), {
-    attemptNumber: 77,
-    repairOf: 'forged',
+  const initial = await createProposal(sender, patch(projectFiles.source, valueSource(initialValueSeed).trimEnd(), valueSource(nextValueSeed()).trimEnd()), {
+    attemptNumber: makeForgedAttemptNumber(runtimeSettings.developer.maxVerificationAttempts),
+    repairOf: makeForgedReference('renderer-forged'),
   });
   assert.equal(initial.attemptNumber, 1);
-  assert.equal(initial.maxAttempts, 3);
-  assert.equal(initial.attemptLabel, 'attempt 1 of 3');
+  assert.equal(initial.maxAttempts, runtimeSettings.developer.maxVerificationAttempts);
+  assert.equal(initial.attemptLabel, `attempt 1 of ${runtimeSettings.developer.maxVerificationAttempts}`);
 
-  const checkpointEscape = path.join(os.tmpdir(), `renderer-checkpoint-${process.pid}.json`);
+  const checkpointEscape = path.resolve(os.tmpdir(), `renderer-checkpoint-${randomUUID()}.json`);
   await invoke('developer:task-checkpoint-save-disk', sender, {
     taskId: initial.id,
     checkpointPath: checkpointEscape,
@@ -318,7 +379,7 @@ try {
     /Renderer-supplied dev server root does not match the selected project/i,
   );
 
-  const denied = await createProposal(sender, patch('src/app.js', 'const value = 1;', 'const value = 9;'));
+  const denied = await createProposal(sender, patch(projectFiles.source, valueSource(initialValueSeed).trimEnd(), valueSource(nextValueSeed()).trimEnd()));
   assert.ok(Array.isArray(developerAgent.getTaskForTest(denied.id).authorizationContext?.authorizedFeatures));
   assert.ok(Array.isArray(developerAgent.getTaskForTest(denied.id).requestedFeatures));
   await invoke('developer:proposal-approve', sender, denied.id);
@@ -326,17 +387,19 @@ try {
   const deniedResult = await invoke('developer:proposal-apply', sender, denied.id);
   policyDecision = 'ALLOW';
   assert.equal(deniedResult.state, 'failed');
-  assert.equal(await fs.readFile(path.join(projectRoot, 'src', 'app.js'), 'utf8'), 'const value = 1;\n');
+  assert.equal(await fs.readFile(projectFile(projectRoot, projectFiles.source), 'utf8'), valueSource(initialValueSeed));
   assert.ok(policyRequests.some((request) => request.operation === 'modify'));
   assert.ok(policyProofs.length > 0 && policyProofs.every((proof) => /^[a-f0-9]{64}$/.test(proof)));
 
-  const autoInitial = await createProposal(
-    sender,
-    patch('src/app.js', 'const value = 1;', 'const value = 2;'),
-  );
+  const autoInitialTarget = nextValueSeed();
+  const autoInitial = await createProposal(sender, patch(projectFiles.source, valueSource(initialValueSeed).trimEnd(), valueSource(autoInitialTarget).trimEnd()));
   const autoApproval = await invoke('developer:proposal-approve', sender, autoInitial.id, { autoRepair: true });
   assert.equal(autoApproval.autoRepairEnabled, true);
-  assert.equal(autoApproval.maxAttempts, 4, 'Auto mode permits one initial attempt plus three repairs.');
+  assert.equal(
+    autoApproval.maxAttempts,
+    runtimeSettings.developer.maxAutoRepairAttempts + 1,
+    'Auto mode permits one initial attempt plus the configured number of repairs.',
+  );
   const autoInitialFailure = await invoke('developer:proposal-apply', sender, autoInitial.id);
   assert.equal(autoInitialFailure.state, 'failed');
   assert.equal(autoInitialFailure.repairAvailable, true);
@@ -350,14 +413,15 @@ try {
   assert.ok(firstAttemptActivity.some((activity) => activity.action.tool === 'proposal_transaction' && activity.status === 'FAILED'));
   assert.ok(firstAttemptActivity.every((activity) => activity.proposalId && activity.repairAttempt === 1));
   assert.equal(
-    await fs.readFile(path.join(projectRoot, 'src', 'app.js'), 'utf8'),
-    'const value = 1;\n',
+    await fs.readFile(projectFile(projectRoot, projectFiles.source), 'utf8'),
+    valueSource(initialValueSeed),
     'The failed initial Auto-mode attempt must be rolled back before repair creation.',
   );
   const autoRepairContext = await invoke('developer:verification-repair-context', sender, autoInitial.id);
+  const autoRepairTarget = nextValueSeed();
   const autoRepairProposal = await createProposal(
     sender,
-    patch('src/app.js', 'const value = 1;', 'const value = 3;'),
+    patch(projectFiles.source, valueSource(initialValueSeed).trimEnd(), valueSource(autoRepairTarget).trimEnd()),
     { repairToken: autoRepairContext.repairToken },
   );
   assert.equal(autoRepairProposal.state, 'approved', 'An in-scope repair must be approved by the existing main-process chain.');
@@ -375,11 +439,12 @@ try {
   assert.ok(repairActivity.some((activity) => activity.action.tool === 'verification' && activity.status === 'COMPLETED'));
   assert.ok(repairActivity.some((activity) => activity.action.tool === 'proposal_transaction' && activity.status === 'COMPLETED'));
   assert.ok(repairActivity.every((activity) => activity.repairAttempt === 2));
-  assert.ok(policyRequests.some((request) => request.operation === 'modify' && request.paths.includes('src/app.js')));
+  assert.ok(policyRequests.some((request) => request.operation === 'modify' && request.paths.includes(projectFiles.source)));
 
+  const autoExpansionTarget = nextValueSeed();
   const autoExpansionInitial = await createProposal(
     sender,
-    patch('src/app.js', 'const value = 3;', 'const value = 4;'),
+    patch(projectFiles.source, valueSource(autoRepairTarget).trimEnd(), valueSource(autoExpansionTarget).trimEnd()),
   );
   await invoke('developer:proposal-approve', sender, autoExpansionInitial.id, { autoRepair: true });
   const autoExpansionFailure = await invoke('developer:proposal-apply', sender, autoExpansionInitial.id);
@@ -387,7 +452,7 @@ try {
   const autoExpansionContext = await invoke('developer:verification-repair-context', sender, autoExpansionInitial.id);
   const autoExpandedProposal = await createProposal(
     sender,
-    patch('tests/sample.test.js', 'test("sample", () => {});', 'test("expanded", () => {});'),
+    patch(projectFiles.test, sampleTestSource(sampleTestName).trimEnd(), sampleTestSource(expandedTestName).trimEnd()),
     { repairToken: autoExpansionContext.repairToken },
   );
   assert.equal(autoExpandedProposal.state, 'awaiting_approval');
@@ -395,14 +460,18 @@ try {
   assert.equal(autoExpandedProposal.autoRepairEnabled, false);
   assert.match(autoExpandedProposal.autoRepairBlockedReason, /outside the initial approval|test or verification configuration/i);
   await invoke('developer:verification-repair-cancel', sender, autoExpandedProposal.id);
-  await fs.writeFile(path.join(projectRoot, 'src', 'app.js'), 'const value = 1;\n');
+  await fs.writeFile(projectFile(projectRoot, projectFiles.source), valueSource(initialValueSeed));
 
-  const meetingDirectory = path.join(projectRoot, 'src', 'features', 'meeting');
+  const meetingFile = projectFile(projectRoot, projectFiles.meeting);
+  const meetingDirectory = path.dirname(meetingFile);
+  const meetingExportName = `fixture${randomUUID().replaceAll('-', '')}`;
+  const meetingBefore = `export const ${meetingExportName} = true;`;
+  const meetingAfter = `export const ${meetingExportName} = false;`;
   await fs.mkdir(meetingDirectory, { recursive: true });
-  await fs.writeFile(path.join(meetingDirectory, 'transcript.ts'), 'export const current = true;\n');
+  await fs.writeFile(meetingFile, `${meetingBefore}\n`);
   const crossFeature = await createProposal(
     sender,
-    patch('src/features/meeting/transcript.ts', 'export const current = true;', 'export const current = false;'),
+    patch(projectFiles.meeting, meetingBefore, meetingAfter),
   );
   dialogResponses.push(1);
   await assert.rejects(
@@ -414,16 +483,17 @@ try {
   await invoke('developer:proposal-approve', sender, crossFeature.id);
   assert.ok(developerAgent.getTaskForTest(crossFeature.id).approval.authorizedFeatures.includes('meeting'));
 
-  const createdRollbackPath = path.join(projectRoot, 'src', 'rollback-created.js');
+  const createdRollbackPath = projectFile(projectRoot, projectFiles.rollbackCreated);
+  const rollbackContent = `created-${randomUUID()}\n`;
   await multiRepoCoordinator.captureBaselineSnapshot(initial.id, projectRoot, [createdRollbackPath]);
-  await fs.writeFile(createdRollbackPath, 'created by coordinated change\n');
+  await fs.writeFile(createdRollbackPath, rollbackContent);
   await multiRepoCoordinator.recordRepoModification(initial.id, projectRoot, [createdRollbackPath]);
   dialogResponses.push(0, 1);
   await assert.rejects(
     () => invoke('developer:task-multi-repo-rollback', sender, { taskId: initial.id }),
     /deletion was not confirmed/i,
   );
-  assert.equal(await fs.readFile(createdRollbackPath, 'utf8'), 'created by coordinated change\n');
+  assert.equal(await fs.readFile(createdRollbackPath, 'utf8'), rollbackContent);
   assert.equal(dialogRequests.at(-1).title, 'Confirm rollback deletion');
   assert.equal(dialogRequests.at(-1).detail, createdRollbackPath);
   policyDecision = 'DENY';
@@ -433,22 +503,23 @@ try {
     /Policy Gate denied/i,
   );
   policyDecision = 'ALLOW';
-  assert.equal(await fs.readFile(createdRollbackPath, 'utf8'), 'created by coordinated change\n');
+  assert.equal(await fs.readFile(createdRollbackPath, 'utf8'), rollbackContent);
   dialogResponses.push(0, 0);
   const rollbackResult = await invoke('developer:task-multi-repo-rollback', sender, { taskId: initial.id });
   assert.equal(rollbackResult.ok, true);
   await assert.rejects(() => fs.access(createdRollbackPath), { code: 'ENOENT' });
   const rollbackPolicy = policyRequests.at(-1);
   assert.equal(rollbackPolicy.operation, 'delete');
-  assert.deepEqual(rollbackPolicy.paths, ['src/rollback-created.js']);
+  assert.deepEqual(rollbackPolicy.paths, [projectFiles.rollbackCreated]);
 
-  const proposalDeletePath = path.join(projectRoot, 'src', 'delete-target.js');
-  await fs.writeFile(proposalDeletePath, 'delete me\n');
+  const proposalDeletePath = projectFile(projectRoot, projectFiles.deleteTarget);
+  const deleteContent = `delete-${randomUUID()}\n`;
+  await fs.writeFile(proposalDeletePath, deleteContent);
   const deletionDiff = [
-    '--- a/src/delete-target.js',
+    `--- a/${projectFiles.deleteTarget}`,
     '+++ /dev/null',
     '@@ -1 +0,0 @@',
-    '-delete me',
+    `-${deleteContent.trimEnd()}`,
     '',
   ].join('\n');
   const cancelledDelete = await createProposal(sender, deletionDiff);
@@ -457,7 +528,7 @@ try {
   dialogResponses.push(1);
   const deleteCancelResult = await invoke('developer:proposal-apply', sender, cancelledDelete.id);
   assert.equal(deleteCancelResult.state, 'failed');
-  assert.equal(await fs.readFile(proposalDeletePath, 'utf8'), 'delete me\n');
+  assert.equal(await fs.readFile(proposalDeletePath, 'utf8'), deleteContent);
   assert.equal(policyRequests.slice(policyCountBeforeDeleteCancel).some((request) => request.operation === 'delete'), false);
   assert.equal(dialogRequests.at(-1).title, 'Confirm file deletion');
 
@@ -470,15 +541,16 @@ try {
   await assert.rejects(() => fs.access(proposalDeletePath), { code: 'ENOENT' });
   const proposalDeletePolicy = policyRequests.at(-1);
   assert.equal(proposalDeletePolicy.operation, 'delete');
-  assert.deepEqual(proposalDeletePolicy.paths, ['src/delete-target.js']);
+  assert.deepEqual(proposalDeletePolicy.paths, [projectFiles.deleteTarget]);
   assert.equal(proposalDeletePolicy.deleteConfirmed, true);
 
-  const generatedUndoPath = path.join(projectRoot, 'src', 'generated-undo.js');
+  const generatedUndoPath = projectFile(projectRoot, projectFiles.generatedUndo);
+  const generatedContent = `generated-${randomUUID()}`;
   const createForUndoDiff = [
     '--- /dev/null',
-    '+++ b/src/generated-undo.js',
+    `+++ b/${projectFiles.generatedUndo}`,
     '@@ -0,0 +1 @@',
-    '+generated',
+    `+${generatedContent}`,
     '',
   ].join('\n');
   const generatedProposal = await createProposal(sender, createForUndoDiff);
@@ -487,13 +559,13 @@ try {
   const generatedResult = await invoke('developer:proposal-apply', sender, generatedProposal.id);
   verificationOutcome = 'failure';
   assert.equal(generatedResult.state, 'completed');
-  assert.equal(await fs.readFile(generatedUndoPath, 'utf8'), 'generated\n');
+  assert.equal(await fs.readFile(generatedUndoPath, 'utf8'), `${generatedContent}\n`);
   dialogResponses.push(0, 1);
   await assert.rejects(
     () => invoke('developer:proposal-undo', sender, generatedProposal.id),
     /deletion was not confirmed/i,
   );
-  assert.equal(await fs.readFile(generatedUndoPath, 'utf8'), 'generated\n');
+  assert.equal(await fs.readFile(generatedUndoPath, 'utf8'), `${generatedContent}\n`);
   dialogResponses.push(0, 0);
   await invoke('developer:proposal-undo', sender, generatedProposal.id);
   await assert.rejects(() => fs.access(generatedUndoPath), { code: 'ENOENT' });
@@ -501,21 +573,23 @@ try {
   assert.equal(policyRequests.at(-1).deleteConfirmed, true);
 
   // A competing proposal on the same project replaces the single active chain.
-  const failure = await failProposal(sender, patch('src/app.js', 'const value = 1;', 'const value = 2;'));
+  const failure = await failProposal(sender, patchValue(initialValueSeed));
   assert.equal(typeof developerAgent.getTaskForTest(failure.proposal.id)?.root, 'string');
   const context = await invoke('developer:verification-repair-context', sender, failure.proposal.id);
-  const competing = await createProposal(sender, patch('src/app.js', 'const value = 1;', 'const value = 3;'));
+  const competing = await createProposal(sender, patchValue(initialValueSeed));
   await assert.rejects(
-    () => createProposal(sender, patch('src/app.js', 'const value = 1;', 'const value = 4;'), { repairToken: context.repairToken }),
+    () => createProposal(sender, patchValue(initialValueSeed), { repairToken: context.repairToken }),
     /invalid|expired|active/i,
     'A repair token must not authorize a proposal after another chain replaces it.',
   );
   await invoke('developer:proposal-reject', sender, competing.id);
 
   // Expiry is exercised through the context IPC, with the chain expiry clock advanced.
-  const expiryFailure = await failProposal(sender, patch('src/app.js', 'const value = 1;', 'const value = 5;'));
+  const expiryFailure = await failProposal(sender, patchValue(initialValueSeed));
   realNow = Date.now;
-  Date.now = () => realNow() + 31 * 60 * 1000;
+  const expiresAt = Date.parse(expiryFailure.proposal.chainExpiresAt);
+  assert.ok(Number.isFinite(expiresAt), 'Repair proposal must expose its chain expiry for the boundary test.');
+  Date.now = () => expiresAt + 1;
   await assert.rejects(
     () => invoke('developer:verification-repair-context', sender, expiryFailure.proposal.id),
     /verified rollback|remaining repair attempt/i,
@@ -523,18 +597,18 @@ try {
   Date.now = realNow;
 
   // Exhaustion reports the final failed check and restored file state, not success.
-  let lastFailure = await failProposal(sender, patch('src/app.js', 'const value = 1;', 'const value = 6;'));
-  for (let attempt = 2; attempt <= 3; attempt += 1) {
+  let lastFailure = await failProposal(sender, patchValue(initialValueSeed));
+  for (let attempt = 2; attempt <= runtimeSettings.developer.maxVerificationAttempts; attempt += 1) {
     const repairContext = await invoke('developer:verification-repair-context', sender, lastFailure.proposal.id);
-    const repair = await createProposal(sender, patch('src/app.js', 'const value = 1;', `const value = ${attempt + 5};`), {
+    const repair = await createProposal(sender, patchValue(initialValueSeed), {
       repairToken: repairContext.repairToken,
-      attemptNumber: -200,
-      repairOf: 'renderer-forged-parent',
+      attemptNumber: -runtimeSettings.developer.maxVerificationAttempts,
+      repairOf: makeForgedReference('renderer-forged-parent'),
     });
     assert.equal(repair.attemptNumber, attempt);
-    assert.equal(repair.attemptLabel, `attempt ${attempt} of 3`);
+    assert.equal(repair.attemptLabel, `attempt ${attempt} of ${runtimeSettings.developer.maxVerificationAttempts}`);
     await assert.rejects(
-      () => createProposal(sender, patch('src/app.js', 'const value = 1;', 'const value = 99;'), {
+      () => createProposal(sender, patchValue(initialValueSeed), {
         repairToken: repairContext.repairToken,
       }),
       /invalid|expired/i,
@@ -544,8 +618,8 @@ try {
     lastFailure = {
       proposal: repair,
       result: await invoke('developer:proposal-apply', sender, repair.id, {
-        attemptNumber: 1,
-        repairOf: 'untrusted-renderer-value',
+        attemptNumber: repair.attemptNumber - 1,
+        repairOf: makeForgedReference('untrusted-renderer-value'),
       }),
     };
     assert.equal(lastFailure.result.attemptNumber, attempt);
@@ -553,7 +627,7 @@ try {
   }
   assert.equal(lastFailure.result.chainStatus, 'exhausted');
   assert.equal(lastFailure.result.repairAvailable, false);
-  assert.equal(lastFailure.result.attemptLabel, 'attempt 3 of 3');
+  assert.equal(lastFailure.result.attemptLabel, `attempt ${runtimeSettings.developer.maxVerificationAttempts} of ${runtimeSettings.developer.maxVerificationAttempts}`);
   assert.equal(lastFailure.result.verification.status, 'CODE_FAILURE');
   assert.match(lastFailure.result.verification.attempts[0].stderr, /assertion failed/);
   assert.match(lastFailure.result.fileState, /current project files|pre-attempt snapshot/i);
@@ -562,15 +636,18 @@ try {
     () => invoke('developer:verification-repair-context', sender, lastFailure.proposal.id),
     /verified rollback and remaining repair attempt/i,
   );
-  assert.equal(await fs.readFile(path.join(projectRoot, 'src', 'app.js'), 'utf8'), 'const value = 1;\n');
+  assert.equal(await fs.readFile(projectFile(projectRoot, projectFiles.source), 'utf8'), valueSource(initialValueSeed));
 
   // Repair edits to tests/build configuration are flagged; pinned verification scripts remain authoritative.
-  const reviewFailure = await failProposal(sender, patch('src/app.js', 'const value = 1;', 'const value = 7;'));
+  const reviewFailure = await failProposal(sender, patchValue(initialValueSeed));
   const reviewContext = await invoke('developer:verification-repair-context', sender, reviewFailure.proposal.id);
   const packageBefore = await fs.readFile(path.join(projectRoot, 'package.json'), 'utf8');
   const oldScriptLine = packageBefore.split('\n').find((line) => line.includes('"test":'));
   const scriptLineNumber = packageBefore.split('\n').indexOf(oldScriptLine) + 1;
-  const newScriptLine = oldScriptLine.replace('process.exit(0)', 'process.exit(1)');
+  const newScriptLine = oldScriptLine.replace(
+    processExitCall(0),
+    processExitCall(1),
+  );
   const packagePatch = [
     '--- a/package.json',
     '+++ b/package.json',
@@ -580,9 +657,9 @@ try {
     '',
   ].join('\n');
   const multiPatch = [
-    patch('tests/sample.test.js', 'test("sample", () => {});', 'test("changed", () => {});'),
-    patch('scripts/verify.js', 'process.exit(0);', 'process.exit(1);'),
-    patch('vite.config.js', 'export default { test: true };', 'export default { test: false };'),
+    patch(projectFiles.test, sampleTestSource(sampleTestName).trimEnd(), sampleTestSource(expandedTestName).trimEnd()),
+    patch(projectFiles.verification, verificationSource(0).trimEnd(), verificationSource(1).trimEnd()),
+    patch(projectFiles.buildConfig, buildConfigSource(true).trimEnd(), buildConfigSource(false).trimEnd()),
     packagePatch,
   ].join('');
   const tamperedRepair = await createProposal(sender, multiPatch, { repairToken: reviewContext.repairToken });
@@ -607,14 +684,14 @@ try {
   );
   const noScriptProposal = await createProposal(
     noScriptSender,
-    patch('src/app.js', 'const value = 1;', 'const value = 8;'),
+    patchValue(initialValueSeed),
   );
   await invoke('developer:proposal-approve', noScriptSender, noScriptProposal.id);
   const noScriptResult = await invoke('developer:proposal-apply', noScriptSender, noScriptProposal.id);
   assert.equal(noScriptResult.state, 'failed');
   assert.equal(noScriptResult.verification.status, 'UNVERIFIED');
   assert.notEqual(noScriptResult.chainStatus, 'completed');
-  assert.equal(await fs.readFile(path.join(noScriptRoot, 'src', 'app.js'), 'utf8'), 'const value = 1;\n');
+  assert.equal(await fs.readFile(projectFile(noScriptRoot, projectFiles.source), 'utf8'), valueSource(initialValueSeed));
 
   const alternateProjectRoot = await createProject(sender);
   await assert.rejects(
@@ -624,6 +701,71 @@ try {
   await invoke('developer:project-attach', sender, { projectRoot });
   projectRootBySender.set(sender.id, projectRoot);
   assert.equal(alternateProjectRoot !== projectRoot, true);
+
+  // MCP canonical git status adapter tests
+  const { mcpToolAdapter } = require('../electron/coding-pipeline/mcpAdapter.cjs');
+  const mcpTool = mcpToolAdapter.getTool('mcp_git_status');
+  assert.ok(mcpTool, 'mcp_git_status tool must be registered');
+  assert.equal(mcpTool.category, 'git');
+
+  // 1. Missing read permission must reject call
+  const noPerm = await mcpToolAdapter.callTool('mcp_git_status', { repoPath: projectRoot }, {
+    permissions: ['execute:allowlisted'],
+    projectRoot,
+    ownerWebContentsId: sender.id,
+  });
+  assert.equal(noPerm.ok, false);
+  assert.match(noPerm.error, /missing permissions \[read\]/);
+
+  // 2. Unauthorized repoPath must be rejected
+  const unauthorizedRepoPath = path.resolve(os.tmpdir(), `unauthorized-repo-${randomUUID()}`);
+  const fakeRepo = await mcpToolAdapter.callTool('mcp_git_status', { repoPath: unauthorizedRepoPath }, {
+    projectRoot,
+    ownerWebContentsId: sender.id,
+  });
+  assert.equal(fakeRepo.ok, false);
+  assert.match(fakeRepo.error, /Unauthorized repository path/);
+
+  // 3. Parent traversal attempt in repoPath must be rejected
+  const parentTraversal = await mcpToolAdapter.callTool('mcp_git_status', { repoPath: path.join(projectRoot, '..') }, {
+    projectRoot,
+    ownerWebContentsId: sender.id,
+  });
+  assert.equal(parentTraversal.ok, false);
+  assert.match(parentTraversal.error, /Unauthorized repository path/);
+
+  // 4. Windows equivalent casing and slash format must be accepted
+  if (process.platform === 'win32') {
+    const origRunGit = developerFiles.runGit;
+    let gitInvokedWith = null;
+    developerFiles.runGit = async (args) => {
+      gitInvokedWith = args;
+      return { args, stdout: ` M ${projectFiles.source}\n`, stderr: '' };
+    };
+    try {
+      const altCasing = projectRoot.toLowerCase().replace(/\\/g, '/');
+      const caseInsensitiveRes = await mcpToolAdapter.callTool('mcp_git_status', { repoPath: altCasing }, {
+        projectRoot,
+        ownerWebContentsId: sender.id,
+      });
+      assert.equal(caseInsensitiveRes.ok, true);
+      assert.equal(caseInsensitiveRes.result.changedFilesCount, 1);
+      assert.deepEqual(gitInvokedWith, ['status', '--short']);
+    } finally {
+      developerFiles.runGit = origRunGit;
+    }
+  }
+
+  // 5. Missing session must fail closed
+  const missingSession = await mcpToolAdapter.callTool('mcp_git_status', { repoPath: projectRoot }, {});
+  assert.equal(missingSession.ok, false);
+  assert.match(missingSession.error, /No attached project root/);
+
+  // 6. Audit log entry recorded
+  const auditEntries = mcpToolAdapter.getAuditLog(10);
+  const gitAudit = auditEntries.find((e) => e.toolName === 'mcp_git_status');
+  assert.ok(gitAudit, 'mcp_git_status must be present in audit log');
+  assert.equal(gitAudit.category, 'git');
 
   console.log('Main-process repair IPC integration tests passed.');
 } finally {

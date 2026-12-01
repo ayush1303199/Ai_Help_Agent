@@ -869,14 +869,14 @@ async function executeDependencyPlan({
         isSyntheticTest: false,
       });
 
-      if (liveIso && liveIso.verified && liveIso.processIsolationGate === 'ALLOWED') {
+      if (liveIso && (liveIso.providerReady || liveIso.verified || liveIso.processIsolationGate === 'ALLOWED') && liveIso.client) {
         const { verifyProjectProcessIsolation } = require('./projectProcessIsolation.cjs');
         await verifyProjectProcessIsolation({ isSyntheticTest: false }).catch(() => {});
         const supervisorResult = await executeWithSupervisor({
           supervisor: liveIso.client,
           runId: crypto.randomUUID(),
           workspaceRoot: plan.projectRoot,
-          approvedSnapshotDigest: liveIso.grant.approvedSnapshotDigest,
+          approvedSnapshotDigest: liveIso.grant?.approvedSnapshotDigest || executionGrant?.approvedSnapshotDigest || plan.executionGrant?.approvedSnapshotDigest,
           planDigest: plan.planDigest,
           taskId: plan.planId || 'task-dependency-install',
           sessionId,

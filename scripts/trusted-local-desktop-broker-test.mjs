@@ -24,6 +24,20 @@ function hash(value) {
   return createHash('sha256').update(value).digest('hex');
 }
 
+function createBarrier() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return {
+    wait: () => promise,
+    release: resolve,
+    abort: reject,
+  };
+}
+
 function makeProposal(scope = '.') {
   const taskId = randomUUID();
   const firstPath = `${randomBytes(5).toString('hex')}/${randomBytes(5).toString('hex')}.mjs`;
@@ -401,6 +415,412 @@ try {
   });
   assert.equal(malformedTokenResponse.status, 403);
   assert.equal((await malformedTokenResponse.json()).error.code, 'BROKER_SESSION_UNAUTHORIZED');
+
+  // --- DETERMINISTIC CONCURRENCY & REGISTRATION RACE SUITE ---
+  // 1. A starts, B starts, B completes, A resumes: B remains registered
+  {
+    const owner = 30001;
+    const barrierA = createBarrier();
+    const regPromiseA = broker.registerProject({
+      root: workspaceA,
+      registrationOwnerId: owner,
+      barrier: barrierA.wait,
+    });
+
+    const regResultB = await broker.registerProject({
+      root: workspaceB,
+      registrationOwnerId: owner,
+    });
+    assert.equal(typeof regResultB.projectId, 'string');
+    assert.equal(broker.projectsByOwner.get(owner)?.projectId, regResultB.projectId);
+
+    barrierA.release();
+    const regResultA = await regPromiseA;
+
+    assert.equal(regResultA?.stale, true, 'A must be detected as stale after B completes');
+    assert.equal(broker.projectsByOwner.get(owner)?.projectId, regResultB.projectId, 'B must remain registered');
+    assert.equal(broker.projects.has(regResultB.projectId), true, 'B must remain in projects map');
+    if (regResultA.projectId) {
+      assert.equal(broker.projects.has(regResultA.projectId), false, 'Stale A must not be in projects map');
+    }
+    await broker.unregisterProject(owner);
+  }
+
+  // 2. A starts, B starts, A resumes first: A must not overwrite B once B has become newer generation
+  {
+    const owner = 30002;
+    const barrierA = createBarrier();
+    const barrierB = createBarrier();
+
+    const regPromiseA = broker.registerProject({
+      root: workspaceA,
+      registrationOwnerId: owner,
+      barrier: barrierA.wait,
+    });
+
+    const regPromiseB = broker.registerProject({
+      root: workspaceB,
+      registrationOwnerId: owner,
+      barrier: barrierB.wait,
+    });
+
+    // A resumes before B completes
+    barrierA.release();
+    const regResultA = await regPromiseA;
+
+    assert.equal(regResultA?.stale, true, 'A must detect newer generation and return stale');
+    assert.equal(broker.projectsByOwner.has(owner), false, 'A must not have committed to projectsByOwner');
+
+    // B resumes and completes
+    barrierB.release();
+    const regResultB = await regPromiseB;
+    assert.equal(regResultB?.stale, undefined);
+    assert.equal(typeof regResultB.projectId, 'string');
+    assert.equal(broker.projectsByOwner.get(owner)?.projectId, regResultB.projectId);
+    assert.equal(broker.projects.has(regResultB.projectId), true);
+
+    await broker.unregisterProject(owner);
+  }
+
+  // 3. Stale cleanup/unregister runs after B succeeds: B remains registered
+  {
+    const owner = 30003;
+    const regResultA = await broker.registerProject({
+      root: workspaceA,
+      registrationOwnerId: owner,
+    });
+    const projectAId = regResultA.projectId;
+
+    const regResultB = await broker.registerProject({
+      root: workspaceB,
+      registrationOwnerId: owner,
+    });
+    assert.notEqual(regResultB.projectId, projectAId);
+
+    // Stale unregister targeted at project A
+    const unregisterA = await broker.unregisterProject(owner, { projectId: projectAId });
+    assert.equal(unregisterA, false, 'Unregistering project A when B is active must return false');
+    assert.equal(broker.projectsByOwner.get(owner)?.projectId, regResultB.projectId, 'B must remain in projectsByOwner');
+    assert.equal(broker.projects.has(regResultB.projectId), true, 'B must remain in projects map');
+
+    // Stale unregister targeted at old generation
+    const unregisterOldGen = await broker.unregisterProject(owner, { generation: 1 });
+    assert.equal(unregisterOldGen, false, 'Unregistering old generation must return false');
+    assert.equal(broker.projectsByOwner.get(owner)?.projectId, regResultB.projectId);
+
+    await broker.unregisterProject(owner);
+  }
+
+  // 4. A and B belong to different owners: both registrations remain independent
+  {
+    const owner1 = 30004;
+    const owner2 = 30005;
+    const barrier1 = createBarrier();
+
+    const regPromise1 = broker.registerProject({
+      root: workspaceA,
+      registrationOwnerId: owner1,
+      barrier: barrier1.wait,
+    });
+
+    const regResult2 = await broker.registerProject({
+      root: workspaceB,
+      registrationOwnerId: owner2,
+    });
+
+    barrier1.release();
+    const regResult1 = await regPromise1;
+
+    assert.equal(regResult1?.stale, undefined);
+    assert.equal(regResult2?.stale, undefined);
+    assert.equal(broker.projectsByOwner.get(owner1)?.projectId, regResult1.projectId);
+    assert.equal(broker.projectsByOwner.get(owner2)?.projectId, regResult2.projectId);
+    assert.equal(broker.projects.has(regResult1.projectId), true);
+    assert.equal(broker.projects.has(regResult2.projectId), true);
+
+    await broker.unregisterProject(owner1);
+    assert.equal(broker.projectsByOwner.has(owner1), false);
+    assert.equal(broker.projectsByOwner.get(owner2)?.projectId, regResult2.projectId, 'Owner 2 untouched by owner 1 unregister');
+    assert.equal(broker.projects.has(regResult2.projectId), true);
+
+    await broker.unregisterProject(owner2);
+    assert.equal(broker.projectsByOwner.has(owner2), false);
+    assert.equal(broker.projects.has(regResult2.projectId), false);
+  }
+
+  // 5. Registration fails during filesystem validation: existing valid registration is preserved
+  {
+    const owner = 30006;
+    const regResultA = await broker.registerProject({
+      root: workspaceA,
+      registrationOwnerId: owner,
+    });
+    assert.equal(broker.projectsByOwner.get(owner)?.projectId, regResultA.projectId);
+
+    const nonExistentPath = path.join(fixtureRoot, `missing-${randomBytes(6).toString('hex')}`);
+    await assert.rejects(
+      async () => {
+        await broker.registerProject({
+          root: nonExistentPath,
+          registrationOwnerId: owner,
+        });
+      },
+      (err) => err?.code === 'ENOENT' || err?.code === 'BROKER_PROJECT_UNAUTHORIZED',
+    );
+
+    // Existing project A must remain intact and valid
+    assert.equal(broker.projectsByOwner.get(owner)?.projectId, regResultA.projectId);
+    assert.equal(broker.projects.get(regResultA.projectId)?.projectId, regResultA.projectId);
+
+    await broker.unregisterProject(owner);
+  }
+
+  // 6. Concurrent registry publication never publishes stale A after B becomes authoritative
+  {
+    const owner = 30007;
+    const barrierA = createBarrier();
+
+    const regPromiseA = broker.registerProject({
+      root: workspaceA,
+      registrationOwnerId: owner,
+      barrier: barrierA.wait,
+    });
+
+    const regResultB = await broker.registerProject({
+      root: workspaceB,
+      registrationOwnerId: owner,
+    });
+
+    let published = broker.registeredProjects();
+    assert.equal(published.some((p) => p.projectId === regResultB.projectId), true);
+
+    barrierA.release();
+    const regResultA = await regPromiseA;
+    assert.equal(regResultA?.stale, true);
+
+    published = broker.registeredProjects();
+    assert.equal(published.some((p) => p.projectId === regResultB.projectId), true);
+    if (regResultA.projectId) {
+      assert.equal(published.some((p) => p.projectId === regResultA.projectId), false);
+    }
+    const matchingEntries = published.filter((p) => p.projectId === regResultB.projectId);
+    assert.equal(matchingEntries.length, 1, 'Exactly one entry must exist for project B');
+
+    await broker.unregisterProject(owner);
+    assert.equal(broker.registeredProjects().some((p) => p.projectId === regResultB.projectId), false);
+  }
+
+  // 7. Post-await deferred-promise shutdown race tests for Main and Host
+  {
+    const Module = (await import('node:module')).default;
+    const originalLoad = Module._load;
+    Module._load = function (request, parent, isMain) {
+      if (request === 'electron') {
+        return {
+          app: {
+            whenReady: () => new Promise(() => {}),
+            on: () => {},
+            getPath: () => os.tmpdir(),
+            quit: () => {},
+          },
+          BrowserWindow: class {},
+          desktopCapturer: {},
+          session: {},
+          ipcMain: { handle: () => {}, on: () => {} },
+          dialog: {},
+          globalShortcut: { register: () => {}, unregisterAll: () => {} },
+          screen: { getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }) },
+          safeStorage: { isEncryptionAvailable: () => false },
+          shell: { openExternal: async () => {} },
+        };
+      }
+      return originalLoad.call(this, request, parent, isMain);
+    };
+
+    const main = (await import('../electron/main.cjs')).default;
+    const host = (await import('../electron/trustedLocalDesktopBrokerHost.cjs')).default;
+    const originalFetch = globalThis.fetch;
+
+    try {
+      // Main Scenario A: Deferred fetch resolved after shutdown -> status remains IDLE, epoch null, no heartbeat
+      {
+        let deferredResolve;
+        const deferredPromise = new Promise((resolve) => { deferredResolve = resolve; });
+        globalThis.fetch = async (url, options) => {
+          if (String(url).includes('/api/coding/broker/epoch')) return deferredPromise;
+          return originalFetch(url, options);
+        };
+        main.setBrokerStateForTest({
+          trustedBroker: { endpoint: 'http://127.0.0.1:19999', registeredProjects: () => [], stop: async () => {} },
+          brokerShutdownStarted: false,
+          brokerPublisherStatus: 'IDLE',
+          brokerPublisherEpoch: null,
+        });
+
+        const acqPromise = main.acquireBrokerPublisherEpoch('acquire');
+        await main.disableTrustedBroker();
+        deferredResolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ status: 'ACTIVE', epoch: 101 }),
+        });
+
+        const result = await acqPromise;
+        assert.equal(result, null, 'Post-await revalidation must return null after shutdown');
+        assert.equal(main.getBrokerPublisherStatus(), 'IDLE', 'Status must remain IDLE');
+        assert.equal(main.getBrokerPublisherEpoch(), null, 'Epoch must not be restored');
+        assert.equal(main.getBrokerHeartbeatTimer(), null, 'No heartbeat timer must be running');
+      }
+
+      // Main Scenario B: Resolved before shutdown -> transitions to ACTIVE normally
+      {
+        globalThis.fetch = async (url, options) => {
+          if (String(url).includes('/api/coding/broker/epoch')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ status: 'ACTIVE', epoch: 102 }),
+            };
+          }
+          return originalFetch(url, options);
+        };
+        main.setBrokerStateForTest({
+          trustedBroker: { endpoint: 'http://127.0.0.1:19999', registeredProjects: () => [], stop: async () => {} },
+          brokerShutdownStarted: false,
+          brokerPublisherStatus: 'IDLE',
+          brokerPublisherEpoch: null,
+        });
+
+        const epoch = await main.acquireBrokerPublisherEpoch('acquire');
+        assert.equal(epoch, 102);
+        assert.equal(main.getBrokerPublisherStatus(), 'ACTIVE');
+        assert.equal(main.getBrokerPublisherEpoch(), 102);
+        assert.notEqual(main.getBrokerHeartbeatTimer(), null);
+
+        await main.disableTrustedBroker();
+        assert.equal(main.getBrokerPublisherStatus(), 'IDLE');
+        assert.equal(main.getBrokerPublisherEpoch(), null);
+        assert.equal(main.getBrokerHeartbeatTimer(), null);
+      }
+
+      // Main Scenario C: Rejected fetch during shutdown -> no unhandled rejection or state corruption
+      {
+        let deferredReject;
+        const deferredRejectPromise = new Promise((_, reject) => { deferredReject = reject; });
+        globalThis.fetch = async (url, options) => {
+          if (String(url).includes('/api/coding/broker/epoch')) return deferredRejectPromise;
+          return originalFetch(url, options);
+        };
+        main.setBrokerStateForTest({
+          trustedBroker: { endpoint: 'http://127.0.0.1:19999', registeredProjects: () => [], stop: async () => {} },
+          brokerShutdownStarted: false,
+          brokerPublisherStatus: 'IDLE',
+          brokerPublisherEpoch: null,
+        });
+
+        const acqRejectPromise = main.acquireBrokerPublisherEpoch('acquire');
+        await main.disableTrustedBroker();
+        deferredReject(new Error('Network offline during shutdown'));
+
+        const rejectResult = await acqRejectPromise;
+        assert.equal(rejectResult, null, 'Rejected fetch after shutdown must be handled safely');
+        assert.equal(main.getBrokerPublisherStatus(), 'IDLE');
+        assert.equal(main.getBrokerPublisherEpoch(), null);
+        assert.equal(main.getBrokerHeartbeatTimer(), null);
+      }
+
+      // Host Scenario A: Deferred fetch resolved after shutdown -> status remains IDLE, epoch null, no heartbeat
+      {
+        let hostDeferredResolve;
+        const hostDeferredPromise = new Promise((resolve) => { hostDeferredResolve = resolve; });
+        globalThis.fetch = async (url, options) => {
+          if (String(url).includes('/api/coding/broker/epoch')) return hostDeferredPromise;
+          return originalFetch(url, options);
+        };
+        host.setHostStateForTest({
+          broker: { endpoint: 'http://127.0.0.1:19999', registeredProjects: () => [], stop: async () => {}, unregisterProject: async () => {} },
+          stopping: false,
+          hostPublisherStatus: 'IDLE',
+          hostPublisherEpoch: null,
+        });
+
+        const hostAcqPromise = host.acquireHostPublisherEpoch('acquire');
+        await host.shutdown();
+        hostDeferredResolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ status: 'ACTIVE', epoch: 201 }),
+        });
+
+        const hostResult = await hostAcqPromise;
+        assert.equal(hostResult, null, 'Post-await revalidation must return null after host shutdown');
+        assert.equal(host.getHostPublisherStatus(), 'IDLE');
+        assert.equal(host.getHostPublisherEpoch(), null);
+        assert.equal(host.getHostHeartbeatTimer(), null);
+      }
+
+      // Host Scenario B: Resolved before shutdown -> transitions to ACTIVE normally
+      {
+        globalThis.fetch = async (url, options) => {
+          if (String(url).includes('/api/coding/broker/epoch')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ status: 'ACTIVE', epoch: 202 }),
+            };
+          }
+          return originalFetch(url, options);
+        };
+        host.setHostStateForTest({
+          broker: { endpoint: 'http://127.0.0.1:19999', registeredProjects: () => [], stop: async () => {}, unregisterProject: async () => {} },
+          stopping: false,
+          hostPublisherStatus: 'IDLE',
+          hostPublisherEpoch: null,
+        });
+
+        const hostEpoch = await host.acquireHostPublisherEpoch('acquire');
+        assert.equal(hostEpoch, 202);
+        assert.equal(host.getHostPublisherStatus(), 'ACTIVE');
+        assert.equal(host.getHostPublisherEpoch(), 202);
+        assert.notEqual(host.getHostHeartbeatTimer(), null);
+
+        await host.shutdown();
+        assert.equal(host.getHostPublisherStatus(), 'IDLE');
+        assert.equal(host.getHostPublisherEpoch(), null);
+        assert.equal(host.getHostHeartbeatTimer(), null);
+      }
+
+      // Host Scenario C: Rejected fetch during shutdown -> no unhandled rejection or state corruption
+      {
+        let hostDeferredReject;
+        const hostDeferredRejectPromise = new Promise((_, reject) => { hostDeferredReject = reject; });
+        globalThis.fetch = async (url, options) => {
+          if (String(url).includes('/api/coding/broker/epoch')) return hostDeferredRejectPromise;
+          return originalFetch(url, options);
+        };
+        host.setHostStateForTest({
+          broker: { endpoint: 'http://127.0.0.1:19999', registeredProjects: () => [], stop: async () => {}, unregisterProject: async () => {} },
+          stopping: false,
+          hostPublisherStatus: 'IDLE',
+          hostPublisherEpoch: null,
+        });
+
+        const hostAcqRejectPromise = host.acquireHostPublisherEpoch('acquire');
+        await host.shutdown();
+        hostDeferredReject(new Error('Network offline during host shutdown'));
+
+        const hostRejectResult = await hostAcqRejectPromise;
+        assert.equal(hostRejectResult, null, 'Rejected fetch after host shutdown must be handled safely');
+        assert.equal(host.getHostPublisherStatus(), 'IDLE');
+        assert.equal(host.getHostPublisherEpoch(), null);
+        assert.equal(host.getHostHeartbeatTimer(), null);
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      Module._load = originalLoad;
+    }
+  }
+
   console.log('Trusted desktop broker threat tests passed (deterministic test delegate; no provider call).');
 } finally {
   await broker.stop();
