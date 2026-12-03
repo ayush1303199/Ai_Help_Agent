@@ -7376,6 +7376,39 @@ function generateConversationalResponse(userRequest, contextMessages = []) {
             overallOutcome: 'FAILED',
             blockers: [runtimeCheck.reason],
           });
+          if (execResult.exitCode === 0) {
+            const stdoutPreview = redactSensitiveData(String(execResult.stdout || '')).trim().slice(0, 600);
+            const completionMsg = stdoutPreview
+              ? `${plan.fullCommandString} exited cleanly with code 0 (one-shot script; no persistent server remained active).\n\nOutput:\n${stdoutPreview}`
+              : `${plan.fullCommandString} exited cleanly with code 0 (one-shot script; no persistent server remained active).`;
+            taskPlan.engineeringReport = startReport;
+            advanceConversationTurn(turn.turnId, 'completed', owner, { phase: 'application_startup_completed', reason: completionMsg });
+            return {
+              outcome: 'SUCCESS',
+              phase: 'APPLICATION_STARTUP',
+              turnId: turn.turnId,
+              taskPlan,
+              buildPlan: plan,
+              buildDiscovery,
+              buildResult: execResult,
+              diagnosis: null,
+              engineeringReport: startReport,
+              filesModified: [],
+              codeApplied: false,
+              codeVerified: true,
+              testClassifications: [startupRecord],
+              reason: completionMsg,
+              message: completionMsg,
+              workspaceAudit: {
+                status: 'AUDIT_UNAVAILABLE',
+                reason: 'Workspace audit was not executed during one-shot start command.',
+              },
+              workflowReceipt: buildWorkflowReceipt({
+                outcome: 'SUCCESS',
+                stagesCompleted: ['UNDERSTAND', 'DISCOVER', 'BUILD_PLAN', 'APPLICATION_STARTUP'],
+              }),
+            };
+          }
           taskPlan.engineeringReport = startReport;
           advanceConversationTurn(turn.turnId, 'failed', owner, { phase: 'application_startup_failed', reason: runtimeCheck.reason });
           return {
@@ -7563,7 +7596,11 @@ function generateConversationalResponse(userRequest, contextMessages = []) {
         blockers: [execResult.stderr || 'Application crashed on startup.'],
       });
       taskPlan.engineeringReport = startReport;
-      const failReason = execResult.stderr || execResult.reason || 'Application crashed on startup.';
+      const rawFailReason = execResult.stderr || execResult.reason || 'Application crashed on startup.';
+      const addrInUseMatch = String(rawFailReason).match(/EADDRINUSE[^0-9]*([\d.:]+)/i);
+      const failReason = addrInUseMatch
+        ? `Port ${addrInUseMatch[1]} is already in use by another running process. Stop that process or configure a free port, then run again.`
+        : rawFailReason;
       advanceConversationTurn(turn.turnId, 'failed', owner, { phase: 'application_startup_failed', reason: failReason });
       return {
         outcome: 'FAILED',
