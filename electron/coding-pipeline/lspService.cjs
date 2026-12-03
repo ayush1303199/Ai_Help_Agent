@@ -19,8 +19,79 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const ts = require('typescript');
 const { fastDiagnosticCheck } = require('./diagnosticEngine.cjs');
+const lspStdioClient = require('./lspStdioClient.cjs');
+
+let cachedPyrightBin;
+function resolvePyrightBin(projectRoot) {
+  if (projectRoot) {
+    const localBin = path.join(
+      projectRoot,
+      'node_modules',
+      '.bin',
+      process.platform === 'win32' ? 'pyright.cmd' : 'pyright',
+    );
+    if (fs.existsSync(localBin)) return localBin;
+  }
+  if (cachedPyrightBin !== undefined) return cachedPyrightBin;
+  const binName = process.platform === 'win32' ? 'pyright.cmd' : 'pyright';
+  for (const candidate of [binName, 'pyright']) {
+    try {
+      execFileSync(candidate, ['--version'], { timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'] });
+      cachedPyrightBin = candidate;
+      return cachedPyrightBin;
+    } catch {
+      // try next candidate
+    }
+  }
+  cachedPyrightBin = null;
+  return cachedPyrightBin;
+}
+
+function runOptionalPyrightDiagnostics({ projectRoot, absPath }) {
+  if (!projectRoot || !absPath || !fs.existsSync(absPath)) return null;
+  const bin = resolvePyrightBin(projectRoot);
+  if (!bin) return null;
+  try {
+    let stdout = '';
+    try {
+      stdout = execFileSync(bin, ['--outputjson', absPath], {
+        cwd: projectRoot,
+        encoding: 'utf8',
+        timeout: 4500,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+    } catch (err) {
+      if (err && typeof err.stdout === 'string' && err.stdout.trim()) {
+        stdout = err.stdout;
+      } else {
+        return null;
+      }
+    }
+    const parsed = JSON.parse(stdout || '{}');
+    const diags = Array.isArray(parsed.generalDiagnostics) ? parsed.generalDiagnostics : [];
+    const mapped = diags.slice(0, 40).map((diag) => ({
+      line: Number(diag?.range?.start?.line ?? 0) + 1,
+      column: Number(diag?.range?.start?.character ?? 0) + 1,
+      message: String(diag?.message || 'Pyright diagnostic'),
+      severity: diag?.severity === 'warning' ? 'warning' : 'error',
+      rule: diag?.rule || undefined,
+      source: 'pyright',
+    }));
+    const hasErrors = mapped.some((d) => d.severity === 'error');
+    return {
+      valid: !hasErrors,
+      errors: mapped,
+      syntaxChecked: true,
+      semanticChecked: true,
+      provider: 'pyright-lsp',
+    };
+  } catch {
+    return null;
+  }
+}
 
 const MAX_CACHED_PROJECTS = 6;
 const TS_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts']);
@@ -357,10 +428,38 @@ function getDiagnostics({ projectRoot, filePath, content = null, includeSemantic
           }
         })() : '');
     const fast = fastDiagnosticCheck({ filePath: relPath, content: diskContent });
+    if (ext === '.py' && projectRoot && relPath && content === null && includeSemantic !== false) {
+      try {
+        const abs = resolveScopedAbsPath(fs.realpathSync(path.resolve(projectRoot)), relPath);
+        const pyrightResult = runOptionalPyrightDiagnostics({ projectRoot, absPath: abs });
+        if (pyrightResult) {
+          const mergedErrors = fast.errors.length > 0 && pyrightResult.errors.length === 0
+            ? fast.errors
+            : pyrightResult.errors;
+          return {
+            valid: fast.valid && pyrightResult.valid,
+            errors: mergedErrors,
+            syntaxChecked: true,
+            semanticChecked: true,
+            filePath: relPath,
+            provider: 'pyright-lsp',
+          };
+        }
+      } catch {
+        // fall through cleanly to python-ast-fast
+      }
+    }
+    const providerName = ext === '.py'
+      ? 'python-ast-fast'
+      : ext === '.php'
+        ? 'php-lint'
+        : (ext === '.go' || ext === '.rs' || ext === '.java')
+          ? `${ext.slice(1)}-syntax-fast`
+          : 'fast-diagnostic';
     return {
       ...fast,
       filePath: relPath,
-      provider: ext === '.py' ? 'python-ast-fast' : 'fast-diagnostic',
+      provider: providerName,
       semanticChecked: false,
     };
   }
@@ -591,6 +690,73 @@ function getReferences({ projectRoot, filePath, line = null, column = null, symb
   });
 }
 
+function getRenameLocations({ projectRoot, filePath, line = null, column = null, symbol = null, content = null }) {
+  if (!projectRoot || !filePath) {
+    return { found: false, locations: [], provider: 'none' };
+  }
+  const ext = path.extname(String(filePath || '')).toLowerCase();
+  if (!TS_EXTENSIONS.has(ext)) {
+    return { found: false, locations: [], provider: 'unsupported-extension' };
+  }
+
+  const ctx = getOrCreateContext(projectRoot);
+  const absPath = resolveScopedAbsPath(ctx.root, filePath);
+
+  return withTemporaryOverlay(ctx, absPath, content, () => {
+    const sourceText = typeof content === 'string'
+      ? content
+      : (fs.existsSync(absPath) ? fs.readFileSync(absPath, 'utf8') : '');
+    if (!sourceText) {
+      return { found: false, locations: [], provider: 'typescript-lsp' };
+    }
+
+    let offset = null;
+    if (Number.isInteger(line) && Number.isInteger(column) && line >= 1 && column >= 1) {
+      offset = positionToOffset(sourceText, line, column);
+    } else if (symbol) {
+      offset = findSymbolOffset(sourceText, symbol, line);
+    }
+    if (offset === null) {
+      return { found: false, locations: [], provider: 'typescript-lsp' };
+    }
+
+    const rawLocations = typeof ctx.service.findRenameLocations === 'function'
+      ? (ctx.service.findRenameLocations(absPath, offset, false, false) || [])
+      : [];
+    const program = ctx.service.getProgram();
+    const locations = [];
+    for (const loc of rawLocations) {
+      const refAbs = normalizeSlashes(path.resolve(loc.fileName));
+      if (!isInsideRoot(ctx.root, refAbs)) continue;
+      const sf = program?.getSourceFile(loc.fileName);
+      let refLine = 1;
+      let refCol = 1;
+      let preview = '';
+      if (sf && loc.textSpan) {
+        const lc = sf.getLineAndCharacterOfPosition(loc.textSpan.start);
+        refLine = lc.line + 1;
+        refCol = lc.character + 1;
+        const lines = sf.getFullText().split(/\r?\n/);
+        preview = (lines[lc.line] || '').trim().slice(0, 160);
+      }
+      locations.push({
+        filePath: toRelativePosix(ctx.root, refAbs),
+        line: refLine,
+        column: refCol,
+        startOffset: loc.textSpan ? loc.textSpan.start : 0,
+        length: loc.textSpan ? loc.textSpan.length : 0,
+        preview,
+      });
+      if (locations.length >= 250) break;
+    }
+    return {
+      found: locations.length > 0,
+      locations,
+      provider: 'typescript-lsp',
+    };
+  });
+}
+
 function invalidateFile(projectRoot, filePath = null) {
   if (!projectRoot) return;
   let canonicalRoot;
@@ -633,11 +799,101 @@ function clearProject(projectRoot) {
   }
 }
 
+async function getDiagnosticsAsync({ projectRoot, filePath, content = null, includeSemantic = true }) {
+  const relPath = String(filePath || '').trim();
+  const ext = path.extname(relPath).toLowerCase();
+  if (projectRoot && relPath && includeSemantic !== false && lspStdioClient.SERVER_SPECS[ext]) {
+    try {
+      const canonicalRoot = fs.realpathSync(path.resolve(projectRoot));
+      const absPath = resolveScopedAbsPath(canonicalRoot, relPath);
+      const sourceText = typeof content === 'string'
+        ? content
+        : (fs.existsSync(absPath) ? fs.readFileSync(absPath, 'utf8') : '');
+      if (sourceText) {
+        const stdioRes = await lspStdioClient.queryLspDiagnostics({
+          projectRoot: canonicalRoot,
+          absPath,
+          ext,
+          content: sourceText,
+        });
+        if (stdioRes) {
+          return {
+            ...stdioRes,
+            filePath: relPath,
+          };
+        }
+      }
+    } catch {
+      // fall through cleanly to sync diagnostics
+    }
+  }
+  return getDiagnostics({ projectRoot, filePath, content, includeSemantic });
+}
+
+async function getDefinitionAsync({ projectRoot, filePath, line = null, column = null, symbol = null, content = null }) {
+  const ext = path.extname(String(filePath || '')).toLowerCase();
+  if (projectRoot && filePath && Number.isInteger(line) && Number.isInteger(column) && lspStdioClient.SERVER_SPECS[ext]) {
+    try {
+      const canonicalRoot = fs.realpathSync(path.resolve(projectRoot));
+      const absPath = resolveScopedAbsPath(canonicalRoot, filePath);
+      const sourceText = typeof content === 'string'
+        ? content
+        : (fs.existsSync(absPath) ? fs.readFileSync(absPath, 'utf8') : '');
+      if (sourceText) {
+        const res = await lspStdioClient.queryLspDefinition({
+          projectRoot: canonicalRoot,
+          absPath,
+          ext,
+          content: sourceText,
+          line,
+          column,
+        });
+        if (res && res.found) return res;
+      }
+    } catch {
+      // fall back cleanly
+    }
+  }
+  return getDefinition({ projectRoot, filePath, line, column, symbol, content });
+}
+
+async function getTypeInfoAsync({ projectRoot, filePath, line = null, column = null, symbol = null, content = null }) {
+  const ext = path.extname(String(filePath || '')).toLowerCase();
+  if (projectRoot && filePath && Number.isInteger(line) && Number.isInteger(column) && lspStdioClient.SERVER_SPECS[ext]) {
+    try {
+      const canonicalRoot = fs.realpathSync(path.resolve(projectRoot));
+      const absPath = resolveScopedAbsPath(canonicalRoot, filePath);
+      const sourceText = typeof content === 'string'
+        ? content
+        : (fs.existsSync(absPath) ? fs.readFileSync(absPath, 'utf8') : '');
+      if (sourceText) {
+        const res = await lspStdioClient.queryLspHover({
+          projectRoot: canonicalRoot,
+          absPath,
+          ext,
+          content: sourceText,
+          line,
+          column,
+        });
+        if (res && res.found) return res;
+      }
+    } catch {
+      // fall back cleanly
+    }
+  }
+  return getTypeInfo({ projectRoot, filePath, line, column, symbol, content });
+}
+
 module.exports = {
   getDiagnostics,
+  getDiagnosticsAsync,
   getDefinition,
+  getDefinitionAsync,
   getTypeInfo,
+  getTypeInfoAsync,
   getReferences,
+  getRenameLocations,
   invalidateFile,
   clearProject,
+  shutdownPolyglotLsp: lspStdioClient.shutdownAllServers,
 };

@@ -424,3 +424,64 @@ export function buildSelectiveUnifiedDiff(
   };
 }
 
+/**
+ * Generates a single-file unified diff between original and edited text with 3 lines of context.
+ */
+export function createUnifiedDiffFromStrings(
+  filePath: string,
+  originalText: string,
+  updatedText: string,
+): string {
+  const cleanPath = String(filePath || '').replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!cleanPath || originalText === updatedText) return '';
+
+  const oldLines = originalText.replace(/\r\n?/g, '\n').split('\n');
+  const newLines = updatedText.replace(/\r\n?/g, '\n').split('\n');
+
+  let prefix = 0;
+  const minLen = Math.min(oldLines.length, newLines.length);
+  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) {
+    prefix += 1;
+  }
+
+  let oldEnd = oldLines.length;
+  let newEnd = newLines.length;
+  while (oldEnd > prefix && newEnd > prefix && oldLines[oldEnd - 1] === newLines[newEnd - 1]) {
+    oldEnd -= 1;
+    newEnd -= 1;
+  }
+
+  if (prefix >= oldEnd && prefix >= newEnd) return '';
+
+  const ctxBefore = Math.max(0, prefix - 3);
+  const oldAfterEnd = Math.min(oldLines.length, oldEnd + 3);
+  const newAfterEnd = Math.min(newLines.length, newEnd + 3);
+
+  const oldStart = ctxBefore + 1;
+  const newStart = ctxBefore + 1;
+  const oldCount = oldAfterEnd - ctxBefore;
+  const newCount = newAfterEnd - ctxBefore;
+
+  const hunkLines: string[] = [
+    `diff --git a/${cleanPath} b/${cleanPath}`,
+    `--- a/${cleanPath}`,
+    `+++ b/${cleanPath}`,
+    `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`,
+  ];
+
+  for (let i = ctxBefore; i < prefix; i += 1) {
+    hunkLines.push(` ${oldLines[i]}`);
+  }
+  for (let i = prefix; i < oldEnd; i += 1) {
+    hunkLines.push(`-${oldLines[i]}`);
+  }
+  for (let i = prefix; i < newEnd; i += 1) {
+    hunkLines.push(`+${newLines[i]}`);
+  }
+  for (let i = oldEnd; i < oldAfterEnd; i += 1) {
+    hunkLines.push(` ${oldLines[i]}`);
+  }
+
+  return `${hunkLines.join('\n')}\n`;
+}
+

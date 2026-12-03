@@ -1173,6 +1173,72 @@ async function runGit(args, ownerWebContentsId) {
   return { args, stdout, stderr };
 }
 
+async function runBoundedGitAction(root, args) {
+  const child = spawn('git', args, { cwd: root, shell: false, windowsHide: true });
+  let stdout = '';
+  let stderr = '';
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timedOut = false;
+    const finish = (err, res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(res);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+    }, 10000);
+    child.stdout.on('data', (chunk) => { stdout = limitOutput(stdout + chunk.toString()); });
+    child.stderr.on('data', (chunk) => { stderr = limitOutput(stderr + chunk.toString()); });
+    child.on('error', (err) => finish(new Error(`Git process failed: ${err.message}`)));
+    child.on('close', (code) => {
+      if (timedOut) {
+        finish(new Error('Git operation timed out.'));
+        return;
+      }
+      if (code !== 0) {
+        finish(new Error(limitOutput(stderr || stdout || `Git exited with code ${code}`)));
+        return;
+      }
+      finish(null, { code, stdout, stderr });
+    });
+  });
+}
+
+async function commitGitChanges({ ownerWebContentsId, message, paths = null }) {
+  const root = await validateProjectRoot(ownerWebContentsId);
+  const cleanMessage = String(message || '').replace(/\r\n?/g, '\n').replace(/\0/g, '').trim().slice(0, 600);
+  if (!cleanMessage) throw new Error('A non-empty Git commit message is required.');
+  const safePaths = [];
+  if (Array.isArray(paths) && paths.length > 0) {
+    for (const rel of paths.slice(0, 100)) {
+      const cleanRel = String(rel || '').trim();
+      if (!cleanRel) continue;
+      await resolveWithinRoot(root, cleanRel);
+      safePaths.push(cleanRel);
+    }
+  }
+  const addArgs = safePaths.length > 0 ? ['add', '--', ...safePaths] : ['add', '-A', '--', '.'];
+  try {
+    await runBoundedGitAction(root, addArgs);
+    const commitRes = await runBoundedGitAction(root, ['commit', '-m', cleanMessage]);
+    await appendAudit(root, 'git_commit', cleanMessage, 'success');
+    return {
+      ok: true,
+      message: cleanMessage,
+      stagedPaths: safePaths.length > 0 ? safePaths : ['.'],
+      stdout: commitRes.stdout,
+      stderr: commitRes.stderr,
+    };
+  } catch (error) {
+    await appendAudit(root, 'git_commit', cleanMessage, 'failure');
+    throw error;
+  }
+}
+
 const detectProjectType = detectProject;
 
 function classifyProjectSignals({ hasPackageJson = false, composer = false, hasPhpFile = false, hasPhpUnitConfig = false } = {}) {
@@ -1302,6 +1368,23 @@ async function createIsolatedWorkspaceCopy(sourceRoot, prefix = 'ai-help-agent-i
     await fs.rm(temporaryRoot, { recursive: true, force: true });
     throw error;
   }
+}
+
+async function runVerificationInWorktree(script, ownerWebContentsId, worktreeRoot, scope = '.') {
+  if (typeof script !== 'string' || !/^[a-z][a-z0-9:_-]{0,31}$/i.test(script)) {
+    throw new Error('Verification script name is invalid.');
+  }
+  const sourceRoot = await validateProjectRoot(ownerWebContentsId);
+  requireProjectProcessIsolation('Project verification');
+  await fs.mkdir(path.join(worktreeRoot, '.verification-temp'), { recursive: true });
+  return runVerificationInWorkspace(
+    script,
+    ownerWebContentsId,
+    { scope, isolatedTemp: path.join(worktreeRoot, '.verification-temp') },
+    sourceRoot,
+    worktreeRoot,
+    scope,
+  );
 }
 
 async function runVerification(script, ownerWebContentsId, options = {}) {
@@ -2017,8 +2100,141 @@ async function detectDevServerConfiguration(projectRoot) {
   return { detected: false, reason: 'No dev server configuration recognized' };
 }
 
+async function collectWorkspaceSnapshotFiles(resolvedRoot) {
+  const MAX_FILES = 300;
+  const MAX_FILE_BYTES = 512 * 1024;
+  const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.venv', 'venv', '__pycache__', '.ai-help-agent']);
+  const files = {};
+
+  async function walk(dir, relPrefix) {
+    if (Object.keys(files).length >= MAX_FILES) return;
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (Object.keys(files).length >= MAX_FILES) break;
+      const name = entry.name;
+      if (SKIP_DIRS.has(name)) continue;
+      if (entry.isSymbolicLink()) continue;
+      const fullPath = path.join(dir, name);
+      const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+      if (entry.isDirectory()) {
+        await walk(fullPath, relPath);
+      } else if (entry.isFile()) {
+        try {
+          const stat = await fs.lstat(fullPath);
+          if (stat.isSymbolicLink() || stat.size > MAX_FILE_BYTES) continue;
+          const buf = await fs.readFile(fullPath);
+          if (buf.includes(0)) continue; // skip binary blobs cleanly
+          files[relPath] = buf.toString('utf8');
+        } catch {
+          continue;
+        }
+      }
+    }
+  }
+
+  await walk(resolvedRoot, '');
+  return files;
+}
+
+async function createWorkspaceCheckpoint(ownerWebContentsId, { label = '', turnIndex = 0 } = {}) {
+  const root = await fs.realpath(getProjectRoot(ownerWebContentsId));
+  const checkpointDir = path.join(root, '.ai-help-agent', 'checkpoints');
+  await fs.mkdir(checkpointDir, { recursive: true });
+  const id = `cp-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  const files = await collectWorkspaceSnapshotFiles(root);
+  const record = {
+    id,
+    createdAt: new Date().toISOString(),
+    turnIndex: Number(turnIndex) || 0,
+    label: String(label || `Turn ${Number(turnIndex) || 0} snapshot`).slice(0, 160),
+    fileCount: Object.keys(files).length,
+    files,
+  };
+  await fs.writeFile(path.join(checkpointDir, `${id}.json`), JSON.stringify(record), 'utf8');
+  const existing = await fs.readdir(checkpointDir, { withFileTypes: true }).catch(() => []);
+  const cpFiles = existing
+    .filter((e) => e.isFile() && e.name.endsWith('.json'))
+    .map((e) => e.name)
+    .sort()
+    .reverse();
+  for (const staleName of cpFiles.slice(25)) {
+    await fs.unlink(path.join(checkpointDir, staleName)).catch(() => {});
+  }
+  return {
+    id: record.id,
+    createdAt: record.createdAt,
+    turnIndex: record.turnIndex,
+    label: record.label,
+    fileCount: record.fileCount,
+  };
+}
+
+async function listWorkspaceCheckpoints(ownerWebContentsId) {
+  const root = await fs.realpath(getProjectRoot(ownerWebContentsId));
+  const checkpointDir = path.join(root, '.ai-help-agent', 'checkpoints');
+  const entries = await fs.readdir(checkpointDir, { withFileTypes: true }).catch(() => []);
+  const items = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    try {
+      const parsed = JSON.parse(await fs.readFile(path.join(checkpointDir, entry.name), 'utf8'));
+      items.push({
+        id: String(parsed.id || entry.name.replace(/\.json$/, '')),
+        createdAt: String(parsed.createdAt || ''),
+        turnIndex: Number(parsed.turnIndex) || 0,
+        label: String(parsed.label || 'Checkpoint'),
+        fileCount: Number(parsed.fileCount) || Object.keys(parsed.files || {}).length,
+      });
+    } catch {
+      continue;
+    }
+  }
+  items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return items.slice(0, 25);
+}
+
+async function restoreWorkspaceCheckpoint(ownerWebContentsId, checkpointId) {
+  const cleanId = String(checkpointId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!cleanId) throw new Error('Invalid checkpoint ID.');
+  const root = await fs.realpath(getProjectRoot(ownerWebContentsId));
+  const checkpointFile = path.join(root, '.ai-help-agent', 'checkpoints', `${cleanId}.json`);
+  const parsed = JSON.parse(await fs.readFile(checkpointFile, 'utf8'));
+  const targetFiles = parsed?.files && typeof parsed.files === 'object' ? parsed.files : {};
+  const currentFiles = await collectWorkspaceSnapshotFiles(root);
+
+  let restoredCount = 0;
+  let removedCount = 0;
+  for (const [relPath, content] of Object.entries(targetFiles)) {
+    const dest = path.resolve(root, relPath);
+    const relCheck = path.relative(root, dest);
+    if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) continue;
+    if (currentFiles[relPath] !== content) {
+      await fs.mkdir(path.dirname(dest), { recursive: true });
+      await fs.writeFile(dest, String(content), 'utf8');
+      restoredCount += 1;
+    }
+  }
+  for (const relPath of Object.keys(currentFiles)) {
+    if (!(relPath in targetFiles)) {
+      const dest = path.resolve(root, relPath);
+      const relCheck = path.relative(root, dest);
+      if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) continue;
+      await fs.unlink(dest).catch(() => {});
+      removedCount += 1;
+    }
+  }
+  return {
+    ok: true,
+    id: cleanId,
+    turnIndex: Number(parsed.turnIndex) || 0,
+    restoredCount,
+    removedCount,
+  };
+}
+
 module.exports = {
-  chooseProjectFolder, listDirectory, readFile, searchCode, runVerification, runGit,
+  chooseProjectFolder, listDirectory, readFile, searchCode, runVerification, runVerificationInWorktree, runGit, commitGitChanges,
+  createWorkspaceCheckpoint, listWorkspaceCheckpoints, restoreWorkspaceCheckpoint,
   applyWindowsCleanupOutcome,
   auditAndPropagateWindowsSandboxFailure,
   getVerificationScripts, resolveWithinRoot, resolveProjectScope, normalizeScopedProjectPath, clearProject, releaseProject,

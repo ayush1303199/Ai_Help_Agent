@@ -95,6 +95,10 @@ export function WorkspaceReviewDiffPanel({
   });
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [expandedFiles, setExpandedFiles] = useState<Record<string, boolean>>({});
+  const [commitOpen, setCommitOpen] = useState<boolean>(false);
+  const [commitMessage, setCommitMessage] = useState<string>('');
+  const [commitBusy, setCommitBusy] = useState<boolean>(false);
+  const [commitNotice, setCommitNotice] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
 
   // Request generation ref to prevent stale async responses and race conditions across project switching
   const requestGenRef = useRef<number>(0);
@@ -216,7 +220,27 @@ export function WorkspaceReviewDiffPanel({
     return buildSelectiveUnifiedDiff(activeSourceFiles, rejectedHunkIds);
   }, [activeSourceFiles, canSelectHunks, rejectedHunkIds]);
 
-  const toggleHunkDecision = (hunkId: string, accept: boolean) => {
+  const orderedSelectableHunks = useMemo(() => {
+    if (!canSelectHunks) return [];
+    return parseDiffHunks(
+      changedFiles.map((file) => ({
+        path: file.path,
+        operation: file.operation,
+        lines: file.lines,
+      })),
+    );
+  }, [canSelectHunks, changedFiles]);
+
+  const [focusedHunkIndex, setFocusedHunkIndex] = useState<number>(0);
+
+  useEffect(() => {
+    setFocusedHunkIndex((prev) => {
+      if (orderedSelectableHunks.length === 0) return 0;
+      return Math.max(0, Math.min(prev, orderedSelectableHunks.length - 1));
+    });
+  }, [orderedSelectableHunks.length]);
+
+  const toggleHunkDecision = useCallback((hunkId: string, accept: boolean) => {
     setRejectedHunkIds((prev) => {
       const next = new Set(prev);
       if (accept) {
@@ -226,17 +250,73 @@ export function WorkspaceReviewDiffPanel({
       }
       return next;
     });
-  };
+  }, []);
+
+  const focusedHunkId = orderedSelectableHunks[focusedHunkIndex]?.id || null;
+
+  const handlePanelKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!canSelectHunks || orderedSelectableHunks.length === 0) return;
+    const target = event.target as HTMLElement | null;
+    if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+      if (selectiveDiff && selectiveDiff.acceptedHunks > 0 && onApplySelectedHunks && !applyBusy) {
+        event.preventDefault();
+        onApplySelectedHunks(selectiveDiff.rawDiff);
+      }
+      return;
+    }
+    const key = event.key.toLowerCase();
+    if (key === 'j' || event.key === 'ArrowDown') {
+      event.preventDefault();
+      const nextIdx = Math.min(orderedSelectableHunks.length - 1, focusedHunkIndex + 1);
+      setFocusedHunkIndex(nextIdx);
+      const nextHunk = orderedSelectableHunks[nextIdx];
+      if (nextHunk) {
+        setExpandedFiles((prev) => ({ ...prev, [nextHunk.filePath]: true }));
+      }
+      return;
+    }
+    if (key === 'k' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const nextIdx = Math.max(0, focusedHunkIndex - 1);
+      setFocusedHunkIndex(nextIdx);
+      const nextHunk = orderedSelectableHunks[nextIdx];
+      if (nextHunk) {
+        setExpandedFiles((prev) => ({ ...prev, [nextHunk.filePath]: true }));
+      }
+      return;
+    }
+    const activeHunk = orderedSelectableHunks[focusedHunkIndex];
+    if (!activeHunk) return;
+    if (key === 'y' || event.key === 'Tab') {
+      event.preventDefault();
+      toggleHunkDecision(activeHunk.id, true);
+    } else if (key === 'n' || event.key === 'Backspace') {
+      event.preventDefault();
+      toggleHunkDecision(activeHunk.id, false);
+    }
+  }, [
+    applyBusy,
+    canSelectHunks,
+    focusedHunkIndex,
+    onApplySelectedHunks,
+    orderedSelectableHunks,
+    selectiveDiff,
+    toggleHunkDecision,
+  ]);
 
   // Expand all by default if there are few files
   useEffect(() => {
-    if (changedFiles.length > 0 && Object.keys(expandedFiles).length === 0) {
+    if (changedFiles.length === 0) return;
+    setExpandedFiles((prev) => {
+      if (Object.keys(prev).length > 0) return prev;
       const initial: Record<string, boolean> = {};
       changedFiles.forEach((file, idx) => {
         initial[file.path] = idx === 0; // expand the first one by default
       });
-      setExpandedFiles(initial);
-    }
+      return initial;
+    });
   }, [changedFiles]);
 
   const toggleExpand = (filePath: string) => {
@@ -255,7 +335,12 @@ export function WorkspaceReviewDiffPanel({
   }, [changedFiles]);
 
   return (
-    <div className="h-full flex flex-col min-h-0 bg-[#0d0f12] text-slate-200 select-none">
+    <div
+      tabIndex={0}
+      onKeyDown={handlePanelKeyDown}
+      aria-label="Review changes panel (J/K navigate hunks, Y accept, N skip, Ctrl+Enter apply)"
+      className="h-full flex flex-col min-h-0 bg-[#0d0f12] text-slate-200 select-none outline-none focus-visible:ring-1 focus-visible:ring-sky-500/40"
+    >
       {/* 1. Header Toolbar matching Antigravity Review dock */}
       <div className="flex items-center justify-between px-3 py-2 border-b border-slate-800/80 bg-[#0a0c10] shrink-0 gap-2">
         <div className="flex items-center gap-2.5">
@@ -299,6 +384,14 @@ export function WorkspaceReviewDiffPanel({
         </div>
 
         <div className="flex items-center gap-1.5">
+          {canSelectHunks && orderedSelectableHunks.length > 0 && (
+            <span
+              className="hidden xl:inline text-[10px] text-slate-500 font-mono mr-1"
+              title="Keyboard shortcuts inside diff panel"
+            >
+              J/K nav · Y accept · N skip · Ctrl+Enter apply
+            </span>
+          )}
           {canSelectHunks && selectiveDiff && onApplySelectedHunks && (
             <button
               type="button"
@@ -339,17 +432,96 @@ export function WorkspaceReviewDiffPanel({
             </svg>
           </button>
 
-          {/* Primary Commit Button — Kept disabled / read-only as mutations require approved proposal */}
-          <button
-            type="button"
-            disabled
-            title="Git commit is unavailable in read-only review. Repository writes require an approved proposal."
-            className="flex items-center gap-1 px-3 py-1 bg-slate-800 border border-slate-700 text-slate-400 text-xs font-medium rounded cursor-not-allowed opacity-75"
-          >
-            <span>Commit (Read-only)</span>
-          </button>
+          {/* Gated Git Commit Action (Desktop confirmation required in main.cjs) */}
+          {diffResult.source === 'git' && changedFiles.length > 0 && typeof window !== 'undefined' && window.electronAPI?.commitDeveloperGit ? (
+            <button
+              type="button"
+              disabled={commitBusy}
+              onClick={() => {
+                setCommitNotice(null);
+                setCommitOpen((prev) => !prev);
+              }}
+              title="Stage and commit working tree changes with native desktop confirmation"
+              className="flex items-center gap-1 px-3 py-1 bg-sky-600/90 hover:bg-sky-500 text-white text-xs font-medium rounded transition-colors disabled:opacity-40"
+            >
+              <span>{commitOpen ? 'Close Commit' : 'Commit...'}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled
+              title="Commit becomes available once working tree has uncommitted Git changes on desktop."
+              className="flex items-center gap-1 px-3 py-1 bg-slate-800 border border-slate-700 text-slate-400 text-xs font-medium rounded cursor-not-allowed opacity-75"
+            >
+              <span>{changedFiles.length === 0 ? 'Working Tree Clean' : 'Commit (Proposal Only)'}</span>
+            </button>
+          )}
         </div>
       </div>
+
+      {commitOpen && (
+        <form
+          onSubmit={async (event) => {
+            event.preventDefault();
+            const clean = commitMessage.trim();
+            if (!clean || commitBusy || !window.electronAPI?.commitDeveloperGit) return;
+            setCommitBusy(true);
+            setCommitNotice(null);
+            try {
+              const res = await window.electronAPI.commitDeveloperGit({ message: clean });
+              if (res?.cancelled) {
+                setCommitNotice({ kind: 'error', text: res.reason || 'Commit cancelled.' });
+              } else {
+                setCommitMessage('');
+                setCommitOpen(false);
+                setCommitNotice({ kind: 'success', text: `Committed: ${clean}` });
+                await loadDiff();
+                onRefresh?.();
+              }
+            } catch (err) {
+              setCommitNotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+            } finally {
+              setCommitBusy(false);
+            }
+          }}
+          className="flex flex-wrap items-center gap-2 border-b border-slate-800/80 bg-[#121620] px-3 py-2 text-xs shrink-0"
+        >
+          <input
+            type="text"
+            value={commitMessage}
+            onChange={(event) => setCommitMessage(event.target.value)}
+            placeholder="Commit message (e.g. fix: resolve auth token validation)…"
+            disabled={commitBusy}
+            className="flex-1 min-w-[200px] rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-500"
+          />
+          <button
+            type="submit"
+            disabled={!commitMessage.trim() || commitBusy}
+            className="rounded bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+          >
+            {commitBusy ? 'Committing…' : 'Stage & Commit'}
+          </button>
+          <button
+            type="button"
+            disabled={commitBusy}
+            onClick={() => setCommitOpen(false)}
+            className="rounded border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800"
+          >
+            Cancel
+          </button>
+        </form>
+      )}
+      {commitNotice && (
+        <div
+          className={`border-b px-3 py-1.5 text-[11px] shrink-0 ${
+            commitNotice.kind === 'success'
+              ? 'border-emerald-500/30 bg-emerald-950/30 text-emerald-200'
+              : 'border-rose-500/30 bg-rose-950/30 text-rose-200'
+          }`}
+        >
+          {commitNotice.text}
+        </div>
+      )}
 
       {/* 2. Files List and Diff View */}
       <div className="flex-1 overflow-y-auto min-h-0 divide-y divide-slate-800/60 font-sans">
@@ -446,10 +618,17 @@ export function WorkspaceReviewDiffPanel({
                         }
                         return fileHunks.map((hunk) => {
                           const isSkipped = rejectedHunkIds.has(hunk.id);
+                          const isFocused = focusedHunkId === hunk.id;
                           return (
                             <div
                               key={hunk.id}
-                              className={`border-b border-slate-800/40 last:border-b-0 ${isSkipped ? 'opacity-45' : ''}`}
+                              onClick={() => {
+                                const idx = orderedSelectableHunks.findIndex((item) => item.id === hunk.id);
+                                if (idx >= 0) setFocusedHunkIndex(idx);
+                              }}
+                              className={`border-b border-slate-800/40 last:border-b-0 ${isSkipped ? 'opacity-45' : ''} ${
+                                isFocused ? 'ring-1 ring-inset ring-sky-400/50 bg-sky-950/15' : ''
+                              }`}
                             >
                               <div className="flex items-center justify-between gap-2 px-3 py-1 bg-slate-900/60 border-y border-slate-800/50 text-[10px]">
                                 <span className="text-sky-300/90 font-mono truncate">

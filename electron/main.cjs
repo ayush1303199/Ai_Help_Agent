@@ -2969,6 +2969,48 @@ app.whenReady().then(async () => {
     if (!response.ok) throw new Error(`Mutation capability handshake failed (${response.status}).`);
     return response.json();
   });
+  const workspaceFileWatchers = new Map();
+  const startWorkspaceFileWatcher = (webContents, rootPath) => {
+    if (!webContents || !rootPath) return;
+    const ownerId = webContents.id;
+    const prev = workspaceFileWatchers.get(ownerId);
+    if (prev) {
+      try { clearTimeout(prev.timer); } catch {}
+      try { prev.watcher.close(); } catch {}
+      workspaceFileWatchers.delete(ownerId);
+    }
+    try {
+      const ignoredRe = /(^|[\\/])(\.git|node_modules|dist|build|\.venv|venv|\.ai-help-agent|__pycache__|release-build)([\\/]|$)/i;
+      let timer = null;
+      const watcher = fsSync.watch(rootPath, { recursive: true }, (_eventType, filename) => {
+        const rel = String(filename || '').replace(/\\/g, '/');
+        if (!rel || ignoredRe.test(rel)) return;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          developerIndexCaches.delete(rootPath);
+          try { require('./coding-pipeline/lspService.cjs').invalidateFile(rootPath, rel); } catch {}
+          if (!webContents.isDestroyed()) {
+            webContents.send('developer:workspace-file-changed', { projectRoot: rootPath, filePath: rel });
+          }
+        }, 400);
+        const entry = workspaceFileWatchers.get(ownerId);
+        if (entry) entry.timer = timer;
+      });
+      watcher.on('error', () => {});
+      workspaceFileWatchers.set(ownerId, { watcher, timer: null });
+      webContents.once('destroyed', () => {
+        const current = workspaceFileWatchers.get(ownerId);
+        if (current) {
+          try { clearTimeout(current.timer); } catch {}
+          try { current.watcher.close(); } catch {}
+          workspaceFileWatchers.delete(ownerId);
+        }
+      });
+    } catch {
+      // recursive fs.watch may be unsupported on some virtual filesystems
+    }
+  };
+
   ipcMain.handle('developer:project-attach', async (event, payload) => {
     developerAgent.getSession(event.sender.id);
     const result = await developerFiles.attachProject(payload?.projectRoot, event.sender.id);
@@ -2977,6 +3019,7 @@ app.whenReady().then(async () => {
       developerIndexCaches.delete(result.projectRoot);
       developerContext.invalidateContextCache(result.projectRoot);
       try { require('./coding-pipeline/lspService.cjs').clearProject(result.projectRoot); } catch {}
+      startWorkspaceFileWatcher(event.sender, result.projectRoot);
       try {
         await registerTrustedBrokerProject(event.sender.id, result.projectRoot);
         result.brokerSyncStatus = 'SYNCED';
@@ -3513,7 +3556,7 @@ app.whenReady().then(async () => {
           content = '';
         }
       }
-      const diag = lspService.getDiagnostics({
+      const diag = await lspService.getDiagnosticsAsync({
         projectRoot: root,
         filePath: relativePath,
         content,
@@ -3754,7 +3797,7 @@ app.whenReady().then(async () => {
       const line = Number.isInteger(args.line) ? args.line : null;
       const column = Number.isInteger(args.column) ? args.column : null;
       let lspRes = targetPath
-        ? lspService.getDefinition({ projectRoot: root, filePath: targetPath, line, column, symbol: targetSymbol })
+        ? await lspService.getDefinitionAsync({ projectRoot: root, filePath: targetPath, line, column, symbol: targetSymbol })
         : { found: false, definitions: [] };
       if (!lspRes.found && targetSymbol) {
         const cached = developerIndexCaches.get(root) || null;
@@ -3786,7 +3829,7 @@ app.whenReady().then(async () => {
       const line = Number.isInteger(args.line) ? args.line : null;
       const column = Number.isInteger(args.column) ? args.column : null;
       let lspRes = targetPath
-        ? lspService.getTypeInfo({ projectRoot: root, filePath: targetPath, line, column, symbol: targetSymbol })
+        ? await lspService.getTypeInfoAsync({ projectRoot: root, filePath: targetPath, line, column, symbol: targetSymbol })
         : { found: false, signature: null };
       if (!lspRes.found && targetSymbol) {
         const cached = developerIndexCaches.get(root) || null;
@@ -3808,7 +3851,7 @@ app.whenReady().then(async () => {
       }
       return { ok: true, tool: name, data: lspRes };
     }
-    if (name === 'verify_browser_route') {
+    if (name === 'verify_browser_route' || name === 'browser_interact') {
       const { browserVerifier } = require('./coding-pipeline/browserVerifier.cjs');
       let port = Number.isInteger(args.port) ? args.port : Number.parseInt(String(args.port || ''), 10);
       let route = typeof args.route === 'string' && args.route.trim() ? args.route.trim() : '/';
@@ -3868,14 +3911,346 @@ app.whenReady().then(async () => {
         };
       }
       const expectedStatus = Number.isInteger(args.expectedStatus) ? args.expectedStatus : 200;
+      const clickSelector = typeof args.clickSelector === 'string' ? args.clickSelector.trim().slice(0, 200) : '';
+      const fillSelector = typeof args.fillSelector === 'string' ? args.fillSelector.trim().slice(0, 200) : '';
+      const fillValue = typeof args.fillValue === 'string' ? args.fillValue.slice(0, 500) : '';
+      const waitForSelector = typeof args.waitForSelector === 'string' ? args.waitForSelector.trim().slice(0, 200) : '';
+      const browserActions = Array.isArray(args.actions) ? args.actions.slice(0, 12) : [];
+      const includeScreenshotData = name === 'browser_interact' || args.includeScreenshot === true;
+
+      if (typeof BrowserWindow === 'function' && !browserVerifier.hasLiveBrowserInspector()) {
+        browserVerifier.setLiveBrowserInspector(async ({
+          port: inspectPort,
+          route: inspectRoute = '/',
+          host: inspectHost = '127.0.0.1',
+          expectedStatus: inspectExpectedStatus = 200,
+          timeoutMs = 5000,
+          clickSelector: clickSel = '',
+          fillSelector: fillSel = '',
+          fillValue: fillVal = '',
+          waitForSelector: waitSel = '',
+          actions: stepActions = [],
+          captureScreenshot = true,
+        }) => {
+          const endpointResult = await browserVerifier.verifyEndpoint({
+            port: inspectPort,
+            route: inspectRoute,
+            host: inspectHost,
+            expectedStatus: inspectExpectedStatus,
+            timeoutMs,
+          });
+          if (!app || typeof app.whenReady !== 'function') {
+            return {
+              ...endpointResult,
+              browserAvailable: false,
+              capabilityMode: 'HTTP_DOM_FALLBACK',
+              visualVerified: false,
+              limitationReported: 'Electron app context unavailable; verified through HTTP endpoint status and DOM response inspection.',
+            };
+          }
+          await app.whenReady();
+          const normalizedRoute = String(inspectRoute || '/').startsWith('/')
+            ? String(inspectRoute || '/')
+            : `/${inspectRoute}`;
+          const targetUrl = `http://${inspectHost}:${inspectPort}${normalizedRoute}`;
+          const consoleErrors = [];
+          let failedLoad = null;
+          const inspectWin = new BrowserWindow({
+            show: false,
+            width: 1280,
+            height: 800,
+            webPreferences: {
+              nodeIntegration: false,
+              contextIsolation: true,
+              sandbox: true,
+            },
+          });
+          try {
+            inspectWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+            inspectWin.webContents.on('will-navigate', (navEvent, navUrl) => {
+              try {
+                const parsedNav = new URL(navUrl);
+                if (!['localhost', '127.0.0.1'].includes(parsedNav.hostname)) {
+                  navEvent.preventDefault();
+                }
+              } catch {
+                navEvent.preventDefault();
+              }
+            });
+            inspectWin.webContents.on('console-message', (_ev, level, message) => {
+              if (level >= 2 && consoleErrors.length < 20) {
+                consoleErrors.push(String(message || '').slice(0, 300));
+              }
+            });
+            inspectWin.webContents.on('did-fail-load', (_ev, errorCode, errorDescription) => {
+              failedLoad = { errorCode, errorDescription };
+            });
+
+            await Promise.race([
+              inspectWin.loadURL(targetUrl),
+              new Promise((resolve) => setTimeout(resolve, Math.max(1500, timeoutMs))),
+            ]);
+
+            if (waitSel) {
+              await inspectWin.webContents.executeJavaScript(
+                `(async () => {
+                  const sel = ${JSON.stringify(waitSel)};
+                  const deadline = Date.now() + 1500;
+                  while (Date.now() < deadline) {
+                    if (document.querySelector(sel)) return true;
+                    await new Promise((r) => setTimeout(r, 50));
+                  }
+                  return Boolean(document.querySelector(sel));
+                })()`,
+                true,
+              ).catch(() => false);
+            }
+
+            const domSnapshot = await inspectWin.webContents.executeJavaScript(
+              `(async () => {
+                const interactiveResult = { filled: false, clicked: false, waitedFound: null, stepLog: [] };
+                const fillSelector = ${JSON.stringify(fillSel)};
+                const fillValue = ${JSON.stringify(fillVal)};
+                const clickSelector = ${JSON.stringify(clickSel)};
+                const waitSelector = ${JSON.stringify(waitSel)};
+                const steps = ${JSON.stringify(Array.isArray(stepActions) ? stepActions : [])};
+                if (waitSelector) {
+                  interactiveResult.waitedFound = Boolean(document.querySelector(waitSelector));
+                }
+                if (fillSelector) {
+                  const el = document.querySelector(fillSelector);
+                  if (el && ('value' in el)) {
+                    el.value = fillValue;
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                    interactiveResult.filled = true;
+                  }
+                }
+                if (clickSelector) {
+                  const btn = document.querySelector(clickSelector);
+                  if (btn && typeof btn.click === 'function') {
+                    btn.click();
+                    interactiveResult.clicked = true;
+                  }
+                }
+                for (const step of steps) {
+                  if (!step || typeof step !== 'object') continue;
+                  const kind = String(step.type || '').toLowerCase();
+                  const sel = typeof step.selector === 'string' ? step.selector : '';
+                  if (kind === 'wait') {
+                    if (sel) {
+                      const deadline = Date.now() + Math.min(2000, Number(step.ms) || 1000);
+                      while (Date.now() < deadline && !document.querySelector(sel)) {
+                        await new Promise((r) => setTimeout(r, 50));
+                      }
+                      interactiveResult.stepLog.push({ type: 'wait', selector: sel, found: Boolean(document.querySelector(sel)) });
+                    } else {
+                      await new Promise((r) => setTimeout(r, Math.min(1500, Math.max(20, Number(step.ms) || 150))));
+                      interactiveResult.stepLog.push({ type: 'wait', ms: Number(step.ms) || 150 });
+                    }
+                  } else if (kind === 'scroll') {
+                    window.scrollBy(0, Number(step.y) || 400);
+                    interactiveResult.stepLog.push({ type: 'scroll', y: Number(step.y) || 400 });
+                  } else if ((kind === 'fill' || kind === 'type' || kind === 'select') && sel) {
+                    const el = document.querySelector(sel);
+                    if (el && ('value' in el)) {
+                      el.focus?.();
+                      el.value = String(step.value ?? '');
+                      el.dispatchEvent(new Event('input', { bubbles: true }));
+                      el.dispatchEvent(new Event('change', { bubbles: true }));
+                      interactiveResult.stepLog.push({ type: kind, selector: sel, ok: true });
+                    } else {
+                      interactiveResult.stepLog.push({ type: kind, selector: sel, ok: false });
+                    }
+                  } else if (kind === 'click' && sel) {
+                    const el = document.querySelector(sel);
+                    if (el && typeof el.click === 'function') {
+                      el.click();
+                      interactiveResult.stepLog.push({ type: 'click', selector: sel, ok: true });
+                    } else {
+                      interactiveResult.stepLog.push({ type: 'click', selector: sel, ok: false });
+                    }
+                  } else if (kind === 'press') {
+                    const targetEl = sel ? document.querySelector(sel) : (document.activeElement || document.body);
+                    const keyName = String(step.key || 'Enter');
+                    targetEl?.dispatchEvent(new KeyboardEvent('keydown', { key: keyName, bubbles: true }));
+                    targetEl?.dispatchEvent(new KeyboardEvent('keyup', { key: keyName, bubbles: true }));
+                    interactiveResult.stepLog.push({ type: 'press', key: keyName, ok: true });
+                  }
+                }
+                const bodyText = String(document.body?.innerText || '').trim();
+                const visibleHeadings = [...document.querySelectorAll('h1,h2,h3')].slice(0, 8).map((n) => String(n.textContent || '').trim()).filter(Boolean);
+                const visibleButtons = [...document.querySelectorAll('button,[role="button"]')].slice(0, 12).map((n) => String(n.textContent || '').trim()).filter(Boolean);
+                return {
+                  title: String(document.title || ''),
+                  readyState: String(document.readyState || ''),
+                  textLength: bodyText.length,
+                  textExcerpt: bodyText.slice(0, 1000),
+                  visibleHeadings,
+                  visibleButtons,
+                  elementCounts: {
+                    headings: document.querySelectorAll('h1,h2,h3').length,
+                    buttons: document.querySelectorAll('button,[role="button"]').length,
+                    inputs: document.querySelectorAll('input,textarea,select').length,
+                    links: document.querySelectorAll('a[href]').length,
+                    forms: document.querySelectorAll('form').length,
+                  },
+                  interactiveResult,
+                };
+              })()`,
+              true,
+            ).catch((execErr) => ({
+              title: endpointResult.title || '',
+              readyState: 'error',
+              textLength: 0,
+              textExcerpt: '',
+              elementCounts: {},
+              interactiveResult: { error: String(execErr?.message || execErr) },
+            }));
+
+            let screenshotBytes = 0;
+            let screenshotBase64 = '';
+            if (captureScreenshot !== false) {
+              try {
+                const pageImage = await inspectWin.webContents.capturePage();
+                const pngBuf = pageImage.toPNG();
+                screenshotBytes = pngBuf.length;
+                if (pngBuf.length > 0 && pngBuf.length <= 350000) {
+                  screenshotBase64 = `data:image/png;base64,${pngBuf.toString('base64')}`;
+                }
+              } catch {
+                screenshotBytes = 0;
+              }
+            }
+
+            return {
+              ...endpointResult,
+              ok: Boolean(endpointResult.ok && !failedLoad && consoleErrors.length === 0),
+              title: domSnapshot.title || endpointResult.title || '',
+              readyState: domSnapshot.readyState || 'unknown',
+              domExcerpt: domSnapshot.textExcerpt || '',
+              textLength: domSnapshot.textLength || 0,
+              visibleHeadings: domSnapshot.visibleHeadings || [],
+              visibleButtons: domSnapshot.visibleButtons || [],
+              elementCounts: domSnapshot.elementCounts || {},
+              consoleErrors,
+              failedLoad,
+              interactiveResult: domSnapshot.interactiveResult || null,
+              screenshotCaptured: screenshotBytes > 0,
+              screenshotBytes,
+              screenshotBase64,
+              browserAvailable: true,
+              capabilityMode: 'HEADLESS_ELECTRON_BROWSER',
+              visualVerified: screenshotBytes > 0,
+              limitationReported: null,
+            };
+          } finally {
+            if (!inspectWin.isDestroyed()) {
+              inspectWin.destroy();
+            }
+          }
+        });
+      }
+
       const result = await browserVerifier.evaluateBrowserOrFallback({
         port,
         route,
         host,
         expectedStatus,
-        browserAvailable: false,
+        timeoutMs: 6000,
+        browserAvailable: typeof BrowserWindow === 'function' && args.httpOnly !== true,
+        clickSelector,
+        fillSelector,
+        fillValue,
+        waitForSelector,
+        actions: browserActions,
+        captureScreenshot: true,
       });
+      if (!includeScreenshotData && result && typeof result === 'object' && 'screenshotBase64' in result) {
+        delete result.screenshotBase64;
+      }
       return { ok: Boolean(result.ok), tool: name, data: result };
+    }
+    if (name === 'list_mcp_tools') {
+      const externalMcp = require('./coding-pipeline/externalMcpClient.cjs');
+      const data = await externalMcp.listExternalMcpTools(root);
+      return { ok: true, tool: name, data };
+    }
+    if (name === 'call_mcp_tool') {
+      const externalMcp = require('./coding-pipeline/externalMcpClient.cjs');
+      const serverName = String(args.server || args.serverName || '').trim();
+      const mcpTool = String(args.tool || args.toolName || '').trim();
+      const mcpArgs = args.arguments && typeof args.arguments === 'object' ? args.arguments : {};
+      const data = await externalMcp.callExternalMcpTool(root, serverName, mcpTool, mcpArgs);
+      return { ok: true, tool: name, data };
+    }
+    if (name === 'debug_inspect') {
+      const dapClient = require('./coding-pipeline/dapClient.cjs');
+      const targetFile = developerFiles.normalizeScopedProjectPath(
+        root,
+        scope,
+        args.filePath || args.relativePath || args.path || '',
+      );
+      const data = await dapClient.runDebugInspection({
+        projectRoot: root,
+        filePath: targetFile,
+        breakLine: args.breakLine ?? args.line ?? null,
+        expression: typeof args.expression === 'string' ? args.expression : '',
+      });
+      return { ok: Boolean(data.ok), tool: name, data };
+    }
+    if (name === 'worktree_swarm_run') {
+      const worktreeMgr = require('./coding-pipeline/worktreeSwarmManager.cjs');
+      const workerId = String(args.workerId || 'swarm');
+      const script = typeof args.script === 'string' ? args.script.trim() : '';
+      const created = await worktreeMgr.createSwarmWorktree(root, workerId);
+      if (!created.ok || !created.worktreePath) {
+        return { ok: true, tool: name, data: created };
+      }
+      try {
+        const edits = Array.isArray(args.edits) ? args.edits.slice(0, 10) : [];
+        const appliedPaths = [];
+        for (const editItem of edits) {
+          if (!editItem || typeof editItem !== 'object') continue;
+          const relPath = developerFiles.normalizeScopedProjectPath(root, scope, editItem.filePath || editItem.path || '');
+          const destPath = path.resolve(created.worktreePath, relPath);
+          const relCheck = path.relative(created.worktreePath, destPath);
+          if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) continue;
+          if (typeof editItem.content === 'string') {
+            await fs.mkdir(path.dirname(destPath), { recursive: true });
+            await fs.writeFile(destPath, editItem.content, 'utf8');
+            appliedPaths.push(relPath);
+          }
+        }
+        const diffSnap = await worktreeMgr.captureWorktreeDiff(created.worktreePath);
+        let verification = null;
+        if (script) {
+          verification = await developerFiles.runVerificationInWorktree(
+            script,
+            event.sender.id,
+            created.worktreePath,
+            scope,
+          ).catch((err) => ({
+            ok: false,
+            script,
+            error: err?.message || String(err),
+          }));
+        }
+        return {
+          ok: true,
+          tool: name,
+          data: {
+            isolated: true,
+            baseHead: created.baseHead,
+            appliedPaths,
+            statusLines: diffSnap.statusLines,
+            diff: diffSnap.diff,
+            verification,
+          },
+        };
+      } finally {
+        await worktreeMgr.removeSwarmWorktree(root, created.worktreePath);
+      }
     }
     if (name === 'research_docs' || name === 'web_search') {
       const researchMod = require('./coding-pipeline/readOnlyResearchAugmentation.cjs');
@@ -3920,6 +4295,9 @@ app.whenReady().then(async () => {
       }
       developerAgent.releaseSession(event.sender.id);
       developerFiles.releaseProject(event.sender.id);
+      try {
+        require('./coding-pipeline/ptyManager.cjs').closeOwnerPtys(event.sender.id);
+      } catch {}
     });
     return { sessionId: developerAgent.getSession(event.sender.id) };
   });
@@ -3928,6 +4306,352 @@ app.whenReady().then(async () => {
     assertTrustedCodingRendererSender(event);
     ownedDeveloperSession(event);
     return developerFiles.runGit(kind === 'diff' ? ['diff', '--no-ext-diff'] : ['status', '--short'], event.sender.id);
+  });
+  ipcMain.handle('developer:pty-spawn', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
+    const ptyManager = require('./coding-pipeline/ptyManager.cjs');
+    const sender = event.sender;
+    return ptyManager.createPtySession({
+      projectRoot: root,
+      ownerWebContentsId: sender.id,
+      cols: payload?.cols,
+      rows: payload?.rows,
+      onData: (sessionId, data) => {
+        if (!sender.isDestroyed()) {
+          sender.send('developer:pty-data', { sessionId, data });
+        }
+      },
+      onExit: (sessionId, code) => {
+        if (!sender.isDestroyed()) {
+          sender.send('developer:pty-exit', { sessionId, code });
+        }
+      },
+    });
+  });
+  ipcMain.handle('developer:pty-write', (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    const ptyManager = require('./coding-pipeline/ptyManager.cjs');
+    return ptyManager.writePty(payload?.sessionId, event.sender.id, payload?.data || '');
+  });
+  ipcMain.handle('developer:pty-resize', (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    const ptyManager = require('./coding-pipeline/ptyManager.cjs');
+    return ptyManager.resizePty(payload?.sessionId, event.sender.id, payload?.cols, payload?.rows);
+  });
+  ipcMain.handle('developer:pty-kill', (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    const ptyManager = require('./coding-pipeline/ptyManager.cjs');
+    return ptyManager.closePty(payload?.sessionId, event.sender.id);
+  });
+  ipcMain.handle('developer:git-commit', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
+    const commitMessage = String(payload?.message || '').replace(/\r\n?/g, '\n').replace(/\0/g, '').trim().slice(0, 600);
+    if (!commitMessage) {
+      throw new Error('Provide a non-empty commit message before committing changes.');
+    }
+    const statusRes = await developerFiles.runGit(['status', '--short'], event.sender.id);
+    const statusLines = String(statusRes?.stdout || '').trim();
+    if (!statusLines) {
+      throw new Error('Working tree has no uncommitted changes to commit.');
+    }
+    const confirmation = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
+      type: 'question',
+      title: 'Confirm Git Commit',
+      message: `Stage and commit workspace changes with message:\n"${commitMessage}"?`,
+      detail: statusLines.split(/\r?\n/).slice(0, 25).join('\n'),
+      buttons: ['Stage & Commit', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (confirmation.response !== 0) {
+      return { ok: false, cancelled: true, reason: 'Git commit was cancelled by user confirmation.' };
+    }
+    if ((await fs.realpath(developerFiles.getProjectRoot(event.sender.id))) !== root) {
+      throw new Error('The selected project changed while Git commit confirmation was pending.');
+    }
+    return developerFiles.commitGitChanges({
+      ownerWebContentsId: event.sender.id,
+      message: commitMessage,
+      paths: Array.isArray(payload?.paths) ? payload.paths : null,
+    });
+  });
+  ipcMain.handle('developer:git-branches', async (event) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const curRes = await developerFiles.runGit(['rev-parse', '--abbrev-ref', 'HEAD'], event.sender.id).catch(() => ({ stdout: '' }));
+    const listRes = await developerFiles.runGit(['branch', '--format=%(refname:short)'], event.sender.id).catch(() => ({ stdout: '' }));
+    const branches = String(listRes?.stdout || '').split(/\r?\n/).map((b) => b.trim()).filter(Boolean);
+    return {
+      ok: true,
+      current: String(curRes?.stdout || '').trim() || 'HEAD',
+      branches,
+    };
+  });
+  ipcMain.handle('developer:git-checkout', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const branch = String(payload?.branch || '').trim();
+    if (!/^[A-Za-z0-9._/-]{1,120}$/.test(branch) || branch.startsWith('-')) {
+      throw new Error('Invalid branch name.');
+    }
+    const args = payload?.create ? ['checkout', '-b', branch] : ['checkout', branch];
+    await developerFiles.runGit(args, event.sender.id);
+    return { ok: true, branch };
+  });
+  ipcMain.handle('developer:git-push', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const curRes = await developerFiles.runGit(['rev-parse', '--abbrev-ref', 'HEAD'], event.sender.id).catch(() => ({ stdout: '' }));
+    const branch = String(payload?.branch || curRes?.stdout || '').trim();
+    if (!branch || branch === 'HEAD' || !/^[A-Za-z0-9._/-]{1,120}$/.test(branch)) {
+      throw new Error('Cannot push detached HEAD or invalid branch name.');
+    }
+    const confirmation = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
+      type: 'question',
+      title: 'Confirm Git Push',
+      message: `Push branch "${branch}" to remote "origin"?`,
+      buttons: ['Push to Origin', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (confirmation.response !== 0) {
+      return { ok: false, cancelled: true, reason: 'Git push was cancelled by user confirmation.' };
+    }
+    const pushRes = await developerFiles.runGit(['push', '-u', 'origin', branch], event.sender.id);
+    const remoteRes = await developerFiles.runGit(['remote', 'get-url', 'origin'], event.sender.id).catch(() => ({ stdout: '' }));
+    const remoteUrl = String(remoteRes?.stdout || '').trim().replace(/\.git$/, '').replace(/^git@github\.com:/, 'https://github.com/');
+    const prUrl = remoteUrl.startsWith('https://github.com/') ? `${remoteUrl}/compare/${encodeURIComponent(branch)}?expand=1` : null;
+    return { ok: true, branch, stdout: String(pushRes?.stdout || ''), prUrl };
+  });
+  ipcMain.handle('developer:worktree-list', async (event) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
+    const worktreeSwarmManager = require('./coding-pipeline/worktreeSwarmManager.cjs');
+    return worktreeSwarmManager.listPersistentWorktrees(root);
+  });
+  ipcMain.handle('developer:worktree-create', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
+    const worktreeSwarmManager = require('./coding-pipeline/worktreeSwarmManager.cjs');
+    return worktreeSwarmManager.createSwarmWorktree(root, payload?.workerId || 'manual-swarm');
+  });
+  ipcMain.handle('developer:worktree-check-conflicts', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
+    const worktreeSwarmManager = require('./coding-pipeline/worktreeSwarmManager.cjs');
+    return worktreeSwarmManager.checkWorktreeConflicts(root, payload?.worktreePath);
+  });
+  ipcMain.handle('developer:worktree-remove', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
+    const worktreeSwarmManager = require('./coding-pipeline/worktreeSwarmManager.cjs');
+    const removed = await worktreeSwarmManager.removeSwarmWorktree(root, payload?.worktreePath);
+    return { ok: Boolean(removed) };
+  });
+  ipcMain.handle('developer:lsp-rename-locations', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
+    const lspService = require('./coding-pipeline/lspService.cjs');
+    return lspService.getRenameLocations({
+      projectRoot: root,
+      filePath: payload?.filePath,
+      line: payload?.line ?? null,
+      column: payload?.column ?? null,
+      symbol: payload?.symbol ?? null,
+      content: typeof payload?.content === 'string' ? payload.content : null,
+    });
+  });
+  ipcMain.handle('developer:lsp-definition', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
+    const lspService = require('./coding-pipeline/lspService.cjs');
+    return lspService.getDefinitionAsync({
+      projectRoot: root,
+      filePath: payload?.filePath,
+      line: payload?.line ?? null,
+      column: payload?.column ?? null,
+      symbol: payload?.symbol ?? null,
+      content: typeof payload?.content === 'string' ? payload.content : null,
+    });
+  });
+  ipcMain.handle('developer:lsp-hover', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
+    const lspService = require('./coding-pipeline/lspService.cjs');
+    return lspService.getTypeInfoAsync({
+      projectRoot: root,
+      filePath: payload?.filePath,
+      line: payload?.line ?? null,
+      column: payload?.column ?? null,
+      symbol: payload?.symbol ?? null,
+      content: typeof payload?.content === 'string' ? payload.content : null,
+    });
+  });
+  ipcMain.handle('developer:semantic-embed', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const neuralEmbedder = require('./coding-pipeline/neuralEmbedder.cjs');
+    return neuralEmbedder.embedTexts({
+      texts: Array.isArray(payload?.texts) ? payload.texts.slice(0, 64) : [],
+      modelId: payload?.modelId || undefined,
+    });
+  });
+  ipcMain.handle('developer:workspace-problems', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
+    const lspService = require('./coding-pipeline/lspService.cjs');
+    const cached = developerIndexCaches.get(root) || null;
+    const nextIndex = await developerIndex.buildIndex(root, cached && cached.root === root ? cached : null);
+    developerIndexCaches.set(root, nextIndex);
+
+    const allowedExts = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.php', '.go', '.rs', '.java']);
+    const candidateFiles = [];
+    const seen = new Set();
+    const pushCandidate = (rel) => {
+      const clean = String(rel || '').replace(/\\/g, '/').replace(/^\.\//, '');
+      if (!clean || seen.has(clean)) return;
+      const ext = path.extname(clean).toLowerCase();
+      if (!allowedExts.has(ext)) return;
+      seen.add(clean);
+      candidateFiles.push(clean);
+    };
+    if (Array.isArray(payload?.files)) {
+      for (const rel of payload.files) pushCandidate(rel);
+    }
+    for (const rel of Object.keys(nextIndex?.files || {})) {
+      if (candidateFiles.length >= 30) break;
+      pushCandidate(rel);
+    }
+
+    const problems = [];
+    let errorCount = 0;
+    let warningCount = 0;
+    for (const rel of candidateFiles) {
+      try {
+        const diag = await lspService.getDiagnosticsAsync({
+          projectRoot: root,
+          filePath: rel,
+          content: null,
+          includeSemantic: true,
+        });
+        for (const item of diag?.errors || []) {
+          const severity = item.severity === 'warning' ? 'warning' : 'error';
+          if (severity === 'warning') warningCount += 1;
+          else errorCount += 1;
+          problems.push({
+            filePath: rel,
+            line: Number(item.line) || 1,
+            column: Number(item.column) || 1,
+            severity,
+            message: String(item.message || 'Diagnostic issue'),
+            provider: String(diag.provider || 'lsp'),
+            rule: item.rule || undefined,
+          });
+          if (problems.length >= 150) break;
+        }
+      } catch {
+        // skip unreadable/unsupported file cleanly
+      }
+      if (problems.length >= 150) break;
+    }
+    return {
+      ok: true,
+      projectRoot: root,
+      scannedFiles: candidateFiles.length,
+      errorCount,
+      warningCount,
+      problems,
+    };
+  });
+  ipcMain.handle('developer:checkpoint-create', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    return developerFiles.createWorkspaceCheckpoint(event.sender.id, {
+      label: payload?.label,
+      turnIndex: payload?.turnIndex,
+    });
+  });
+  ipcMain.handle('developer:checkpoint-list', async (event) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    return developerFiles.listWorkspaceCheckpoints(event.sender.id);
+  });
+  ipcMain.handle('developer:checkpoint-restore', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
+    const res = await developerFiles.restoreWorkspaceCheckpoint(event.sender.id, payload?.checkpointId);
+    const prevIdx = developerIndexCaches.get(root) || null;
+    developerIndexCaches.set(root, await developerIndex.buildIndex(root, prevIdx));
+    return res;
+  });
+  ipcMain.handle('developer:external-mcp-list', async (event) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
+    const externalMcp = require('./coding-pipeline/externalMcpClient.cjs');
+    return externalMcp.listExternalMcpTools(root);
+  });
+  ipcMain.handle('developer:external-mcp-call', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
+    const externalMcp = require('./coding-pipeline/externalMcpClient.cjs');
+    return externalMcp.callExternalMcpTool(
+      root,
+      payload?.server,
+      payload?.tool,
+      payload?.arguments || {},
+    );
+  });
+  ipcMain.handle('developer:debug-inspect', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const root = await fs.realpath(developerFiles.getProjectRoot(event.sender.id));
+    const dapClient = require('./coding-pipeline/dapClient.cjs');
+    return dapClient.runDebugInspection({
+      projectRoot: root,
+      filePath: String(payload?.filePath || ''),
+      breakLine: payload?.breakLine ?? null,
+      expression: String(payload?.expression || ''),
+    });
   });
   ipcMain.handle('developer:proposal-create', async (event, payload) => {
     assertTrustedCodingRendererSender(event);
@@ -5277,6 +6001,9 @@ app.on('before-quit', (event) => {
 
 app.on('will-quit', () => {
   isQuitting = true;
+  try {
+    require('./coding-pipeline/externalMcpClient.cjs').closeAllExternalMcpClients();
+  } catch {}
   if (backendProcess && !backendProcess.killed) backendProcess.kill();
   unregisterOverlayShortcuts();
   globalShortcut.unregisterAll();

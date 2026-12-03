@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import difflib
 import hashlib
 import json
 import math
@@ -56,6 +57,7 @@ from coding_websocket import (
     resolve_tool_capability,
     detect_project_architecture,
 )
+from coding_provider import complete_coding_model
 from coding_intelligence import (
     UNIVERSAL_SECRET_PROTECTOR,
     UNIVERSAL_MEMORY,
@@ -65,6 +67,10 @@ from coding_intelligence import (
     UNIVERSAL_SEARCH_ROUTER,
     UNIVERSAL_DB_ENGINE,
     UNIVERSAL_EVENT_STREAM,
+    ScopedRulesManager,
+    SlashWorkflowManager,
+    estimate_coding_context_budget,
+    compact_coding_messages,
     SecretProtector,
     PolicyGate,
     DatabaseCapability,
@@ -3147,6 +3153,153 @@ async def assess_finding_relevance_endpoint(payload: Dict[str, Any]) -> Dict[str
         ) from error
 
 
+def _strip_markdown_code_fence(text: str) -> str:
+    cleaned = str(text or "").strip("\r\n")
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines)
+    return cleaned
+
+
+@app.post("/api/coding/inline-complete")
+async def inline_code_complete_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
+    file_path = str(payload.get("filePath") or "file").strip()[:300]
+    language = str(payload.get("language") or Path(file_path).suffix.lstrip(".") or "code").strip()[:40]
+    prefix = SecretProtector.redact_text(str(payload.get("prefix") or ""))[-3500:]
+    suffix = SecretProtector.redact_text(str(payload.get("suffix") or ""))[:1500]
+    if not prefix.strip() and not suffix.strip():
+        return {"ok": True, "completion": "", "filePath": file_path}
+    fim_messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are an inline Fill-in-the-Middle code completion engine. "
+                "Return ONLY the missing code insertion at <CURSOR> without explanations, "
+                "without repeating prefix/suffix lines, and without markdown fences. "
+                "Keep the completion concise (1-6 lines)."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"File: {file_path} ({language})\n"
+                f"<PREFIX>\n{prefix}\n</PREFIX>\n<CURSOR>\n<SUFFIX>\n{suffix}\n</SUFFIX>"
+            ),
+        },
+    ]
+    try:
+        final_msg, provider = await asyncio.to_thread(
+            complete_coding_model,
+            registry,
+            CONFIG_PATH,
+            fim_messages,
+            None,
+            None,
+            False,
+            f"fim-{uuid.uuid4().hex[:8]}",
+            "inline-fim",
+        )
+        raw_completion = _strip_markdown_code_fence(str((final_msg or {}).get("content") or ""))
+        return {
+            "ok": True,
+            "filePath": file_path,
+            "completion": SecretProtector.redact_text(raw_completion)[:1200],
+            "provider": getattr(provider, "id", None),
+        }
+    except Exception as error:
+        return {
+            "ok": False,
+            "filePath": file_path,
+            "completion": "",
+            "error": SecretProtector.redact_text(str(error))[:300],
+        }
+
+
+@app.post("/api/coding/inline-edit")
+async def inline_code_edit_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
+    file_path = str(payload.get("filePath") or "").strip().replace("\\", "/").lstrip("./")[:300]
+    instruction = str(payload.get("instruction") or "").strip()[:1000]
+    full_content = str(payload.get("fullContent") or "")
+    selected_text = str(payload.get("selectedText") or "")
+    start_line = payload.get("startLine")
+    end_line = payload.get("endLine")
+    if not file_path or not instruction:
+        raise HTTPException(status_code=400, detail="filePath and instruction are required.")
+    if len(full_content) > 120000:
+        raise HTTPException(status_code=400, detail="File exceeds inline edit size limit.")
+
+    selection_note = ""
+    if selected_text.strip() and isinstance(start_line, int) and isinstance(end_line, int):
+        selection_note = f"\nSelected lines {start_line}-{end_line}:\n{SecretProtector.redact_text(selected_text[:4000])}\n"
+
+    edit_messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are an inline code editor. Return ONLY the complete updated file content "
+                "applying the user's edit instruction accurately. Do not omit untouched lines "
+                "and do not wrap the output in markdown fences or prose."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"File: {file_path}\nInstruction: {instruction}\n{selection_note}"
+                f"\nCurrent full file content:\n{SecretProtector.redact_text(full_content[:45000])}"
+            ),
+        },
+    ]
+    try:
+        final_msg, provider = await asyncio.to_thread(
+            complete_coding_model,
+            registry,
+            CONFIG_PATH,
+            edit_messages,
+            None,
+            None,
+            False,
+            f"edit-{uuid.uuid4().hex[:8]}",
+            "inline-edit",
+        )
+    except Exception as error:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Inline edit provider request failed: {SecretProtector.redact_text(str(error))[:300]}",
+        ) from error
+
+    updated_content = _strip_markdown_code_fence(str((final_msg or {}).get("content") or ""))
+    if not updated_content.strip():
+        raise HTTPException(status_code=502, detail="Inline edit returned empty content.")
+    if full_content.endswith("\n") and not updated_content.endswith("\n"):
+        updated_content += "\n"
+
+    diff_lines = list(
+        difflib.unified_diff(
+            full_content.splitlines(),
+            updated_content.splitlines(),
+            fromfile=f"a/{file_path}",
+            tofile=f"b/{file_path}",
+            lineterm="",
+            n=3,
+        )
+    )
+    if not diff_lines:
+        return {"ok": True, "filePath": file_path, "diff": "", "updatedContent": updated_content, "changed": False}
+    raw_diff = f"diff --git a/{file_path} b/{file_path}\n" + "\n".join(diff_lines) + "\n"
+    return {
+        "ok": True,
+        "filePath": file_path,
+        "diff": raw_diff,
+        "updatedContent": updated_content,
+        "changed": True,
+        "provider": getattr(provider, "id", None),
+    }
+
+
 _ACTIVE_WORKSPACE_SERVER_WORKERS: Dict[str, str] = {}
 _ACTIVE_WORKSPACE_SERVER_LOCK = threading.Lock()
 _SUPERVISOR_PIPE_LOCK = threading.Lock()
@@ -4556,6 +4709,374 @@ async def delete_coding_memory_endpoint(
     deleted = UNIVERSAL_MEMORY.delete_scratchpad_entry(project_root=root, key=key)
     entries = UNIVERSAL_MEMORY.read_scratchpad_entries(project_root=root, limit=50)
     return {"ok": True, "deleted": deleted, "entries": entries, "projectRoot": root}
+
+
+@app.get("/api/coding/rules")
+async def coding_rules_endpoint(
+    request: Request,
+    activeFiles: Optional[str] = None,
+    prompt: Optional[str] = None,
+    projectRoot: Optional[str] = None,
+) -> Dict[str, Any]:
+    root = _memory_project_root(request, projectRoot)
+    if not root:
+        return {"ok": False, "rules": [], "matchedRules": []}
+    files_list = [f.strip() for f in str(activeFiles or "").split(",") if f.strip()]
+    all_rules = ScopedRulesManager.load_rules(root)
+    matched = ScopedRulesManager.match_applicable_rules(root, active_files=files_list, prompt_text=prompt or "")
+    return {
+        "ok": True,
+        "rules": [{"id": r["id"], "source": r["source"], "description": r["description"], "globs": r["globs"], "alwaysApply": r["alwaysApply"]} for r in all_rules],
+        "matchedRules": [{"id": r["id"], "source": r["source"], "matchReason": r["matchReason"], "description": r["description"]} for r in matched],
+    }
+
+
+@app.get("/api/coding/workflows")
+async def coding_workflows_endpoint(
+    request: Request,
+    projectRoot: Optional[str] = None,
+) -> Dict[str, Any]:
+    root = _memory_project_root(request, projectRoot) or ""
+    workflows = SlashWorkflowManager.list_workflows(root)
+    return {"ok": True, "workflows": workflows}
+
+
+@app.post("/api/coding/context-budget")
+async def coding_context_budget_endpoint(
+    request: Request,
+    payload: Dict[str, Any],
+) -> Dict[str, Any]:
+    root = _memory_project_root(request, payload.get("projectRoot"))
+    messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+    active_files = payload.get("activeFiles") if isinstance(payload.get("activeFiles"), list) else []
+    prompt = str(payload.get("prompt") or "")
+    rules_chars = 0
+    matched_rules: List[Dict[str, Any]] = []
+    if root:
+        matched_rules = ScopedRulesManager.match_applicable_rules(root, active_files=active_files, prompt_text=prompt)
+        rules_chars = sum(len(r.get("content") or "") for r in matched_rules)
+    budget = estimate_coding_context_budget(
+        messages,
+        rules_chars=rules_chars,
+        max_tokens=int(payload.get("maxTokens") or 128000),
+    )
+    return {
+        "ok": True,
+        **budget,
+        "matchedRuleCount": len(matched_rules),
+        "matchedRules": [{"source": r["source"], "matchReason": r["matchReason"]} for r in matched_rules],
+    }
+
+
+@app.post("/api/coding/compact")
+async def coding_compact_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
+    messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+    keep_recent = max(2, min(12, int(payload.get("keepRecent") or 6)))
+    result = compact_coding_messages(messages, keep_recent=keep_recent)
+    return {"ok": True, **result}
+
+
+@app.post("/api/coding/next-edit")
+async def coding_next_edit_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
+    file_path = str(payload.get("filePath") or "").strip().replace("\\", "/").lstrip("./")[:300]
+    project_root_str = str(payload.get("projectRoot") or "").strip()
+    content = str(payload.get("content") or "")
+    cursor_line = max(1, int(payload.get("cursorLine") or 1))
+    recent_edit = str(payload.get("recentEdit") or "")[:2000]
+    diagnostics = payload.get("diagnostics") if isinstance(payload.get("diagnostics"), list) else []
+    if not file_path:
+        raise HTTPException(status_code=400, detail="filePath is required.")
+
+    lines = content.splitlines()
+    cross_file_target: Optional[Dict[str, Any]] = None
+    if project_root_str:
+        try:
+            norm_graph_root = os.path.normcase(os.path.realpath(os.path.abspath(project_root_str)))
+            indexed_graph_root = (
+                os.path.normcase(os.path.realpath(os.path.abspath(UNIVERSAL_CODE_GRAPH.index.project_root)))
+                if getattr(UNIVERSAL_CODE_GRAPH.index, "project_root", None)
+                else ""
+            )
+            if indexed_graph_root != norm_graph_root:
+                UNIVERSAL_CODE_GRAPH.index.scan_and_update(project_root_str)
+            focus_snippet = recent_edit or (lines[cursor_line - 1] if cursor_line <= len(lines) else "")
+            candidate_syms = [
+                tok for tok in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]{2,})\b", focus_snippet)
+                if tok not in {"const", "let", "var", "function", "return", "async", "await", "export", "import", "from", "class", "def", "self"}
+            ]
+            for sym in candidate_syms[:4]:
+                callers = UNIVERSAL_CODE_GRAPH.find_callers(sym, file_path, project_root=project_root_str) or []
+                refs_res = UNIVERSAL_CODE_GRAPH.get_symbol_references(sym, project_root=project_root_str) or {}
+                ref_defs = refs_res.get("definitions") if isinstance(refs_res, dict) else []
+                for ref in [*callers, *(ref_defs or [])]:
+                    if not isinstance(ref, dict):
+                        continue
+                    ref_file = str(ref.get("file") or ref.get("path") or ref.get("filePath") or ref.get("callerFile") or "").replace("\\", "/").lstrip("./")
+                    if ref_file and ref_file != file_path:
+                        ref_line = max(1, int(ref.get("line") or ref.get("callerLine") or 1))
+                        cross_file_target = {
+                            "nextFilePath": ref_file,
+                            "nextTargetLine": ref_line,
+                            "jumpReason": f"Caller/reference to `{sym}` in {ref_file}:{ref_line}",
+                        }
+                        break
+                if cross_file_target:
+                    break
+        except Exception:
+            cross_file_target = None
+
+    for diag in diagnostics[:5]:
+        if not isinstance(diag, dict):
+            continue
+        d_line = max(1, min(len(lines) or 1, int(diag.get("line") or cursor_line)))
+        d_msg = str(diag.get("message") or "").strip()
+        if d_msg and d_line <= len(lines):
+            src_line = lines[d_line - 1]
+            return {
+                "ok": True,
+                "source": "diagnostic-nes",
+                "filePath": file_path,
+                "targetLine": d_line,
+                "originalLine": src_line,
+                "suggestedLine": src_line,
+                "reason": f"Diagnostic on line {d_line}: {d_msg[:180]}",
+                "hasEdit": False,
+                **(cross_file_target or {}),
+            }
+
+    nes_messages = [
+        {
+            "role": "system",
+            "content": (
+                "Predict the next single concrete code edit line in the open file (and optional cross-file jump target) following recent edits. "
+                "Respond STRICTLY as JSON: {\"targetLine\": <int>, \"suggestedLine\": \"<string>\", \"reason\": \"<string>\", "
+                "\"nextFilePath\": \"<optional relative path>\", \"nextTargetLine\": <optional int>} "
+                "or {\"hasEdit\": false} if no next edit is needed."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"File: {file_path}\nCursor line: {cursor_line}\nRecent edit: {recent_edit}\n"
+                + (
+                    f"Related cross-file reference: {cross_file_target['nextFilePath']}:{cross_file_target['nextTargetLine']}\n"
+                    if cross_file_target else ""
+                )
+                + "Content excerpt:\n" + SecretProtector.redact_text("\n".join(lines[max(0, cursor_line - 15):cursor_line + 25]))
+            ),
+        },
+    ]
+    try:
+        final_msg, provider = await asyncio.to_thread(
+            complete_coding_model,
+            registry,
+            CONFIG_PATH,
+            nes_messages,
+            None,
+            None,
+            False,
+            f"nes-{uuid.uuid4().hex[:8]}",
+            "next-edit",
+        )
+        raw_text = str((final_msg or {}).get("content") or "").strip()
+        json_match = re.search(r"\{[\s\S]*\}", raw_text)
+        if json_match:
+            parsed = json.loads(json_match.group(0))
+            if isinstance(parsed, dict) and isinstance(parsed.get("targetLine"), int) and isinstance(parsed.get("suggestedLine"), str):
+                t_line = max(1, min(len(lines) or 1, parsed["targetLine"]))
+                orig = lines[t_line - 1] if t_line <= len(lines) else ""
+                if parsed["suggestedLine"] != orig:
+                    model_next_file = str(parsed.get("nextFilePath") or "").strip().replace("\\", "/").lstrip("./")
+                    jump_info = (
+                        {
+                            "nextFilePath": model_next_file,
+                            "nextTargetLine": max(1, int(parsed.get("nextTargetLine") or 1)),
+                            "jumpReason": f"Predicted follow-up in {model_next_file}",
+                        }
+                        if model_next_file and model_next_file != file_path
+                        else (cross_file_target or {})
+                    )
+                    return {
+                        "ok": True,
+                        "source": getattr(provider, "id", None) or "model-nes",
+                        "filePath": file_path,
+                        "targetLine": t_line,
+                        "originalLine": orig,
+                        "suggestedLine": parsed["suggestedLine"],
+                        "reason": str(parsed.get("reason") or "Predicted next edit")[:200],
+                        "hasEdit": True,
+                        **jump_info,
+                    }
+    except Exception:
+        pass
+    if cross_file_target:
+        return {
+            "ok": True,
+            "source": "code-graph-jump",
+            "filePath": file_path,
+            "hasEdit": False,
+            "reason": cross_file_target["jumpReason"],
+            **cross_file_target,
+        }
+    return {
+        "ok": True,
+        "source": "none",
+        "filePath": file_path,
+        "hasEdit": False,
+    }
+
+
+@app.post("/api/coding/rename-preview")
+async def coding_rename_preview_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
+    project_root_str = str(payload.get("projectRoot") or "").strip()
+    file_path = str(payload.get("filePath") or "").strip().replace("\\", "/").lstrip("./")[:300]
+    old_name = str(payload.get("oldName") or "").strip()
+    new_name = str(payload.get("newName") or "").strip()
+    target_files = payload.get("targetFiles") if isinstance(payload.get("targetFiles"), list) else []
+    ident_re = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]{0,120}$")
+    if not ident_re.match(old_name) or not ident_re.match(new_name):
+        raise HTTPException(status_code=400, detail="oldName and newName must be valid symbol identifiers.")
+    if old_name == new_name:
+        return {
+            "ok": True,
+            "changed": False,
+            "oldName": old_name,
+            "newName": new_name,
+            "filesChanged": 0,
+            "occurrences": 0,
+            "affectedFiles": [],
+            "diff": "",
+        }
+    if not project_root_str:
+        raise HTTPException(status_code=400, detail="projectRoot is required for symbol rename preview.")
+    root = Path(project_root_str).resolve()
+    if not root.exists() or not root.is_dir():
+        raise HTTPException(status_code=400, detail="Invalid projectRoot directory.")
+
+    candidate_rels: List[str] = []
+    seen_rels = set()
+
+    def _add_candidate(rel: str) -> None:
+        clean = str(rel or "").strip().replace("\\", "/").lstrip("./")
+        if not clean or clean in seen_rels:
+            return
+        try:
+            resolved = (root / clean).resolve()
+            resolved.relative_to(root)
+        except Exception:
+            return
+        if resolved.is_file():
+            seen_rels.add(clean)
+            candidate_rels.append(clean)
+
+    if file_path:
+        _add_candidate(file_path)
+    for item in target_files:
+        _add_candidate(str(item))
+    try:
+        graph_refs = UNIVERSAL_CODE_GRAPH.get_symbol_references(old_name, project_root=str(root)) or []
+        for ref in graph_refs:
+            if isinstance(ref, dict):
+                _add_candidate(str(ref.get("file") or ref.get("filePath") or ""))
+    except Exception:
+        pass
+
+    skip_dirs = {".git", "node_modules", "dist", "build", ".venv", "venv", "__pycache__", "release-build", ".ai-help-agent", "out"}
+    code_exts = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".php", ".go", ".rs", ".java", ".kt", ".swift", ".rb", ".cpp", ".cc", ".c", ".h"}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+        for fname in filenames:
+            if len(candidate_rels) >= 180:
+                break
+            if Path(fname).suffix.lower() not in code_exts:
+                continue
+            rel = str((Path(dirpath) / fname).relative_to(root)).replace("\\", "/")
+            _add_candidate(rel)
+        if len(candidate_rels) >= 180:
+            break
+
+    pattern = re.compile(rf"(?<![A-Za-z0-9_$]){re.escape(old_name)}(?![A-Za-z0-9_$])")
+    diff_chunks: List[str] = []
+    affected_files: List[Dict[str, Any]] = []
+    total_occurrences = 0
+
+    for rel in candidate_rels:
+        abs_file = (root / rel).resolve()
+        try:
+            raw_bytes = abs_file.read_bytes()
+            if b"\x00" in raw_bytes[:512] or len(raw_bytes) > 1_000_000:
+                continue
+            original_text = raw_bytes.decode("utf-8")
+        except Exception:
+            continue
+        updated_text, count = pattern.subn(new_name, original_text)
+        if count <= 0 or updated_text == original_text:
+            continue
+        total_occurrences += count
+        affected_files.append({"filePath": rel, "occurrences": count})
+        unified = "".join(
+            difflib.unified_diff(
+                original_text.splitlines(keepends=True),
+                updated_text.splitlines(keepends=True),
+                fromfile=f"a/{rel}",
+                tofile=f"b/{rel}",
+            )
+        )
+        if unified:
+            diff_chunks.append(f"diff --git a/{rel} b/{rel}\n{unified}")
+
+    return {
+        "ok": True,
+        "changed": total_occurrences > 0,
+        "oldName": old_name,
+        "newName": new_name,
+        "filesChanged": len(affected_files),
+        "occurrences": total_occurrences,
+        "affectedFiles": affected_files,
+        "diff": "\n".join(diff_chunks),
+    }
+
+
+_BACKGROUND_QUEUE_PATH = Path.home() / ".ai-help-agent" / "background-queue.json"
+
+
+@app.get("/api/coding/background-queue")
+async def coding_background_queue_list() -> Dict[str, Any]:
+    try:
+        if _BACKGROUND_QUEUE_PATH.exists():
+            items = json.loads(_BACKGROUND_QUEUE_PATH.read_text(encoding="utf-8"))
+            if isinstance(items, list):
+                return {"ok": True, "tasks": items[-50:]}
+    except Exception:
+        pass
+    return {"ok": True, "tasks": []}
+
+
+@app.post("/api/coding/background-queue")
+async def coding_background_queue_enqueue(payload: Dict[str, Any]) -> Dict[str, Any]:
+    prompt = str(payload.get("prompt") or "").strip()[:2000]
+    project_root_str = str(payload.get("projectRoot") or "").strip()[:500]
+    if not prompt:
+        raise HTTPException(status_code=400, detail="prompt is required.")
+    task_entry = {
+        "id": f"bg-{uuid.uuid4().hex[:10]}",
+        "prompt": prompt,
+        "projectRoot": project_root_str,
+        "status": "QUEUED",
+        "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    try:
+        _BACKGROUND_QUEUE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        existing: List[Dict[str, Any]] = []
+        if _BACKGROUND_QUEUE_PATH.exists():
+            parsed = json.loads(_BACKGROUND_QUEUE_PATH.read_text(encoding="utf-8"))
+            if isinstance(parsed, list):
+                existing = parsed
+        existing.append(task_entry)
+        _BACKGROUND_QUEUE_PATH.write_text(json.dumps(existing[-50:], indent=2), encoding="utf-8")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to persist background task: {exc}") from exc
+    return {"ok": True, "task": task_entry}
 
 
 @app.post("/api/settings/provider")

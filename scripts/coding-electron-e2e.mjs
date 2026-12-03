@@ -97,18 +97,30 @@ async function waitFor(predicate, label, timeoutMs = 60000) {
 }
 
 async function stopOwnedProcess({ label, child }) {
-  if (child.exitCode !== null) return;
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exitPromise = once(child, 'exit').catch(() => {});
   child.kill('SIGTERM');
   try {
     await Promise.race([
-      once(child, 'exit'),
-      new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} did not exit after SIGTERM.`)), 10000)),
+      exitPromise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} did not exit after SIGTERM.`)), 8000)),
     ]);
   } catch (error) {
-    if (child.exitCode === null) {
-      child.kill('SIGKILL');
+    if (child.exitCode === null && child.signalCode === null) {
+      if (process.platform === 'win32' && child.pid) {
+        try {
+          const { execFile } = await import('node:child_process');
+          await new Promise((resolve) => {
+            execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => resolve());
+          });
+        } catch {}
+      }
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
+      if (child.exitCode !== null || child.signalCode !== null) return;
       await Promise.race([
-        once(child, 'exit'),
+        exitPromise,
         new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} could not be stopped safely.`)), 5000)),
       ]);
     } else if (!String(error?.message || '').includes('did not exit after SIGTERM')) {
@@ -389,15 +401,16 @@ async function run() {
         developerButtonFound: Boolean(developerButton),
         buttonLabels: [...document.querySelectorAll('button')].map((button) => button.textContent.trim()).slice(0, 20),
         bodyText: document.body.innerText.slice(0, 1200),
+        lastUiError: window.__lastUiError || null,
       };
     })()`);
     instrumentation = uiSetup;
     assert.equal(uiSetup.developerButtonFound, true, JSON.stringify(uiSetup));
     await waitFor(async () => devTools.evaluate(
-      `Boolean(document.querySelector('textarea[placeholder*="describe a change"]'))`,
+      `Boolean(document.querySelector('textarea[placeholder*="Ask anything"], textarea[placeholder*="describe a change"]'))`,
     ), 'Coding Agent input');
     const inputFocused = await devTools.evaluate(`(() => {
-      const textarea = document.querySelector('textarea[placeholder*="describe a change"]');
+      const textarea = document.querySelector('textarea[placeholder*="Ask anything"], textarea[placeholder*="describe a change"]');
       if (!textarea) throw new Error('Coding Agent message input is missing.');
       textarea.focus();
       return document.activeElement === textarea;
@@ -418,7 +431,7 @@ async function run() {
     await waitFor(
       () => devTools.evaluate(`document.body.innerText.includes(${JSON.stringify(prompt)})`),
       'submitted request rendered in the Coding Agent conversation',
-    );
+    ).catch((err) => { throw err; });
   }
 
   let approvalEvidence;
@@ -578,7 +591,6 @@ async function run() {
     electronPid: electron.pid,
   };
   console.log(JSON.stringify(report, null, 2));
-  devTools.close();
 }
 
 try {
@@ -609,4 +621,5 @@ try {
     process.exitCode = 1;
   }
   console.error(`Electron E2E cleanup: ${cleanupComplete ? 'removed owned temporary root' : 'incomplete; retained owned temporary root'}.`);
+  process.exit(process.exitCode || 0);
 }

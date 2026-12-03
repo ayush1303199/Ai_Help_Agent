@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { runtimeConfig } from '../../config/runtimeConfig';
 import type { CodingConversationState, CodingPatchRecord, CodingPreference } from './codingSessionStore';
-import type { CodingActivity, CodingActivityMessage, CodingProviderRecovery } from './codingTransport';
+import { codingFetch, type CodingActivity, type CodingActivityMessage, type CodingProviderRecovery } from './codingTransport';
 import type { DeveloperDiffFile } from './codingDiff';
 import { InlineProposalActionCard } from './InlineProposalActionCard';
 import { CodingExecutionSettingsControl } from './CodingExecutionSettingsControl';
@@ -17,9 +17,35 @@ import { useWorkspaceFileViewer } from './workspace/viewer/useWorkspaceFileViewe
 import { WorkspaceFileViewerPanel } from './workspace/viewer/WorkspaceFileViewerPanel';
 import { WorkspaceReviewDiffPanel } from './workspace/review/WorkspaceReviewDiffPanel';
 import { WorkspaceBrowserPreviewPanel } from './workspace/browser/WorkspaceBrowserPreviewPanel';
+import { WorkspaceProblemsPanel } from './workspace/problems/WorkspaceProblemsPanel';
+import { WorkspaceDebugPanel } from './workspace/debug/WorkspaceDebugPanel';
 import { ProjectMemoryScratchpadSection } from './ProjectMemoryScratchpadSection';
 
 type WorkspaceResolution = 'UPDATE_AND_INTEGRATE' | 'REPLACE_TARGETS' | 'KEEP_AND_SCAFFOLD';
+
+interface CodingMentionCandidate {
+  id: string;
+  kind: 'file' | 'symbol';
+  label: string;
+  detail?: string;
+  insertText: string;
+}
+
+interface SlashWorkflowOption {
+  command: string;
+  title: string;
+  description: string;
+  template: string;
+  source?: string;
+}
+
+interface DiskCheckpointItem {
+  id: string;
+  createdAt: string;
+  turnIndex: number;
+  label: string;
+  fileCount: number;
+}
 
 function isCodingNarration(item: CodingActivity): item is CodingActivityMessage {
   return !('event' in item);
@@ -562,12 +588,15 @@ interface CodingAgentWorkspaceProps {
   onRejectProposal: () => void;
   onApplyProposal: () => void;
   onApplySelectedHunks?: (rawDiff: string) => void;
+  onSubmitInlineDiffProposal?: (filePath: string, rawDiff: string, summary?: string) => Promise<void>;
   onUndoProposal: () => void;
   onRequestRepair: () => void;
   onCancelRepair: () => void;
   onCancelRequest: () => void;
   onSendMessage: () => void;
   onClearMessages: () => void;
+  onCompactConversation?: () => void;
+  onRestoreCheckpointTurn?: (turnIndex: number) => void;
   workflowCanResume?: boolean;
   onContinueWorkflow?: () => void;
   providerRecovery?: CodingProviderRecovery | null;
@@ -771,12 +800,15 @@ export function CodingAgentWorkspace({
   onRejectProposal,
   onApplyProposal,
   onApplySelectedHunks,
+  onSubmitInlineDiffProposal,
   onUndoProposal,
   onRequestRepair,
   onCancelRepair,
   onCancelRequest,
   onSendMessage,
   onClearMessages,
+  onCompactConversation,
+  onRestoreCheckpointTurn,
   workflowCanResume = false,
   onContinueWorkflow,
   providerRecovery = null,
@@ -845,6 +877,513 @@ export function CodingAgentWorkspace({
   };
 
   const fileViewer = useWorkspaceFileViewer(projectRoot);
+  const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const [indexedFileHints, setIndexedFileHints] = useState<string[]>([]);
+  const [loadedMapRoot, setLoadedMapRoot] = useState<string>('');
+  const [symbolHints, setSymbolHints] = useState<Array<{ name: string; kind?: string; path?: string; line?: number }>>([]);
+  const [mentionCursorIndex, setMentionCursorIndex] = useState<number>(0);
+  const [mentionDismissed, setMentionDismissed] = useState<boolean>(false);
+  const [activeMentionIdx, setActiveMentionIdx] = useState<number>(0);
+  const [slashWorkflows, setSlashWorkflows] = useState<SlashWorkflowOption[]>([]);
+  const [activeSlashIdx, setActiveSlashIdx] = useState<number>(0);
+  const [slashDismissed, setSlashDismissed] = useState<boolean>(false);
+  const [contextBudget, setContextBudget] = useState<{
+    estimatedTokens: number;
+    maxTokens: number;
+    usagePercent: number;
+    matchedRuleCount: number;
+    matchedRules: Array<{ source: string; matchReason: string }>;
+  } | null>(null);
+  const [diskCheckpoints, setDiskCheckpoints] = useState<DiskCheckpointItem[]>([]);
+  const [checkpointNotice, setCheckpointNotice] = useState<string>('');
+  const [externalMcpSummary, setExternalMcpSummary] = useState<{
+    configPath: string | null;
+    serverCount: number;
+    toolCount: number;
+  } | null>(null);
+  const [swarmWorktrees, setSwarmWorktrees] = useState<Array<{
+    slug: string;
+    worktreePath: string;
+    relativePath: string;
+    head: string;
+    branch: string;
+    changedCount: number;
+    statusLines: string[];
+  }>>([]);
+  const [worktreeStatusNotice, setWorktreeStatusNotice] = useState<{
+    worktreePath?: string;
+    clean?: boolean;
+    message: string;
+    conflictedFiles?: string[];
+    diff?: string;
+  } | null>(null);
+  const [viewerTargetLine, setViewerTargetLine] = useState<number | null>(null);
+  const [gitPushNotice, setGitPushNotice] = useState<string>('');
+  const [interruptedTask, setInterruptedTask] = useState<{ projectRoot: string; prompt: string; savedAt: string } | null>(() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem('aiha.coding.backgroundQueue.v1') : null;
+      return raw ? (JSON.parse(raw) as { projectRoot: string; prompt: string; savedAt: string }) : null;
+    } catch {
+      return null;
+    }
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      if (streaming && projectRoot && messages.length > 0) {
+        const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+        if (lastUser?.content) {
+          window.localStorage.setItem('aiha.coding.backgroundQueue.v1', JSON.stringify({
+            projectRoot,
+            prompt: lastUser.content.slice(0, 500),
+            savedAt: new Date().toISOString(),
+          }));
+        }
+      } else if (!streaming && !busy) {
+        window.localStorage.removeItem('aiha.coding.backgroundQueue.v1');
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [busy, messages, projectRoot, streaming]);
+
+  const handleGitPush = useCallback(async () => {
+    if (!projectRoot || typeof window.electronAPI?.pushDeveloperGit !== 'function') return;
+    setGitPushNotice('');
+    try {
+      const res = await window.electronAPI.pushDeveloperGit();
+      if (res.cancelled) {
+        setGitPushNotice(res.reason || 'Push cancelled.');
+      } else if (res.ok) {
+        setGitPushNotice(res.prUrl ? `Pushed ${res.branch} · PR: ${res.prUrl}` : `Pushed ${res.branch} to origin.`);
+      }
+    } catch (err) {
+      setGitPushNotice(err instanceof Error ? err.message : String(err));
+    }
+  }, [projectRoot]);
+
+  const handleOpenFileAtLine = useCallback(async (targetFilePath: string, targetLineNum?: number) => {
+    setViewerTargetLine(typeof targetLineNum === 'number' && targetLineNum > 0 ? targetLineNum : null);
+    await fileViewer.openFile(targetFilePath);
+    workspaceLayout.setActiveTab('viewer');
+  }, [fileViewer, workspaceLayout]);
+
+  useEffect(() => {
+    setIndexedFileHints([]);
+    setSymbolHints([]);
+    setLoadedMapRoot('');
+    setDiskCheckpoints([]);
+    setExternalMcpSummary(null);
+    setSwarmWorktrees([]);
+    setWorktreeStatusNotice(null);
+  }, [projectRoot]);
+
+  const refreshSwarmWorktrees = useCallback(async () => {
+    if (!projectRoot || typeof window.electronAPI?.listDeveloperWorktrees !== 'function') return;
+    try {
+      const res = await window.electronAPI.listDeveloperWorktrees();
+      if (res && Array.isArray(res.worktrees)) {
+        setSwarmWorktrees(res.worktrees);
+      }
+    } catch {
+      // ignore non-git or offline worktree inspection failures
+    }
+  }, [projectRoot]);
+
+  const handleCreateSwarmWorktree = useCallback(async () => {
+    if (!projectRoot || typeof window.electronAPI?.createDeveloperWorktree !== 'function') return;
+    try {
+      const res = await window.electronAPI.createDeveloperWorktree({ workerId: 'swarm-worker' });
+      setWorktreeStatusNotice({
+        worktreePath: res.worktreePath || undefined,
+        clean: res.ok,
+        message: res.ok ? `Created isolated worktree ${res.slug}` : (res.reason || 'Could not create worktree.'),
+      });
+      await refreshSwarmWorktrees();
+    } catch (err) {
+      setWorktreeStatusNotice({
+        clean: false,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }, [projectRoot, refreshSwarmWorktrees]);
+
+  const handleCheckSwarmWorktree = useCallback(async (worktreePath: string) => {
+    if (typeof window.electronAPI?.checkDeveloperWorktreeConflicts !== 'function') return;
+    try {
+      const res = await window.electronAPI.checkDeveloperWorktreeConflicts({ worktreePath });
+      setWorktreeStatusNotice({
+        worktreePath,
+        clean: res.clean,
+        message: res.message,
+        conflictedFiles: res.conflictedFiles,
+        diff: res.diff,
+      });
+    } catch (err) {
+      setWorktreeStatusNotice({
+        worktreePath,
+        clean: false,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }, []);
+
+  const handleStageSwarmWorktreeDiff = useCallback(async (worktreePath: string) => {
+    if (typeof window.electronAPI?.checkDeveloperWorktreeConflicts !== 'function' || !onSubmitInlineDiffProposal) return;
+    try {
+      const res = await window.electronAPI.checkDeveloperWorktreeConflicts({ worktreePath });
+      if (!res.clean || !res.diff.trim()) {
+        setWorktreeStatusNotice({
+          worktreePath,
+          clean: res.clean,
+          message: res.clean ? 'No tracked diff to stage for approval.' : res.message,
+          conflictedFiles: res.conflictedFiles,
+        });
+        return;
+      }
+      await onSubmitInlineDiffProposal('worktree-merge', res.diff, `Stage clean swarm worktree patch (${res.statusLines.length} files)`);
+      setWorktreeStatusNotice({
+        worktreePath,
+        clean: true,
+        message: 'Worktree diff staged as proposal for user approval.',
+      });
+    } catch (err) {
+      setWorktreeStatusNotice({
+        worktreePath,
+        clean: false,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }, [onSubmitInlineDiffProposal]);
+
+  const handleRemoveSwarmWorktree = useCallback(async (worktreePath: string) => {
+    if (typeof window.electronAPI?.removeDeveloperWorktree !== 'function') return;
+    try {
+      await window.electronAPI.removeDeveloperWorktree({ worktreePath });
+      setWorktreeStatusNotice(null);
+      await refreshSwarmWorktrees();
+    } catch (err) {
+      setWorktreeStatusNotice({
+        worktreePath,
+        clean: false,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }, [refreshSwarmWorktrees]);
+
+  const refreshDiskCheckpoints = useCallback(async () => {
+    if (!projectRoot || typeof window.electronAPI?.listDeveloperCheckpoints !== 'function') return;
+    try {
+      const list = await window.electronAPI.listDeveloperCheckpoints();
+      if (Array.isArray(list)) setDiskCheckpoints(list);
+    } catch {
+      // ignore offline checkpoint list errors
+    }
+  }, [projectRoot]);
+
+  const handleSaveCheckpoint = useCallback(async () => {
+    if (!projectRoot || typeof window.electronAPI?.createDeveloperCheckpoint !== 'function') return;
+    try {
+      const cp = await window.electronAPI.createDeveloperCheckpoint({
+        label: messages[messages.length - 1]?.content?.slice(0, 60) || `Turn ${messages.length} snapshot`,
+        turnIndex: messages.length,
+      });
+      setCheckpointNotice(`Saved checkpoint (${cp.fileCount} files)`);
+      window.setTimeout(() => setCheckpointNotice(''), 2500);
+      void refreshDiskCheckpoints();
+    } catch {
+      // ignore
+    }
+  }, [messages, projectRoot, refreshDiskCheckpoints]);
+
+  const handleRestoreCheckpoint = useCallback(async (checkpoint: DiskCheckpointItem) => {
+    if (!projectRoot || typeof window.electronAPI?.restoreDeveloperCheckpoint !== 'function') return;
+    try {
+      const res = await window.electronAPI.restoreDeveloperCheckpoint(checkpoint.id);
+      if (res.ok) {
+        onRestoreCheckpointTurn?.(checkpoint.turnIndex);
+        fileViewer.retryActiveFile();
+        setCheckpointNotice(`Restored ${res.restoredCount} changed / removed ${res.removedCount} files`);
+        window.setTimeout(() => setCheckpointNotice(''), 3000);
+        void refreshDiskCheckpoints();
+      }
+    } catch {
+      // ignore
+    }
+  }, [fileViewer, onRestoreCheckpointTurn, projectRoot, refreshDiskCheckpoints]);
+
+  useEffect(() => {
+    void refreshDiskCheckpoints();
+    void refreshSwarmWorktrees();
+    if (projectRoot && typeof window.electronAPI?.listExternalMcpTools === 'function') {
+      void window.electronAPI.listExternalMcpTools().then((res) => {
+        if (res && typeof res === 'object') {
+          setExternalMcpSummary({
+            configPath: res.configPath || null,
+            serverCount: Number(res.serverCount) || 0,
+            toolCount: Array.isArray(res.tools) ? res.tools.length : 0,
+          });
+        }
+      }).catch(() => undefined);
+    }
+  }, [projectRoot, appliedPatchLog?.length, refreshDiskCheckpoints, refreshSwarmWorktrees]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !runtimeConfig?.services?.http?.baseUrl) return undefined;
+    let cancelled = false;
+    const baseUrl = runtimeConfig.services.http.baseUrl;
+    const rootParam = projectRoot ? `?projectRoot=${encodeURIComponent(projectRoot)}` : '';
+    void codingFetch(`${baseUrl}/api/coding/workflows${rootParam}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { workflows?: SlashWorkflowOption[] } | null) => {
+        if (!cancelled && Array.isArray(data?.workflows)) {
+          setSlashWorkflows(data.workflows);
+        }
+      })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [projectRoot]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !runtimeConfig?.services?.http?.baseUrl) return undefined;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/context-budget`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectRoot: projectRoot || undefined,
+          messages: messages.map(({ role, content }) => ({ role, content })),
+          activeFiles: fileViewer.openTabs.map((t) => t.path),
+          prompt: input,
+        }),
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (!cancelled && data && typeof data.estimatedTokens === 'number') {
+            setContextBudget({
+              estimatedTokens: data.estimatedTokens,
+              maxTokens: data.maxTokens || 128000,
+              usagePercent: data.usagePercent || 0,
+              matchedRuleCount: data.matchedRuleCount || 0,
+              matchedRules: Array.isArray(data.matchedRules) ? data.matchedRules : [],
+            });
+          }
+        })
+        .catch(() => undefined);
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [projectRoot, messages, input, fileViewer.openTabs]);
+
+  const activeSlashMatch = useMemo(() => {
+    if (slashDismissed || mentionDismissed === false && input.includes('@')) {
+      // let mention popup take precedence if cursor is inside @mention
+    }
+    const trimmed = input.trimStart();
+    if (!trimmed.startsWith('/') || trimmed.includes('\n')) return null;
+    const firstWord = trimmed.split(/\s+/)[0] || '/';
+    if (trimmed.length > firstWord.length) return null;
+    return firstWord.toLowerCase();
+  }, [input, mentionDismissed, slashDismissed]);
+
+  const slashCandidates = useMemo(() => {
+    if (!activeSlashMatch) return [];
+    return slashWorkflows.filter((wf) => wf.command.toLowerCase().startsWith(activeSlashMatch)).slice(0, 8);
+  }, [activeSlashMatch, slashWorkflows]);
+
+  const slashMenuOpen = Boolean(activeSlashMatch && slashCandidates.length > 0);
+
+  const applySlashWorkflow = useCallback((wf: SlashWorkflowOption) => {
+    setSlashDismissed(true);
+    if (wf.template === '__ACTION_COMPACT__') {
+      onInputChange('');
+      onCompactConversation?.();
+      return;
+    }
+    onInputChange(`${wf.template} `);
+    window.requestAnimationFrame(() => {
+      chatInputRef.current?.focus();
+    });
+  }, [onCompactConversation, onInputChange]);
+
+  const activeMentionMatch = useMemo(() => {
+    if (mentionDismissed) return null;
+    const cursor = Math.min(input.length, mentionCursorIndex > 0 ? mentionCursorIndex : input.length);
+    const beforeCursor = input.slice(0, cursor);
+    const match = beforeCursor.match(/(?:^|\s)@([^\s@]{0,80})$/);
+    if (!match) return null;
+    const prefixOffset = match[0].startsWith('@') ? 0 : 1;
+    const start = (match.index || 0) + prefixOffset;
+    return {
+      query: match[1] || '',
+      start,
+      end: cursor,
+    };
+  }, [input, mentionCursorIndex, mentionDismissed]);
+
+  useEffect(() => {
+    if (!activeMentionMatch || !projectRoot || !isTrustedDesktop) return;
+    if (loadedMapRoot === projectRoot) return;
+    const getMap = window.electronAPI?.getDeveloperRepositoryMap;
+    if (typeof getMap !== 'function') return;
+    let cancelled = false;
+    setLoadedMapRoot(projectRoot);
+    void getMap().then((repoMap: unknown) => {
+      if (cancelled || !repoMap || typeof repoMap !== 'object') return;
+      const typed = repoMap as {
+        directorySummary?: unknown;
+        structure?: Array<{ path?: unknown; type?: unknown }>;
+      };
+      const nextPaths = new Set<string>();
+      if (Array.isArray(typed.directorySummary)) {
+        for (const item of typed.directorySummary) {
+          if (typeof item === 'string' && item.trim()) nextPaths.add(item.replace(/\\/g, '/'));
+        }
+      }
+      if (Array.isArray(typed.structure)) {
+        for (const item of typed.structure) {
+          if (item && typeof item.path === 'string' && item.path.trim()) {
+            nextPaths.add(item.path.replace(/\\/g, '/'));
+          }
+        }
+      }
+      setIndexedFileHints(Array.from(nextPaths).slice(0, 200));
+    }).catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeMentionMatch, isTrustedDesktop, loadedMapRoot, projectRoot]);
+
+  useEffect(() => {
+    if (!activeMentionMatch || activeMentionMatch.query.length < 2 || !projectRoot || !isTrustedDesktop) {
+      setSymbolHints([]);
+      return undefined;
+    }
+    const searchSyms = window.electronAPI?.searchDeveloperSymbols;
+    if (typeof searchSyms !== 'function') return undefined;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void searchSyms(activeMentionMatch.query).then((results: unknown) => {
+        if (cancelled || !Array.isArray(results)) return;
+        setSymbolHints(
+          results
+            .filter((item): item is { name: string; kind?: string; path?: string; line?: number } => (
+              Boolean(item && typeof item === 'object' && typeof (item as { name?: unknown }).name === 'string')
+            ))
+            .slice(0, 8),
+        );
+      }).catch(() => undefined);
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeMentionMatch, isTrustedDesktop, projectRoot]);
+
+  const mentionCandidates = useMemo<CodingMentionCandidate[]>(() => {
+    if (!activeMentionMatch) return [];
+    const queryLow = activeMentionMatch.query.toLowerCase();
+    const seen = new Set<string>();
+    const results: CodingMentionCandidate[] = [];
+    const pushFile = (rawPath: string, sourceDetail?: string) => {
+      const clean = String(rawPath || '').replace(/\\/g, '/').replace(/^\.\//, '');
+      if (!clean || seen.has(`f:${clean}`)) return;
+      if (queryLow && !clean.toLowerCase().includes(queryLow)) return;
+      seen.add(`f:${clean}`);
+      results.push({
+        id: `file:${clean}`,
+        kind: 'file',
+        label: clean,
+        detail: sourceDetail,
+        insertText: clean,
+      });
+    };
+
+    for (const tab of fileViewer.openTabs) {
+      pushFile(tab.path, 'open tab');
+    }
+    for (const file of proposal?.files || []) {
+      pushFile(file.path, 'proposal');
+    }
+    for (const patch of appliedPatchLog || []) {
+      for (const p of patch.files || []) pushFile(p, 'applied');
+    }
+    const dirPrefix = path && path !== '.' ? `${path.replace(/\\/g, '/').replace(/\/$/, '')}/` : '';
+    for (const entry of directory || []) {
+      if (entry.type === 'file') pushFile(`${dirPrefix}${entry.name}`, 'workspace');
+    }
+    for (const hint of indexedFileHints) {
+      pushFile(hint, 'repo index');
+    }
+    for (const sym of symbolHints) {
+      const key = `s:${sym.name}:${sym.path || ''}:${sym.line || 0}`;
+      if (seen.has(key)) continue;
+      if (queryLow && !sym.name.toLowerCase().includes(queryLow) && !(sym.path || '').toLowerCase().includes(queryLow)) {
+        continue;
+      }
+      seen.add(key);
+      results.push({
+        id: key,
+        kind: 'symbol',
+        label: sym.name,
+        detail: sym.path ? `${sym.path}${sym.line ? `:${sym.line}` : ''}` : sym.kind,
+        insertText: sym.path ? `${sym.path} (${sym.name})` : sym.name,
+      });
+    }
+    return results.slice(0, 8);
+  }, [activeMentionMatch, appliedPatchLog, directory, fileViewer.openTabs, indexedFileHints, path, proposal?.files, symbolHints]);
+
+  const mentionMenuOpen = Boolean(activeMentionMatch && mentionCandidates.length > 0);
+
+  useEffect(() => {
+    setActiveMentionIdx((prev) => {
+      if (mentionCandidates.length === 0) return 0;
+      return Math.max(0, Math.min(prev, mentionCandidates.length - 1));
+    });
+  }, [mentionCandidates.length]);
+
+  const applyMentionCandidate = useCallback((candidate: CodingMentionCandidate) => {
+    if (!activeMentionMatch) return;
+    const before = input.slice(0, activeMentionMatch.start);
+    const after = input.slice(activeMentionMatch.end);
+    const inserted = `@${candidate.insertText} `;
+    const nextValue = `${before}${inserted}${after}`;
+    onInputChange(nextValue);
+    setMentionCursorIndex(before.length + inserted.length);
+    setMentionDismissed(true);
+    window.requestAnimationFrame(() => {
+      const el = chatInputRef.current;
+      if (el) {
+        const pos = before.length + inserted.length;
+        el.focus();
+        el.setSelectionRange(pos, pos);
+      }
+    });
+  }, [activeMentionMatch, input, onInputChange]);
+
+  const handleRequestFileEdit = useCallback((targetPath: string) => {
+    const clean = String(targetPath || '').replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!clean) return;
+    const token = `@${clean}`;
+    const trimmed = input.trim();
+    const nextInput = trimmed
+      ? (trimmed.includes(token) ? input : `${token} ${input}`)
+      : `Edit ${token}: `;
+    onInputChange(nextInput);
+    setMentionDismissed(true);
+    setMentionCursorIndex(nextInput.length);
+    window.requestAnimationFrame(() => {
+      const el = chatInputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextInput.length, nextInput.length);
+      }
+    });
+  }, [input, onInputChange]);
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
@@ -1067,6 +1606,18 @@ export function CodingAgentWorkspace({
               {codingPreferences.length === 0 ? <p className="mt-2 text-xs text-slate-500">No saved preferences.</p> : <div className="mt-2 space-y-1">{codingPreferences.map((preference) => <label key={preference.id} className="flex items-start gap-2 text-xs text-slate-300"><input type="checkbox" checked={preference.enabled} onChange={() => onToggleCodingPreference(preference.id)} className="mt-0.5" /><span><span className="mr-2 text-[10px] uppercase text-sky-300">{preference.category}</span>{preference.text}</span></label>)}</div>}
             </div>
             <ProjectMemoryScratchpadSection projectRoot={projectRoot} />
+            {projectRoot && (
+              <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/60 p-2.5 text-[11px] text-slate-300">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-sky-300">External MCP (.mcp.json)</span>
+                  <span className="font-mono text-[10px] text-slate-400">
+                    {externalMcpSummary?.configPath
+                      ? `${externalMcpSummary.serverCount} server(s) · ${externalMcpSummary.toolCount} tools`
+                      : 'No .mcp.json configured'}
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
           </details>
               </div>
@@ -1231,7 +1782,47 @@ export function CodingAgentWorkspace({
             </header>
 
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <p className="text-[11px] text-slate-500">{messages.length ? `${messages.length} messages in this conversation` : 'New conversation'}</p>
+        <div className="flex flex-wrap items-center gap-2">
+          <p className="text-[11px] text-slate-500">{messages.length ? `${messages.length} messages in this conversation` : 'New conversation'}</p>
+          {contextBudget && (
+            <span
+              title={contextBudget.matchedRules.map((r) => `${r.source} (${r.matchReason})`).join(', ') || 'Estimated coding context window usage'}
+              className={`rounded-full border px-2 py-0.5 text-[10px] font-mono ${
+                contextBudget.usagePercent >= 70
+                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                  : 'border-slate-700 bg-slate-900/70 text-slate-400'
+              }`}
+            >
+              {contextBudget.estimatedTokens.toLocaleString()} / {Math.round(contextBudget.maxTokens / 1000)}k ({contextBudget.usagePercent}%)
+              {contextBudget.matchedRuleCount > 0 ? ` · ${contextBudget.matchedRuleCount} rules` : ''}
+            </span>
+          )}
+          {messages.length > 4 && onCompactConversation && (
+            <button
+              type="button"
+              onClick={onCompactConversation}
+              disabled={busy || streaming}
+              title="Compact older messages to save context tokens (/compact)"
+              className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-300 hover:border-sky-500/50 hover:text-sky-200 disabled:opacity-40"
+            >
+              Compact
+            </button>
+          )}
+          {projectRoot && isTrustedDesktop && (
+            <button
+              type="button"
+              onClick={() => void handleSaveCheckpoint()}
+              disabled={busy || streaming}
+              title="Save a workspace & conversation checkpoint before making changes"
+              className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-300 hover:border-emerald-500/50 hover:text-emerald-200 disabled:opacity-40"
+            >
+              Save checkpoint
+            </button>
+          )}
+          {checkpointNotice && (
+            <span role="status" className="text-[10px] text-emerald-300">{checkpointNotice}</span>
+          )}
+        </div>
         {messages.length > 0 && (
           <div className="flex items-center gap-2">
             <button
@@ -1403,8 +1994,154 @@ export function CodingAgentWorkspace({
           Resume after provider is available
         </button>}
       </div>}
-      <div className="mt-4 flex items-end gap-2 rounded-2xl border border-slate-700 bg-slate-950/80 p-2 shadow-lg">
-        <textarea value={input} onChange={(event) => onInputChange(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); onSendMessage(); } }} placeholder="Ask anything, @ to mention, / for actions" rows={2} className="min-w-0 flex-1 resize-y bg-transparent px-2 py-2 text-sm text-slate-100 outline-none placeholder:text-slate-500" />
+      <div className="relative mt-4 flex items-end gap-2 rounded-2xl border border-slate-700 bg-slate-950/80 p-2 shadow-lg">
+        {slashMenuOpen && !mentionMenuOpen && (
+          <div
+            role="listbox"
+            aria-label="Slash workflow actions"
+            className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-56 overflow-y-auto rounded-xl border border-slate-700 bg-slate-900/95 p-1 shadow-2xl backdrop-blur"
+          >
+            <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              Slash Workflows · Tab or Enter to apply
+            </div>
+            {slashCandidates.map((wf, idx) => {
+              const isActive = idx === activeSlashIdx % slashCandidates.length;
+              return (
+                <button
+                  key={wf.command}
+                  type="button"
+                  role="option"
+                  aria-selected={isActive}
+                  onMouseDown={(event) => {
+                    event.preventDefault();
+                    applySlashWorkflow(wf);
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                    isActive ? 'bg-sky-500/20 text-sky-100' : 'text-slate-200 hover:bg-slate-800/80'
+                  }`}
+                >
+                  <span className="font-mono text-sky-300 shrink-0">{wf.command}</span>
+                  <span className="flex-1 truncate text-[11px] text-slate-300">{wf.description}</span>
+                  <span className="text-[10px] text-slate-500 shrink-0">{wf.source || 'builtin'}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+        {mentionMenuOpen && (
+          <div
+            role="listbox"
+            aria-label="Mention file or symbol"
+            className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-56 overflow-y-auto rounded-xl border border-slate-700 bg-slate-900/95 p-1 shadow-2xl backdrop-blur"
+          >
+            <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              Files &amp; Symbols · Tab or Enter to insert
+            </div>
+            {mentionCandidates.map((candidate, idx) => {
+              const isActive = idx === activeMentionIdx;
+              return (
+                <button
+                  key={candidate.id}
+                  type="button"
+                  role="option"
+                  aria-selected={isActive}
+                  onMouseDown={(event) => {
+                    event.preventDefault();
+                    applyMentionCandidate(candidate);
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                    isActive ? 'bg-sky-500/20 text-sky-100' : 'text-slate-200 hover:bg-slate-800/80'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <span className="text-[11px] shrink-0">
+                      {candidate.kind === 'symbol' ? 'ƒ' : '📄'}
+                    </span>
+                    <span className="font-mono truncate">{candidate.label}</span>
+                  </span>
+                  {candidate.detail && (
+                    <span className="text-[10px] text-slate-400 shrink-0 truncate max-w-[45%]">
+                      {candidate.detail}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+        <textarea
+          ref={chatInputRef}
+          value={input}
+          onChange={(event) => {
+            setMentionDismissed(false);
+            setSlashDismissed(false);
+            setMentionCursorIndex(event.target.selectionStart ?? event.target.value.length);
+            onInputChange(event.target.value);
+          }}
+          onClick={(event) => {
+            setMentionCursorIndex(event.currentTarget.selectionStart ?? input.length);
+          }}
+          onKeyUp={(event) => {
+            if (!['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(event.key)) {
+              setMentionCursorIndex(event.currentTarget.selectionStart ?? input.length);
+            }
+          }}
+          onKeyDown={(event) => {
+            if (slashMenuOpen && !mentionMenuOpen) {
+              if (event.key === 'ArrowDown') {
+                event.preventDefault();
+                setActiveSlashIdx((prev) => (prev + 1) % slashCandidates.length);
+                return;
+              }
+              if (event.key === 'ArrowUp') {
+                event.preventDefault();
+                setActiveSlashIdx((prev) => (prev - 1 + slashCandidates.length) % slashCandidates.length);
+                return;
+              }
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                setSlashDismissed(true);
+                return;
+              }
+              if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey)) {
+                event.preventDefault();
+                const chosen = slashCandidates[activeSlashIdx % slashCandidates.length] || slashCandidates[0];
+                if (chosen) applySlashWorkflow(chosen);
+                return;
+              }
+            }
+            if (mentionMenuOpen) {
+              if (event.key === 'ArrowDown') {
+                event.preventDefault();
+                setActiveMentionIdx((prev) => (prev + 1) % mentionCandidates.length);
+                return;
+              }
+              if (event.key === 'ArrowUp') {
+                event.preventDefault();
+                setActiveMentionIdx((prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length);
+                return;
+              }
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                setMentionDismissed(true);
+                return;
+              }
+              if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey)) {
+                event.preventDefault();
+                const chosen = mentionCandidates[activeMentionIdx] || mentionCandidates[0];
+                if (chosen) applyMentionCandidate(chosen);
+                return;
+              }
+            }
+            if (event.key === 'Enter' && !event.shiftKey) {
+              event.preventDefault();
+              onSendMessage();
+            }
+          }}
+          placeholder="Ask anything, @ to mention, / for actions"
+          rows={2}
+          className="min-w-0 flex-1 resize-y bg-transparent px-2 py-2 text-sm text-slate-100 outline-none placeholder:text-slate-500"
+        />
         {streaming
           ? <button onClick={onCancelRequest} className="rounded-xl border border-rose-400/50 px-4 py-2.5 text-sm font-semibold text-rose-200 hover:bg-rose-500/10">Stop</button>
           : <>
@@ -1483,11 +2220,21 @@ export function CodingAgentWorkspace({
               <WorkspaceFileViewerPanel
                 openTabs={fileViewer.openTabs}
                 activeTab={fileViewer.activeTab}
+                projectRoot={projectRoot}
+                targetLine={viewerTargetLine}
                 onSelectTab={fileViewer.selectTab}
                 onCloseTab={fileViewer.closeTab}
                 onCloseAllTabs={fileViewer.closeAllTabs}
                 onRetry={fileViewer.retryActiveFile}
                 onBackToTools={() => workspaceLayout.setActiveTab('home')}
+                onRequestFileEdit={handleRequestFileEdit}
+                onOpenFileAtLine={handleOpenFileAtLine}
+                onSubmitInlineDiffProposal={onSubmitInlineDiffProposal
+                  ? async (fp, diff, summary) => {
+                      await onSubmitInlineDiffProposal(fp, diff, summary);
+                      workspaceLayout.setActiveTab('review');
+                    }
+                  : undefined}
                 diffFiles={streamingDiffPreview?.files || proposal?.files}
                 isStreamingDiff={Boolean(streamingDiffPreview && !proposal)}
               />
@@ -1520,11 +2267,262 @@ export function CodingAgentWorkspace({
                 </div>
               )
             }
-            historyContent={
-              <TaskActivityPanel
+            problemsContent={
+              <WorkspaceProblemsPanel
                 projectRoot={projectRoot}
-                activeTaskId={proposal?.id}
+                refreshKey={`${projectStatus || ''}:${appliedPatchLog?.length || 0}:${proposal?.id || ''}`}
+                priorityFiles={[
+                  ...fileViewer.openTabs.map((tab) => tab.path),
+                  ...(proposal?.files || []).map((file) => file.path),
+                ]}
+                onOpenProblemFile={(targetFilePath) => {
+                  void fileViewer.openFile(targetFilePath);
+                  workspaceLayout.setActiveTab('viewer');
+                }}
+                onBackToTools={() => workspaceLayout.setActiveTab('home')}
               />
+            }
+            debugContent={
+              <WorkspaceDebugPanel
+                projectRoot={projectRoot}
+                activeFilePath={fileViewer.activeTab?.path || null}
+                onBackToTools={() => workspaceLayout.setActiveTab('home')}
+              />
+            }
+            historyContent={
+              <div className="space-y-3">
+                {interruptedTask && projectRoot && interruptedTask.projectRoot === projectRoot && (
+                  <section className="rounded-xl border border-amber-500/40 bg-amber-950/25 p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <h4 className="text-xs font-semibold text-amber-300">Interrupted Background Task</h4>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInterruptedTask(null);
+                          try { window.localStorage.removeItem('aiha.coding.backgroundQueue.v1'); } catch { /* ignore */ }
+                        }}
+                        className="text-[10px] text-slate-400 hover:text-slate-200"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                    <p className="text-[11px] font-mono text-slate-200 truncate">{interruptedTask.prompt}</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onInputChange(interruptedTask.prompt);
+                        setInterruptedTask(null);
+                        try { window.localStorage.removeItem('aiha.coding.backgroundQueue.v1'); } catch { /* ignore */ }
+                      }}
+                      className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-500/25"
+                    >
+                      Load into Prompt
+                    </button>
+                  </section>
+                )}
+                {externalMcpSummary && (
+                  <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <h4 className="text-xs font-semibold text-cyan-300">External MCP Servers</h4>
+                      <span className="text-[10px] text-slate-400">
+                        {externalMcpSummary.serverCount} servers · {externalMcpSummary.toolCount} tools
+                      </span>
+                    </div>
+                    <p className="text-[10px] font-mono text-slate-500 truncate">
+                      {externalMcpSummary.configPath || 'No .ai-help-agent/mcp.json configured'}
+                    </p>
+                  </section>
+                )}
+                {projectRoot && typeof window.electronAPI?.listDeveloperWorktrees === 'function' && (
+                  <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <h4 className="text-xs font-semibold text-violet-300">
+                        Swarm Worktrees ({swarmWorktrees.length})
+                      </h4>
+                      <div className="flex items-center gap-1.5">
+                        {typeof window.electronAPI?.pushDeveloperGit === 'function' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleGitPush()}
+                            disabled={busy || streaming}
+                            className="rounded border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-200 hover:bg-sky-500/20 disabled:opacity-40"
+                          >
+                            Push / PR
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleCreateSwarmWorktree()}
+                          disabled={busy || streaming}
+                          className="rounded border border-violet-500/40 bg-violet-500/10 px-2 py-0.5 text-[10px] font-medium text-violet-200 hover:bg-violet-500/20 disabled:opacity-40"
+                        >
+                          + Worktree
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void refreshSwarmWorktrees()}
+                          className="rounded border border-slate-700 bg-slate-800/80 px-2 py-0.5 text-[10px] text-slate-300 hover:text-white"
+                        >
+                          Refresh
+                        </button>
+                      </div>
+                    </div>
+                    {gitPushNotice && (
+                      <div className="rounded-lg border border-sky-500/30 bg-sky-950/30 px-2.5 py-1.5 text-[11px] text-sky-200 break-all">
+                        {gitPushNotice}
+                      </div>
+                    )}
+                    {worktreeStatusNotice && (
+                      <div
+                        className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                          worktreeStatusNotice.clean
+                            ? 'border-emerald-500/30 bg-emerald-950/30 text-emerald-200'
+                            : 'border-amber-500/40 bg-amber-950/30 text-amber-200'
+                        }`}
+                      >
+                        <p>{worktreeStatusNotice.message}</p>
+                        {worktreeStatusNotice.conflictedFiles && worktreeStatusNotice.conflictedFiles.length > 0 && (
+                          <p className="mt-1 font-mono text-[10px] text-rose-300">
+                            Conflicts: {worktreeStatusNotice.conflictedFiles.join(', ')}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                    {swarmWorktrees.length === 0 ? (
+                      <p className="text-[11px] text-slate-500">
+                        No persistent worker branches active under .ai-help-agent/worktrees/.
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                        {swarmWorktrees.map((wt) => (
+                          <div
+                            key={wt.worktreePath}
+                            className="flex flex-col gap-1.5 rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-2 text-[11px]"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono text-slate-200 truncate">{wt.slug}</span>
+                              <span className="text-[10px] text-slate-400 shrink-0">
+                                {wt.changedCount} changed
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void handleCheckSwarmWorktree(wt.worktreePath)}
+                                className="rounded border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-200 hover:bg-sky-500/20"
+                              >
+                                Check Conflicts
+                              </button>
+                              {onSubmitInlineDiffProposal && wt.changedCount > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleStageSwarmWorktreeDiff(wt.worktreePath)}
+                                  disabled={busy || streaming}
+                                  className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-40"
+                                >
+                                  Stage for Approval
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => void handleRemoveSwarmWorktree(wt.worktreePath)}
+                                disabled={busy || streaming}
+                                className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[10px] font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-40"
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                )}
+                {diskCheckpoints.length > 0 && (
+                  <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <h4 className="text-xs font-semibold text-emerald-300">
+                        Conversation Snapshots ({diskCheckpoints.length})
+                      </h4>
+                      <span className="text-[10px] text-slate-400">
+                        Time-travel file &amp; chat restore
+                      </span>
+                    </div>
+                    <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                      {diskCheckpoints.slice(0, 8).map((cp) => (
+                        <div
+                          key={cp.id}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-1.5 text-[11px]"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-mono text-slate-200 truncate">{cp.label}</p>
+                            <p className="text-[10px] text-slate-500">
+                              Turn {cp.turnIndex} · {cp.fileCount} files{cp.createdAt ? ` · ${new Date(cp.createdAt).toLocaleTimeString()}` : ''}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleRestoreCheckpoint(cp)}
+                            disabled={busy || streaming}
+                            className="shrink-0 rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-40"
+                          >
+                            Restore
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+                {appliedPatchLog && appliedPatchLog.length > 0 && (
+                  <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <h4 className="text-xs font-semibold text-sky-300">
+                        Workspace Checkpoints ({appliedPatchLog.length})
+                      </h4>
+                      <span className="text-[10px] text-slate-400">
+                        Per-proposal snapshot rollback
+                      </span>
+                    </div>
+                    <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                      {[...appliedPatchLog].reverse().slice(0, 8).map((checkpoint, cpIdx) => (
+                        <div
+                          key={`${checkpoint.proposalId || 'cp'}-${checkpoint.appliedAt || cpIdx}-${cpIdx}`}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-1.5 text-[11px]"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-mono text-slate-200 truncate">
+                              {checkpoint.files.join(', ') || checkpoint.proposalId || 'Workspace patch'}
+                            </p>
+                            <p className="text-[10px] text-slate-500">
+                              {checkpoint.state}{checkpoint.appliedAt ? ` · ${new Date(checkpoint.appliedAt).toLocaleTimeString()}` : ''}
+                            </p>
+                          </div>
+                          {checkpoint.proposalId && checkpoint.state === 'completed' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (proposal?.id && checkpoint.proposalId === proposal.id) {
+                                  onUndoProposal();
+                                } else if (window.electronAPI?.undoDeveloperProposal && checkpoint.proposalId) {
+                                  void window.electronAPI.undoDeveloperProposal(checkpoint.proposalId);
+                                }
+                              }}
+                              disabled={busy || streaming}
+                              className="shrink-0 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-40"
+                            >
+                              Restore checkpoint
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+                <TaskActivityPanel
+                  projectRoot={projectRoot}
+                  activeTaskId={proposal?.id}
+                />
+              </div>
             }
             previewContent={
               <WorkspaceBrowserPreviewPanel

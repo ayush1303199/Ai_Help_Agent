@@ -13,6 +13,171 @@
  */
 
 const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
+
+let cachedPythonBin;
+function resolvePythonBin() {
+  if (cachedPythonBin !== undefined) return cachedPythonBin;
+  const candidates = process.platform === 'win32' ? ['python', 'py'] : ['python3', 'python'];
+  for (const bin of candidates) {
+    try {
+      const args = bin === 'py' ? ['-3', '-c', 'import sys;print(sys.version_info[0])'] : ['-c', 'import sys;print(sys.version_info[0])'];
+      execFileSync(bin, args, { timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'] });
+      cachedPythonBin = bin;
+      return cachedPythonBin;
+    } catch {
+      // try next candidate
+    }
+  }
+  cachedPythonBin = null;
+  return cachedPythonBin;
+}
+
+function checkPythonAstSyntax(content, filePath) {
+  const bin = resolvePythonBin();
+  if (!bin) return null;
+  try {
+    const script = [
+      'import ast, json, sys',
+      'src = sys.stdin.read()',
+      'try:',
+      '    ast.parse(src, filename=sys.argv[1])',
+      '    print("[]")',
+      'except SyntaxError as exc:',
+      '    print(json.dumps([{"line": int(exc.lineno or 1), "column": int(exc.offset or 1), "message": f"{type(exc).__name__}: {exc.msg}", "severity": "error"}]))',
+    ].join('\n');
+    const args = bin === 'py' ? ['-3', '-c', script, filePath || 'module.py'] : ['-c', script, filePath || 'module.py'];
+    const raw = execFileSync(bin, args, {
+      input: String(content || ''),
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    const parsed = JSON.parse(String(raw || '[]').trim() || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return null;
+  }
+}
+
+let cachedPhpBin;
+function resolvePhpBin() {
+  if (cachedPhpBin !== undefined) return cachedPhpBin;
+  const candidates = process.platform === 'win32'
+    ? ['php', 'php.exe', 'C:\\xampp\\php\\php.exe']
+    : ['php'];
+  for (const bin of candidates) {
+    try {
+      execFileSync(bin, ['-v'], { timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'] });
+      cachedPhpBin = bin;
+      return cachedPhpBin;
+    } catch {
+      // try next candidate
+    }
+  }
+  cachedPhpBin = null;
+  return cachedPhpBin;
+}
+
+function checkPhpSyntax(content) {
+  const bin = resolvePhpBin();
+  if (!bin) return null;
+  try {
+    execFileSync(bin, ['-l'], {
+      input: String(content || ''),
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    return [];
+  } catch (err) {
+    const output = `${err?.stdout || ''}\n${err?.stderr || ''}`.trim();
+    if (!output) return null;
+    const match = output.match(/((?:Parse|Fatal)\s+error:[^\r\n]+?)\s+in\s+Standard input code\s+on\s+line\s+(\d+)/i);
+    if (match) {
+      return [{
+        line: Number.parseInt(match[2], 10) || 1,
+        column: 1,
+        message: match[1].trim(),
+        severity: 'error',
+      }];
+    }
+    const lineMatch = output.match(/on\s+line\s+(\d+)/i);
+    return [{
+      line: lineMatch ? (Number.parseInt(lineMatch[1], 10) || 1) : 1,
+      column: 1,
+      message: output.split(/\r?\n/)[0].slice(0, 300),
+      severity: 'error',
+    }];
+  }
+}
+
+function checkBalancedBraceSyntax(content, langLabel) {
+  const lines = String(content || '').split(/\r?\n/);
+  const stack = [];
+  const errors = [];
+  let inBlockComment = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    let inString = false;
+    let quote = '';
+    for (let j = 0; j < line.length; j += 1) {
+      const ch = line[j];
+      const next = line[j + 1] || '';
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false;
+          j += 1;
+        }
+        continue;
+      }
+      if (inString) {
+        if (ch === '\\') {
+          j += 1;
+        } else if (ch === quote) {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        inBlockComment = true;
+        j += 1;
+        continue;
+      }
+      if (ch === '/' && next === '/') break;
+      if (ch === '"' || ch === "'" || ch === '`') {
+        inString = true;
+        quote = ch;
+        continue;
+      }
+      if (ch === '(' || ch === '[' || ch === '{') {
+        stack.push({ ch, line: i + 1, col: j + 1 });
+      } else if (ch === ')' || ch === ']' || ch === '}') {
+        const expected = ch === ')' ? '(' : ch === ']' ? '[' : '{';
+        if (stack.length === 0 || stack[stack.length - 1].ch !== expected) {
+          errors.push({
+            line: i + 1,
+            column: j + 1,
+            message: `${langLabel} syntax error: unmatched '${ch}'`,
+            severity: 'error',
+          });
+          return errors;
+        }
+        stack.pop();
+      }
+    }
+  }
+  if (stack.length > 0) {
+    const unclosed = stack.pop();
+    errors.push({
+      line: unclosed.line,
+      column: unclosed.col,
+      message: `${langLabel} syntax error: unclosed '${unclosed.ch}' at line ${unclosed.line}`,
+      severity: 'error',
+    });
+  }
+  return errors;
+}
 
 const DIAGNOSTIC_STATUSES = Object.freeze({
   CONFIRMED: 'CONFIRMED',
@@ -506,6 +671,14 @@ function fastDiagnosticCheck({ filePath, content }) {
 
   // 4. Python (.py)
   if (ext === '.py') {
+    const astErrors = checkPythonAstSyntax(content, filePath);
+    if (Array.isArray(astErrors)) {
+      return {
+        valid: astErrors.length === 0,
+        errors: astErrors,
+        syntaxChecked: true,
+      };
+    }
     const lines = content.split(/\r?\n/);
     const parenStack = [];
     for (let i = 0; i < lines.length; i += 1) {
@@ -568,6 +741,21 @@ function fastDiagnosticCheck({ filePath, content }) {
         severity: 'error',
       });
     }
+  }
+
+  // 5. PHP (.php), Go (.go), Rust (.rs), Java (.java)
+  if (ext === '.php') {
+    const phpErrors = checkPhpSyntax(content);
+    if (Array.isArray(phpErrors)) {
+      return { valid: phpErrors.length === 0, errors: phpErrors, syntaxChecked: true };
+    }
+    const balanced = checkBalancedBraceSyntax(content, 'PHP');
+    return { valid: balanced.length === 0, errors: balanced, syntaxChecked: true };
+  }
+  if (ext === '.go' || ext === '.rs' || ext === '.java') {
+    const langName = ext === '.go' ? 'Go' : ext === '.rs' ? 'Rust' : 'Java';
+    const balanced = checkBalancedBraceSyntax(content, langName);
+    return { valid: balanced.length === 0, errors: balanced, syntaxChecked: true };
   }
 
   return {

@@ -101,6 +101,47 @@ contextBridge.exposeInMainWorld('electronAPI', {
   executeBuildPlan: (payload) => ipcRenderer.invoke('developer:tool', { name: 'execute_workspace_commands', args: { ...(payload || {}), autoAuthorizeAttachedProject: true }, scope: '.' }),
   runDeveloperVerification: (script) => ipcRenderer.invoke('developer:run-verification', script),
   inspectDeveloperGit: (kind) => ipcRenderer.invoke('developer:git-inspect', kind),
+  spawnDeveloperPty: (payload) => ipcRenderer.invoke('developer:pty-spawn', payload),
+  writeDeveloperPty: (payload) => ipcRenderer.invoke('developer:pty-write', payload),
+  resizeDeveloperPty: (payload) => ipcRenderer.invoke('developer:pty-resize', payload),
+  closeDeveloperPty: (payload) => ipcRenderer.invoke('developer:pty-kill', payload),
+  onDeveloperPtyData: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('developer:pty-data', listener);
+    return () => ipcRenderer.removeListener('developer:pty-data', listener);
+  },
+  onDeveloperPtyExit: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('developer:pty-exit', listener);
+    return () => ipcRenderer.removeListener('developer:pty-exit', listener);
+  },
+  commitDeveloperGit: (payload) => ipcRenderer.invoke('developer:git-commit', payload),
+  listDeveloperGitBranches: () => ipcRenderer.invoke('developer:git-branches'),
+  checkoutDeveloperGitBranch: (payload) => ipcRenderer.invoke('developer:git-checkout', payload),
+  pushDeveloperGit: (payload) => ipcRenderer.invoke('developer:git-push', payload),
+  listDeveloperWorktrees: () => ipcRenderer.invoke('developer:worktree-list'),
+  createDeveloperWorktree: (payload) => ipcRenderer.invoke('developer:worktree-create', payload),
+  checkDeveloperWorktreeConflicts: (payload) => ipcRenderer.invoke('developer:worktree-check-conflicts', payload),
+  removeDeveloperWorktree: (payload) => ipcRenderer.invoke('developer:worktree-remove', payload),
+  getDeveloperRenameLocations: (payload) => ipcRenderer.invoke('developer:lsp-rename-locations', payload),
+  getDeveloperDefinition: (payload) => ipcRenderer.invoke('developer:lsp-definition', payload),
+  getDeveloperHover: (payload) => ipcRenderer.invoke('developer:lsp-hover', payload),
+  embedDeveloperTexts: (payload) => ipcRenderer.invoke('developer:semantic-embed', payload),
+  onWorkspaceFileChanged: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('developer:workspace-file-changed', listener);
+    return () => ipcRenderer.removeListener('developer:workspace-file-changed', listener);
+  },
+  getWorkspaceProblems: (payload) => ipcRenderer.invoke('developer:workspace-problems', payload),
+  createDeveloperCheckpoint: (payload) => ipcRenderer.invoke('developer:checkpoint-create', payload),
+  listDeveloperCheckpoints: () => ipcRenderer.invoke('developer:checkpoint-list'),
+  restoreDeveloperCheckpoint: (checkpointId) => ipcRenderer.invoke('developer:checkpoint-restore', { checkpointId }),
+  listExternalMcpTools: () => ipcRenderer.invoke('developer:external-mcp-list'),
+  callExternalMcpTool: (payload) => ipcRenderer.invoke('developer:external-mcp-call', payload),
+  runDeveloperDebugInspect: (payload) => ipcRenderer.invoke('developer:debug-inspect', payload),
   beginDeveloperConversation: (request, scope = '.', repairToken = null) => ipcRenderer.invoke('developer:conversation-start', { request, scope, repairToken }),
   inspectDeveloperDatabase: (request, contextMessages = []) => ipcRenderer.invoke('developer:database-inspect', { request, contextMessages }),
   advanceDeveloperConversation: (update) => ipcRenderer.invoke('developer:conversation-update', update),

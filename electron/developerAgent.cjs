@@ -7147,7 +7147,7 @@ function generateConversationalResponse(userRequest, contextMessages = []) {
       || (executionGrant && executionGrant.granted)
       || autoRepairEnabled === true
       || autoAuthorizeAttachedProject === true;
-    const execResult = await resolveBuildPlanExecutor(tools)({
+    const execResultInitial = await resolveBuildPlanExecutor(tools)({
       plan,
       ownerWebContentsId,
       sessionId,
@@ -7156,6 +7156,55 @@ function generateConversationalResponse(userRequest, contextMessages = []) {
       autoAuthorizeAttachedProject: Boolean(autoAuthorizeAttachedProject || hasExecutionApproval),
       executionGrant,
     });
+    let execResult = execResultInitial;
+    if (
+      !execResult.ok
+      && execResult.executionBlocked
+      && process.platform === 'win32'
+      && !containerRunner?.isMockRunner
+      && /Container runtime is unavailable/i.test(String(execResult.reason || ''))
+    ) {
+      try {
+        const { verifyLiveSupervisorProcessIsolation, executeWithSupervisor } = require('./coding-pipeline/windowsSandboxProviderAdapter.cjs');
+        const isolation = await verifyLiveSupervisorProcessIsolation({
+          workspaceRoot: root,
+          timeoutMs: 3000,
+          autoAuthorizeAttachedProject: Boolean(autoAuthorizeAttachedProject || hasExecutionApproval),
+          userApproved: hasExecutionApproval,
+        });
+        if (isolation?.verified && isolation.client) {
+          const cmd = String(plan?.fullCommandString || '').trim();
+          const isPersistent = operation === BUILD_OPERATIONS.START;
+          execResult = await executeWithSupervisor({
+            supervisor: isolation.client,
+            runId: crypto.randomUUID(),
+            workspaceRoot: root,
+            approvedSnapshotDigest: crypto.createHash('sha256').update(`win-supervisor:${sessionId}:${root}:${cmd}`).digest('hex'),
+            planDigest: crypto.createHash('sha256').update(cmd).digest('hex'),
+            taskId: `build-${Date.now()}`,
+            sessionId: sessionId || 'developer-session',
+            command: cmd,
+            executionKind: isPersistent ? 'PERSISTENT_SERVICE' : 'TRANSIENT_TASK',
+            timeoutMs: isPersistent ? 15000 : 120000,
+            startupTimeoutMs: 15000,
+            autoAuthorizeAttachedProject: true,
+            userApproved: true,
+          });
+        } else if (isolation && !isolation.verified && isolation.reason) {
+          execResult = {
+            ...execResult,
+            reason: `Windows supervisor unavailable: ${isolation.reason}`,
+          };
+        }
+      } catch (winErr) {
+        if (winErr && winErr.message) {
+          execResult = {
+            ...execResult,
+            reason: `Windows supervisor execution failed: ${winErr.message}`,
+          };
+        }
+      }
+    }
     if (!execResult.ok && execResult.executionBlocked) {
       const diagnosis = diagnoseFailure(execResult, {
         projectRoot: root,

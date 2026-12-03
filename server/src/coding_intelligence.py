@@ -19,9 +19,12 @@ import ast
 import json
 import logging
 import time
+import contextlib
 import hashlib
 import hmac
 import shlex
+import sqlite3
+import struct
 import threading
 import uuid
 from functools import wraps
@@ -29,6 +32,11 @@ from difflib import SequenceMatcher
 from typing import Callable, Dict, List, Any, Optional, Set, Tuple
 from pathlib import Path
 from urllib.parse import unquote, urlparse
+
+try:
+    import numpy as _np
+except Exception:
+    _np = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -234,6 +242,416 @@ class SecretTransformer:
 # =====================================================================
 # 2. INCREMENTAL REPOSITORY INDEX
 # =====================================================================
+class SemanticVectorIndex:
+    """
+    Dense vector semantic search index over repository code chunks.
+    Uses normalized numpy float32 dense projections over identifier subwords,
+    camelCase/snake_case decompositions, char trigrams, and semantic synonym
+    clusters (plus optional fastembed dense embeddings if installed at runtime).
+    """
+
+    CONCEPT_NEIGHBORS: Dict[str, Tuple[str, ...]] = {
+        "auth": ("login", "session", "token", "jwt", "credential", "password", "oauth", "verify"),
+        "login": ("auth", "session", "token", "credential", "signin", "user", "password"),
+        "jwt": ("token", "auth", "bearer", "signature", "verify", "session", "secret"),
+        "token": ("jwt", "auth", "session", "bearer", "refresh", "secret", "expiry"),
+        "session": ("auth", "cookie", "token", "user", "store", "timeout", "persist"),
+        "db": ("database", "sql", "query", "schema", "table", "model", "migration", "connection"),
+        "database": ("db", "sql", "query", "schema", "table", "pool", "transaction"),
+        "sql": ("query", "select", "insert", "update", "table", "database", "index"),
+        "api": ("route", "endpoint", "controller", "handler", "request", "response", "http"),
+        "route": ("api", "endpoint", "router", "handler", "path", "controller", "middleware"),
+        "error": ("exception", "fail", "retry", "fallback", "catch", "diagnostic", "status"),
+        "stream": ("token", "chunk", "sse", "delta", "websocket", "flush", "async"),
+        "browser": ("dom", "page", "render", "viewport", "selector", "click", "inspect"),
+        "diff": ("patch", "hunk", "unified", "apply", "edit", "preview", "rollback"),
+        "search": ("query", "index", "semantic", "vector", "embedding", "rank", "symbol"),
+    }
+
+    def __init__(self, dim: int = 256, db_dir: Optional[str] = None):
+        self.dim = max(64, int(dim))
+        self._lock = threading.RLock()
+        self._chunks_by_file: Dict[str, List[Dict[str, Any]]] = {}
+        self._fastembed_model: Any = None
+        self._fastembed_checked = False
+        self._matrix_dirty = True
+        self._chunk_refs: List[Dict[str, Any]] = []
+        self._dense_matrix: Any = None
+        self._db_dir = db_dir
+        self._db_path: Optional[str] = None
+
+    def bind_project_root(self, project_root: str) -> None:
+        if not project_root:
+            return
+        with self._lock:
+            base_dir = self._db_dir or os.path.join(os.path.expanduser("~"), ".ai-help-agent", "vector-index")
+            root_hash = hashlib.sha256(os.path.abspath(project_root).encode("utf-8", errors="ignore")).hexdigest()[:24]
+            target_db = os.path.join(base_dir, f"{root_hash}.sqlite3")
+            if target_db == self._db_path:
+                return
+            try:
+                os.makedirs(base_dir, exist_ok=True)
+                with contextlib.closing(sqlite3.connect(target_db)) as conn:
+                    with conn:
+                        conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS vector_chunks (
+                                file_path TEXT NOT NULL,
+                                file_hash TEXT NOT NULL,
+                                chunk_index INTEGER NOT NULL,
+                                start_line INTEGER NOT NULL,
+                                end_line INTEGER NOT NULL,
+                                symbols_json TEXT NOT NULL,
+                                snippet TEXT NOT NULL,
+                                backend TEXT NOT NULL,
+                                vector_blob BLOB NOT NULL,
+                                PRIMARY KEY (file_path, chunk_index)
+                            )
+                            """
+                        )
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_vector_chunks_path_hash ON vector_chunks (file_path, file_hash)"
+                        )
+                self._db_path = target_db
+            except Exception:
+                self._db_path = None
+
+    def _try_fastembed(self, text: str) -> Optional[List[float]]:
+        if self._fastembed_checked and self._fastembed_model is None:
+            return None
+        if not self._fastembed_checked:
+            self._fastembed_checked = True
+            try:
+                from fastembed import TextEmbedding  # type: ignore[import-not-found]
+                model_name = os.getenv("FAST_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
+                self._fastembed_model = TextEmbedding(model_name=model_name)
+            except Exception:
+                self._fastembed_model = None
+                return None
+        try:
+            vec_iter = self._fastembed_model.embed([text])
+            first = next(iter(vec_iter))
+            vals = [float(v) for v in first]
+            if vals:
+                return vals
+        except Exception:
+            pass
+        return None
+
+    def _load_cached_file_locked(self, rel_path: str, file_hash: str) -> Optional[List[Dict[str, Any]]]:
+        if not self._db_path or not file_hash:
+            return None
+        expected_backend = self.backend_name()
+        try:
+            with contextlib.closing(sqlite3.connect(self._db_path)) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT start_line, end_line, symbols_json, snippet, backend, vector_blob
+                    FROM vector_chunks
+                    WHERE file_path = ? AND file_hash = ? AND backend = ?
+                    ORDER BY chunk_index ASC
+                    """,
+                    (rel_path, file_hash, expected_backend),
+                ).fetchall()
+            if not rows:
+                return None
+            loaded: List[Dict[str, Any]] = []
+            for start_line, end_line, symbols_json, snippet, _backend, blob in rows:
+                count = len(blob) // 4
+                vector = list(struct.unpack(f"<{count}f", blob))
+                loaded.append({
+                    "path": rel_path,
+                    "startLine": int(start_line),
+                    "endLine": int(end_line),
+                    "snippet": str(snippet),
+                    "symbols": json.loads(symbols_json or "[]"),
+                    "vector": vector,
+                })
+            return loaded
+        except Exception:
+            return None
+
+    def _save_file_chunks_locked(self, rel_path: str, file_hash: str, chunks: List[Dict[str, Any]]) -> None:
+        if not self._db_path or not file_hash:
+            return
+        backend = self.backend_name()
+        try:
+            with contextlib.closing(sqlite3.connect(self._db_path)) as conn:
+                with conn:
+                    conn.execute("DELETE FROM vector_chunks WHERE file_path = ?", (rel_path,))
+                    for idx, chunk in enumerate(chunks):
+                        vec = chunk["vector"]
+                        blob = struct.pack(f"<{len(vec)}f", *[float(x) for x in vec])
+                        conn.execute(
+                            """
+                            INSERT INTO vector_chunks
+                            (file_path, file_hash, chunk_index, start_line, end_line, symbols_json, snippet, backend, vector_blob)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                rel_path,
+                                file_hash,
+                                idx,
+                                int(chunk["startLine"]),
+                                int(chunk["endLine"]),
+                                json.dumps(chunk.get("symbols") or []),
+                                str(chunk.get("snippet") or ""),
+                                backend,
+                                blob,
+                            ),
+                        )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _tokenize_code_features(text: str) -> List[Tuple[str, float]]:
+        features: List[Tuple[str, float]] = []
+        raw_tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\d+", text)
+        seen_sub: Dict[str, int] = {}
+        for tok in raw_tokens[:400]:
+            low = tok.lower()
+            seen_sub[low] = seen_sub.get(low, 0) + 1
+            parts = re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|\d+", tok)
+            for part in parts:
+                p_low = part.lower()
+                if len(p_low) >= 2:
+                    seen_sub[p_low] = seen_sub.get(p_low, 0) + 1
+                    for neighbor in SemanticVectorIndex.CONCEPT_NEIGHBORS.get(p_low, ()):
+                        features.append((f"syn:{neighbor}", 0.45))
+            if len(low) >= 3:
+                padded = f"^{low}$"
+                for i in range(min(18, len(padded) - 2)):
+                    features.append((f"tri:{padded[i:i + 3]}", 0.35))
+        for word, count in seen_sub.items():
+            weight = 1.0 + min(3.0, float(count) ** 0.5)
+            features.append((f"tok:{word}", weight))
+        return features
+
+    def _embed_text(self, text: str) -> List[float]:
+        fast_vec = self._try_fastembed(text)
+        if fast_vec is not None:
+            return fast_vec
+        features = self._tokenize_code_features(text)
+        if _np is not None:
+            vec = _np.zeros(self.dim, dtype=_np.float32)
+            for feat, weight in features:
+                digest = hashlib.blake2b(feat.encode("utf-8", errors="ignore"), digest_size=8).digest()
+                idx = int.from_bytes(digest[:4], "little") % self.dim
+                sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+                vec[idx] += sign * weight
+            norm = float(_np.linalg.norm(vec))
+            if norm > 1e-8:
+                vec /= norm
+            return vec.tolist()
+        vec_list = [0.0] * self.dim
+        for feat, weight in features:
+            digest = hashlib.blake2b(feat.encode("utf-8", errors="ignore"), digest_size=8).digest()
+            idx = int.from_bytes(digest[:4], "little") % self.dim
+            sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+            vec_list[idx] += sign * weight
+        norm = sum(v * v for v in vec_list) ** 0.5
+        if norm > 1e-8:
+            vec_list = [v / norm for v in vec_list]
+        return vec_list
+
+    def backend_name(self) -> str:
+        if self._fastembed_model is not None:
+            return "fastembed-sqlite-dense"
+        base = "numpy-hybrid-dense-256" if _np is not None else "python-hybrid-dense-256"
+        return f"{base}-sqlite" if self._db_path else base
+
+    def clear(self) -> None:
+        with self._lock:
+            self._chunks_by_file.clear()
+            self._chunk_refs.clear()
+            self._dense_matrix = None
+            self._matrix_dirty = True
+            self._db_path = None
+
+    def remove_file(self, rel_path: str) -> None:
+        with self._lock:
+            if rel_path in self._chunks_by_file:
+                self._chunks_by_file.pop(rel_path, None)
+                self._matrix_dirty = True
+            if self._db_path:
+                try:
+                    with contextlib.closing(sqlite3.connect(self._db_path)) as conn:
+                        with conn:
+                            conn.execute("DELETE FROM vector_chunks WHERE file_path = ?", (rel_path,))
+                except Exception:
+                    pass
+
+    def index_file(
+        self,
+        rel_path: str,
+        content: str,
+        outlines: Optional[List[Dict[str, Any]]] = None,
+        file_hash: str = "",
+    ) -> int:
+        if file_hash:
+            with self._lock:
+                cached = self._load_cached_file_locked(rel_path, file_hash)
+                if cached is not None:
+                    self._chunks_by_file[rel_path] = cached
+                    self._matrix_dirty = True
+                    return len(cached)
+        lines = content.splitlines()
+        if not lines:
+            self.remove_file(rel_path)
+            return 0
+        symbol_hints = ", ".join(
+            str(item.get("signature") or item.get("name") or "")
+            for item in (outlines or [])[:12]
+        )
+        chunks: List[Dict[str, Any]] = []
+        window = 40
+        stride = 25
+        for start in range(0, len(lines), stride):
+            end = min(len(lines), start + window)
+            snippet = "\n".join(lines[start:end])
+            if not snippet.strip():
+                if end >= len(lines):
+                    break
+                continue
+            rich_text = f"{rel_path}\n{symbol_hints}\n{snippet}"
+            chunks.append({
+                "path": rel_path,
+                "startLine": start + 1,
+                "endLine": end,
+                "snippet": snippet[:800],
+                "symbols": [
+                    str(item.get("name"))
+                    for item in (outlines or [])
+                    if isinstance(item.get("line"), int)
+                    and (start + 1) <= item["line"] <= end
+                ],
+                "vector": self._embed_text(rich_text),
+            })
+            if end >= len(lines):
+                break
+        with self._lock:
+            self._chunks_by_file[rel_path] = chunks
+            self._matrix_dirty = True
+            if file_hash:
+                self._save_file_chunks_locked(rel_path, file_hash, chunks)
+        return len(chunks)
+
+    def _rebuild_matrix_locked(self) -> None:
+        if not self._matrix_dirty:
+            return
+        refs: List[Dict[str, Any]] = []
+        vecs: List[List[float]] = []
+        for file_chunks in self._chunks_by_file.values():
+            for chunk in file_chunks:
+                vec = chunk.get("vector")
+                if isinstance(vec, list) and vec:
+                    refs.append(chunk)
+                    vecs.append(vec)
+        if vecs:
+            dim_counts: Dict[int, int] = {}
+            for v in vecs:
+                dim_counts[len(v)] = dim_counts.get(len(v), 0) + 1
+            target_dim = max(dim_counts.keys(), key=lambda d: (dim_counts[d], d))
+            aligned_vecs: List[List[float]] = []
+            for v in vecs:
+                if len(v) == target_dim:
+                    aligned_vecs.append(v)
+                elif len(v) > target_dim:
+                    aligned_vecs.append(v[:target_dim])
+                else:
+                    aligned_vecs.append(list(v) + [0.0] * (target_dim - len(v)))
+            vecs = aligned_vecs
+            self._vector_dim_actual = target_dim
+        else:
+            self._vector_dim_actual = self.dim
+        self._chunk_refs = refs
+        if _np is not None and vecs:
+            self._dense_matrix = _np.asarray(vecs, dtype=_np.float32)
+        else:
+            self._dense_matrix = vecs
+        self._matrix_dirty = False
+
+    def search(
+        self,
+        query: str,
+        limit: int = 10,
+        scope: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        clean_query = str(query or "").strip()
+        if not clean_query:
+            return []
+        q_vec = self._embed_text(clean_query)
+        norm_scope = str(scope or "").replace("\\", "/").lstrip("./")
+        with self._lock:
+            self._rebuild_matrix_locked()
+            if not self._chunk_refs:
+                return []
+            target_dim = getattr(self, "_vector_dim_actual", len(self._chunk_refs[0]["vector"]))
+            if len(q_vec) != target_dim:
+                if len(q_vec) > target_dim:
+                    q_vec = q_vec[:target_dim]
+                else:
+                    q_vec = list(q_vec) + [0.0] * (target_dim - len(q_vec))
+            if _np is not None and self._dense_matrix is not None and len(self._chunk_refs) > 0:
+                q_arr = _np.asarray(q_vec, dtype=_np.float32)
+                scores_arr = self._dense_matrix @ q_arr
+                scores = [float(s) for s in scores_arr]
+            else:
+                scores = [
+                    sum(a * b for a, b in zip(chunk["vector"], q_vec))
+                    for chunk in self._chunk_refs
+                ]
+            candidates: List[Tuple[float, Dict[str, Any]]] = []
+            query_terms = [t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", clean_query) if len(t) >= 2]
+            doc_total = max(1, len(self._chunk_refs))
+            df_counts: Dict[str, int] = {}
+            if query_terms:
+                for chunk in self._chunk_refs:
+                    hay = (chunk["path"] + " " + chunk["snippet"] + " " + " ".join(chunk.get("symbols") or [])).lower()
+                    for qt in set(query_terms):
+                        if qt in hay:
+                            df_counts[qt] = df_counts.get(qt, 0) + 1
+            for score, chunk in zip(scores, self._chunk_refs):
+                if norm_scope and norm_scope != "." and not chunk["path"].startswith(norm_scope):
+                    continue
+                boost = 0.0
+                if query_terms:
+                    syms_low = " ".join(chunk.get("symbols") or []).lower()
+                    path_low = chunk["path"].lower()
+                    snip_low = chunk["snippet"].lower()
+                    for qt in query_terms:
+                        df = df_counts.get(qt, 0)
+                        if df > 0:
+                            idf = min(3.0, 1.0 + max(0.0, float(doc_total) / float(df)) ** 0.25)
+                            if qt in syms_low:
+                                boost += 0.16 * idf
+                            elif qt in path_low:
+                                boost += 0.10 * idf
+                            elif qt in snip_low:
+                                boost += 0.05 * idf
+                candidates.append((float(score) + boost, chunk))
+            candidates.sort(key=lambda pair: pair[0], reverse=True)
+            results: List[Dict[str, Any]] = []
+            per_file: Dict[str, int] = {}
+            for score, chunk in candidates:
+                if len(results) >= limit:
+                    break
+                count = per_file.get(chunk["path"], 0)
+                if count >= 2:
+                    continue
+                per_file[chunk["path"]] = count + 1
+                results.append({
+                    "path": chunk["path"],
+                    "startLine": chunk["startLine"],
+                    "endLine": chunk["endLine"],
+                    "score": round(float(score), 4),
+                    "symbols": list(chunk.get("symbols") or []),
+                    "snippet": chunk["snippet"],
+                    "backend": self.backend_name(),
+                })
+            return results
+
+
 class IncrementalRepositoryIndex:
     """
     Maintains an in-memory, incremental symbol & file index.
@@ -262,6 +680,7 @@ class IncrementalRepositoryIndex:
         self._references: Dict[str, Set[str]] = {} # symbol_lower -> set of rel_paths referencing it
         self._routes: List[Dict[str, Any]] = []
         self._db_references: List[Dict[str, Any]] = []
+        self._vector_index = SemanticVectorIndex(dim=256)
         self._last_scan_time = 0.0
 
     def compute_file_hash(self, content: str) -> str:
@@ -291,6 +710,7 @@ class IncrementalRepositoryIndex:
         self._references.clear()
         self._routes.clear()
         self._db_references.clear()
+        self._vector_index.clear()
 
     def _scan_and_update_locked(self, project_root: Any = None, max_files: int = 500) -> Dict[str, int]:
         if isinstance(project_root, str):
@@ -300,6 +720,7 @@ class IncrementalRepositoryIndex:
 
         if not self.project_root or not os.path.isdir(self.project_root):
             return {"added": 0, "updated": 0, "unchanged": 0}
+        self._vector_index.bind_project_root(self.project_root)
 
         added = 0
         updated = 0
@@ -378,10 +799,108 @@ class IncrementalRepositoryIndex:
         self._file_calls.pop(rel_path, None)
         self._routes = [r for r in self._routes if r["path"] != rel_path]
         self._db_references = [d for d in self._db_references if d["path"] != rel_path]
+        self._vector_index.remove_file(rel_path)
+
+    def _try_tree_sitter_outline(
+        self,
+        rel_path: str,
+        content: str,
+        norm_ext: str,
+    ) -> Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]]:
+        """Optional Tree-sitter AST hook when `tree_sitter` + language packs are installed."""
+        ext_lang_map = {
+            ".kt": "kotlin",
+            ".kts": "kotlin",
+            ".swift": "swift",
+            ".rb": "ruby",
+            ".cpp": "cpp",
+            ".cc": "cpp",
+            ".cxx": "cpp",
+            ".c": "c",
+            ".h": "cpp",
+            ".rs": "rust",
+            ".go": "go",
+            ".java": "java",
+            ".cs": "c_sharp",
+            ".php": "php",
+        }
+        lang_name = ext_lang_map.get(norm_ext)
+        if not lang_name:
+            return None
+        try:
+            from tree_sitter_languages import get_parser  # type: ignore[import-not-found]
+            parser = get_parser(lang_name)
+            tree = parser.parse(content.encode("utf-8", errors="ignore"))
+            root = tree.root_node
+        except Exception:
+            return None
+
+        outlines: List[Dict[str, Any]] = []
+        calls: List[Dict[str, Any]] = []
+        class_node_types = {
+            "class_declaration", "class_definition", "struct_item", "struct_specifier",
+            "class_specifier", "interface_declaration", "protocol_declaration",
+            "trait_item", "impl_item", "module", "class",
+        }
+        fn_node_types = {
+            "function_declaration", "function_definition", "function_item",
+            "method_declaration", "method", "singleton_method", "func_literal",
+        }
+        call_node_types = {"call_expression", "call", "invocation_expression", "method_invocation"}
+
+        def _extract_name(node: Any) -> str:
+            name_node = node.child_by_field_name("name") or node.child_by_field_name("declarator")
+            if name_node is not None:
+                return content.encode("utf-8", errors="ignore")[name_node.start_byte:name_node.end_byte].decode("utf-8", errors="ignore").split("(")[0].strip()
+            for ch in getattr(node, "children", []):
+                if ch.type in {"identifier", "type_identifier", "simple_identifier", "field_identifier"}:
+                    return content.encode("utf-8", errors="ignore")[ch.start_byte:ch.end_byte].decode("utf-8", errors="ignore").strip()
+            return ""
+
+        def _walk(node: Any, scope: Optional[str], parent_list: List[Dict[str, Any]]) -> None:
+            ntype = node.type
+            next_scope = scope
+            next_list = parent_list
+            if ntype in class_node_types or ntype in fn_node_types:
+                sym_name = _extract_name(node)
+                if sym_name:
+                    kind = "class" if ntype in class_node_types else ("method" if scope else "function")
+                    full_name = f"{scope}.{sym_name}" if scope and kind == "method" else sym_name
+                    item = {
+                        "name": sym_name,
+                        "fullName": full_name,
+                        "kind": kind,
+                        "line": int(node.start_point[0]) + 1,
+                        "endLine": int(node.end_point[0]) + 1,
+                        "signature": f"{kind} {sym_name}",
+                        "children": [],
+                    }
+                    parent_list.append(item)
+                    next_scope = full_name
+                    next_list = item["children"]
+            elif ntype in call_node_types:
+                callee = _extract_name(node)
+                if callee:
+                    calls.append({
+                        "caller": scope or "<global>",
+                        "callee": callee,
+                        "file": rel_path,
+                        "line": int(node.start_point[0]) + 1,
+                    })
+            for child in getattr(node, "children", []):
+                _walk(child, next_scope, next_list)
+
+        _walk(root, None, outlines)
+        if outlines or calls:
+            return outlines, calls
+        return None
 
     def extract_outline_and_calls(self, rel_path: str, content: str, ext: str = "") -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """Extract structured AST outline and caller-callee pairs for Python, TS/JS, and general languages."""
+        """Extract structured AST outline and caller-callee pairs for Python, TS/JS, and polyglot languages."""
         norm_ext = (ext or os.path.splitext(rel_path)[1]).lower()
+        ts_hook = self._try_tree_sitter_outline(rel_path, content, norm_ext)
+        if ts_hook is not None:
+            return ts_hook
         outlines: List[Dict[str, Any]] = []
         calls: List[Dict[str, Any]] = []
 
@@ -468,15 +987,18 @@ class IncrementalRepositoryIndex:
             except Exception:
                 pass
 
+        is_ruby = norm_ext == ".rb"
         lines = content.splitlines()
         current_scope: Optional[str] = None
         brace_depth = 0
         scope_stack: List[Tuple[str, int, Dict[str, Any]]] = []
-        skip_callees = {"if", "for", "while", "switch", "catch", "function", "return", "import", "require", "console", "log", "warn", "error"}
-        class_re = re.compile(r"^(?:export\s+(?:default\s+)?)?(?:abstract\s+)?(?:class|interface|type|enum|struct)\s+([A-Za-z_$][\w$]*)")
-        fn_re = re.compile(r"^(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)")
-        arrow_re = re.compile(r"^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>")
-        method_re = re.compile(r"^(?:(?:public|private|protected|static|async|override|readonly)\s+)*([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*(?::\s*[^{]+)?\{")
+        skip_callees = {"if", "for", "while", "switch", "catch", "function", "return", "import", "require", "console", "log", "warn", "error", "sizeof", "typeof"}
+        class_re = re.compile(r"^(?:export\s+(?:default\s+)?)?(?:abstract\s+|final\s+|sealed\s+|data\s+|open\s+|pub(?:\([^)]*\))?\s+|public\s+|internal\s+|private\s+)*(?:class|interface|type|enum|struct|trait|impl|protocol|actor|extension|namespace|module|object)\s+([A-Za-z_$][\w:]*)")
+        fn_re = re.compile(r"^(?:export\s+(?:default\s+)?)?(?:(?:public|private|protected|internal|open|suspend|mutating|static|async|pub(?:\([^)]*\))?|override)\s+)*(?:function|fn|fun|func|def)\s+(?:<[^>]+>\s*)?([A-Za-z_$][\w?!]*)\s*(?:\(([^)]*)\))?")
+        cpp_method_re = re.compile(r"^(?:[\w:<>&*]+\s+)+([A-Za-z_][\w]*)::([A-Za-z_~][\w]*)\s*\(([^)]*)\)\s*(?:const\s*)?\{")
+        go_fn_re = re.compile(r"^func\s+(?:\([^)]*\)\s+)?([A-Za-z_][\w]*)\s*\(([^)]*)\)")
+        arrow_re = re.compile(r"^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:<[^>]+>\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>")
+        method_re = re.compile(r"^(?:(?:public|private|protected|static|async|override|readonly)\s+)*([A-Za-z_$][\w$]*)\s*(?:<[^>]+>\s*)?\(([^)]*)\)\s*(?::\s*[^{]+)?\{")
         call_re = re.compile(r"\b([A-Za-z_$][\w$]*)\s*\(")
 
         for idx, line in enumerate(lines, start=1):
@@ -485,9 +1007,10 @@ class IncrementalRepositoryIndex:
                 continue
 
             m_cls = class_re.match(trimmed)
-            m_fn = fn_re.match(trimmed)
-            m_arr = arrow_re.match(trimmed)
-            m_meth = None if (m_cls or m_fn or m_arr) else method_re.match(trimmed)
+            m_cpp = None if m_cls else cpp_method_re.match(trimmed)
+            m_fn = None if (m_cls or m_cpp) else (fn_re.match(trimmed) or go_fn_re.match(trimmed))
+            m_arr = None if (m_cls or m_cpp or m_fn) else arrow_re.match(trimmed)
+            m_meth = None if (m_cls or m_cpp or m_fn or m_arr) else method_re.match(trimmed)
 
             new_item: Optional[Dict[str, Any]] = None
             new_scope: Optional[str] = None
@@ -495,10 +1018,16 @@ class IncrementalRepositoryIndex:
                 cname = m_cls.group(1)
                 new_scope = cname
                 new_item = {"name": cname, "kind": "class", "line": idx, "endLine": idx, "signature": trimmed.split("{")[0].strip()[:120], "children": []}
+            elif m_cpp:
+                owner_name = m_cpp.group(1)
+                meth_name = m_cpp.group(2)
+                new_scope = f"{owner_name}.{meth_name}"
+                new_item = {"name": meth_name, "fullName": new_scope, "kind": "method", "line": idx, "endLine": idx, "signature": trimmed.split("{")[0].strip()[:120], "children": []}
             elif m_fn:
                 fname = m_fn.group(1)
-                new_scope = fname
-                new_item = {"name": fname, "kind": "function", "line": idx, "endLine": idx, "signature": trimmed.split("{")[0].strip()[:120], "children": []}
+                parent = scope_stack[-1][0] if scope_stack else None
+                new_scope = f"{parent}.{fname}" if parent else fname
+                new_item = {"name": fname, "fullName": new_scope, "kind": "method" if parent else "function", "line": idx, "endLine": idx, "signature": trimmed.split("{")[0].strip()[:120], "children": []}
             elif m_arr:
                 aname = m_arr.group(1)
                 new_scope = aname
@@ -515,6 +1044,11 @@ class IncrementalRepositoryIndex:
                     scope_stack[-1][2]["children"].append(new_item)
                 else:
                     outlines.append(new_item)
+                if is_ruby:
+                    indent = len(line) - len(line.lstrip())
+                    scope_stack.append((new_scope, indent, new_item))
+                    current_scope = new_scope
+                    continue
                 if "{" in trimmed:
                     scope_stack.append((new_scope, brace_depth, new_item))
                     current_scope = new_scope
@@ -534,6 +1068,14 @@ class IncrementalRepositoryIndex:
                     callee = c_match.group(1)
                     if callee not in skip_callees:
                         calls.append({"caller": caller, "callee": callee, "file": rel_path, "line": idx})
+
+            if is_ruby:
+                indent = len(line) - len(line.lstrip())
+                if re.match(r"^end\b", trimmed) and scope_stack and indent <= scope_stack[-1][1]:
+                    _, _, popped_item = scope_stack.pop()
+                    popped_item["endLine"] = idx
+                    current_scope = scope_stack[-1][0] if scope_stack else None
+                continue
 
             brace_depth += trimmed.count("{") - trimmed.count("}")
             while scope_stack and brace_depth <= scope_stack[-1][1]:
@@ -599,6 +1141,25 @@ class IncrementalRepositoryIndex:
                 self._db_references.append({"table": tbl, "type": "query_builder", "path": rel_path, "line": line_num, "snippet": line.strip()[:100]})
 
         self._file_symbols[rel_path] = file_syms
+        self._vector_index.index_file(
+            rel_path,
+            content,
+            outlines,
+            file_hash=self._file_hashes.get(rel_path, ""),
+        )
+
+    def semantic_search(
+        self,
+        query: str,
+        limit: int = 10,
+        project_root: Optional[str] = None,
+        scope: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Perform dense cosine-similarity semantic search over indexed code chunks."""
+        with self._lock:
+            if project_root:
+                self.scan_and_update(project_root)
+            return self._vector_index.search(query, limit=limit, scope=scope)
 
     def search_symbols(
         self,
@@ -932,11 +1493,17 @@ class AdaptiveSearchRouter:
     expand_query = expand_query_concepts
 
     @classmethod
-    def rank_search_candidates(cls, query: str, candidates: List[str]) -> List[Tuple[str, float]]:
+    def rank_search_candidates(
+        cls,
+        query: str,
+        candidates: List[str],
+        semantic_scores: Optional[Dict[str, float]] = None,
+    ) -> List[Tuple[str, float]]:
         """
         Ranks candidate file paths against the search query by relevance:
         - Token matching in filename and path
         - High priority for business logic / controller / model / service / api paths
+        - Optional dense semantic similarity score boost
         - Lower priority for documentation, readmes, and static assets
         """
         tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9_]+", query) if len(t) >= 3]
@@ -956,6 +1523,9 @@ class AdaptiveSearchRouter:
             # Boost controller, model, service, api, repository, query
             if re.search(r"(?:controller|model|service|api|repo|query|handler)", cand_low):
                 score += 30.0
+
+            if semantic_scores and cand in semantic_scores:
+                score += max(0.0, float(semantic_scores[cand])) * 65.0
 
             # Penalize README, tests, docs for non-test queries
             if "test" not in query.lower() and re.search(r"(?:test|spec|doc|readme|\.md$)", cand_low):
@@ -1646,7 +2216,13 @@ class CanonicalCapability:
     FAST_DIAGNOSTICS = "FAST_DIAGNOSTICS"
     FILE_EDIT = "FILE_EDIT"
     SUBAGENT_DELEGATE = "SUBAGENT_DELEGATE"
+    PARALLEL_SWARM = "PARALLEL_SWARM"
     BROWSER_VERIFY = "BROWSER_VERIFY"
+    BROWSER_INTERACT = "BROWSER_INTERACT"
+    MCP_LIST_TOOLS = "MCP_LIST_TOOLS"
+    MCP_CALL_TOOL = "MCP_CALL_TOOL"
+    DEBUG_INSPECT = "DEBUG_INSPECT"
+    WORKTREE_SWARM_RUN = "WORKTREE_SWARM_RUN"
     DOCS_RESEARCH = "DOCS_RESEARCH"
     WEB_SEARCH = "WEB_SEARCH"
     MEMORY_SAVE = "MEMORY_SAVE"
@@ -1723,10 +2299,21 @@ class CapabilityIntelligenceEngine:
         "subagent": CanonicalCapability.SUBAGENT_DELEGATE,
         "delegate": CanonicalCapability.SUBAGENT_DELEGATE,
         "spawn_subagent": CanonicalCapability.SUBAGENT_DELEGATE,
+        "parallel_swarm": CanonicalCapability.PARALLEL_SWARM,
+        "swarm": CanonicalCapability.PARALLEL_SWARM,
+        "run_swarm": CanonicalCapability.PARALLEL_SWARM,
         "verify_browser_route": CanonicalCapability.BROWSER_VERIFY,
         "browser_verify": CanonicalCapability.BROWSER_VERIFY,
         "check_route": CanonicalCapability.BROWSER_VERIFY,
         "inspect_browser": CanonicalCapability.BROWSER_VERIFY,
+        "browser_interact": CanonicalCapability.BROWSER_INTERACT,
+        "list_mcp_tools": CanonicalCapability.MCP_LIST_TOOLS,
+        "mcp_tools": CanonicalCapability.MCP_LIST_TOOLS,
+        "call_mcp_tool": CanonicalCapability.MCP_CALL_TOOL,
+        "mcp_call": CanonicalCapability.MCP_CALL_TOOL,
+        "debug_inspect": CanonicalCapability.DEBUG_INSPECT,
+        "dap_inspect": CanonicalCapability.DEBUG_INSPECT,
+        "worktree_swarm_run": CanonicalCapability.WORKTREE_SWARM_RUN,
         "research_docs": CanonicalCapability.DOCS_RESEARCH,
         "docs_search": CanonicalCapability.DOCS_RESEARCH,
         "fetch_docs": CanonicalCapability.DOCS_RESEARCH,
@@ -1773,7 +2360,13 @@ class CapabilityIntelligenceEngine:
         CanonicalCapability.FAST_DIAGNOSTICS: {"resource": "CODE"},
         CanonicalCapability.FILE_EDIT: {"resource": "CODE"},
         CanonicalCapability.SUBAGENT_DELEGATE: {"resource": "PROJECT"},
+        CanonicalCapability.PARALLEL_SWARM: {"resource": "PROJECT"},
         CanonicalCapability.BROWSER_VERIFY: {"resource": "BROWSER"},
+        CanonicalCapability.BROWSER_INTERACT: {"resource": "BROWSER"},
+        CanonicalCapability.MCP_LIST_TOOLS: {"resource": "PROJECT"},
+        CanonicalCapability.MCP_CALL_TOOL: {"resource": "PROJECT"},
+        CanonicalCapability.DEBUG_INSPECT: {"resource": "RUNTIME"},
+        CanonicalCapability.WORKTREE_SWARM_RUN: {"resource": "PROJECT"},
         CanonicalCapability.DOCS_RESEARCH: {"resource": "CODE"},
         CanonicalCapability.WEB_SEARCH: {"resource": "CODE"},
         CanonicalCapability.MEMORY_SAVE: {"resource": "PROJECT"},
@@ -1801,7 +2394,13 @@ class CapabilityIntelligenceEngine:
         CanonicalCapability.FAST_DIAGNOSTICS: ["fast_diagnostics"],
         CanonicalCapability.FILE_EDIT: ["edit_file"],
         CanonicalCapability.SUBAGENT_DELEGATE: ["delegate_subagent"],
+        CanonicalCapability.PARALLEL_SWARM: ["parallel_swarm"],
         CanonicalCapability.BROWSER_VERIFY: ["verify_browser_route"],
+        CanonicalCapability.BROWSER_INTERACT: ["browser_interact"],
+        CanonicalCapability.MCP_LIST_TOOLS: ["list_mcp_tools"],
+        CanonicalCapability.MCP_CALL_TOOL: ["call_mcp_tool"],
+        CanonicalCapability.DEBUG_INSPECT: ["debug_inspect"],
+        CanonicalCapability.WORKTREE_SWARM_RUN: ["worktree_swarm_run"],
         CanonicalCapability.DOCS_RESEARCH: ["research_docs"],
         CanonicalCapability.WEB_SEARCH: ["web_search"],
         CanonicalCapability.MEMORY_SAVE: ["save_memory"],
@@ -12164,7 +12763,7 @@ class SubagentCoordinator:
     without delegating core task ownership or bypassing developerAgent.cjs proposal/approval gates.
     """
 
-    MAX_ROUNDS = 4
+    MAX_ROUNDS = 6
     VALID_ROLES = ("researcher", "coder", "verifier", "browser")
 
     ROLE_TOOLS: Dict[str, Tuple[str, ...]] = {
@@ -12186,6 +12785,8 @@ class SubagentCoordinator:
             "research_docs",
             "web_search",
             "read_memory",
+            "list_mcp_tools",
+            "call_mcp_tool",
         ),
         "coder": (
             "read_file",
@@ -12200,6 +12801,7 @@ class SubagentCoordinator:
         "verifier": (
             "fast_diagnostics",
             "run_verification",
+            "debug_inspect",
             "read_file",
             "search_code",
             "get_call_graph",
@@ -12207,6 +12809,7 @@ class SubagentCoordinator:
         ),
         "browser": (
             "verify_browser_route",
+            "browser_interact",
             "read_file",
             "search_code",
         ),
@@ -12324,4 +12927,253 @@ class SubagentCoordinator:
 
 
 UNIVERSAL_SUBAGENT_COORDINATOR = SubagentCoordinator()
+
+
+class ScopedRulesManager:
+    """Loads path-scoped rules (.ai/rules/*.md, .cursorrules, AGENTS.md) with frontmatter glob matching."""
+
+    @staticmethod
+    def _parse_frontmatter(raw_text: str) -> Tuple[Dict[str, Any], str]:
+        text = str(raw_text or "")
+        if not text.startswith("---"):
+            return {}, text.strip()
+        lines = text.splitlines()
+        end_idx = None
+        for i in range(1, min(len(lines), 40)):
+            if lines[i].strip() == "---":
+                end_idx = i
+                break
+        if end_idx is None:
+            return {}, text.strip()
+        meta: Dict[str, Any] = {}
+        for line in lines[1:end_idx]:
+            if ":" not in line:
+                continue
+            key, val = line.split(":", 1)
+            k = key.strip()
+            v = val.strip()
+            if k == "globs":
+                if v.startswith("[") and v.endswith("]"):
+                    meta["globs"] = [item.strip().strip("'\"") for item in v[1:-1].split(",") if item.strip()]
+                else:
+                    meta["globs"] = [item.strip().strip("'\"") for item in v.split(",") if item.strip()]
+            elif k == "alwaysApply":
+                meta["alwaysApply"] = v.lower() in {"true", "1", "yes"}
+            else:
+                meta[k] = v.strip("'\"")
+        body = "\n".join(lines[end_idx + 1:]).strip()
+        return meta, body
+
+    @classmethod
+    def load_rules(cls, project_root: str) -> List[Dict[str, Any]]:
+        if not project_root or not os.path.isdir(project_root):
+            return []
+        root_real = os.path.realpath(project_root)
+        rules: List[Dict[str, Any]] = []
+        candidates: List[Tuple[str, bool]] = []
+        for single in ("AGENTS.md", ".cursorrules", os.path.join(".ai", "rules.md")):
+            full = os.path.join(root_real, single)
+            if os.path.isfile(full):
+                candidates.append((full, True))
+        rules_dir = os.path.join(root_real, ".ai", "rules")
+        if os.path.isdir(rules_dir):
+            for entry in sorted(os.listdir(rules_dir))[:30]:
+                if entry.lower().endswith(".md"):
+                    full = os.path.join(rules_dir, entry)
+                    if os.path.isfile(full):
+                        candidates.append((full, False))
+        for full_path, default_always in candidates:
+            try:
+                real_file = os.path.realpath(full_path)
+                if os.path.commonpath([root_real, real_file]) != root_real:
+                    continue
+                with open(real_file, "r", encoding="utf-8", errors="replace") as fh:
+                    raw = fh.read(16384)
+                meta, body = cls._parse_frontmatter(raw)
+                if not body:
+                    continue
+                rel = os.path.relpath(real_file, root_real).replace("\\", "/")
+                globs = meta.get("globs") if isinstance(meta.get("globs"), list) else []
+                always_apply = bool(meta.get("alwaysApply", default_always and not globs))
+                rules.append({
+                    "id": rel,
+                    "source": rel,
+                    "description": str(meta.get("description") or os.path.basename(rel)),
+                    "globs": globs,
+                    "alwaysApply": always_apply,
+                    "content": body[:3000],
+                })
+            except Exception:
+                continue
+        return rules
+
+    @classmethod
+    def match_applicable_rules(
+        cls,
+        project_root: str,
+        active_files: Optional[List[str]] = None,
+        prompt_text: str = "",
+    ) -> List[Dict[str, Any]]:
+        import fnmatch
+
+        all_rules = cls.load_rules(project_root)
+        norm_files = [str(f).replace("\\", "/").lstrip("./") for f in (active_files or []) if str(f).strip()]
+        low_prompt = str(prompt_text or "").lower()
+        matched: List[Dict[str, Any]] = []
+        for rule in all_rules:
+            globs = rule.get("globs") or []
+            if rule.get("alwaysApply"):
+                matched.append({**rule, "matchReason": "alwaysApply"})
+                continue
+            matched_file = None
+            for fp in norm_files:
+                for pat in globs:
+                    clean_pat = str(pat).replace("\\", "/").lstrip("./")
+                    if fnmatch.fnmatch(fp, clean_pat) or fnmatch.fnmatch(os.path.basename(fp), clean_pat):
+                        matched_file = fp
+                        break
+                if matched_file:
+                    break
+            if matched_file:
+                matched.append({**rule, "matchReason": f"glob:{matched_file}"})
+                continue
+            # Also match explicit extensions/folders mentioned in user prompt
+            for pat in globs:
+                ext_token = str(pat).replace("*", "").strip().lower()
+                if ext_token and len(ext_token) >= 2 and ext_token in low_prompt:
+                    matched.append({**rule, "matchReason": f"prompt:{pat}"})
+                    break
+        return matched
+
+
+class SlashWorkflowManager:
+    """Discovers built-in slash actions and workspace `.ai/workflows/*.md` templates."""
+
+    BUILTIN_WORKFLOWS: Tuple[Dict[str, str], ...] = (
+        {
+            "command": "/review",
+            "title": "Code Review",
+            "description": "Audit active/staged changes for bugs, security risks, and missing tests.",
+            "template": "Review the attached workspace and recent changes for correctness, edge-case bugs, security issues, and missing test coverage. Report concrete findings with file/line citations.",
+        },
+        {
+            "command": "/test",
+            "title": "Run & Fix Tests",
+            "description": "Run workspace test suites, diagnose failures, and repair regressions.",
+            "template": "Run the project test suite using allowlisted commands, inspect any failing tests, and propose minimal verified fixes.",
+        },
+        {
+            "command": "/fix",
+            "title": "Diagnose & Repair",
+            "description": "Inspect diagnostics/problems and repair broken symbols or runtime errors.",
+            "template": "Inspect fast_diagnostics and relevant source files to identify and fix the root cause with minimal changes.",
+        },
+        {
+            "command": "/explain",
+            "title": "Architecture Walkthrough",
+            "description": "Trace symbols, call graph, and data flow for the target component.",
+            "template": "Inspect the relevant files and call graph in this project and explain the execution flow, ownership boundaries, and key symbols clearly.",
+        },
+        {
+            "command": "/refactor",
+            "title": "Clean Refactor",
+            "description": "Deduplicate logic and simplify complex functions without changing behavior.",
+            "template": "Inspect duplication and complexity in the target files, propose an isolated refactor, and verify existing tests continue to pass.",
+        },
+        {
+            "command": "/compact",
+            "title": "Compact Context",
+            "description": "Summarize earlier coding conversation turns to free context window budget.",
+            "template": "__ACTION_COMPACT__",
+        },
+    )
+
+    @classmethod
+    def list_workflows(cls, project_root: str = "") -> List[Dict[str, Any]]:
+        items: List[Dict[str, Any]] = [
+            {**item, "source": "builtin"} for item in cls.BUILTIN_WORKFLOWS
+        ]
+        if not project_root or not os.path.isdir(project_root):
+            return items
+        root_real = os.path.realpath(project_root)
+        wf_dir = os.path.join(root_real, ".ai", "workflows")
+        if os.path.isdir(wf_dir):
+            for entry in sorted(os.listdir(wf_dir))[:30]:
+                if not entry.lower().endswith(".md"):
+                    continue
+                full = os.path.join(wf_dir, entry)
+                if not os.path.isfile(full):
+                    continue
+                try:
+                    real_file = os.path.realpath(full)
+                    if os.path.commonpath([root_real, real_file]) != root_real:
+                        continue
+                    with open(real_file, "r", encoding="utf-8", errors="replace") as fh:
+                        raw = fh.read(8192).strip()
+                    meta, body = ScopedRulesManager._parse_frontmatter(raw)
+                    slug = os.path.splitext(entry)[0].strip().lower().replace(" ", "-")
+                    items.append({
+                        "command": f"/{slug}",
+                        "title": str(meta.get("title") or slug),
+                        "description": str(meta.get("description") or f"Workspace workflow from .ai/workflows/{entry}"),
+                        "template": body[:4000],
+                        "source": f".ai/workflows/{entry}",
+                    })
+                except Exception:
+                    continue
+        return items
+
+
+def estimate_coding_context_budget(
+    messages: List[Dict[str, Any]],
+    rules_chars: int = 0,
+    max_tokens: int = 128000,
+) -> Dict[str, Any]:
+    total_chars = max(0, int(rules_chars))
+    for msg in messages or []:
+        if isinstance(msg, dict):
+            total_chars += len(str(msg.get("content") or "")) + 24
+    est_tokens = max(1, (total_chars + 3) // 4) if total_chars else 0
+    pct = min(100.0, round((est_tokens / float(max(1, max_tokens))) * 100.0, 1))
+    return {
+        "estimatedTokens": est_tokens,
+        "maxTokens": max_tokens,
+        "usagePercent": pct,
+        "messageCount": len(messages or []),
+        "needsCompaction": pct >= 70.0,
+    }
+
+
+def compact_coding_messages(
+    messages: List[Dict[str, Any]],
+    keep_recent: int = 6,
+) -> Dict[str, Any]:
+    clean = [m for m in (messages or []) if isinstance(m, dict)]
+    if len(clean) <= keep_recent:
+        return {
+            "compacted": False,
+            "summary": "",
+            "messages": clean,
+            "removedCount": 0,
+        }
+    head = clean[:-keep_recent]
+    tail = clean[-keep_recent:]
+    summary_parts: List[str] = []
+    for item in head:
+        role = str(item.get("role") or "user").upper()
+        text = re.sub(r"\s+", " ", str(item.get("content") or "")).strip()
+        if text:
+            summary_parts.append(f"- {role}: {text[:220]}")
+    summary_text = "## Compacted Conversation Summary\n" + "\n".join(summary_parts[-12:])
+    compacted_messages = [
+        {"role": "assistant", "content": summary_text},
+        *tail,
+    ]
+    return {
+        "compacted": True,
+        "summary": summary_text,
+        "messages": compacted_messages,
+        "removedCount": len(head),
+    }
+
 

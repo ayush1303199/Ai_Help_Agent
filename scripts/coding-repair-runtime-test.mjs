@@ -370,7 +370,7 @@ try {
   await act(async () => terminalRoot.unmount());
 
   // RC2.47.4.8: Terminal Copy All transcript preservation suite
-  const { buildTerminalTranscript } = await vite.ssrLoadModule('/src/features/coding/WorkspaceTerminalPanel.tsx');
+  const { buildTerminalTranscript } = await vite.ssrLoadModule('/src/features/coding/terminalTranscript.ts');
 
   // 1. Empty terminal safe behavior
   const emptyTranscript = buildTerminalTranscript({

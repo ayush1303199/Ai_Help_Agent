@@ -100,9 +100,44 @@ class BrowserVerifier {
     return this._evidenceRecords.get(taskId) || [];
   }
 
-  async evaluateBrowserOrFallback({ port, route = '/', host = '127.0.0.1', expectedStatus = 200, timeoutMs = 3000, browserAvailable = false }) {
-    if (browserAvailable && typeof this._runLiveBrowserInspection === 'function') {
-      return this._runLiveBrowserInspection({ port, route, host, expectedStatus, timeoutMs });
+  setLiveBrowserInspector(inspectorFn) {
+    this._runLiveBrowserInspection = typeof inspectorFn === 'function' ? inspectorFn : null;
+  }
+
+  hasLiveBrowserInspector() {
+    return typeof this._runLiveBrowserInspection === 'function';
+  }
+
+  async evaluateBrowserOrFallback({
+    port,
+    route = '/',
+    host = '127.0.0.1',
+    expectedStatus = 200,
+    timeoutMs = 5000,
+    browserAvailable = undefined,
+    clickSelector = '',
+    fillSelector = '',
+    fillValue = '',
+    waitForSelector = '',
+    actions = [],
+    captureScreenshot = true,
+  }) {
+    const shouldUseLiveBrowser = browserAvailable === true
+      || (browserAvailable !== false && typeof this._runLiveBrowserInspection === 'function');
+    if (shouldUseLiveBrowser && typeof this._runLiveBrowserInspection === 'function') {
+      return this._runLiveBrowserInspection({
+        port,
+        route,
+        host,
+        expectedStatus,
+        timeoutMs,
+        clickSelector,
+        fillSelector,
+        fillValue,
+        waitForSelector,
+        actions: Array.isArray(actions) ? actions.slice(0, 12) : [],
+        captureScreenshot: captureScreenshot !== false,
+      });
     }
 
     const endpointResult = await this.verifyEndpoint({ port, route, host, expectedStatus, timeoutMs });

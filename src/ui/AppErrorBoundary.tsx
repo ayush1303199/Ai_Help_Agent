@@ -18,6 +18,13 @@ export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorB
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error('[UI] Unhandled renderer error', error, info.componentStack);
+    if (typeof window !== 'undefined') {
+      (window as unknown as Record<string, unknown>).__lastUiError = {
+        message: error?.message || String(error),
+        stack: error?.stack || null,
+        componentStack: info?.componentStack || null,
+      };
+    }
   }
 
   private recover = () => {

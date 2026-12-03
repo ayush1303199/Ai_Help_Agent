@@ -150,6 +150,7 @@ export function useWorkspaceTerminal({
   const [history, setHistory] = useState<string[]>([]);
   const [historyIndex, setHistoryIndex] = useState<number>(-1);
   const [virtualCwd, setVirtualCwd] = useState<string>('.');
+  const [activeServiceId, setActiveServiceId] = useState<string | null>(null);
 
   // Monotonically increasing execution tickets and project identity tracking
   const executionSeqRef = useRef<number>(0);
@@ -174,6 +175,7 @@ export function useWorkspaceTerminal({
       setBusy(false);
       setHistory([]);
       setHistoryIndex(-1);
+      setActiveServiceId(null);
     }
   }, [projectRoot]);
 
@@ -284,6 +286,7 @@ export function useWorkspaceTerminal({
         if (!isAlive) {
           cancelled = true;
           clearInterval(interval);
+          setActiveServiceId(null);
         }
       } catch {
         // ignore background poll errors
@@ -303,6 +306,7 @@ export function useWorkspaceTerminal({
       activeStreamRef.current.cancel();
       activeStreamRef.current = null;
     }
+    setActiveServiceId(null);
     if (typeof window !== 'undefined' && window.electronAPI?.stopAllDeveloperRuntimeServices) {
       try {
         await window.electronAPI.stopAllDeveloperRuntimeServices();
@@ -311,6 +315,20 @@ export function useWorkspaceTerminal({
       }
     }
     append('[STOP]', 'Terminated running service.', '^C');
+  };
+
+  const sendServiceInput = async (stdinText: string) => {
+    if (!activeServiceId || typeof window === 'undefined' || !window.electronAPI?.writeDeveloperRuntimeServiceStdin) {
+      return false;
+    }
+    try {
+      await window.electronAPI.writeDeveloperRuntimeServiceStdin(activeServiceId, stdinText, true);
+      append('[STDIN]', stdinText);
+      return true;
+    } catch (error) {
+      append('[ERROR]', error instanceof Error ? error.message : String(error));
+      return false;
+    }
   };
 
   const runCommand = async (rawCommand = command) => {
@@ -586,6 +604,7 @@ export function useWorkspaceTerminal({
           const output = [rawStdout, rawStderr].filter(Boolean).join('\n');
           const entryId = append(rawStderr && !rawStdout ? '[ERR]' : '', output, trimmed);
           if (isService && (serviceId || workerId)) {
+            if (serviceId) setActiveServiceId(serviceId);
             startStreamingWorkerOutput(serviceId, workerId, entryId);
           }
         } else {
@@ -627,7 +646,9 @@ export function useWorkspaceTerminal({
     command,
     setCommand,
     busy,
+    activeServiceId,
     runCommand,
+    sendServiceInput,
     stopActiveService,
     displayRoot,
     displayCwd,

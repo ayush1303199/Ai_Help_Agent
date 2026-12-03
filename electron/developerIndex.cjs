@@ -608,9 +608,40 @@ function decodedVector(encoded) {
   return Int8Array.from(Buffer.from(encoded, 'base64'));
 }
 
+function offlineDenseHashEmbedding(text, dim = 256) {
+  const vec = new Float32Array(dim);
+  const tokens = String(text || '').match(/[A-Za-z_][A-Za-z0-9_]*|\d+/g) || [];
+  for (let tIdx = 0; tIdx < Math.min(tokens.length, 400); tIdx += 1) {
+    const raw = tokens[tIdx];
+    const parts = raw.match(/[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|\d+/g) || [raw];
+    const features = [raw.toLowerCase(), ...parts.map((p) => p.toLowerCase())];
+    for (const feat of features) {
+      if (feat.length < 2) continue;
+      const hash = crypto.createHash('blake2b512').update(feat).digest();
+      const idx = hash.readUInt32LE(0) % dim;
+      const sign = (hash[4] & 1) === 0 ? 1 : -1;
+      vec[idx] += sign;
+    }
+  }
+  let sqSum = 0;
+  for (let i = 0; i < dim; i += 1) sqSum += vec[i] * vec[i];
+  const norm = Math.sqrt(sqSum);
+  const arr = new Array(dim);
+  for (let i = 0; i < dim; i += 1) arr[i] = norm > 1e-8 ? vec[i] / norm : 0;
+  return encodeVector(arr);
+}
+
 async function embedTexts(texts) {
   if (!texts.length) return [];
-  const extractor = await getSemanticPipeline();
+  let extractor;
+  try {
+    extractor = await getSemanticPipeline();
+  } catch (pipelineError) {
+    if (semanticConfiguration?.createPipeline) {
+      throw pipelineError;
+    }
+    return texts.map((text) => offlineDenseHashEmbedding(text));
+  }
   const embeddings = [];
   for (let offset = 0; offset < texts.length; offset += SEMANTIC_BATCH_SIZE) {
     const batch = texts.slice(offset, offset + SEMANTIC_BATCH_SIZE);

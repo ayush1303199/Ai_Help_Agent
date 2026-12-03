@@ -183,6 +183,7 @@ export function WorkspaceBrowserPanel({
   const addressContainerRef = useRef<HTMLDivElement>(null);
   const addressInputRef = useRef<HTMLInputElement>(null);
   const browserViewRef = useRef<ElectronBrowserViewElement | null>(null);
+  const browserViewDomReadyRef = useRef(false);
   const currentUrlRef = useRef(url);
   const lastInitialUrlRef = useRef(initialUrl);
   const browserFrameSandbox = (() => {
@@ -320,8 +321,18 @@ export function WorkspaceBrowserPanel({
       return undefined;
     }
 
+    const safeBrowserViewCall = <T,>(fn: () => T, fallback: T): T => {
+      if (!browserViewDomReadyRef.current) return fallback;
+      try {
+        return fn();
+      } catch {
+        return fallback;
+      }
+    };
+
     const handleNavigation = (event: Event) => {
-      const targetUrl = (event as Event & { url?: string }).url || browserView.getURL();
+      const targetUrl = (event as Event & { url?: string }).url
+        || safeBrowserViewCall(() => browserView.getURL(), '');
       if (!targetUrl) return;
 
       try {
@@ -337,12 +348,20 @@ export function WorkspaceBrowserPanel({
     };
     const handleStartLoading = () => setIsLoading(true);
     const syncHistory = () => {
-      setCanGoBack(typeof browserView.canGoBack === 'function' && browserView.canGoBack());
-      setCanGoForward(typeof browserView.canGoForward === 'function' && browserView.canGoForward());
+      setCanGoBack(
+        Boolean(safeBrowserViewCall(() => typeof browserView.canGoBack === 'function' && browserView.canGoBack(), false)),
+      );
+      setCanGoForward(
+        Boolean(safeBrowserViewCall(() => typeof browserView.canGoForward === 'function' && browserView.canGoForward(), false)),
+      );
     };
     const handleStopLoading = () => {
       setIsLoading(false);
       syncHistory();
+    };
+    const handleDomReady = () => {
+      browserViewDomReadyRef.current = true;
+      handleStopLoading();
     };
     const handleLoadFailure = (event: Event) => {
       const failure = event as Event & {
@@ -356,25 +375,33 @@ export function WorkspaceBrowserPanel({
     };
     const handlePageTitle = (event: Event) => {
       const title = (event as Event & { title?: string }).title;
-      const currentUrl = browserView.getURL();
+      const currentUrl = safeBrowserViewCall(() => browserView.getURL(), '');
       if (title && currentUrl) onUrlChange?.(currentUrl, title);
     };
 
+    browserViewDomReadyRef.current = false;
     browserView.addEventListener('did-navigate', handleNavigation);
     browserView.addEventListener('did-navigate-in-page', handleNavigation);
     browserView.addEventListener('did-start-loading', handleStartLoading);
     browserView.addEventListener('did-stop-loading', handleStopLoading);
-    browserView.addEventListener('dom-ready', handleStopLoading);
+    browserView.addEventListener('dom-ready', handleDomReady);
     browserView.addEventListener('did-fail-load', handleLoadFailure);
     browserView.addEventListener('page-title-updated', handlePageTitle);
-    if (!browserView.isLoading()) setIsLoading(false);
+    try {
+      const readyLoading = browserView.isLoading();
+      browserViewDomReadyRef.current = true;
+      if (!readyLoading) setIsLoading(false);
+    } catch {
+      // Wait for dom-ready before invoking imperative WebViewElement methods
+    }
 
     return () => {
+      browserViewDomReadyRef.current = false;
       browserView.removeEventListener('did-navigate', handleNavigation);
       browserView.removeEventListener('did-navigate-in-page', handleNavigation);
       browserView.removeEventListener('did-start-loading', handleStartLoading);
       browserView.removeEventListener('did-stop-loading', handleStopLoading);
-      browserView.removeEventListener('dom-ready', handleStopLoading);
+      browserView.removeEventListener('dom-ready', handleDomReady);
       browserView.removeEventListener('did-fail-load', handleLoadFailure);
       browserView.removeEventListener('page-title-updated', handlePageTitle);
     };
@@ -393,8 +420,12 @@ export function WorkspaceBrowserPanel({
       }
       return;
     }
-    if (isElectron && browserViewRef.current) {
-      browserViewRef.current.reload();
+    if (isElectron && browserViewRef.current && browserViewDomReadyRef.current) {
+      try {
+        browserViewRef.current.reload();
+      } catch {
+        setBrowserViewKey((previousKey) => previousKey + 1);
+      }
     } else {
       setBrowserViewKey((previousKey) => previousKey + 1);
     }
@@ -403,25 +434,33 @@ export function WorkspaceBrowserPanel({
 
   const handleBack = () => {
     const browserView = browserViewRef.current;
-    if (
-      browserView &&
-      typeof browserView.canGoBack === 'function' &&
-      browserView.canGoBack() &&
-      typeof browserView.goBack === 'function'
-    ) {
-      browserView.goBack();
+    if (!browserView || !browserViewDomReadyRef.current) return;
+    try {
+      if (
+        typeof browserView.canGoBack === 'function' &&
+        browserView.canGoBack() &&
+        typeof browserView.goBack === 'function'
+      ) {
+        browserView.goBack();
+      }
+    } catch {
+      // Ignore transient unready webview calls
     }
   };
 
   const handleForward = () => {
     const browserView = browserViewRef.current;
-    if (
-      browserView &&
-      typeof browserView.canGoForward === 'function' &&
-      browserView.canGoForward() &&
-      typeof browserView.goForward === 'function'
-    ) {
-      browserView.goForward();
+    if (!browserView || !browserViewDomReadyRef.current) return;
+    try {
+      if (
+        typeof browserView.canGoForward === 'function' &&
+        browserView.canGoForward() &&
+        typeof browserView.goForward === 'function'
+      ) {
+        browserView.goForward();
+      }
+    } catch {
+      // Ignore transient unready webview calls
     }
   };
 

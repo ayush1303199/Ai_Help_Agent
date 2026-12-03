@@ -837,6 +837,11 @@ export function useCodingAgentController({
       ? `${requestText}\n\nWorkspace resolution: ${workspaceResolution}`
       : requestText;
     if (!question || streaming || busy) return;
+    if (requestText.toLowerCase() === '/compact' && !workspaceResolution) {
+      setInput('');
+      await compactConversation();
+      return;
+    }
     let currentProjectRoot = projectRoot;
     let currentScope = path;
     const projectContinuation: string | null = null;
@@ -1702,7 +1707,18 @@ export function useCodingAgentController({
             },
           };
         },
-        onToken: () => undefined,
+        onToken: (chunk: string) => {
+          if (!chunk) return;
+          setMessages((previous) => previous.map((message) => (
+            message.requestId === requestId
+              ? {
+                  ...message,
+                  content: `${message.content || ''}${chunk}`,
+                  streaming: true,
+                }
+              : message
+          )));
+        },
         onDiffPreview: (preview: CodingDiffPreviewEvent) => {
           let combinedDiff = preview.diff;
           if (preview.filePath && !preview.isFinal) {
@@ -2763,6 +2779,132 @@ export function useCodingAgentController({
     }
   };
 
+  const submitInlineDiffProposal = async (targetFilePath: string, rawDiff: string, summary?: string) => {
+    const trimmed = String(rawDiff || '').trim();
+    if (!trimmed) {
+      onError('Inline edit did not produce any diff to propose.');
+      return;
+    }
+    const files = parseUnifiedDiff(trimmed);
+    if (files.length === 0) {
+      onError('Inline edit output is not a valid unified diff.');
+      return;
+    }
+    const readPaths = [...new Set(files
+      .filter((file) => file.operation !== 'create' && file.operation !== 'delete_directory')
+      .map((file) => file.sourcePath || file.path))];
+
+    setBusy(true);
+    try {
+      const latestFiles = await Promise.all(readPaths.map(async (itemPath) => {
+        if (window.electronAPI) {
+          return {
+            path: itemPath,
+            content: (await window.electronAPI.readDeveloperFile(itemPath)).content,
+          };
+        }
+        const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/read-file?path=${encodeURIComponent(itemPath)}`);
+        if (!res.ok) throw new Error(`Could not read file for proposal verification: ${itemPath}`);
+        const data = (await res.json()) as { content?: string };
+        return { path: itemPath, content: String(data.content || '') };
+      }));
+
+      for (const file of files) {
+        if (file.operation !== 'delete_directory') {
+          const sourceContent = latestFiles.find((item) => item.path === (file.sourcePath || file.path))?.content || '';
+          if (!validateUnifiedFile(file.lines, sourceContent)) {
+            throw new Error(`Inline diff for "${file.path}" no longer matches the current file on disk.`);
+          }
+        }
+      }
+
+      const snapshots = await Promise.all(latestFiles.map(async (file) => ({
+        path: file.path,
+        hash: await hashDeveloperContent(file.content),
+      })));
+
+      const requestId = crypto.randomUUID();
+      let proposalTurnId: string = requestId;
+      if (window.electronAPI?.beginDeveloperConversation) {
+        try {
+          const started = await window.electronAPI.beginDeveloperConversation(
+            summary || `Inline editor edit for ${targetFilePath}`,
+            path,
+            null,
+          );
+          if (started?.turnId) proposalTurnId = started.turnId;
+        } catch {
+          // continue cleanly with generated turn id if conversation hook unavailable
+        }
+      }
+
+      const registered = window.electronAPI
+        ? await window.electronAPI.createDeveloperProposal(
+          trimmed,
+          snapshots,
+          null,
+          path,
+          proposalTurnId,
+          null,
+          null,
+        )
+        : {
+          id: `proposal-${Date.now()}`,
+          proposalId: undefined,
+          manifestHash: undefined,
+          state: 'awaiting_approval',
+          lifecycleState: 'WAITING_FOR_APPROVAL',
+          attemptNumber: 1,
+          maxAttempts: 1,
+          attemptLabel: 'attempt 1 of 1',
+          repairAvailable: false,
+          autoRepairEnabled: false,
+          autoRepairAuthorized: false,
+          autoRepairBlockedReason: null,
+          reviewFlags: [],
+          runtime: null,
+        };
+
+      setProposal({
+        id: registered.id,
+        proposalId: registered.proposalId,
+        requestId,
+        manifestHash: registered.manifestHash,
+        state: registered.state,
+        lifecycleState: registered.lifecycleState,
+        repairAttempt: 0,
+        attemptNumber: registered.attemptNumber || 1,
+        maxAttempts: registered.maxAttempts || 1,
+        attemptLabel: registered.attemptLabel || 'attempt 1 of 1',
+        repairAvailable: false,
+        autoRepairEnabled: false,
+        autoRepairAuthorized: false,
+        autoRepairBlockedReason: null,
+        reviewFlags: registered.reviewFlags || [],
+        files,
+        raw: trimmed,
+        searchedFiles: readPaths,
+        snapshots,
+        verification: null,
+        outcome: null,
+        error: null,
+        runtime: registered.runtime || null,
+      });
+      setMessages((previous) => [
+        ...previous,
+        {
+          role: 'assistant',
+          content: `Prepared an inline edit proposal for \`${targetFilePath}\`${summary ? ` (${summary})` : ''}. Review and approve it before writing to disk.`,
+        },
+      ]);
+      onStatus(`Inline edit proposal created for ${targetFilePath}; awaiting approval.`);
+    } catch (error) {
+      onError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const applyProposal = async (targetProposal: CodingProposal | null = proposal) => {
     if (!targetProposal?.id || !window.electronAPI) return;
     setBusy(true);
@@ -2930,6 +3072,36 @@ export function useCodingAgentController({
     setAutoRepairChoice(false);
     setPath('.');
   };
+
+  const compactConversation = useCallback(async () => {
+    if (messages.length <= 4) return;
+    try {
+      const response = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/compact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: messages.map(({ role, content }) => ({ role, content })),
+          keepRecent: 4,
+        }),
+      });
+      if (!response.ok) return;
+      const data = (await response.json()) as { compacted?: boolean; messages?: Array<{ role: 'user' | 'assistant'; content: string }> };
+      if (data.compacted && Array.isArray(data.messages)) {
+        setMessages(data.messages.map((m) => ({
+          id: crypto.randomUUID(),
+          role: m.role === 'user' ? 'user' : 'assistant',
+          content: String(m.content || ''),
+        })));
+      }
+    } catch {
+      // keep existing conversation intact if backend unavailable
+    }
+  }, [messages]);
+
+  const restoreCheckpointTurn = useCallback((turnIndex: number) => {
+    const keepCount = Math.max(0, Math.min(messages.length, Number(turnIndex) || 0));
+    setMessages((previous) => previous.slice(0, keepCount));
+  }, [messages.length]);
 
   const cancelActiveRequest = () => {
     const workflowAbortController = workflowAbortControllerRef.current;
@@ -3136,11 +3308,15 @@ export function useCodingAgentController({
       onRejectProposal: () => void rejectProposal(),
       onApplyProposal: () => void applyProposal(),
       onApplySelectedHunks: (rawDiff: string) => void applySelectedHunks(rawDiff),
+      onSubmitInlineDiffProposal: (targetFilePath: string, rawDiff: string, summary?: string) =>
+        submitInlineDiffProposal(targetFilePath, rawDiff, summary),
       onUndoProposal: () => void undoProposal(),
       onRequestRepair: requestVerificationRepair,
       onCancelRepair: cancelVerificationRepairChain,
       onCancelRequest: cancelActiveRequest,
       onSendMessage: () => void sendMessage(), onClearMessages: clearMessages,
+      onCompactConversation: () => void compactConversation(),
+      onRestoreCheckpointTurn: restoreCheckpointTurn,
       onExecuteWorkflow: (userRequest: string, options?: { autoRepairEnabled?: boolean; maxRepairAttempts?: number }) => executeWorkflow(userRequest, options),
       onContinueWorkflow: continueWorkflow,
       conversations: conversationStates, activeConversationId: conversationId, appliedPatchLog,

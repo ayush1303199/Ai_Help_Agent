@@ -1,4 +1,4 @@
-export type WorkspaceDockTab = 'home' | 'explorer' | 'terminal' | 'history' | 'review' | 'viewer' | 'browser' | 'preview';
+export type WorkspaceDockTab = 'home' | 'explorer' | 'terminal' | 'problems' | 'debug' | 'history' | 'review' | 'viewer' | 'browser' | 'preview';
 
 export const MIN_DOCK_WIDTH = 340;
 export const MAX_DOCK_WIDTH = 850;

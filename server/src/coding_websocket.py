@@ -5,6 +5,7 @@ import copy
 import errno
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import math
@@ -54,6 +55,7 @@ from coding_intelligence import (
     UNIVERSAL_SEARCH_ROUTER,
     UNIVERSAL_DB_ENGINE,
     UNIVERSAL_EVENT_STREAM,
+    ScopedRulesManager,
     SecretProtector,
     DatabaseTargetRegistry,
     DatabasePerformanceEngine,
@@ -904,6 +906,50 @@ CODING_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "parallel_swarm",
+            "description": (
+                "Run 2 to 4 bounded specialist subagents concurrently (researcher, coder, verifier, browser) "
+                "and aggregate their findings, staged edits, and verification results into shared session memory."
+            ),
+            "parameters": {
+                "type": "object",
+                "required": ["tasks"],
+                "properties": {
+                    "goal": {
+                        "type": "string",
+                        "description": "Optional overall swarm coordination objective.",
+                    },
+                    "tasks": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 4,
+                        "items": {
+                            "type": "object",
+                            "required": ["role", "task"],
+                            "properties": {
+                                "role": {
+                                    "type": "string",
+                                    "enum": ["researcher", "coder", "verifier", "browser"],
+                                },
+                                "task": {"type": "string"},
+                                "targetPaths": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                                "route": {"type": "string"},
+                            },
+                            "additionalProperties": False,
+                        },
+                        "description": "Parallel specialist tasks to execute concurrently.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "verify_browser_route",
             "description": "Verify a running localhost/127.0.0.1 project route HTTP status and HTML/DOM response (loopback-only).",
             "parameters": {
@@ -913,6 +959,123 @@ CODING_TOOLS = [
                     "route": {"type": "string", "description": "Route path starting with '/' (default '/')."},
                     "url": {"type": "string", "description": "Optional full http://127.0.0.1:PORT/path URL."},
                     "expectedStatus": {"type": "integer", "description": "Expected HTTP status code (default 200)."},
+                    "clickSelector": {"type": "string", "description": "Optional CSS selector to click inside the headless browser."},
+                    "fillSelector": {"type": "string", "description": "Optional CSS selector for input/textarea to populate."},
+                    "fillValue": {"type": "string", "description": "Optional text value to type into fillSelector."},
+                    "waitForSelector": {"type": "string", "description": "Optional CSS selector to wait for after load."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_interact",
+            "description": (
+                "Run a multi-step interactive browser flow on a localhost URL/port (click, fill, type, select, press, wait, scroll) "
+                "and capture DOM summary, console/load errors, and screenshot evidence."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                    "route": {"type": "string"},
+                    "url": {"type": "string"},
+                    "expectedStatus": {"type": "integer"},
+                    "actions": {
+                        "type": "array",
+                        "maxItems": 12,
+                        "items": {
+                            "type": "object",
+                            "required": ["type"],
+                            "properties": {
+                                "type": {"type": "string", "enum": ["click", "fill", "type", "select", "press", "wait", "scroll"]},
+                                "selector": {"type": "string"},
+                                "value": {"type": "string"},
+                                "key": {"type": "string"},
+                                "ms": {"type": "integer"},
+                                "y": {"type": "integer"},
+                            },
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_mcp_tools",
+            "description": "Discover configured external MCP servers and list their available tools from .mcp.json.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "call_mcp_tool",
+            "description": "Invoke a tool exposed by a configured external MCP server in .mcp.json.",
+            "parameters": {
+                "type": "object",
+                "required": ["server", "tool"],
+                "properties": {
+                    "server": {"type": "string", "description": "Configured MCP server name."},
+                    "tool": {"type": "string", "description": "Tool name exported by that MCP server."},
+                    "arguments": {"type": "object", "description": "JSON arguments object passed to tools/call."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "debug_inspect",
+            "description": (
+                "Inspect a JavaScript (.js/.mjs/.cjs) or Python (.py) script via Node V8 Inspector or Python trace "
+                "at an optional breakpoint line, returning call stack frames, local variables, and expression evaluation."
+            ),
+            "parameters": {
+                "type": "object",
+                "required": ["filePath"],
+                "properties": {
+                    "filePath": {"type": "string", "description": "Project-relative script path to debug."},
+                    "breakLine": {"type": "integer", "minimum": 1, "description": "Optional 1-based line number."},
+                    "expression": {"type": "string", "description": "Optional expression to evaluate in paused frame."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "worktree_swarm_run",
+            "description": (
+                "Create a temporary detached git worktree, test/verify candidate file changes inside that isolated worktree "
+                "using an allowlisted script, return diff and check output, and remove the temporary worktree cleanly."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "workerId": {"type": "string"},
+                    "script": {"type": "string", "description": "Optional allowlisted test/lint/build script name."},
+                    "edits": {
+                        "type": "array",
+                        "maxItems": 10,
+                        "items": {
+                            "type": "object",
+                            "required": ["filePath", "content"],
+                            "properties": {
+                                "filePath": {"type": "string"},
+                                "content": {"type": "string"},
+                            },
+                            "additionalProperties": False,
+                        },
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -1048,10 +1211,21 @@ TOOL_ALIASES: Dict[str, str] = {
     "subagent": "delegate_subagent",
     "delegate": "delegate_subagent",
     "spawn_subagent": "delegate_subagent",
+    "parallel_swarm": "parallel_swarm",
+    "swarm": "parallel_swarm",
+    "run_swarm": "parallel_swarm",
     "verify_browser_route": "verify_browser_route",
     "browser_verify": "verify_browser_route",
     "check_route": "verify_browser_route",
     "inspect_browser": "verify_browser_route",
+    "browser_interact": "browser_interact",
+    "list_mcp_tools": "list_mcp_tools",
+    "mcp_tools": "list_mcp_tools",
+    "call_mcp_tool": "call_mcp_tool",
+    "mcp_call": "call_mcp_tool",
+    "debug_inspect": "debug_inspect",
+    "dap_inspect": "debug_inspect",
+    "worktree_swarm_run": "worktree_swarm_run",
     "research_docs": "research_docs",
     "docs_search": "research_docs",
     "fetch_docs": "research_docs",
@@ -1141,7 +1315,40 @@ def resolve_tool_capability(name: str) -> Optional[str]:
     target = TOOL_ALIASES.get(norm)
     return target if target in TOOL_NAMES and TOOL_CAPABILITIES.get(target, {}).get("available") else None
 MAX_CODING_TOOL_ROUNDS = CODING_TOOL_ROUNDS
+LONG_HORIZON_TOOL_ROUNDS = 28
 MAX_AGENT_REASONING_CYCLES = 7
+
+
+def _adaptive_coding_round_limit(
+    raw_request: str,
+    semantic_task: Optional[Dict[str, Any]] = None,
+) -> int:
+    """Return bounded standard rounds (7) or adaptive long-horizon rounds (28) for complex refactors/swarms."""
+    if os.environ.get("AI_CODING_LONG_HORIZON") == "1":
+        return LONG_HORIZON_TOOL_ROUNDS
+    task = semantic_task if isinstance(semantic_task, dict) else {}
+    if task.get("swarmUsed"):
+        return LONG_HORIZON_TOOL_ROUNDS
+    normalized = str(raw_request or "").strip().lower()
+    if not normalized:
+        return MAX_CODING_TOOL_ROUNDS
+    long_horizon_markers = (
+        "migrate",
+        "migration",
+        "refactor across",
+        "multi-module",
+        "multi module",
+        "multi-file",
+        "full-stack",
+        "fullstack",
+        "end-to-end",
+        "parallel swarm",
+        "architecture overhaul",
+        "long-horizon",
+    )
+    if len(normalized) >= 240 or any(marker in normalized for marker in long_horizon_markers):
+        return LONG_HORIZON_TOOL_ROUNDS
+    return MAX_CODING_TOOL_ROUNDS
 MAX_CODING_CONVERSATION_CHARS = CODING_CONVERSATION_CHARS
 MAX_CODING_TOOL_RESULT_CHARS = CODING_TOOL_RESULT_CHARS
 MAX_CODING_FINAL_EVIDENCE_CHARS = CODING_FINAL_EVIDENCE_CHARS
@@ -6265,6 +6472,42 @@ async def _summarize_database_connection_status(
     return answer, provider
 
 
+def _summarize_pruned_coding_groups(dropped_groups: List[List[Dict[str, Any]]]) -> str:
+    """Synthesize a compact deterministic summary of pruned earlier turns so deep context is retained."""
+    if not dropped_groups:
+        return ""
+    mentioned_paths: List[str] = []
+    seen_paths: Set[str] = set()
+    tool_events: List[str] = []
+    notes: List[str] = []
+    path_pat = re.compile(r"[A-Za-z0-9_./-]+\.(?:py|ts|tsx|js|jsx|cjs|mjs|json|php|go|rs|java|sql|md)")
+    for group in dropped_groups:
+        for msg in group:
+            role = str(msg.get("role") or "")
+            raw_content = str(msg.get("content") or "")
+            for match in path_pat.findall(raw_content):
+                if match not in seen_paths and len(seen_paths) < 12:
+                    seen_paths.add(match)
+                    mentioned_paths.append(match)
+            if role == "tool":
+                tname = str(msg.get("name") or "tool")
+                ok_tag = "ok" if '"ok": true' in raw_content.lower() else ("err" if '"ok": false' in raw_content.lower() else "done")
+                entry = f"{tname}:{ok_tag}"
+                if len(tool_events) < 10:
+                    tool_events.append(entry)
+            elif role in ("user", "assistant") and raw_content.strip() and len(notes) < 4:
+                snippet = " ".join(raw_content.strip().split())[:140]
+                notes.append(f"{role}: {snippet}")
+    parts: List[str] = [f"Compacted {len(dropped_groups)} earlier turn group(s)."]
+    if mentioned_paths:
+        parts.append("Files: " + ", ".join(mentioned_paths))
+    if tool_events:
+        parts.append("Tools: " + ", ".join(tool_events))
+    if notes:
+        parts.append("Context: " + " | ".join(notes))
+    return SecretProtector.redact_text(" ".join(parts))[:900]
+
+
 def _compact_coding_conversation(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     if not isinstance(messages, list):
         raise TypeError("Coding conversation must be a list of messages.")
@@ -6397,12 +6640,27 @@ def _compact_coding_conversation(messages: List[Dict[str, Any]]) -> List[Dict[st
             if serialized_size(compacted) <= MAX_CODING_CONVERSATION_CHARS:
                 selected = tentative
 
+        dropped_groups = [
+            group
+            for index, (group, valid) in enumerate(groups)
+            if index not in selected and valid and any(m.get("role") != "system" for m in group)
+        ]
         compacted = [
             message
             for index, (group, _valid) in enumerate(groups)
             if index in selected
             for message in group
         ]
+        if dropped_groups:
+            rolling_summary = _summarize_pruned_coding_groups(dropped_groups)
+            if rolling_summary:
+                summary_msg = {"role": "system", "content": f"[Earlier Turn Memory Summary] {rolling_summary}"}
+                insert_at = 0
+                while insert_at < len(compacted) and compacted[insert_at].get("role") == "system":
+                    insert_at += 1
+                with_summary = [*compacted[:insert_at], summary_msg, *compacted[insert_at:]]
+                if serialized_size(with_summary) <= MAX_CODING_CONVERSATION_CHARS:
+                    compacted = with_summary
         fail_if_mandatory_content_exceeds_limit(compacted)
         return compacted
 
@@ -7223,7 +7481,19 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
             normalized_args["filePath"] = str(raw_fp).strip()[:CODING_MAX_PATH_CHARS]
     elif canonical_name == "delegate_subagent":
         normalized_args = SubagentCoordinator.normalize_delegation(arguments)
-    elif canonical_name == "verify_browser_route":
+    elif canonical_name == "parallel_swarm":
+        raw_tasks = arguments.get("tasks")
+        if not isinstance(raw_tasks, list) or not raw_tasks:
+            raise ValueError("INVALID_TOOL_ARGUMENTS: parallel_swarm requires a non-empty 'tasks' list")
+        normalized_tasks = [
+            SubagentCoordinator.normalize_delegation(item if isinstance(item, dict) else {})
+            for item in raw_tasks[:4]
+        ]
+        normalized_args = {
+            "tasks": normalized_tasks,
+            **({"goal": str(arguments.get("goal") or "").strip()[:400]} if arguments.get("goal") else {}),
+        }
+    elif canonical_name in ("verify_browser_route", "browser_interact"):
         if isinstance(arguments.get("port"), int) and not isinstance(arguments.get("port"), bool):
             normalized_args["port"] = arguments["port"]
         if isinstance(arguments.get("expectedStatus"), int) and not isinstance(arguments.get("expectedStatus"), bool):
@@ -7232,6 +7502,60 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
             normalized_args["route"] = str(arguments["route"]).strip()[:300]
         if arguments.get("url"):
             normalized_args["url"] = str(arguments["url"]).strip()[:CODING_MAX_PATH_CHARS]
+        for sel_key in ("clickSelector", "fillSelector", "waitForSelector"):
+            if arguments.get(sel_key):
+                normalized_args[sel_key] = str(arguments[sel_key]).strip()[:200]
+        if "fillValue" in arguments and arguments["fillValue"] is not None:
+            normalized_args["fillValue"] = str(arguments["fillValue"])[:500]
+        if canonical_name == "browser_interact" and isinstance(arguments.get("actions"), list):
+            clean_actions = []
+            for act in arguments["actions"][:12]:
+                if not isinstance(act, dict) or not act.get("type"):
+                    continue
+                item: Dict[str, Any] = {"type": str(act["type"]).strip().lower()[:20]}
+                if act.get("selector"):
+                    item["selector"] = str(act["selector"]).strip()[:200]
+                if "value" in act and act["value"] is not None:
+                    item["value"] = str(act["value"])[:500]
+                if act.get("key"):
+                    item["key"] = str(act["key"]).strip()[:40]
+                if isinstance(act.get("ms"), int):
+                    item["ms"] = max(10, min(act["ms"], 5000))
+                if isinstance(act.get("y"), int):
+                    item["y"] = act["y"]
+                clean_actions.append(item)
+            normalized_args["actions"] = clean_actions
+    elif canonical_name == "list_mcp_tools":
+        normalized_args = {}
+    elif canonical_name == "call_mcp_tool":
+        server_name = str(arguments.get("server") or arguments.get("serverName") or "").strip()[:100]
+        mcp_tool = str(arguments.get("tool") or arguments.get("toolName") or "").strip()[:120]
+        if not server_name or not mcp_tool:
+            raise ValueError("INVALID_TOOL_ARGUMENTS: call_mcp_tool requires non-empty 'server' and 'tool'.")
+        normalized_args["server"] = server_name
+        normalized_args["tool"] = mcp_tool
+        if isinstance(arguments.get("arguments"), dict):
+            normalized_args["arguments"] = arguments["arguments"]
+    elif canonical_name == "debug_inspect":
+        raw_fp = str(arguments.get("filePath") or arguments.get("relativePath") or arguments.get("path") or "").strip()[:CODING_MAX_PATH_CHARS]
+        if not raw_fp:
+            raise ValueError("INVALID_TOOL_ARGUMENTS: debug_inspect requires 'filePath'.")
+        normalized_args["filePath"] = raw_fp
+        if isinstance(arguments.get("breakLine"), int) and arguments["breakLine"] >= 1:
+            normalized_args["breakLine"] = arguments["breakLine"]
+        if arguments.get("expression"):
+            normalized_args["expression"] = str(arguments["expression"]).strip()[:500]
+    elif canonical_name == "worktree_swarm_run":
+        if arguments.get("workerId"):
+            normalized_args["workerId"] = str(arguments["workerId"]).strip()[:60]
+        if arguments.get("script"):
+            normalized_args["script"] = str(arguments["script"]).strip()[:40]
+        if isinstance(arguments.get("edits"), list):
+            clean_edits = []
+            for ed in arguments["edits"][:10]:
+                if isinstance(ed, dict) and ed.get("filePath") and isinstance(ed.get("content"), str):
+                    clean_edits.append({"filePath": str(ed["filePath"]).strip()[:CODING_MAX_PATH_CHARS], "content": ed["content"][:100000]})
+            normalized_args["edits"] = clean_edits
     elif canonical_name == "research_docs":
         if arguments.get("query"):
             normalized_args["query"] = str(arguments["query"]).strip()[:200]
@@ -7271,6 +7595,96 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
 
 async def _send(send_json, payload: Dict[str, Any]) -> None:
     await send_json(payload)
+
+
+async def _complete_coding_model_streaming(
+    send_json,
+    registry: Any,
+    config_path: Any,
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]],
+    selected_provider_id: Optional[str],
+    allow_fallback: bool,
+    request_id: str,
+    session_id: str,
+) -> Tuple[Dict[str, Any], Any, bool]:
+    """Run complete_coding_model in a worker thread and stream live token/diff frames when supported."""
+    try:
+        sig = inspect.signature(complete_coding_model)
+        supports_on_token = "on_token" in sig.parameters
+    except (TypeError, ValueError):
+        supports_on_token = False
+
+    if not supports_on_token or send_json is None:
+        final_msg, provider = await asyncio.to_thread(
+            complete_coding_model,
+            registry,
+            config_path,
+            messages,
+            tools,
+            selected_provider_id,
+            allow_fallback,
+            request_id,
+            session_id,
+        )
+        return final_msg, provider, False
+
+    loop = asyncio.get_running_loop()
+    token_queue: asyncio.Queue = asyncio.Queue()
+    emitted_chunks: List[str] = []
+    last_diff_emit_len = 0
+
+    def _on_token(delta: str) -> None:
+        if not delta:
+            return
+        safe_delta = SecretProtector.redact_text(str(delta))
+        if safe_delta:
+            loop.call_soon_threadsafe(token_queue.put_nowait, safe_delta)
+
+    async def _drain_tokens() -> None:
+        nonlocal last_diff_emit_len
+        while True:
+            chunk = await token_queue.get()
+            if chunk is None:
+                break
+            emitted_chunks.append(chunk)
+            await _send(send_json, {
+                "type": "token",
+                "requestId": request_id,
+                "content": chunk,
+            })
+            accumulated = "".join(emitted_chunks)
+            if (
+                (len(accumulated) - last_diff_emit_len >= 120 or "\n" in chunk)
+                and _is_unified_diff_response(accumulated)
+            ):
+                last_diff_emit_len = len(accumulated)
+                await _send(send_json, {
+                    "type": "diff_preview",
+                    "requestId": request_id,
+                    "diff": accumulated,
+                    "isFinal": False,
+                })
+
+    async def _run_model() -> Tuple[Dict[str, Any], Any]:
+        try:
+            return await asyncio.to_thread(
+                complete_coding_model,
+                registry,
+                config_path,
+                messages,
+                tools,
+                selected_provider_id,
+                allow_fallback,
+                request_id,
+                session_id,
+                on_token=_on_token,
+            )
+        finally:
+            loop.call_soon_threadsafe(token_queue.put_nowait, None)
+
+    (final_msg, provider), _ = await asyncio.gather(_run_model(), _drain_tokens())
+    return final_msg, provider, bool(emitted_chunks)
 
 
 def _activity_type_for_tool(tool: str) -> str:
@@ -7320,8 +7734,16 @@ def _activity_type_for_tool(tool: str) -> str:
         "delegate_subagent": "TOOL",
         "subagent": "TOOL",
         "delegate": "TOOL",
+        "parallel_swarm": "TOOL",
+        "swarm": "TOOL",
+        "run_swarm": "TOOL",
         "verify_browser_route": "VERIFYING",
         "browser_verify": "VERIFYING",
+        "browser_interact": "VERIFYING",
+        "list_mcp_tools": "TOOL",
+        "call_mcp_tool": "TOOL",
+        "debug_inspect": "VERIFYING",
+        "worktree_swarm_run": "VERIFYING",
         "research_docs": "SEARCHING",
         "docs_search": "SEARCHING",
         "web_search": "SEARCHING",
@@ -7506,9 +7928,25 @@ def _activity_target_for_tool(tool: str, arguments: Dict[str, Any]) -> str:
         sub_role = arguments.get("role") or arguments.get("specialist") or "researcher"
         sub_task = arguments.get("task") or arguments.get("objective") or "subtask"
         return _redact_activity_text(f"{sub_role}: {sub_task}", 300)
-    if tool in ("verify_browser_route", "browser_verify", "check_route", "inspect_browser"):
+    if tool in ("parallel_swarm", "swarm", "run_swarm"):
+        raw_tasks = arguments.get("tasks") if isinstance(arguments.get("tasks"), list) else []
+        roles = [str(item.get("role") or "researcher") for item in raw_tasks[:4] if isinstance(item, dict)]
+        goal = str(arguments.get("goal") or "").strip()
+        summary = f"swarm ({len(roles) or len(raw_tasks)}): {', '.join(roles) or 'specialists'}"
+        if goal:
+            summary = f"{summary} - {goal}"
+        return _redact_activity_text(summary, 300)
+    if tool in ("verify_browser_route", "browser_verify", "check_route", "inspect_browser", "browser_interact"):
         target = arguments.get("url") or arguments.get("route") or (f"port {arguments['port']}" if arguments.get("port") else "localhost route")
         return _redact_activity_text(target, 300)
+    if tool in ("list_mcp_tools", "mcp_tools"):
+        return "external MCP registry"
+    if tool in ("call_mcp_tool", "mcp_call"):
+        return _redact_activity_text(f"{arguments.get('server', 'mcp')}:{arguments.get('tool', 'tool')}", 300)
+    if tool in ("debug_inspect", "dap_inspect"):
+        return _redact_activity_text(arguments.get("filePath") or "debugger", 300)
+    if tool == "worktree_swarm_run":
+        return _redact_activity_text(arguments.get("script") or arguments.get("workerId") or "isolated git worktree", 300)
     if tool in ("research_docs", "docs_search", "fetch_docs", "web_search", "search_web", "search_docs", "fetch_web_docs"):
         target = arguments.get("query") or arguments.get("url") or arguments.get("packageName") or "documentation"
         return _redact_activity_text(target, 300)
@@ -8298,6 +8736,122 @@ async def _execute_subagent_delegation(
     }
 
 
+async def _execute_parallel_swarm(
+    *,
+    state: Dict[str, Any],
+    send_json,
+    semantic_task: Dict[str, Any],
+    registry,
+    config_path: str,
+    selected_provider_id: Optional[str],
+    request_id: str,
+    turn_id: str,
+    session_id: str,
+    project_root: str,
+    scope: Dict[str, Any],
+    parent_tool_call_id: str,
+    arguments: Dict[str, Any],
+    subagent_read_files: Dict[str, str],
+) -> Dict[str, Any]:
+    raw_tasks = arguments.get("tasks")
+    if not isinstance(raw_tasks, list) or not raw_tasks:
+        raise ValueError("INVALID_TOOL_ARGUMENTS: parallel_swarm requires a non-empty 'tasks' list")
+    bounded_tasks = [
+        SubagentCoordinator.normalize_delegation(item if isinstance(item, dict) else {})
+        for item in raw_tasks[:4]
+    ]
+    goal_text = SecretProtector.redact_text(str(arguments.get("goal") or "").strip())[:400]
+
+    async def _run_worker(worker_index: int, worker_args: Dict[str, Any]) -> Dict[str, Any]:
+        worker_call_id = f"{parent_tool_call_id}:swarm:{worker_index}"
+        outcome = await _execute_subagent_delegation(
+            state=state,
+            send_json=send_json,
+            semantic_task=semantic_task,
+            registry=registry,
+            config_path=config_path,
+            selected_provider_id=selected_provider_id,
+            request_id=request_id,
+            turn_id=turn_id,
+            session_id=session_id,
+            project_root=project_root,
+            scope=scope,
+            parent_tool_call_id=worker_call_id,
+            arguments=worker_args,
+            subagent_read_files=subagent_read_files,
+        )
+        return outcome if isinstance(outcome, dict) else {"ok": False, "data": {"role": worker_args.get("role", "researcher"), "summary": ""}}
+
+    gathered = await asyncio.gather(
+        *[_run_worker(idx, spec) for idx, spec in enumerate(bounded_tasks)],
+        return_exceptions=True,
+    )
+
+    worker_results: List[Dict[str, Any]] = []
+    merged_files: List[str] = []
+    merged_diffs: List[Dict[str, Any]] = []
+    ok_count = 0
+    failed_count = 0
+    swarm_findings = semantic_task.setdefault("swarmFindings", [])
+    for idx, outcome in enumerate(gathered):
+        spec = bounded_tasks[idx]
+        if isinstance(outcome, Exception):
+            failed_count += 1
+            worker_results.append({
+                "index": idx,
+                "role": spec.get("role", "researcher"),
+                "task": spec.get("task", ""),
+                "ok": False,
+                "error": SecretProtector.redact_text(str(outcome))[:400],
+            })
+            continue
+        data = outcome.get("data") if isinstance(outcome, dict) and isinstance(outcome.get("data"), dict) else {}
+        worker_ok = bool(outcome.get("ok", True)) if isinstance(outcome, dict) else False
+        if worker_ok:
+            ok_count += 1
+        else:
+            failed_count += 1
+        for fp in data.get("filesInspected") or []:
+            if isinstance(fp, str) and fp and fp not in merged_files:
+                merged_files.append(fp)
+        for diff_item in data.get("stagedDiffs") or []:
+            if isinstance(diff_item, dict):
+                merged_diffs.append(diff_item)
+        summary_text = SecretProtector.redact_text(str(data.get("summary") or ""))[:2000]
+        entry = {
+            "index": idx,
+            "role": str(data.get("role") or spec.get("role") or "researcher"),
+            "task": str(data.get("task") or spec.get("task") or ""),
+            "ok": worker_ok,
+            "roundsUsed": int(data.get("roundsUsed") or 0),
+            "toolsExecuted": list(data.get("toolsExecuted") or []),
+            "filesInspected": list(data.get("filesInspected") or []),
+            "summary": summary_text,
+        }
+        worker_results.append(entry)
+        if len(swarm_findings) < 20:
+            swarm_findings.append({
+                "role": entry["role"],
+                "task": entry["task"][:200],
+                "summary": summary_text[:500],
+            })
+
+    semantic_task["swarmUsed"] = True
+    return {
+        "ok": ok_count > 0,
+        "tool": "parallel_swarm",
+        "data": {
+            "goal": goal_text,
+            "workerCount": len(bounded_tasks),
+            "completedCount": ok_count,
+            "failedCount": failed_count,
+            "filesInspected": merged_files,
+            "stagedDiffs": merged_diffs,
+            "results": worker_results,
+        },
+    }
+
+
 async def _dispatch_coding_tool(
     send_json,
     action: Dict[str, Any],
@@ -8754,9 +9308,10 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 {"role": "system", "content": standalone_system},
                 *supplied[-CODING_MAX_HISTORY_MESSAGES:],
             ]
+            standalone_streamed = False
             try:
-                final_msg, _prov = await asyncio.to_thread(
-                    complete_coding_model,
+                final_msg, _prov, standalone_streamed = await _complete_coding_model_streaming(
+                    send_json,
                     registry,
                     config_path,
                     _compact_coding_conversation(standalone_messages),
@@ -8810,7 +9365,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 "requiredEvidenceSatisfied": True,
             })
             task_state["intent"]["primary"] = TaskIntent.QUESTION
-            await _send(send_json, {"type": "token", "requestId": request_id, "content": content})
+            if not standalone_streamed:
+                await _send(send_json, {"type": "token", "requestId": request_id, "content": content})
             await _send(send_json, {
                 "type": "done",
                 "requestId": request_id,
@@ -11376,7 +11932,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         "\n[AUTONOMOUS REACT TOOL-CALLING PROTOCOL]\n"
         "You operate in an autonomous ReAct (Reasoning + Acting) loop like Google Antigravity and Cursor:\n"
         "1. Thought: Reason about what information is missing, what file to read, what code to search, or what test/diagnostic to run.\n"
-        "2. Action: Call the appropriate tool (`read_file`, `list_directory`, `search_code`, `semantic_search`, `search_symbols`, `find_references`, `get_file_outline`, `find_callers`, `find_callees`, `get_call_graph`, `goto_definition`, `get_type_info`, `fast_diagnostics`, `execute_workspace_commands`, `edit_file`, `verify_browser_route`, `research_docs`, `web_search`, `save_memory`, `read_memory`, or `delegate_subagent` for bounded `researcher`/`coder`/`verifier`/`browser` specialist subtasks).\n"
+        "2. Action: Call the appropriate tool (`read_file`, `list_directory`, `search_code`, `semantic_search`, `search_symbols`, `find_references`, `get_file_outline`, `find_callers`, `find_callees`, `get_call_graph`, `goto_definition`, `get_type_info`, `fast_diagnostics`, `execute_workspace_commands`, `edit_file`, `verify_browser_route`, `browser_interact`, `list_mcp_tools`, `call_mcp_tool`, `debug_inspect`, `worktree_swarm_run`, `research_docs`, `web_search`, `save_memory`, `read_memory`, `delegate_subagent`, or `parallel_swarm`).\n"
         "3. Observation: Evaluate the returned tool result.\n"
         "4. Loop: Take multiple consecutive investigation steps dynamically until you have complete confidence and verified evidence.\n"
         "Always ground your reasoning in actual file contents."
@@ -11447,6 +12003,17 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             "Previously recorded architectural rules, decisions, and fix summaries for this project:\n"
             f"{persistent_project_memory}"
         )
+    matched_rules = ScopedRulesManager.match_applicable_rules(
+        project_root,
+        active_files=semantic_task.get("targetFiles") or [],
+        prompt_text=request,
+    )
+    if matched_rules:
+        rendered_rules = "\n".join(
+            f"- [{r['source']} ({r['matchReason']})]: {r['content'][:900]}"
+            for r in matched_rules[:8]
+        )
+        context += f"\n[SCOPED WORKSPACE RULES]\n{rendered_rules}"
     if active_database_task and semantic_task["conversationContext"].get("continuityDetected"):
         active_arguments = active_database_task.get("arguments") or {}
         context += (
@@ -11477,8 +12044,11 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
     active_provider = registry.get_active_provider() if (registry and hasattr(registry, "get_active_provider")) else None
     configured_provider_id = getattr(active_provider, "id", None)
     consecutive_no_progress = 0
+    max_coding_rounds = _adaptive_coding_round_limit(raw_request, semantic_task)
     try:
-        for round_number in range(MAX_CODING_TOOL_ROUNDS):
+        round_number = -1
+        while round_number + 1 < max_coding_rounds:
+            round_number += 1
             if round_number:
                 if semantic_task.get("status") == "REPLANNING":
                     CODING_TASK_STORE.emit_lifecycle_event(session_id, "REPLAN_STARTED", {
@@ -11619,7 +12189,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     "lsp_diagnostics",
                     "edit_file",
                     "delegate_subagent",
+                    "parallel_swarm",
                     "verify_browser_route",
+                    "browser_interact",
+                    "list_mcp_tools",
+                    "call_mcp_tool",
+                    "debug_inspect",
+                    "worktree_swarm_run",
                     "research_docs",
                     "web_search",
                     "save_memory",
@@ -12023,7 +12599,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         semantic_task,
                         project_root,
                     )
-                    if next_action and round_number < MAX_CODING_TOOL_ROUNDS - 1:
+                    if next_action and round_number < max_coding_rounds - 1:
                         calls = [{
                             "id": f"auto-credential-investigation-{round_number}",
                             "type": "function",
@@ -12058,7 +12634,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 and proposal_required
                 and (not _has_relevant_proposal_source_evidence(semantic_task) or is_no_changes_msg)
                 and not _is_clarification_response(message.get("content"))
-                and round_number < MAX_CODING_TOOL_ROUNDS - 1
+                and round_number < max_coding_rounds - 1
             ):
                 session_data = CODING_TASK_STORE.get_or_create(
                     session_id,
@@ -12162,7 +12738,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     final_message = message
                     break
                 if evidence_sufficiency["unresolved"]:
-                    if round_number < MAX_CODING_TOOL_ROUNDS - 1:
+                    if round_number < max_coding_rounds - 1:
                         conversation.append({
                             "role": "system",
                             "content": (
@@ -12202,7 +12778,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         if entry["status"] not in {"VERIFIED", "UNAVAILABLE", "NOT_APPLICABLE"}
                     ]
                     if unresolved_categories:
-                        if round_number < MAX_CODING_TOOL_ROUNDS - 1:
+                        if round_number < max_coding_rounds - 1:
                             unresolved_list = ", ".join(unresolved_categories)
                             conversation.append({
                                 "role": "system",
@@ -12224,7 +12800,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     if _is_clarification_response(message.get("content")):
                         final_message = message
                         break
-                    if round_number < MAX_CODING_TOOL_ROUNDS - 1:
+                    if round_number < max_coding_rounds - 1:
                         conversation.append({
                             "role": "system",
                             "content": (
@@ -12238,7 +12814,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     break
                 is_perf_inquiry = semantic_task["intent"].get("primary") == "PERFORMANCE_ANALYSIS"
                 perf_evidence = CODING_TASK_STORE.get_performance_evidence(session_id)
-                if is_perf_inquiry and not _has_read_file_evidence(conversation) and round_number < MAX_CODING_TOOL_ROUNDS - 1:
+                if is_perf_inquiry and not _has_read_file_evidence(conversation) and round_number < max_coding_rounds - 1:
                     session_data = CODING_TASK_STORE.get_or_create(session_id, project_root=project_root, scope=scope)
                     next_act = compute_next_best_action(session_data, intent_info, arch)
                     auto_call = _coding_tool_call_for_next_action(
@@ -12257,7 +12833,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         final_message = message
                         break
                 else:
-                    if can_execute_commands and not has_executed_workspace_commands and round_number < MAX_CODING_TOOL_ROUNDS - 1:
+                    if can_execute_commands and not has_executed_workspace_commands and round_number < max_coding_rounds - 1:
                         content_text = str(message.get("content") or "")
                         has_command_guidance = bool(re.search(r"\b(?:npm|node|yarn|pnpm|cargo|pip|python|dotnet|mvn|gradle)\s+[a-z0-9_\-\.:]+", content_text, re.IGNORECASE)) or any(
                             phrase in content_text.casefold()
@@ -12283,6 +12859,166 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             reused_tool_result_this_round = False
             if any(((call.get("function") or {}) if isinstance(call, dict) else {}).get("name") == "execute_workspace_commands" for call in calls):
                 force_workspace_command_tool = False
+
+            PARALLEL_SAFE_CODING_TOOLS = {
+                "read_file",
+                "list_directory",
+                "search_code",
+                "semantic_search",
+                "get_context",
+                "get_repository_map",
+                "search_symbols",
+                "find_references",
+                "get_file_outline",
+                "find_callers",
+                "find_callees",
+                "get_call_graph",
+                "goto_definition",
+                "get_type_info",
+                "fast_diagnostics",
+                "research_docs",
+                "web_search",
+                "read_memory",
+                "list_mcp_tools",
+                "delegate_subagent",
+                "parallel_swarm",
+            }
+            prefetched_tool_outcomes: Dict[str, Tuple[Any, bool]] = {}
+            if len(calls) > 1:
+                batch_active_names = {
+                    TOOL_ALIASES.get(
+                        str((tool.get("function") or {}).get("name") or ""),
+                        str((tool.get("function") or {}).get("name") or ""),
+                    )
+                    for tool in inspection_tools
+                }
+                parallel_specs: List[Tuple[str, str, Dict[str, Any], Dict[str, Any], str, str]] = []
+                seen_batch_call_ids: Set[str] = set()
+                for pre_idx, pre_call in enumerate(calls):
+                    pre_tc_id = str(pre_call.get("id") or f"tool-{round_number}-{pre_idx}")
+                    if pre_tc_id in seen_batch_call_ids:
+                        continue
+                    seen_batch_call_ids.add(pre_tc_id)
+                    try:
+                        pre_name, pre_args = _validate_tool_call(pre_call)
+                    except ValueError:
+                        continue
+                    if pre_name not in batch_active_names or pre_name not in PARALLEL_SAFE_CODING_TOOLS:
+                        continue
+                    if pre_name in ("list_directory", "get_repository_map"):
+                        pre_role = "Repository Explorer"
+                    elif pre_name in ("search_symbols", "find_references"):
+                        pre_role = "Dependency Tracer"
+                    else:
+                        pre_role = "Code Investigator"
+                    pre_safe_args = SecretProtector.redact_data(pre_args)
+                    pre_target = _activity_target_for_tool(pre_name, pre_args)
+                    pre_fp = _action_fingerprint(pre_name, pre_args, pre_target, project_root)
+                    pre_sig = json.dumps({"tool": pre_name, "arguments": pre_safe_args}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                    pre_repeated = any(
+                        p.get("status") == "FAILED"
+                        and (p.get("fingerprint") == pre_fp or p.get("signature") == pre_sig)
+                        and p.get("failureKnowledgeRevision") == semantic_task.get("knowledgeRevision", 0)
+                        for p in semantic_task.get("actions", [])
+                    )
+                    if pre_repeated:
+                        continue
+                    pre_cache_key = json.dumps({"name": pre_name, "arguments": pre_args}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                    if pre_cache_key in tool_result_cache:
+                        continue
+                    pre_action_id = f"{semantic_task.get('taskId')}:{semantic_task.get('turnId')}:{round_number + 1}:{pre_idx + 1}"
+                    pre_action = {
+                        "actionId": pre_action_id,
+                        "taskId": semantic_task.get("taskId"),
+                        "tool": pre_name,
+                        "arguments": pre_safe_args,
+                        "target": pre_target,
+                        "reason": f"Parallel batch gather for {semantic_task['goal']['statement']}",
+                        "expectedEvidence": None,
+                        "status": "RUNNING",
+                        "resultEvidenceIds": [],
+                        "signature": pre_sig,
+                        "fingerprint": pre_fp,
+                        "attemptCount": 1,
+                        "knowledgeRevision": int(semantic_task.get("knowledgeRevision", 0)),
+                    }
+                    parallel_specs.append((pre_tc_id, pre_name, pre_args, pre_action, pre_role, pre_action_id))
+
+                if len(parallel_specs) >= 2:
+                    CODING_TASK_STORE.emit_lifecycle_event(session_id, "PARALLEL_TOOL_FANOUT", {
+                        "taskId": semantic_task.get("taskId"),
+                        "round": round_number + 1,
+                        "count": len(parallel_specs),
+                        "tools": [spec[1] for spec in parallel_specs],
+                    })
+                    fanout_sem = asyncio.Semaphore(4)
+
+                    async def _run_parallel_spec(spec: Tuple[str, str, Dict[str, Any], Dict[str, Any], str, str]) -> Tuple[str, Any, bool]:
+                        p_tc_id, p_name, p_args, p_action, _p_role, _p_action_id = spec
+                        async with fanout_sem:
+                            try:
+                                if p_name == "delegate_subagent":
+                                    await _publish_activity_event(send_json, p_action, request_id, session_id, "STARTED")
+                                    res = await _execute_subagent_delegation(
+                                        state=state,
+                                        send_json=send_json,
+                                        semantic_task=semantic_task,
+                                        registry=registry,
+                                        config_path=config_path,
+                                        selected_provider_id=selected_provider_id,
+                                        request_id=request_id,
+                                        turn_id=str(payload.get("turnId") or request_id),
+                                        session_id=session_id,
+                                        project_root=project_root,
+                                        scope=scope,
+                                        parent_tool_call_id=p_tc_id,
+                                        arguments=p_args,
+                                        subagent_read_files=subagent_read_files,
+                                    )
+                                elif p_name == "parallel_swarm":
+                                    await _publish_activity_event(send_json, p_action, request_id, session_id, "STARTED")
+                                    res = await _execute_parallel_swarm(
+                                        state=state,
+                                        send_json=send_json,
+                                        semantic_task=semantic_task,
+                                        registry=registry,
+                                        config_path=config_path,
+                                        selected_provider_id=selected_provider_id,
+                                        request_id=request_id,
+                                        turn_id=str(payload.get("turnId") or request_id),
+                                        session_id=session_id,
+                                        project_root=project_root,
+                                        scope=scope,
+                                        parent_tool_call_id=p_tc_id,
+                                        arguments=p_args,
+                                        subagent_read_files=subagent_read_files,
+                                    )
+                                elif p_name in ("save_memory", "read_memory"):
+                                    await _publish_activity_event(send_json, p_action, request_id, session_id, "STARTED")
+                                    res = _execute_coding_memory_tool(p_name, p_args, project_root)
+                                else:
+                                    await _dispatch_coding_tool(
+                                        send_json,
+                                        p_action,
+                                        request_id,
+                                        str(payload.get("turnId") or request_id),
+                                        session_id,
+                                        p_tc_id,
+                                        p_name,
+                                        p_args,
+                                    )
+                                    res = await _wait_for_tool(state, request_id, p_tc_id)
+                                return p_tc_id, res, False
+                            except Exception as exc:
+                                return p_tc_id, exc, True
+
+                    parallel_completed = await asyncio.gather(
+                        *[_run_parallel_spec(spec) for spec in parallel_specs]
+                    )
+                    for p_tc_id, p_outcome, p_is_exc in parallel_completed:
+                        prefetched_tool_outcomes[p_tc_id] = (p_outcome, p_is_exc)
+
+            pending_vision_observations: List[tuple] = []
             for index, call in enumerate(calls):
                 tool_call_id = str(call.get("id") or f"tool-{round_number}-{index}")
                 try:
@@ -12552,7 +13288,14 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     "session_id": session_id,
                 }
                 try:
-                    if name == "delegate_subagent":
+                    if tool_call_id in prefetched_tool_outcomes:
+                        prefetched_val, prefetched_is_exc = prefetched_tool_outcomes.pop(tool_call_id)
+                        if prefetched_is_exc:
+                            raise prefetched_val
+                        result = prefetched_val
+                        if semantic_task.get("swarmUsed"):
+                            max_coding_rounds = max(max_coding_rounds, LONG_HORIZON_TOOL_ROUNDS)
+                    elif name == "delegate_subagent":
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         result = await _execute_subagent_delegation(
                             state=state,
@@ -12570,6 +13313,25 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             arguments=arguments,
                             subagent_read_files=subagent_read_files,
                         )
+                    elif name == "parallel_swarm":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = await _execute_parallel_swarm(
+                            state=state,
+                            send_json=send_json,
+                            semantic_task=semantic_task,
+                            registry=registry,
+                            config_path=config_path,
+                            selected_provider_id=selected_provider_id,
+                            request_id=request_id,
+                            turn_id=str(payload.get("turnId") or request_id),
+                            session_id=session_id,
+                            project_root=project_root,
+                            scope=scope,
+                            parent_tool_call_id=tool_call_id,
+                            arguments=arguments,
+                            subagent_read_files=subagent_read_files,
+                        )
+                        max_coding_rounds = max(max_coding_rounds, LONG_HORIZON_TOOL_ROUNDS)
                     elif name in ("save_memory", "read_memory"):
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         result = _execute_coding_memory_tool(name, arguments, project_root)
@@ -12608,8 +13370,21 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     _persist_agent_task_state(session, semantic_task, session_id, "ACTION_EXECUTED")
                     raise
                 active_activities.pop(active_activity_key, None)
+                result_for_model = result
+                if (
+                    isinstance(result, dict)
+                    and isinstance(result.get("data"), dict)
+                    and "screenshotBase64" in result["data"]
+                ):
+                    clean_data = dict(result["data"])
+                    raw_img = str(clean_data.pop("screenshotBase64") or "").strip()
+                    if raw_img.startswith("data:image/") and ";base64," in raw_img and len(raw_img) <= 3_500_000:
+                        obs_url = str(clean_data.get("url") or arguments.get("url") or "browser")
+                        pending_vision_observations.append((obs_url, raw_img))
+                    clean_data["visualSnapshotAvailable"] = bool(raw_img)
+                    result_for_model = {**result, "data": clean_data}
                 serialized = _serialize_coding_tool_result(
-                    result,
+                    result_for_model,
                     _provider_context_terms(conversation),
                 )
                 try:
@@ -13025,6 +13800,25 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         ),
                     })
 
+            if pending_vision_observations:
+                latest_url, latest_img = pending_vision_observations[-1]
+                conversation.append({
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                f"Visual screenshot captured from {latest_url}. "
+                                "Inspect layout, alignment, overlap, contrast, and visible text directly from this image."
+                            ),
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": latest_img},
+                        },
+                    ],
+                })
+
             if consecutive_no_progress >= 2 and round_number > 0:
                 if (
                     can_execute_commands
@@ -13098,7 +13892,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     ),
                 })
                 continue
-            if round_number == MAX_CODING_TOOL_ROUNDS - 1:
+            if round_number == max_coding_rounds - 1:
                 conversation.append({
                     "role": "system",
                     "content": (
@@ -13123,7 +13917,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             planned_action = compute_next_best_action(session_data, intent_info, arch)
             planned_call = _coding_tool_call_for_next_action(
                 planned_action,
-                max(0, MAX_CODING_TOOL_ROUNDS - 1),
+                max(0, max_coding_rounds - 1),
                 scope,
             )
             if planned_call:
@@ -13164,6 +13958,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             _persist_agent_task_state(session, semantic_task, session_id, "INVESTIGATION_INCOMPLETE")
             proposal_evidence_incomplete = True
 
+        final_streamed_live = False
         if not final_message or final_message.get("tool_calls"):
             task_state_context_message["content"] = (
                 "Final answer context: use this verified AgentTaskState, its evidence links, and verification results. "
@@ -13189,19 +13984,26 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     ),
                 }
             else:
-                final_message, selected_provider = await asyncio.to_thread(
-                    complete_coding_model, registry, config_path,
+                final_message, selected_provider, final_streamed_live = await _complete_coding_model_streaming(
+                    send_json,
+                    registry,
+                    config_path,
                     _coding_finalization_messages(
                         conversation,
                         proposal_required,
                         task_state=semantic_task,
-                    ), None, selected_provider_id,
-                    False, request_id, session_id,
+                    ),
+                    None,
+                    selected_provider_id,
+                    False,
+                    request_id,
+                    session_id,
                 )
                 selected_provider_id = getattr(selected_provider, "id", None) or selected_provider_id
         content = str(final_message.get("content") or "").strip()
         if not content:
             content = _format_investigation_observation_fallback(semantic_task)
+            final_streamed_live = False
         proposal_evidence_clarification = bool(
             proposal_required
             and semantic_task.get("status") == "NEEDS_CLARIFICATION"
@@ -13233,11 +14035,12 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     f"category: {', '.join(unresolved)}."
                 )
                 final_message = {"role": "assistant", "content": content}
+                final_streamed_live = False
         if proposal_required and not proposal_evidence_incomplete and not _is_clarification_response(content):
             diagnostics = [_proposal_response_shape(content)]
             if not _is_unified_diff_response(content):
-                final_message, selected_provider = await asyncio.to_thread(
-                    complete_coding_model,
+                final_message, selected_provider, final_streamed_live = await _complete_coding_model_streaming(
+                    send_json,
                     registry,
                     config_path,
                     _coding_finalization_messages(
@@ -13417,11 +14220,12 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 "diff": content,
                 "isFinal": True,
             })
-        await _send(send_json, {
-            "type": "token",
-            "requestId": request_id,
-            "content": content,
-        })
+        if not final_streamed_live:
+            await _send(send_json, {
+                "type": "token",
+                "requestId": request_id,
+                "content": content,
+            })
         if content:
             CODING_TASK_STORE.record_finding(session_id, content[:500])
         semantic_task["assistantContent"] = content

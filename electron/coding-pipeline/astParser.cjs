@@ -544,7 +544,8 @@ function parsePythonAst(relativePath, content) {
 }
 
 /**
- * Universal fallback AST and symbol extractor for general languages (.php, .go, .rs, .java, .cs).
+ * Universal fallback AST and symbol extractor for general languages
+ * (.php, .go, .rs, .java, .cs, .kt, .kts, .swift, .rb, .cpp, .cc, .c, .h).
  */
 function parseGeneralAst(relativePath, content) {
   const symbols = [];
@@ -556,42 +557,121 @@ function parseGeneralAst(relativePath, content) {
   const exports = [];
   const outline = [];
 
+  const ext = (relativePath.split('.').pop() || '').toLowerCase();
+  const isRuby = ext === 'rb';
   const lines = content.split(/\r?\n/);
+  const skipCallees = new Set(['if', 'for', 'while', 'switch', 'catch', 'fn', 'function', 'return', 'match', 'new', 'func', 'fun', 'sizeof', 'typeof']);
+  const scopeStack = [];
+  let braceDepth = 0;
+
   lines.forEach((lineText, idx) => {
     const lineNum = idx + 1;
     const trimmed = lineText.trim();
-    if (!trimmed) return;
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('#')) return;
 
-    // Class / Struct / Interface declaration
-    const structMatch = trimmed.match(/\b(class|struct|interface|trait|enum)\s+([A-Za-z_][\w]*)/);
+    const impMatch = trimmed.match(/^(?:use|import|package|require|require_relative|#include)\s+([^;{\s]+)/);
+    if (impMatch) {
+      imports.push({ source: impMatch[1], specifier: impMatch[1], path: relativePath, line: lineNum });
+    }
+
+    const structMatch = trimmed.match(/\b(?:abstract\s+|final\s+|sealed\s+|data\s+|open\s+|pub\s+|public\s+|internal\s+|private\s+)*(class|struct|interface|trait|enum|impl|protocol|actor|extension|namespace|module|object)\s+([A-Za-z_][\w:]*)(?:\s*(?:<[^>]+>)?\s*(?:extends|implements|:|<)\s*([A-Za-z_][\w\\, ]*))?/);
+    const goFnMatch = !structMatch ? trimmed.match(/^func\s+(?:\(([^)]*)\)\s+)?([A-Za-z_][\w]*)\s*\(([^)]*)\)/) : null;
+    const kotlinSwiftFnMatch = !structMatch && !goFnMatch
+      ? trimmed.match(/(?:^|\s)(?:public|private|protected|internal|override|suspend|open|final|mutating|static|async|\s)*(?:fun|func)\s+(?:<[^>]+>\s*)?([A-Za-z_][\w]*)\s*\(([^)]*)\)/)
+      : null;
+    const cppMethodMatch = !structMatch && !goFnMatch && !kotlinSwiftFnMatch
+      ? trimmed.match(/^(?:[\w:<>&*]+\s+)+([A-Za-z_][\w]*)::([A-Za-z_~][\w]*)\s*\(([^)]*)\)\s*(?:const\s*)?\{/)
+      : null;
+    const fnMatch = !structMatch && !goFnMatch && !kotlinSwiftFnMatch && !cppMethodMatch
+      ? trimmed.match(/(?:^|\s)(?:public|private|protected|static|async|pub(?:\([^)]*\))?|override|virtual|\s)*(?:fn|function|def)\s+([A-Za-z_][\w?!]*)\s*(?:\(([^)]*)\))?/)
+      : null;
+
+    let pushedScope = null;
     if (structMatch) {
       const kind = structMatch[1];
       const name = structMatch[2];
+      const parentClause = structMatch[3] ? structMatch[3].split(',')[0].trim() : null;
+      if (parentClause) {
+        inheritance.push({ child: name, parent: parentClause, kind: 'extends', path: relativePath, line: lineNum });
+      }
       const sym = { name, kind, path: relativePath, line: lineNum, endLine: lineNum, signature: `${kind} ${name}` };
-      symbols.push(sym); definitions.push(sym);
-      outline.push({ name, kind, line: lineNum, endLine: lineNum, signature: `${kind} ${name}`, children: [] });
-      return;
+      symbols.push(sym);
+      definitions.push(sym);
+      const item = { name, kind, line: lineNum, endLine: lineNum, signature: `${kind} ${name}`, children: [] };
+      if (scopeStack.length) scopeStack[scopeStack.length - 1].item.children.push(item);
+      else outline.push(item);
+      pushedScope = { name, item, sym, rubyBlock: isRuby };
+    } else if (cppMethodMatch) {
+      const owner = cppMethodMatch[1];
+      const name = cppMethodMatch[2];
+      const paramsText = cppMethodMatch[3] || '';
+      const fullName = `${owner}.${name}`;
+      const sym = { name: fullName, rawName: name, kind: 'method', parent: owner, path: relativePath, line: lineNum, endLine: lineNum, signature: `${owner}::${name}(${paramsText})` };
+      symbols.push(sym);
+      definitions.push(sym);
+      const item = { name, fullName, kind: 'method', line: lineNum, endLine: lineNum, signature: sym.signature, children: [] };
+      if (scopeStack.length) scopeStack[scopeStack.length - 1].item.children.push(item);
+      else outline.push(item);
+      pushedScope = { name: fullName, item, sym, rubyBlock: false };
+    } else if (goFnMatch || kotlinSwiftFnMatch || fnMatch) {
+      const name = goFnMatch
+        ? goFnMatch[2]
+        : (kotlinSwiftFnMatch ? kotlinSwiftFnMatch[1] : fnMatch[1]);
+      const paramsText = goFnMatch
+        ? goFnMatch[3]
+        : (kotlinSwiftFnMatch ? (kotlinSwiftFnMatch[2] || '') : (fnMatch[2] || ''));
+      const parentScope = scopeStack.length ? scopeStack[scopeStack.length - 1].name : null;
+      const fullName = parentScope ? `${parentScope}.${name}` : name;
+      const kind = parentScope ? 'method' : 'function';
+      const sym = { name: fullName, rawName: name, kind, parent: parentScope, path: relativePath, line: lineNum, endLine: lineNum, signature: `${kind} ${name}(${paramsText})` };
+      symbols.push(sym);
+      definitions.push(sym);
+      const item = { name, fullName, kind, line: lineNum, endLine: lineNum, signature: sym.signature, children: [] };
+      if (scopeStack.length) scopeStack[scopeStack.length - 1].item.children.push(item);
+      else outline.push(item);
+      pushedScope = { name: fullName, item, sym, rubyBlock: isRuby };
     }
 
-    // Function / Method declaration
-    const fnMatch = trimmed.match(/\b(?:fn|function|def|func|pub\s+fn)\s+([A-Za-z_][\w]*)\s*\(([^)]*)\)/);
-    if (fnMatch) {
-      const name = fnMatch[1];
-      const sym = { name, kind: 'function', path: relativePath, line: lineNum, endLine: lineNum, signature: `fn ${name}(${fnMatch[2] || ''})` };
-      symbols.push(sym); definitions.push(sym);
-      outline.push({ name, kind: 'function', line: lineNum, endLine: lineNum, signature: `fn ${name}(...)`, children: [] });
-      return;
-    }
-
-    // Function calls
-    for (const callMatch of trimmed.matchAll(/\b([A-Za-z_$][\w$]*)\s*\(/g)) {
+    const activeCaller = pushedScope ? pushedScope.name : (scopeStack.length ? scopeStack[scopeStack.length - 1].name : '<global>');
+    const scanText = pushedScope && trimmed.includes('{') ? trimmed.slice(trimmed.indexOf('{') + 1) : (pushedScope ? '' : trimmed);
+    for (const callMatch of scanText.matchAll(/\b([A-Za-z_$][\w$]*)\s*\(/g)) {
       const callee = callMatch[1];
-      if (!['if', 'for', 'while', 'switch', 'return', 'fn', 'function'].includes(callee)) {
-        calls.push({ caller: '<global>', callee, line: lineNum, path: relativePath });
+      if (!skipCallees.has(callee)) {
+        calls.push({ caller: activeCaller, callee, line: lineNum, path: relativePath });
         references.push({ name: callee, line: lineNum, path: relativePath });
       }
     }
+
+    if (isRuby) {
+      const indent = lineText.length - lineText.trimStart().length;
+      if (pushedScope) {
+        scopeStack.push({ ...pushedScope, startDepth: indent });
+      } else if (/^end\b/.test(trimmed) && scopeStack.length > 0 && indent <= scopeStack[scopeStack.length - 1].startDepth) {
+        const closed = scopeStack.pop();
+        closed.sym.endLine = Math.max(closed.sym.line, lineNum);
+        closed.item.endLine = Math.max(closed.item.line, lineNum);
+      }
+      return;
+    }
+
+    const opens = (trimmed.match(/\{/g) || []).length;
+    const closes = (trimmed.match(/\}/g) || []).length;
+    if (pushedScope && opens > 0) {
+      scopeStack.push({ ...pushedScope, startDepth: braceDepth });
+    }
+    braceDepth = Math.max(0, braceDepth + opens - closes);
+    while (scopeStack.length > 0 && braceDepth <= scopeStack[scopeStack.length - 1].startDepth) {
+      const closed = scopeStack.pop();
+      closed.sym.endLine = Math.max(closed.sym.line, lineNum);
+      closed.item.endLine = Math.max(closed.item.line, lineNum);
+    }
   });
+
+  while (scopeStack.length > 0) {
+    const leftover = scopeStack.pop();
+    leftover.sym.endLine = Math.max(leftover.sym.line, lines.length);
+    leftover.item.endLine = Math.max(leftover.item.line, lines.length);
+  }
 
   return {
     path: relativePath,

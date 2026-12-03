@@ -23,6 +23,8 @@ export interface WorkspaceDockProps {
   onStartResize: (e: React.MouseEvent) => void;
   explorerContent: React.ReactNode;
   terminalContent: React.ReactNode;
+  problemsContent?: React.ReactNode;
+  debugContent?: React.ReactNode;
   historyContent: React.ReactNode;
   reviewContent?: React.ReactNode;
   viewerContent?: React.ReactNode;
@@ -56,6 +58,8 @@ export function WorkspaceDock({
   onStartResize,
   explorerContent,
   terminalContent,
+  problemsContent,
+  debugContent,
   historyContent,
   reviewContent,
   viewerContent,
@@ -225,6 +229,7 @@ export function WorkspaceDock({
                     {activeTab === 'explorer' && '📁 Project Explorer'}
                     {activeTab === 'viewer' && '📄 File Viewer'}
                     {activeTab === 'terminal' && '💻 powershell.exe'}
+                    {activeTab === 'problems' && '⚠ Problems'}
                     {activeTab === 'browser' && `🌐 ${currentBrowserTitle || 'Google'}`}
                     {activeTab === 'preview' && '🌐 Browser Preview'}
                     {activeTab === 'review' && '📝 Review'}
@@ -350,6 +355,15 @@ export function WorkspaceDock({
 
             <button
               type="button"
+              onClick={() => onSelectTab('problems')}
+              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300 transition-colors text-left group"
+            >
+              <span className="text-sm opacity-80 group-hover:opacity-100">⚠️</span>
+              <span className="flex-1">Problems</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => onSelectTab('browser')}
               className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300 transition-colors text-left group"
             >
@@ -446,6 +460,21 @@ export function WorkspaceDock({
           </div>
         </div>
 
+        {/* 3b. Workspace Problems Panel */}
+        <div
+          role="tabpanel"
+          aria-hidden={activeTab !== 'problems'}
+          className={`h-full overflow-hidden flex flex-col min-h-0 ${
+            activeTab === 'problems' ? 'flex' : 'hidden'
+          }`}
+        >
+          {problemsContent || (
+            <div className="p-4 text-xs text-slate-500">
+              Problems scanner unavailable.
+            </div>
+          )}
+        </div>
+
         {/* 4. History / Background Tasks Panel */}
         <div
           role="tabpanel"
@@ -517,6 +546,18 @@ export function WorkspaceDock({
         >
           {previewContent}
         </div>
+
+        {debugContent && (
+          <div
+            role="tabpanel"
+            aria-hidden={activeTab !== 'debug'}
+            className={`h-full w-full flex-1 min-w-0 overflow-hidden flex flex-col min-h-0 ${
+              activeTab === 'debug' ? 'flex' : 'hidden'
+            }`}
+          >
+            {debugContent}
+          </div>
+        )}
       </div>
     </aside>
   );

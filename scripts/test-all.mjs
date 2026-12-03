@@ -405,7 +405,7 @@ try {
     }
   }
   for (const scenario of selectedScenarios) {
-    const result = await runChildProcess('electron', ['scripts/coding-electron-e2e.mjs', scenario], {
+    const result = await runChildProcess(process.execPath, ['scripts/coding-electron-e2e.mjs', scenario], {
       stdio: 'inherit',
       windowsHide: true,
       env: process.env,
