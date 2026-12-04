@@ -32,7 +32,7 @@ export function CodingWorkspaceLayout({
       {/* Main chat column */}
       <section
         aria-label="Coding Agent Chat and Proposals"
-        className={`flex-1 min-w-0 flex flex-col min-h-0 overflow-hidden ${
+        className={`flex-1 min-w-0 flex flex-col min-h-[240px] lg:min-h-0 overflow-hidden ${
           isDockExpanded ? 'hidden' : 'flex'
         }`}
       >

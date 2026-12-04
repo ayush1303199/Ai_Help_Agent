@@ -3901,7 +3901,18 @@ def execute_isolated_command_sync(payload: dict) -> dict:
                 raw_out = re.sub(r"^(?:Execution verified under native supervisor containment\.?|Synthetic supervisor operation acknowledged; no child process spawned\.?)\r?\n?", "", raw_out, flags=re.I).strip()
 
         cmd_ok = bool(exec_res.get("ok"))
-        cmd_exit = exec_res.get("exitCode", 0 if cmd_ok else 1)
+        if is_persistent and cmd_ok and (exec_res.get("exitCode") is None or (exec_res.get("serviceStarted") and exec_res.get("exitCode") == 0)):
+            cmd_exit = None
+        else:
+            cmd_exit = exec_res.get("exitCode", 0 if cmd_ok else 1)
+
+        supervisor_meta = None
+        if is_persistent and cmd_ok and exec_res.get("workerPid") is not None:
+            supervisor_meta = {
+                "workerPid": exec_res.get("workerPid"),
+                "workerId": worker_id,
+                "serverPid": ident.get("serverPid"),
+            }
 
         return {
             "ok": cmd_ok,
@@ -3912,6 +3923,7 @@ def execute_isolated_command_sync(payload: dict) -> dict:
             "rawStdout": raw_out,
             "rawStderr": raw_err,
             "workerPid": exec_res.get("workerPid"),
+            **({"supervisor": supervisor_meta} if supervisor_meta is not None else {}),
             "serviceStarted": is_persistent and cmd_ok,
             "executionKind": execution_kind,
             "processIsolationGate": "ALLOWED",

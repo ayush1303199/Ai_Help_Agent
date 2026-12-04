@@ -545,14 +545,14 @@ export function formatProjectRuntimeTestReceiptMessage(
   const effectiveAudit = audit || (detectedWorkspaceIssues?.length
     ? { findings: detectedWorkspaceIssues }
     : null);
-  const auditMessage = effectiveAudit
+  const isAuditUnavailable = Boolean(
+    effectiveAudit && 'status' in effectiveAudit && effectiveAudit.status === 'AUDIT_UNAVAILABLE',
+  );
+  const auditMessage = effectiveAudit && !isAuditUnavailable
     ? formatWorkspaceAudit(effectiveAudit)
-    : existingAudit
+    : existingAudit && !existingAudit.includes('AUDIT_UNAVAILABLE')
       ? existingAudit
-      : [
-          'Workspace Audit: AUDIT_UNAVAILABLE',
-          'Workspace audit details were not included in the verification response; environment and source findings could not be assessed.',
-        ].join('\n');
+      : '';
   return [receiptBody, auditMessage].filter(Boolean).join('\n\n');
 }
 

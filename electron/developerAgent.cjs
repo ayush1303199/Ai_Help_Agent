@@ -10585,7 +10585,19 @@ async function executeAutonomousCodingWorkflowApprovalAndApply({
   const isolationStatus = projectProcessIsolationStatus();
   const hostExecutionAllowed = !effectiveModularPlan
     || (isolationStatus.available === true && isolationStatus.verified === true);
-  const hasConfiguredHostChecks = typeof runCheck === 'function' && selectedChecks.length > 0;
+  let effectiveSelectedChecks = Array.isArray(selectedChecks) ? selectedChecks : [];
+  if (typeof runCheck === 'function' && effectiveSelectedChecks.length === 0 && !isRuntimeTestWorkflow && root) {
+    try {
+      const discoveredMeta = await discoverProjectMetadata(root);
+      const discoveredChecks = selectVerificationChecks(discoveredMeta || {}, [], { targetFile: userRequest });
+      if (Array.isArray(discoveredChecks) && discoveredChecks.length > 0) {
+        effectiveSelectedChecks = discoveredChecks;
+      }
+    } catch {
+      // keep empty effectiveSelectedChecks if discovery fails
+    }
+  }
+  const hasConfiguredHostChecks = typeof runCheck === 'function' && effectiveSelectedChecks.length > 0;
   let hostExecution = effectiveModularPlan
     ? !hostExecutionAllowed
       ? {

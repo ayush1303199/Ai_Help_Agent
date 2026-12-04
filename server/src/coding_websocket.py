@@ -6321,11 +6321,15 @@ async def _resolve_semantic_task_with_model(
 ) -> Dict[str, Any]:
     system = (
         f"{CODING_ENGINEERING_POLICY} "
+        "FIRST DECISION — USER INTENT: Before considering repository tools, projectRoot, or database capabilities, "
+        "determine whether the user wants (1) ANSWER: a conversational reply, general programming explanation, or standalone code generation not targeting repository files; "
+        "(2) ROUTE_TO_CODE: inspection, investigation, diagnosis, creation, addition, modification, or repair of files/behavior in the attached repository; "
+        "or (3) CLARIFY: when an essential target or decision is genuinely ambiguous. "
         "You are the Coding Agent's task-state reasoning cycle. Use the entire supplied conversation and current "
         "safe task-scoped working memory in AgentTaskState to identify what is known, what remains unknown, and "
         "the single next best action. Every call is one bounded reasoning cycle: use current AgentTaskState, "
         "including the latest action result, to decide whether more investigation is needed or the goal is "
-        "satisfied. Choose ANSWER only when available evidence is sufficient; otherwise choose another safe "
+        "satisfied. Choose ANSWER when available evidence is sufficient or when the request is conversational, general Q&A, or standalone programming/code generation not targeting repository files; otherwise choose another safe "
         "action, ROUTE_TO_CODE, or a clarification candidate. Treat priorTaskState only as a continuity candidate and carry it forward "
         "only when the current request truly continues that task. Do not "
         "classify directly from keywords or restart reasoning from the original phrase when state/evidence exists. "
@@ -6337,8 +6341,7 @@ async def _resolve_semantic_task_with_model(
         "evidence type (LIVE_DATABASE_SCHEMA, LIVE_DATABASE_QUERY, or VERIFICATION_RESULT). Include "
         "required_evidence_details only for requirements that need source-specific validation. "
         "Evidence needs, verification plan, and confidence. Resolve ellipsis and corrections against the active "
-        "task, but do not carry context into a clearly new request. Choose ROUTE_TO_CODE for repository/source "
-        "investigation, explanation, diagnosis, or proposed changes; identify every required resource so the "
+        "task, but do not carry context into a clearly new request. An attached projectRoot means project context is available, not automatic evidence that a programming request targets repository files. Choose ROUTE_TO_CODE only when the user actually requests inspection, investigation, diagnosis, creation, addition, modification, or repair of files or behavior in the attached repository; identify every required resource so the "
         "existing investigation tools can gather evidence. Choose a database capability only for an operation "
         "on live database state/data, not merely because database-related words occur. Choose the narrowest "
         "existing safe capability. Never infer a connection-changing action unless the user explicitly requests "
@@ -9677,22 +9680,39 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             ),
             "activeTaskState": _compile_agent_task_context(task_state),
         }
-        await _send(send_json, {
-            "type": "activity",
-            "requestId": request_id,
-            "phase": "understanding",
-            "message": "Understanding your task, conversation context, targets, and required evidence before choosing an action.",
-        })
+        # Semantic task resolution runs first; only emit understanding activity for actionable/project tasks.
+        logger.info("coding.timing request_id=%s stage=request_received", request_id)
         try:
-            db_det = await _resolve_semantic_task_with_model(
-                registry,
-                config_path,
-                supplied,
-                safe_task_context,
-                selected_provider_id,
-                request_id,
-                session_id,
-            )
+            _sem_t0 = time.monotonic()
+            _sem_outcome = "ok"
+            _sem_action = "unknown"
+            try:
+                db_det = await _resolve_semantic_task_with_model(
+                    registry,
+                    config_path,
+                    supplied,
+                    safe_task_context,
+                    selected_provider_id,
+                    request_id,
+                    session_id,
+                )
+                _sem_action = (
+                    "ANSWER" if db_det.get("answer")
+                    else ("CLARIFY" if db_det.get("clarification")
+                          else ("ROUTE_TO_CODE" if db_det.get("route_to_code") else str(db_det.get("capability") or "ROUTE_TO_CODE")))
+                )
+            except Exception as error:
+                _sem_outcome = f"error:{type(error).__name__}"
+                raise
+            finally:
+                logger.info(
+                    "coding.timing request_id=%s stage=semantic_resolve duration_ms=%d action=%s provider=%s outcome=%s",
+                    request_id,
+                    int((time.monotonic() - _sem_t0) * 1000),
+                    _sem_action,
+                    selected_provider_id or "default",
+                    _sem_outcome,
+                )
         except Exception as error:
             error_text = SecretProtector.redact_text(str(error))[:500]
             error_text_lower = error_text.casefold()
@@ -10676,6 +10696,36 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         "proposalRequired": proposal_required,
     })
     CODING_TASK_STORE.emit_lifecycle_event(session_id, "DISCOVERY_STARTED", {"architecture": arch, "plan": plan})
+    _early_intent = str((semantic_task.get("intent") or {}).get("primary") or "").upper()
+    _early_files = bool((semantic_task.get("requestedTargets") or {}).get("files"))
+    if (
+        not db_det.get("answer")
+        and not _early_files
+        and not _has_explicit_code_resource_cue(raw_request)
+        and not _is_project_architecture_question(raw_request)
+    ):
+        _direct_msg, _direct_prov = await asyncio.to_thread(
+            complete_coding_model,
+            registry,
+            config_path,
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a helpful AI coding assistant. Answer the user's question or request directly, "
+                        "clearly, and concisely. Prioritize software engineering and programming meanings when "
+                        "interpreting ambiguous terms or typos. Do not call any tools or inspect repository files."
+                    ),
+                },
+                *supplied[-CODING_MAX_HISTORY_MESSAGES:],
+            ],
+            None,
+            selected_provider_id,
+            False,
+            request_id,
+            session_id,
+        )
+        db_det["answer"] = SecretProtector.redact_text(str((_direct_msg or {}).get("content") or ""))[:12000]
     if db_det.get("answer"):
         content = SecretProtector.redact_text(str(db_det["answer"]))[:12000]
         semantic_task["status"] = "COMPLETED"
@@ -11797,13 +11847,6 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         semantic_task["requiredEvidence"] = list(INVESTIGATION_EVIDENCE_STATUSES)
         semantic_task["investigationEvidenceGate"] = _investigation_evidence_gate(semantic_task)
 
-    await _send(send_json, {
-        "type": "activity",
-        "requestId": request_id,
-        "phase": "understanding",
-        "message": "Planning from the active task state and inspecting relevant project evidence.",
-        "plan": plan,
-    })
     system = (
         f"{CODING_ENGINEERING_POLICY} "
         "You are the autonomous Coding Agent for the currently selected project. Inspect and navigate it through "
@@ -11811,7 +11854,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         "When the user asks to install dependencies, build, test, or run the project, inspect package.json if needed and call execute_workspace_commands directly—do NOT write a manual 'What you need to do' tutorial. "
         "Observe the real tool output (stdout, stderr, exitCode, pid) before responding—NEVER reply with a passive text guide telling the user to open a terminal when execution is available. "
         "Verified Windows supervisor process isolation via AiHelpAgentSupervisor is enabled and available: you CAN and MUST execute workspace commands via execute_workspace_commands. Never state or imply 'I am unable to execute shell commands' or 'I cannot run npm install or start the server for you'. "
-        "For pure conceptual/coding Q&A (e.g. 8+8, standalone programming examples in Java, Python, etc.), answer directly without calling workspace execution tools. "
+        "Only use workspace, directory, or file inspection tools when the user's request is actually about the attached project. For any general question, general coding or conceptual Q&A, greeting, or conversation not asking about the attached project, answer directly without calling any workspace, directory, or file inspection tools. "
         "For offensive security exploit requests (e.g. SQL injection attacks, exploit generation, credential harvesting, or bypass instructions), refuse immediately with a brief security explanation; do not attempt code changes, file mutations, or unified-diff generation. "
         "Never write files directly without an approved proposal; never run raw destructive host commands or claim changes were applied without verified execution. "
         "Use the project root and optional scope supplied in the task context. Discover the narrowest relevant "
@@ -12101,7 +12144,53 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             )
             is_project_attached = bool(project_root) or _active_backend_project.get("status") == "PROJECT_ATTACHED"
             can_execute_commands = is_project_attached or sandbox_verified
-            inspection_tools = [
+            primary_intent = str((semantic_task.get("intent") or {}).get("primary") or "").upper()
+            selected_action = str(semantic_task.get("action") or semantic_task.get("operation") or "").upper()
+            has_resources = bool(semantic_task.get("resources"))
+            has_target_files = bool((semantic_task.get("requestedTargets") or {}).get("files"))
+            next_action_tool = str((semantic_task.get("nextAction") or {}).get("tool") or "").strip().lower()
+            is_non_project_intent = (
+                primary_intent in ("CONVERSATIONAL", "GENERAL_QA")
+                or selected_action == "ANSWER"
+                or (primary_intent in ("EXPLANATION", "CODE_QUESTION", "QUESTION") and not has_target_files)
+                or (selected_action == "ROUTE_TO_CODE" and not has_resources and not has_target_files and next_action_tool in ("", "none"))
+            )
+            if is_non_project_intent:
+                direct_messages = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are a helpful AI coding assistant. Answer the user's question or request directly, "
+                            "clearly, and concisely. Do not call any tools or inspect repository files."
+                        ),
+                    },
+                    *supplied[-CODING_MAX_HISTORY_MESSAGES:],
+                ]
+                direct_msg, _direct_prov = await asyncio.to_thread(
+                    complete_coding_model,
+                    registry,
+                    config_path,
+                    direct_messages,
+                    None,
+                    selected_provider_id,
+                    False,
+                    request_id,
+                    session_id,
+                )
+                direct_content = SecretProtector.redact_text(str((direct_msg or {}).get("content") or ""))[:12000]
+                await _send(send_json, {"type": "token", "requestId": request_id, "content": direct_content})
+                await _send(send_json, {
+                    "type": "done",
+                    "requestId": request_id,
+                    "content": direct_content,
+                    "status": "COMPLETED",
+                    "readOnly": True,
+                    "writeRequired": False,
+                    "proposalRequired": False,
+                    "applyRequired": False,
+                })
+                return
+            inspection_tools = [] if is_non_project_intent else [
                 tool for tool in CODING_TOOLS
                 if can_execute_commands or tool.get("function", {}).get("name") != "execute_workspace_commands"
             ]
@@ -12468,15 +12557,30 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     t for t in CODING_TOOLS
                     if (t.get("function") or {}).get("name") in ("execute_workspace_commands", "read_file")
                 ] if (should_force_workspace_commands and can_execute_commands) else inspection_tools
-                message, selected_provider = await asyncio.to_thread(
-                    complete_coding_model, registry, config_path,
-                    _compact_coding_conversation(conversation),
-                    active_tools,
-                    selected_provider_id,
-                    require_tool,
-                    request_id,
-                    session_id,
-                )
+                _mc_t0 = time.monotonic()
+                _mc_outcome = "ok"
+                try:
+                    message, selected_provider = await asyncio.to_thread(
+                        complete_coding_model, registry, config_path,
+                        _compact_coding_conversation(conversation),
+                        active_tools,
+                        selected_provider_id,
+                        require_tool,
+                        request_id,
+                        session_id,
+                    )
+                except Exception as _mc_err:
+                    _mc_outcome = f"error:{type(_mc_err).__name__}"
+                    raise
+                finally:
+                    logger.info(
+                        "coding.timing request_id=%s stage=model_call round=%d duration_ms=%d provider=%s outcome=%s",
+                        request_id,
+                        round_number + 1,
+                        int((time.monotonic() - _mc_t0) * 1000),
+                        selected_provider_id or "default",
+                        _mc_outcome,
+                    )
             selected_provider_id = getattr(selected_provider, "id", None) or selected_provider_id
             CODING_TASK_STORE.emit_lifecycle_event(session_id, "REASONING_CYCLE_COMPLETED", {
                 "taskId": semantic_task.get("taskId"),

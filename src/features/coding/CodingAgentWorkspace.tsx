@@ -350,36 +350,10 @@ function CodingActivityTimeline({
   });
 
   const totalItems = narrationItems.length + toolItems.length;
-  if (totalItems === 0 && !busy && !streaming) return null;
+  if (totalItems === 0) return null;
 
   return (
     <div className="mt-3 space-y-2.5">
-      {(busy || streaming) && (
-        <div className="relative overflow-hidden rounded-lg border border-sky-500/30 bg-slate-900/80 px-3 py-2 shadow-sm">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="relative flex h-2 w-2">
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-sky-400 opacity-75" />
-                <span className="relative inline-flex h-2 w-2 rounded-full bg-sky-500" />
-              </span>
-              <span className="text-xs font-medium text-sky-200">
-                {streaming
-                  ? 'Generating response…'
-                  : toolItems.length > 0
-                  ? 'Investigating codebase and analyzing context…'
-                  : 'Thinking and analyzing project…'}
-              </span>
-            </div>
-            <span className="animate-wave-pulse font-mono text-[10px] uppercase tracking-wider text-sky-400/90">
-              Active
-            </span>
-          </div>
-          <div className="mt-2 h-0.5 w-full overflow-hidden rounded-full bg-slate-800">
-            <div className="h-full w-full bg-gradient-to-r from-transparent via-sky-400 to-transparent animate-wave-shimmer" />
-          </div>
-        </div>
-      )}
-
       {totalItems > 0 && (
         <details
           className="group rounded-lg border border-slate-800 bg-slate-950/70 transition-colors hover:border-slate-700/80"

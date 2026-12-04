@@ -1555,6 +1555,9 @@ export function useCodingAgentController({
     }
     setInput('');
     activeActivityExecutionRef.current = requestId;
+    if (classification.processingLevel === 'LEVEL_A_DIRECT_INTERACTION' && !workflowExecutionInProgressRef.current) {
+      setActivity([]);
+    }
     setStreaming(true);
     try {
       const transport = transportRef.current;
@@ -1624,6 +1627,7 @@ export function useCodingAgentController({
           }
         },
         onActivity: (entry) => {
+          if (activeActivityExecutionRef.current !== requestId) return;
           setActivity((previous) => upsertCodingActivity(previous, entry, requestId));
         },
         onWorkspaceCommandExecution: async (commands: string[], rationale?: string) => {
