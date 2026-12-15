@@ -1,8 +1,13 @@
-import type { CodingExecutionSettings } from './codingExecutionSettings';
+import {
+  removeWorkspaceAllowedCommand,
+  resolveEffectiveSandboxSettings,
+  type CodingExecutionSettings,
+} from './codingExecutionSettings';
 
 interface CodingExecutionSettingsControlProps {
   settings: CodingExecutionSettings;
   brokerStatus: 'unknown' | 'syncing' | 'ready' | 'unavailable' | 'unauthorized' | 'untrusted';
+  projectRoot?: string | null;
   disabled?: boolean;
   onChange: (settings: Partial<CodingExecutionSettings>) => void;
   onSynchronize: () => void;
@@ -11,10 +16,13 @@ interface CodingExecutionSettingsControlProps {
 export function CodingExecutionSettingsControl({
   settings,
   brokerStatus,
+  projectRoot = null,
   disabled = false,
   onChange,
   onSynchronize,
 }: CodingExecutionSettingsControlProps) {
+  const effectiveSandbox = resolveEffectiveSandboxSettings(settings, projectRoot);
+  const workspaceAllowPrefixes = effectiveSandbox.sandboxRules.allowRules;
   const statusLabel = {
     unknown: 'Not checked',
     syncing: 'Synchronizing…',
@@ -49,6 +57,25 @@ export function CodingExecutionSettingsControl({
           <option value="autonomous_auto_apply">Autonomous Auto-Apply &amp; Verify</option>
         </select>
       </label>
+      <label className="mt-3 block text-xs text-slate-300">
+        <span className="mb-1 block">Sandbox permission preset</span>
+        <select
+          aria-label="Sandbox permission preset"
+          value={settings.sandboxPreset}
+          onChange={(event) => {
+            const next = event.target.value;
+            onChange({
+              sandboxPreset: next === 'AUTO' || next === 'REQUEST_REVIEW' ? next : 'DEFAULT',
+            });
+          }}
+          disabled={disabled}
+          className="w-full rounded-md border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-200 outline-none focus:border-sky-400 disabled:opacity-50"
+        >
+          <option value="DEFAULT">Default (Sandboxed; ask outside)</option>
+          <option value="AUTO">Auto (Sandboxed; auto-evaluate)</option>
+          <option value="REQUEST_REVIEW">Request Review (Always ask)</option>
+        </select>
+      </label>
       <label className="mt-3 flex items-start gap-2 text-xs text-slate-300">
         <input
           type="checkbox"
@@ -76,8 +103,38 @@ export function CodingExecutionSettingsControl({
         </button>
       </div>
       <p className="mt-1 text-[10px] text-slate-500">
-        Broker readiness reflects local transport connectivity; process execution remains subject to independently verified OS isolation.
+        Safe-to-auto-run read/verification commands run automatically inside <span className="font-mono text-slate-400">APPCONTAINER_JOB_CONTAINED</span>; mutating/network commands require inline approval.
       </p>
+      {workspaceAllowPrefixes.length > 0 && (
+        <div className="mt-2.5 rounded border border-slate-800 bg-slate-950/70 p-2">
+          <p className="text-[10px] font-medium text-slate-400">Workspace allowed command prefixes</p>
+          <div className="mt-1.5 flex flex-wrap gap-1">
+            {workspaceAllowPrefixes.map((rule) => (
+              <span
+                key={rule}
+                className="inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-950/30 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300"
+              >
+                {rule}
+                <button
+                  type="button"
+                  aria-label={`Remove allowed command ${rule}`}
+                  disabled={disabled}
+                  onClick={() => {
+                    const updated = removeWorkspaceAllowedCommand(projectRoot, rule);
+                    onChange({
+                      sandboxRules: updated.sandboxRules,
+                      projectOverrides: updated.projectOverrides,
+                    });
+                  }}
+                  className="text-slate-400 hover:text-rose-300 cursor-pointer"
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
     </section>
   );
 }

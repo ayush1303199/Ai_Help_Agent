@@ -1,14 +1,14 @@
 {
   "services": {
     "http": {
-      "host": "localhost",
+      "host": "127.0.0.1",
       "port": 3001,
-      "baseUrl": "http://localhost:3001"
+      "baseUrl": "http://127.0.0.1:3001"
     },
     "websocket": {
-      "host": "localhost",
+      "host": "127.0.0.1",
       "port": 3002,
-      "baseUrl": "ws://localhost:3002"
+      "baseUrl": "ws://127.0.0.1:3002"
     },
     "codingWebsocket": {
       "host": "127.0.0.1",

@@ -12,7 +12,18 @@ import {
   validateUnifiedFile,
   formatNoChangesMessage,
 } from '../src/features/coding/codingDiff.ts';
-import { compactCodingConversation, compactCodingMessageContent } from '../src/features/coding/codingSessionStore.ts';
+import {
+  compactCodingConversation,
+  compactCodingMessageContent,
+  evictGlobalProjectCache,
+  getProjectCacheKey,
+  globalProjectCacheByKey,
+  moveSavedCodingProject,
+  removeSavedCodingProject,
+  reorderSavedCodingProjects,
+  runProjectAttachSingleFlight,
+  upsertSavedCodingProject,
+} from '../src/features/coding/codingSessionStore.ts';
 import { adaptiveCodingIdleTimeoutMs, latestCodingUserRequest } from '../src/features/coding/codingTransport.ts';
 
 const require = createRequire(import.meta.url);
@@ -319,6 +330,55 @@ assert.equal(
   const parsed = parseUnifiedDiff(validDiff);
   assert.equal(parsed.length, 1, 'Confirmed defect must parse into structured proposal');
   assert.equal(parsed[0].path, mathPath);
+}
+
+// Multi-project store persistence, deduplication, and slide/reorder helpers
+{
+  let projects = [];
+  projects = upsertSavedCodingProject(projects, 'C:\\Users\\Admin\\Downloads\\Alpha\\', '2026-01-01T00:00:00.000Z');
+  projects = upsertSavedCodingProject(projects, 'C:\\Users\\Admin\\Downloads\\Beta', '2026-01-01T00:01:00.000Z');
+  projects = upsertSavedCodingProject(projects, 'C:\\Users\\Admin\\Downloads\\Payment_Reconcile', '2026-01-01T00:02:00.000Z');
+  assert.equal(projects.length, 3);
+  assert.deepEqual(projects.map((p) => p.name), ['Alpha', 'Beta', 'Payment_Reconcile']);
+
+  // Deduplicate case-insensitively on Windows without reordering
+  projects = upsertSavedCodingProject(projects, 'c:\\users\\admin\\downloads\\alpha', '2026-01-01T00:03:00.000Z');
+  assert.equal(projects.length, 3);
+  assert.deepEqual(projects.map((p) => p.name), ['Alpha', 'Beta', 'Payment_Reconcile']);
+  assert.equal(projects[0].root, 'C:\\Users\\Admin\\Downloads\\Alpha');
+
+  // Move up / down & reorder
+  projects = moveSavedCodingProject(projects, 'C:\\Users\\Admin\\Downloads\\Payment_Reconcile', 'up');
+  assert.deepEqual(projects.map((p) => p.name), ['Alpha', 'Payment_Reconcile', 'Beta']);
+  projects = moveSavedCodingProject(projects, 'C:\\Users\\Admin\\Downloads\\Alpha', 'down');
+  assert.deepEqual(projects.map((p) => p.name), ['Payment_Reconcile', 'Alpha', 'Beta']);
+  projects = reorderSavedCodingProjects(projects, 2, 0);
+  assert.deepEqual(projects.map((p) => p.name), ['Beta', 'Payment_Reconcile', 'Alpha']);
+  projects = removeSavedCodingProject(projects, 'C:\\Users\\Admin\\Downloads\\Alpha');
+  assert.deepEqual(projects.map((p) => p.name), ['Beta', 'Payment_Reconcile']);
+}
+
+{
+  const root = makeSyntheticRoot('Ai_Help_Agent');
+  let resolveAttach;
+  const pendingAttach = runProjectAttachSingleFlight(
+    root,
+    () => new Promise((resolve) => { resolveAttach = resolve; }),
+    false,
+  );
+  evictGlobalProjectCache(root);
+  resolveAttach({ ok: true });
+  await assert.rejects(pendingAttach, /attachment was cancelled/i);
+  assert.equal(globalProjectCacheByKey.has(getProjectCacheKey(root)), false);
+}
+
+{
+  const originalRoot = 'C:\\Users\\Admin\\Desktop\\Ai_Help_Agent';
+  let projects = upsertSavedCodingProject([], 'c:\\users\\admin\\desktop\\ai_help_agent');
+  projects = upsertSavedCodingProject(projects, originalRoot, undefined, true);
+  assert.equal(projects.length, 1);
+  assert.equal(projects[0].root, originalRoot);
+  assert.equal(projects[0].name, 'Ai_Help_Agent');
 }
 
 console.log('Coding unified-diff parsing, validation, and safe fallback tests passed.');

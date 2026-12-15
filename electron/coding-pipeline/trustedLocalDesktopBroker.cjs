@@ -91,7 +91,9 @@ class TrustedLocalDesktopBroker {
     this.executeWorkspaceCommandsDelegate = executeWorkspaceCommands;
     this.projects = new Map();
     this.projectsByOwner = new Map();
+    this.authorizedProjectsByOwner = new Map();
     this.registrationGenerations = new Map();
+    this.revocationEpochs = new Map();
     this.leases = new Map();
     this.grants = new Map();
     this.server = null;
@@ -135,9 +137,19 @@ class TrustedLocalDesktopBroker {
     }
     const currentGen = (this.registrationGenerations.get(registrationOwnerId) || 0) + 1;
     this.registrationGenerations.set(registrationOwnerId, currentGen);
+    const preResolvedKey = `${registrationOwnerId}:${hashProjectRoot(root)}`;
+    const preRevocationEpoch = this.revocationEpochs.get(preResolvedKey) || 0;
 
     const canonicalRoot = await fs.realpath(root);
-    if (this.registrationGenerations.get(registrationOwnerId) !== currentGen) {
+    const rootHash = hashProjectRoot(canonicalRoot);
+    const rootKey = `${registrationOwnerId}:${rootHash}`;
+    const startRevocationEpoch = this.revocationEpochs.get(rootKey) || 0;
+    const isStale = () => (
+      this.registrationGenerations.get(registrationOwnerId) !== currentGen
+      || (this.revocationEpochs.get(rootKey) || 0) !== startRevocationEpoch
+      || (preResolvedKey === rootKey && (this.revocationEpochs.get(preResolvedKey) || 0) !== preRevocationEpoch)
+    );
+    if (isStale()) {
       return {
         projectId: null,
         rootHash: null,
@@ -150,7 +162,7 @@ class TrustedLocalDesktopBroker {
     if (!stat.isDirectory()) {
       throw brokerError('BROKER_PROJECT_UNAUTHORIZED', 'Registered project root must be a directory.', 403);
     }
-    if (this.registrationGenerations.get(registrationOwnerId) !== currentGen) {
+    if (isStale()) {
       return {
         projectId: null,
         rootHash: null,
@@ -168,7 +180,7 @@ class TrustedLocalDesktopBroker {
       }
     }
 
-    if (this.registrationGenerations.get(registrationOwnerId) !== currentGen) {
+    if (isStale()) {
       return {
         projectId: null,
         rootHash: null,
@@ -178,13 +190,18 @@ class TrustedLocalDesktopBroker {
       };
     }
 
-    const existing = this.projectsByOwner.get(registrationOwnerId);
-    const rootHash = hashProjectRoot(canonicalRoot);
-    if (existing && existing.rootHash === rootHash) {
-      existing.generation = currentGen;
-      return { projectId: existing.projectId, rootHash: existing.rootHash };
+    let ownerAuthorized = this.authorizedProjectsByOwner.get(registrationOwnerId);
+    if (!ownerAuthorized) {
+      ownerAuthorized = new Map();
+      this.authorizedProjectsByOwner.set(registrationOwnerId, ownerAuthorized);
     }
-    if (existing) this.projects.delete(existing.projectId);
+    const existingForRoot = ownerAuthorized.get(rootHash);
+    if (existingForRoot) {
+      existingForRoot.generation = currentGen;
+      this.projects.set(existingForRoot.projectId, existingForRoot);
+      this.projectsByOwner.set(registrationOwnerId, existingForRoot);
+      return { projectId: existingForRoot.projectId, rootHash: existingForRoot.rootHash };
+    }
     const project = {
       projectId: crypto.randomUUID(),
       registrationOwnerId,
@@ -193,14 +210,40 @@ class TrustedLocalDesktopBroker {
       generation: currentGen,
     };
     this.projects.set(project.projectId, project);
+    ownerAuthorized.set(rootHash, project);
     this.projectsByOwner.set(registrationOwnerId, project);
     return { projectId: project.projectId, rootHash: project.rootHash };
   }
 
   async unregisterProject(registrationOwnerId, options = {}) {
     if (!Number.isInteger(registrationOwnerId)) return false;
-    const project = this.projectsByOwner.get(registrationOwnerId);
+    const ownerAuthorized = this.authorizedProjectsByOwner.get(registrationOwnerId);
+    const activeProject = this.projectsByOwner.get(registrationOwnerId);
 
+    if (options && typeof options === 'object' && options.revoke === true && typeof options.root === 'string') {
+      const canonicalRoot = await fs.realpath(options.root).catch(() => null);
+      const fallbackHash = hashProjectRoot(path.resolve(options.root));
+      const targetHash = canonicalRoot ? hashProjectRoot(canonicalRoot) : fallbackHash;
+      const targetProject = ownerAuthorized?.get(targetHash);
+      if (!canonicalRoot && !targetProject) return false;
+      const rootKey = `${registrationOwnerId}:${targetHash}`;
+      this.revocationEpochs.set(rootKey, (this.revocationEpochs.get(rootKey) || 0) + 1);
+      if (!targetProject) return false;
+      ownerAuthorized.delete(targetHash);
+      if (ownerAuthorized.size === 0) this.authorizedProjectsByOwner.delete(registrationOwnerId);
+      if (activeProject?.projectId === targetProject.projectId) {
+        this.projectsByOwner.delete(registrationOwnerId);
+      }
+      this.projects.delete(targetProject.projectId);
+      const activeLeases = [...this.leases.values()].filter((lease) => lease.projectId === targetProject.projectId);
+      for (const lease of activeLeases) {
+        lease.cancelled = true;
+        await this.releaseLease(lease);
+      }
+      return true;
+    }
+
+    const project = activeProject;
     if (options && typeof options === 'object') {
       if (typeof options.projectId === 'string' && (!project || project.projectId !== options.projectId)) {
         return false;
@@ -215,6 +258,10 @@ class TrustedLocalDesktopBroker {
 
     if (!project) return false;
     this.projectsByOwner.delete(registrationOwnerId);
+    if (ownerAuthorized) {
+      ownerAuthorized.delete(project.rootHash);
+      if (ownerAuthorized.size === 0) this.authorizedProjectsByOwner.delete(registrationOwnerId);
+    }
     this.projects.delete(project.projectId);
     const activeLeases = [...this.leases.values()].filter((lease) => lease.projectId === project.projectId);
     for (const lease of activeLeases) {
@@ -226,6 +273,9 @@ class TrustedLocalDesktopBroker {
 
   registeredProjects() {
     const activeProjectIds = new Set([...this.projectsByOwner.values()].map((p) => p.projectId));
+    for (const ownerMap of this.authorizedProjectsByOwner.values()) {
+      for (const p of ownerMap.values()) activeProjectIds.add(p.projectId);
+    }
     return [...this.projects.values()]
       .filter((project) => activeProjectIds.has(project.projectId))
       .map(({ projectId, rootHash }) => ({ projectId, rootHash }));

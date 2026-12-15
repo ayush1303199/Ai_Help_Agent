@@ -21,6 +21,7 @@ import {
   readPersistedProviderSettings,
   writePersistedProviderSettings,
 } from '../src/config/providerPersistence.ts';
+import { clearAppState, writeAppState } from '../src/config/appStateStorage.ts';
 import { ProviderHydrationRequestError, retryProviderHydration } from '../src/config/providerHydration.ts';
 
 const groqModels = getModelsForProvider('groq');
@@ -60,6 +61,12 @@ assert.equal(
 );
 assert.equal(supportsToolCalling('gemini', 'gemini-3.6-flash'), true);
 assert.equal(supportsToolCalling('groq', 'openai/gpt-oss-20b'), true);
+assert.equal(getProviderConfig('nvidia').baseURL, 'https://integrate.api.nvidia.com/v1');
+assert.equal(getDefaultModel('nvidia'), 'nvidia/nemotron-3.5-super-vl-120b-a12b');
+assert.equal(isValidCombination('nvidia', 'nvidia/nemotron-3.5-super-vl-120b-a12b'), true);
+assert.equal(supportsToolCalling('nvidia', 'nvidia/nemotron-3.5-super-vl-120b-a12b'), true);
+assert.equal(getCapabilityState('nvidia', 'nvidia/nemotron-3.5-super-vl-120b-a12b', 'vision'), 'SUPPORTED');
+assert.equal(getCapabilityState('nvidia', 'nvidia/nemotron-3.5-super-vl-120b-a12b', 'streaming'), 'SUPPORTED');
 assert.equal(isValidCombination('custom', 'my-deployment'), true);
 assert.equal(isValidCustomProviderEndpoint('https://ai.example.com/v1'), true);
 assert.equal(isValidCustomProviderEndpoint('file:///tmp/key'), false);
@@ -78,7 +85,13 @@ class MemoryStorage {
   values = new Map();
   getItem(key) { return this.values.get(key) ?? null; }
   setItem(key, value) { this.values.set(key, value); }
+  removeItem(key) { this.values.delete(key); }
 }
+const meetingPreferenceStorage = new MemoryStorage();
+writeAppState('ai-help-agent-provider-selection:meeting', 'groq', meetingPreferenceStorage);
+assert.equal(meetingPreferenceStorage.getItem('ai-help-agent-provider-selection:meeting'), 'groq');
+clearAppState('ai-help-agent-provider-selection:meeting', meetingPreferenceStorage);
+assert.equal(meetingPreferenceStorage.getItem('ai-help-agent-provider-selection:meeting'), null);
 const storageBeforeRestart = new MemoryStorage();
 assert.equal(writePersistedProviderSettings('gemini', [{
   id: 'gemini-instance-1',
@@ -139,6 +152,8 @@ assert.deepEqual(getProviderIds(), originalIds, 'temporary provider registry ent
 const appSource = await fs.readFile(new URL('../src/App.tsx', import.meta.url), 'utf8');
 const backendAuthSource = await fs.readFile(new URL('../src/config/backendAuth.ts', import.meta.url), 'utf8');
 const serverDevSource = await fs.readFile(new URL('../scripts/server-dev.mjs', import.meta.url), 'utf8');
+const electronDevSource = await fs.readFile(new URL('../scripts/electron-dev.mjs', import.meta.url), 'utf8');
+const electronMainSource = await fs.readFile(new URL('../electron/main.cjs', import.meta.url), 'utf8');
 const providersPanel = await fs.readFile(new URL('../src/ui/ConfiguredProvidersPanel.tsx', import.meta.url), 'utf8');
 const codingTransportSource = await fs.readFile(new URL('../src/features/coding/codingTransport.ts', import.meta.url), 'utf8');
 assert.match(appSource, /getProviderIds\(\)\.map/);
@@ -176,7 +191,21 @@ assert.match(saveProviderFlow, /providerKey\.trim\(\)\s*&&\s*data\.provider\?\.h
 assert.match(backendAuthSource, /import\.meta\.env\?\.DEV/, 'browser settings access is development-only');
 assert.match(backendAuthSource, /X-Coding-Browser-Access/);
 assert.match(backendAuthSource, /requestUrl\.origin === configuredBackend\.origin/, 'browser auth is restricted to the configured backend');
-assert.match(serverDevSource, /AI_CODING_BROWSER_ACCESS: '1'/, 'the supported backend development launcher enables browser setup');
+assert.match(
+  serverDevSource,
+  /AI_CODING_BROWSER_ACCESS:\s*process\.env\.AI_CODING_BROWSER_ACCESS\s*===\s*'0'\s*\?\s*'0'\s*:\s*\(process\.env\.AI_CODING_BROWSER_ACCESS\s*\|\|\s*'1'\)/,
+  'the supported backend development launcher enables browser setup by default unless explicitly set to 0',
+);
+assert.match(
+  electronDevSource,
+  /AI_CODING_BROWSER_ACCESS:\s*process\.env\.AI_CODING_BROWSER_ACCESS\s*===\s*'0'\s*\?\s*'0'\s*:\s*\(process\.env\.AI_CODING_BROWSER_ACCESS\s*\|\|\s*'1'\)/,
+  'the desktop development launcher enables browser access by default unless explicitly set to 0',
+);
+assert.match(
+  electronMainSource,
+  /startPackagedBackend[\s\S]*AI_CODING_BROWSER_ACCESS:\s*'0'/,
+  'packaged production builds keep AI_CODING_BROWSER_ACCESS strict (0)',
+);
 assert.match(appSource, /browserDevelopment \|\| backendHasEveryProviderKey[\s\S]*\? \{\}\s*:\s*await readProviderSecrets\(\)/, 'provider hydration prefers the shared backend vault and only migrates desktop secrets when a backend key is missing');
 assert.match(appSource, /if \(!browserDevelopment\) await persistProviderSecrets\(secrets\)/, 'browser preview never persists credentials');
 assert.match(appSource, /provider\.hasApiKey === true\) continue/, 'desktop migration cannot overwrite an existing backend key with a stale local copy');

@@ -69,6 +69,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   registerDeveloperMutationConnection: (connectionId) => ipcRenderer.invoke('developer:mutation-handshake', connectionId),
   attachDeveloperProject: (projectRoot) => ipcRenderer.invoke('developer:project-attach', { projectRoot }),
   clearDeveloperProject: () => ipcRenderer.invoke('developer:clear-project'),
+  revokeDeveloperProject: (projectRoot) => ipcRenderer.invoke('developer:revoke-project', { projectRoot }),
+  showDeveloperProjectInFolder: () => ipcRenderer.invoke('developer:showProjectInFolder'),
   getDeveloperRuntimeStatus: (serviceId) => ipcRenderer.invoke('developer:get-runtime-status', { serviceId }),
   listDeveloperRuntimeServices: () => ipcRenderer.invoke('developer:list-runtime-services'),
   openDeveloperBrowserPreview: (previewId, url, external = false) => ipcRenderer.invoke('developer:browser-preview-open', { previewId, url, external }),

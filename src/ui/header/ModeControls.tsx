@@ -16,18 +16,26 @@ export function ModeControls({
   onAssistantModeChange,
 }: ModeControlsProps) {
   return (
-    <>
-      <div className="flex items-center rounded-lg border border-slate-700 bg-slate-800 p-0.5" aria-label="Application mode">
-        <ModeButton active={appMode === 'assistant'} activeClass="bg-emerald-500 text-slate-950" disabled={disabled} onClick={() => onAppModeChange('assistant')}>AI Assistant</ModeButton>
-        <ModeButton active={appMode === 'meeting'} activeClass="bg-teal-500 text-slate-950" disabled={disabled} onClick={() => onAppModeChange('meeting')}>Meeting</ModeButton>
-        <ModeButton active={appMode === 'developer'} activeClass="bg-sky-500 text-slate-950" disabled={disabled} onClick={() => onAppModeChange('developer')}>Developer</ModeButton>
-        <ModeButton active={appMode === 'general'} activeClass="bg-violet-500 text-slate-950" disabled={disabled} onClick={() => onAppModeChange('general')}>General</ModeButton>
+    <div className="flex flex-wrap items-center gap-2">
+      <div
+        className="flex items-center rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface)] p-0.5 shadow-[var(--shadow-sm)]"
+        role="group"
+        aria-label="Application mode"
+      >
+        <ModeButton active={appMode === 'assistant'} activeClass="bg-emerald-500 text-slate-950 shadow-sm" disabled={disabled} onClick={() => onAppModeChange('assistant')}>AI Assistant</ModeButton>
+        <ModeButton active={appMode === 'meeting'} activeClass="bg-teal-500 text-slate-950 shadow-sm" disabled={disabled} onClick={() => onAppModeChange('meeting')}>Meeting</ModeButton>
+        <ModeButton active={appMode === 'developer'} activeClass="bg-sky-500 text-slate-950 shadow-sm" disabled={disabled} onClick={() => onAppModeChange('developer')}>Developer</ModeButton>
+        <ModeButton active={appMode === 'general'} activeClass="bg-violet-500 text-slate-950 shadow-sm" disabled={disabled} onClick={() => onAppModeChange('general')}>General</ModeButton>
       </div>
-      <div className={`${appMode === 'assistant' ? '' : 'hidden'} flex items-center rounded-lg border border-slate-700 bg-slate-800 p-0.5`} aria-label="AI mode">
-        <ModeButton active={assistantMode === 'direct'} activeClass="bg-emerald-500 text-slate-950" onClick={() => onAssistantModeChange('direct')}>Direct</ModeButton>
-        <ModeButton active={assistantMode === 'langchain'} activeClass="bg-teal-500 text-slate-950" onClick={() => onAssistantModeChange('langchain')}>LangChain</ModeButton>
+      <div
+        className={`${appMode === 'assistant' ? '' : 'hidden'} flex items-center rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface)] p-0.5`}
+        role="group"
+        aria-label="AI mode"
+      >
+        <ModeButton active={assistantMode === 'direct'} activeClass="bg-emerald-500 text-slate-950 shadow-sm" onClick={() => onAssistantModeChange('direct')}>Direct</ModeButton>
+        <ModeButton active={assistantMode === 'langchain'} activeClass="bg-teal-500 text-slate-950 shadow-sm" onClick={() => onAssistantModeChange('langchain')}>LangChain</ModeButton>
       </div>
-    </>
+    </div>
   );
 }
 
@@ -45,7 +53,8 @@ function ModeButton({ active, activeClass, disabled = false, onClick, children }
       type="button"
       onClick={onClick}
       disabled={disabled}
-      className={`ui-button rounded-md px-2.5 text-[11px] font-medium transition-colors ${active ? activeClass : 'text-slate-400 hover:text-slate-200'} disabled:cursor-not-allowed disabled:opacity-50`}
+      aria-pressed={active}
+      className={`ui-button rounded-[var(--radius-sm)] px-2.5 text-[11px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/80 ${active ? activeClass : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'} disabled:cursor-not-allowed disabled:opacity-50`}
     >
       {children}
     </button>

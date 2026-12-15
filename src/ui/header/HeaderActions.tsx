@@ -57,7 +57,13 @@ export function FontSizeControls({ value, onChange }: FontSizeControlsProps) {
 
 export function OverlayButton({ visible, onClick }: { visible: boolean; onClick: () => void }) {
   return (
-    <button onClick={onClick} className={`ui-button ${visible ? '' : 'hidden'} border border-slate-700 text-slate-300 hover:border-emerald-400`} title="Open transparent answer overlay">
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label="Open transparent answer overlay"
+      className={`ui-button ${visible ? '' : 'hidden'} border border-[var(--color-border)] bg-[var(--color-surface)] text-slate-200 transition-colors duration-150 hover:border-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/80`}
+      title="Open transparent answer overlay"
+    >
       Overlay
     </button>
   );
@@ -65,7 +71,14 @@ export function OverlayButton({ visible, onClick }: { visible: boolean; onClick:
 
 export function ScreenReadingToggle({ enabled, onClick }: { enabled: boolean; onClick: () => void }) {
   return (
-    <button type="button" onClick={onClick} aria-pressed={enabled} title="Enable or disable screen reading (Ctrl + Shift + R)" className={`ui-button border ${enabled ? 'border-cyan-400 bg-cyan-500/10 text-cyan-200' : 'border-slate-700 text-slate-400'} hover:border-cyan-400`}>
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={enabled}
+      aria-label={`Screen reading ${enabled ? 'ON' : 'OFF'}`}
+      title="Enable or disable screen reading (Ctrl + Shift + R)"
+      className={`ui-button border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/80 ${enabled ? 'border-cyan-400 bg-cyan-500/15 text-cyan-100' : 'border-[var(--color-border)] bg-[var(--color-surface)] text-slate-300'} hover:border-cyan-400`}
+    >
       Screen {enabled ? 'ON' : 'OFF'}
     </button>
   );
@@ -78,14 +91,33 @@ interface ContextButtonProps {
 
 export function ContextButton({ open, onClick }: ContextButtonProps) {
   return (
-    <button type="button" data-context-toggle onClick={onClick} aria-expanded={open} aria-haspopup="dialog" className={`ui-button border text-slate-300 hover:border-emerald-400 ${open ? 'border-emerald-400 bg-emerald-500/10' : 'border-slate-700'}`}>
+    <button
+      type="button"
+      data-context-toggle
+      onClick={onClick}
+      aria-expanded={open}
+      aria-haspopup="dialog"
+      aria-label="Session context"
+      title="Interview and meeting context"
+      className={`ui-button border text-slate-200 transition-colors duration-150 hover:border-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/80 ${open ? 'border-emerald-400 bg-emerald-500/15' : 'border-[var(--color-border)] bg-[var(--color-surface)]'}`}
+    >
       Context
     </button>
   );
 }
 
 function IconButton({ label, onClick, children }: IconButtonProps & { children: ReactNode }) {
-  return <button type="button" onClick={onClick} aria-label={label} className="ui-button ui-icon-button border border-slate-700 text-slate-300 hover:border-emerald-400" title={label}>{children}</button>;
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={label}
+      className="ui-button ui-icon-button border border-[var(--color-border)] bg-[var(--color-surface)] text-slate-200 transition-colors duration-150 hover:border-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/80"
+      title={label}
+    >
+      {children}
+    </button>
+  );
 }
 
 export const ContextPanel = forwardRef<HTMLDivElement, { children: ReactNode; onClose: () => void }>(function ContextPanel({ children, onClose }, ref) {

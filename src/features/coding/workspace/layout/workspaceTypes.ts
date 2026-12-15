@@ -1,8 +1,8 @@
-export type WorkspaceDockTab = 'home' | 'explorer' | 'terminal' | 'problems' | 'debug' | 'history' | 'review' | 'viewer' | 'browser' | 'preview';
+export type WorkspaceDockTab = 'home' | 'explorer' | 'terminal' | 'problems' | 'debug' | 'history' | 'review' | 'viewer' | 'artifacts' | 'memory' | 'browser' | 'preview';
 
 export const MIN_DOCK_WIDTH = 340;
 export const MAX_DOCK_WIDTH = 850;
-export const DEFAULT_DOCK_WIDTH = 460;
+export const DEFAULT_DOCK_WIDTH = 440;
 
 export interface WorkspaceLayoutState {
   activeTab: WorkspaceDockTab;

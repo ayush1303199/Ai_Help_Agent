@@ -4,6 +4,12 @@ import { ConfirmationDialog } from '../../ui/ConfirmationDialog';
 import { CodingAgentWorkspace } from './CodingAgentWorkspace';
 import { hasProjectContextMismatch } from './projectContext';
 import { codingFetch } from './codingTransport';
+import {
+  getGlobalProjectCacheEntry,
+  isGlobalProjectCacheFresh,
+  runProjectMetaSingleFlight,
+  updateGlobalProjectCacheEntry,
+} from './codingSessionStore';
 import { useCodingAgentController } from './useCodingAgentController';
 
 export interface CodingHistoryRestoreRequest {
@@ -138,17 +144,26 @@ export function CodingAgentPage({ active, restoreRequest, onBusyChange }: Coding
   const [confirmationOpen, setConfirmationOpen] = useState(false);
   const [deleteConversationId, setDeleteConversationId] = useState<string | null>(null);
   const [copiedItem, setCopiedItem] = useState<string | null>(null);
-  const [acceptancePreflight, setAcceptancePreflight] = useState<CodingAcceptancePreflight | null>(null);
-  const [acceptancePreflightBusy, setAcceptancePreflightBusy] = useState(false);
+  const [, setAcceptancePreflight] = useState<CodingAcceptancePreflight | null>(null);
+  const [, setAcceptancePreflightBusy] = useState(false);
   const acceptancePreflightRequest = useRef(false);
   const acceptancePreflightPending = useRef(false);
-  const refreshAcceptancePreflightRef = useRef<() => Promise<void>>(() => Promise.resolve());
+  const refreshAcceptancePreflightRef = useRef<(force?: boolean) => Promise<void>>(() => Promise.resolve());
   const lastRestoreKey = useRef<number | null>(null);
   const restoreHistoryRef = useRef(controller.restoreHistory);
   restoreHistoryRef.current = controller.restoreHistory;
   const { workspace } = controller;
 
   const refreshAcceptancePreflight = useCallback(async () => {
+    const cached = workspace.projectRoot
+      ? getGlobalProjectCacheEntry(workspace.projectRoot)
+      : undefined;
+    if (cached?.acceptancePreflight) {
+      setAcceptancePreflight(normalizeCodingAcceptancePreflight(cached.acceptancePreflight, workspace.projectRoot));
+      if (isGlobalProjectCacheFresh(cached)) {
+        return;
+      }
+    }
     if (acceptancePreflightRequest.current) {
       acceptancePreflightPending.current = true;
       return;
@@ -156,15 +171,23 @@ export function CodingAgentPage({ active, restoreRequest, onBusyChange }: Coding
     acceptancePreflightRequest.current = true;
     setAcceptancePreflightBusy(true);
     try {
+      const rootQuery = workspace.projectRoot
+        ? `?projectRoot=${encodeURIComponent(workspace.projectRoot)}`
+        : '';
       const preflight: unknown = window.electronAPI?.getDeveloperAcceptancePreflight
         ? await window.electronAPI.getDeveloperAcceptancePreflight()
-        : await (async () => {
+        : await runProjectMetaSingleFlight(workspace.projectRoot, 'acceptance-preflight', async () => {
           const response = await codingFetch(
-            `${runtimeConfig.httpUrl}/api/coding/acceptance-preflight`,
+            `${runtimeConfig.httpUrl}/api/coding/acceptance-preflight${rootQuery}`,
           );
           if (!response.ok) throw new Error(`Readiness endpoint returned HTTP ${response.status}.`);
           return response.json();
-        })();
+        });
+      if (workspace.projectRoot && preflight && typeof preflight === 'object' && !Array.isArray(preflight)) {
+        updateGlobalProjectCacheEntry(workspace.projectRoot, {
+          acceptancePreflight: preflight as Record<string, unknown>,
+        });
+      }
       setAcceptancePreflight(normalizeCodingAcceptancePreflight(preflight, workspace.projectRoot));
     } catch (error) {
       setAcceptancePreflight({
@@ -221,32 +244,28 @@ export function CodingAgentPage({ active, restoreRequest, onBusyChange }: Coding
 
   return (
     <>
-      <section hidden={!active} className={`${active ? 'flex' : 'hidden'} w-full flex-1 flex-col rounded-2xl border border-sky-500/20 bg-slate-900/80 p-3 sm:p-4 shadow-xl min-h-0`}>
-        <details className="mb-2 rounded-lg border border-slate-800 bg-slate-950/40">
-          <summary className="cursor-pointer list-none px-3 py-1.5 text-xs font-medium text-slate-400 hover:text-sky-300 flex items-center justify-between">
-            <span className="flex items-center gap-2">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-sky-400">Developer Mode</span>
-              <span className="text-slate-600">·</span>
-              <span>Coding Assistant (validated proposals & OS process isolation)</span>
-            </span>
-            <span className="text-[10px] text-slate-500">Info ▾</span>
-          </summary>
-          <div className="px-3 pb-2 pt-1 text-[11px] text-slate-500 space-y-1 border-t border-slate-800/60">
-            <p>Read and search are automatic. Source writes happen only through a validated proposal after you explicitly approve it; project verification stays disabled until OS process isolation is verified.</p>
-            <p>Coding follows the active global provider and model settings. The actual provider used appears after each response.</p>
-          </div>
-        </details>
+      <section hidden={!active} className={`${active ? 'flex' : 'hidden'} w-full flex-1 flex-col bg-[#0c0e14] p-0 min-h-0`}>
         <CodingAgentWorkspace
           {...workspace}
-          acceptancePreflight={acceptancePreflight}
-          acceptancePreflightBusy={acceptancePreflightBusy}
-          onRefreshAcceptancePreflight={() => void refreshAcceptancePreflight()}
           copiedItem={copiedItem}
           onCopyMessages={async (messages, key) => {
             const markdown = key === 'coding-all'
               ? messages.map((message) => `## ${message.role === 'user' ? 'You' : 'Coding Agent'}\n\n${message.content}`).join('\n\n---\n\n')
               : messages[0]?.content || '';
-            await navigator.clipboard.writeText(markdown);
+            try {
+              await navigator.clipboard.writeText(markdown);
+            } catch {
+              const textarea = document.createElement('textarea');
+              textarea.value = markdown;
+              textarea.setAttribute('readonly', '');
+              textarea.style.position = 'fixed';
+              textarea.style.opacity = '0';
+              document.body.appendChild(textarea);
+              textarea.select();
+              const copied = document.execCommand('copy');
+              document.body.removeChild(textarea);
+              if (!copied) throw new Error('Clipboard copy failed');
+            }
             setCopiedItem(key);
             window.setTimeout(() => setCopiedItem((current) => current === key ? null : current), 1800);
           }}

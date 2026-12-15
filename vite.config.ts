@@ -12,6 +12,7 @@ const websocketUrl = process.env.VITE_WS_URL || websocket.baseUrl;
 const codingWebsocketUrl = process.env.VITE_CODING_WS_URL || codingWebsocket.baseUrl;
 const devServerUrl = process.env.VITE_DEV_SERVER_URL || `http://${devServer.host}:${devServer.port}`;
 const toWebSocketUrl = (url: string) => url.replace(/^http:/, 'ws:');
+const apiWsUrl = toWebSocketUrl(apiUrl);
 const devPort = devServer.port || 5174;
 const devWsOrigins = [...new Set([
   toWebSocketUrl(devServerUrl),
@@ -32,7 +33,7 @@ const developmentCsp = [
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "font-src 'self' data:",
-  `connect-src 'self' ${apiUrl} ${websocketUrl} ${devWsOrigins} ${codingWebsocketUrl}`,
+  `connect-src 'self' ${apiUrl} ${apiWsUrl} ${websocketUrl} ${devWsOrigins} ${codingWebsocketUrl}`,
   "media-src 'self' blob:",
   "worker-src 'self' blob:",
 ].join('; ');
@@ -45,7 +46,7 @@ const productionCsp = [
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "font-src 'self' data:",
-  `connect-src 'self' ${apiUrl} ${websocketUrl} ${codingWebsocketUrl}`,
+  `connect-src 'self' ${apiUrl} ${apiWsUrl} ${websocketUrl} ${codingWebsocketUrl}`,
   "media-src 'self' blob:",
 ].join('; ');
 

@@ -28,11 +28,18 @@ export interface WorkspaceDockProps {
   historyContent: React.ReactNode;
   reviewContent?: React.ReactNode;
   viewerContent?: React.ReactNode;
+  artifactsContent?: React.ReactNode;
+  memoryContent?: React.ReactNode;
   browserContent?: React.ReactNode;
   previewContent?: React.ReactNode;
   previewUrl?: string | null;
   activeTaskCount?: number;
   recentTasks?: string[];
+  artifactCount?: number;
+  memoryCount?: number;
+  reviewSummary?: { filesCount: number; totalAdditions: number; totalDeletions: number } | null;
+  modifiedFiles?: Array<{ path: string; additions: number; deletions: number }>;
+  onOpenModifiedFile?: (filePath: string) => void;
 }
 
 const DEFAULT_RECENT_TASKS = [
@@ -63,11 +70,18 @@ export function WorkspaceDock({
   historyContent,
   reviewContent,
   viewerContent,
+  artifactsContent,
+  memoryContent,
   browserContent,
   previewContent,
   previewUrl,
   activeTaskCount = 50,
   recentTasks = DEFAULT_RECENT_TASKS,
+  artifactCount = 0,
+  memoryCount = 0,
+  reviewSummary = null,
+  modifiedFiles = [],
+  onOpenModifiedFile,
 }: WorkspaceDockProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [pendingBrowserUrl, setPendingBrowserUrl] = useState<string | null>(null);
@@ -80,74 +94,14 @@ export function WorkspaceDock({
   }, []);
 
   if (isCollapsed) {
-    return (
-      <aside
-        aria-label="Workspace Dock Collapsed"
-        className="flex flex-col items-center border-l border-slate-800 bg-[#0d0f12] py-3 px-1 w-12 shrink-0 select-none z-10"
-      >
-        <button
-          type="button"
-          onClick={onToggleCollapse}
-          title="Expand Workspace Dock"
-          aria-label="Expand Workspace Dock"
-          className="mb-4 flex items-center justify-center rounded-lg border border-slate-700 bg-slate-800 p-2 text-slate-300 hover:border-sky-500/50 hover:bg-sky-500/10 hover:text-sky-300 transition-colors"
-        >
-          <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <rect width="18" height="18" x="3" y="3" rx="2" />
-            <path d="M15 3v18" />
-          </svg>
-        </button>
-        <div className="flex flex-col gap-2.5">
-          <button
-            type="button"
-            onClick={() => { onSelectTab('home'); onToggleCollapse(); }}
-            title="Antigravity Menu"
-            className={`rounded p-2 text-xs transition-colors ${activeTab === 'home' ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'}`}
-          >
-            ☰
-          </button>
-          <button
-            type="button"
-            onClick={() => { onSelectTab('explorer'); onToggleCollapse(); }}
-            title="Open File (Explorer)"
-            className={`rounded p-2 text-xs transition-colors ${activeTab === 'explorer' ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'}`}
-          >
-            📄
-          </button>
-          <button
-            type="button"
-            onClick={() => { onSelectTab('terminal'); onToggleCollapse(); }}
-            title="Terminal"
-            className={`rounded p-2 text-xs transition-colors ${activeTab === 'terminal' ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'}`}
-          >
-            💻
-          </button>
-          <button
-            type="button"
-            onClick={() => { onSelectTab('history'); onToggleCollapse(); }}
-            title="Background Tasks"
-            className={`rounded p-2 text-xs transition-colors ${activeTab === 'history' ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'}`}
-          >
-            ⏱
-          </button>
-          <button
-            type="button"
-            onClick={() => { onSelectTab('preview'); onToggleCollapse(); }}
-            title="Browser Preview"
-            className={`rounded p-2 text-xs transition-colors ${activeTab === 'preview' ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'}`}
-          >
-            🌐
-          </button>
-        </div>
-      </aside>
-    );
+    return null;
   }
 
   return (
     <aside
       aria-label="Workspace Dock"
       style={{ width: isExpanded ? '100%' : `${width}px` }}
-      className={`relative flex flex-col border-l border-slate-800 bg-[#0d0f12] text-slate-200 shrink-0 select-text h-full ${
+      className={`relative flex max-w-full flex-col border-l border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-text)] shrink-0 select-text h-full max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:shadow-2xl ${
         isExpanded ? 'w-full' : ''
       }`}
     >
@@ -233,6 +187,8 @@ export function WorkspaceDock({
                     {activeTab === 'browser' && `🌐 ${currentBrowserTitle || 'Google'}`}
                     {activeTab === 'preview' && '🌐 Browser Preview'}
                     {activeTab === 'review' && '📝 Review'}
+                    {activeTab === 'artifacts' && '📋 Artifacts'}
+                    {activeTab === 'memory' && '🧠 Project Memory'}
                     {activeTab === 'history' && '⏱ Background Tasks'}
                   </span>
                 </span>
@@ -324,7 +280,7 @@ export function WorkspaceDock({
             />
           </form>
 
-          {/* Quick Actions List (Exact items from Antigravity Image 1) */}
+          {/* Overview Quick-Jump Sections */}
           <div className="space-y-1">
             <button
               type="button"
@@ -333,6 +289,41 @@ export function WorkspaceDock({
             >
               <span className="text-sm opacity-80 group-hover:opacity-100">📝</span>
               <span className="flex-1">Review</span>
+              {reviewSummary && reviewSummary.filesCount > 0 && (
+                <span className="font-mono text-[10px] font-semibold">
+                  <span className="text-emerald-400">+{reviewSummary.totalAdditions}</span>{' '}
+                  <span className="text-rose-400">-{reviewSummary.totalDeletions}</span>
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onSelectTab('artifacts')}
+              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300 transition-colors text-left group"
+            >
+              <span className="text-sm opacity-80 group-hover:opacity-100">📋</span>
+              <span className="flex-1">Artifacts</span>
+              {artifactCount > 0 && (
+                <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                  {artifactCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              data-testid="overview-memory-button"
+              onClick={() => onSelectTab('memory')}
+              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300 transition-colors text-left group"
+            >
+              <span className="text-sm opacity-80 group-hover:opacity-100">🧠</span>
+              <span className="flex-1">Memory</span>
+              {memoryCount > 0 && (
+                <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                  {memoryCount}
+                </span>
+              )}
             </button>
 
             <button
@@ -341,7 +332,7 @@ export function WorkspaceDock({
               className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300 transition-colors text-left group"
             >
               <span className="text-sm opacity-80 group-hover:opacity-100">📁</span>
-              <span className="flex-1">Project Explorer</span>
+              <span className="flex-1">Files</span>
             </button>
 
             <button
@@ -352,6 +343,33 @@ export function WorkspaceDock({
               <span className="text-sm opacity-80 group-hover:opacity-100">💻</span>
               <span className="flex-1">Terminal</span>
             </button>
+
+            {modifiedFiles.length > 0 && (
+              <div className="mt-2 rounded-xl border border-slate-800/80 bg-[#12161f] p-2">
+                <p className="mb-1 px-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Modified Files ({modifiedFiles.length})
+                </p>
+                <div className="space-y-0.5">
+                  {modifiedFiles.slice(0, 6).map((mf) => (
+                    <button
+                      key={mf.path}
+                      type="button"
+                      onClick={() => {
+                        if (onOpenModifiedFile) onOpenModifiedFile(mf.path);
+                        else onSelectTab('review');
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded px-1.5 py-1 text-left font-mono text-[11px] text-slate-300 hover:bg-slate-800/70 hover:text-sky-200"
+                    >
+                      <span className="truncate">{mf.path}</span>
+                      <span className="shrink-0 text-[10px]">
+                        <span className="text-emerald-400">+{mf.additions}</span>{' '}
+                        <span className="text-rose-400">-{mf.deletions}</span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <button
               type="button"
@@ -508,6 +526,32 @@ export function WorkspaceDock({
         >
           {reviewContent}
         </div>
+
+        {/* 4c. Artifacts Panel */}
+        {artifactsContent && (
+          <div
+            role="tabpanel"
+            aria-hidden={activeTab !== 'artifacts'}
+            className={`h-full overflow-hidden flex flex-col min-h-0 ${
+              activeTab === 'artifacts' ? 'flex' : 'hidden'
+            }`}
+          >
+            {artifactsContent}
+          </div>
+        )}
+
+        {/* 4d. Project Memory Panel */}
+        {memoryContent && (
+          <div
+            role="tabpanel"
+            aria-hidden={activeTab !== 'memory'}
+            className={`h-full overflow-hidden flex flex-col min-h-0 ${
+              activeTab === 'memory' ? 'flex' : 'hidden'
+            }`}
+          >
+            {memoryContent}
+          </div>
+        )}
 
         {/* 5. File Viewer Panel */}
         <div

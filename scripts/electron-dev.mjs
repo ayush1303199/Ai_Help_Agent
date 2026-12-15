@@ -21,26 +21,35 @@ const electronCommand = process.platform === 'win32'
 const children = [];
 const codingAuthToken = randomBytes(32).toString('base64url');
 const codingMutationHandshakeSecret = randomBytes(32).toString('base64url');
+const codingPublisherSessionId = randomBytes(16).toString('hex');
 const codingAuthEnvironment = {
   AI_CODING_AUTH_TOKEN: codingAuthToken,
   AI_CODING_MUTATION_HANDSHAKE_SECRET: codingMutationHandshakeSecret,
-  AI_CODING_BROWSER_ACCESS: '1',
+  AI_CODING_PUBLISHER_SESSION_ID: codingPublisherSessionId,
+  AI_CODING_BROWSER_ACCESS: process.env.AI_CODING_BROWSER_ACCESS === '0'
+    ? '0'
+    : (process.env.AI_CODING_BROWSER_ACCESS || '1'),
   AI_CODING_BROKER_HOST: '0',
 };
 let shuttingDown = false;
 
-function start(command, args, environment = {}) {
+function start(command, args, environment = {}, options = {}) {
+  const { exitOnFailure = true } = options;
   const child = process.platform === 'win32' && /\.cmd$/i.test(command)
     ? spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', [command, ...args].join(' ')], { cwd: root, stdio: 'inherit', windowsHide: true, env: { ...process.env, ...environment } })
     : spawn(command, args, { cwd: root, stdio: 'inherit', windowsHide: true, env: { ...process.env, ...environment } });
   children.push(child);
   child.once('exit', (code, signal) => {
-    if (!shuttingDown && code !== 0) {
+    if (!shuttingDown && code !== 0 && exitOnFailure) {
       console.error(`[DEV] Child exited unexpectedly: ${command} ${args.join(' ')} code=${code} signal=${signal || 'none'}`);
       void shutdown(code || 1);
     }
   });
   return child;
+}
+
+function isGpuFatalExitCode(code) {
+  return code === 86 || code === 2147483651 || code === -2147483645 || code === 3221225477 || code === -1073741819;
 }
 
 async function stopChild(child) {
@@ -166,9 +175,37 @@ try {
     waitForTcp(websocketService.port),
     waitForTcp(codingWebsocketService.port),
   ]);
-  const electron = start(electronCommand, ['electron/main.cjs'], codingAuthEnvironment);
-  await new Promise((resolve) => electron.once('exit', (code) => resolve(code || 0)));
-  await shutdown(0);
+  const softwareGpuArgs = [
+    '--disable-gpu',
+    '--disable-gpu-compositing',
+    '--disable-gpu-sandbox',
+    '--disable-software-rasterizer',
+    '--in-process-gpu',
+  ];
+  const initialGpuDisabled = process.env.AI_DISABLE_GPU === '1';
+  let electron = start(
+    electronCommand,
+    initialGpuDisabled ? ['electron/main.cjs', ...softwareGpuArgs] : ['electron/main.cjs'],
+    { ...codingAuthEnvironment, AI_ELECTRON_DEV_LAUNCHER: '1' },
+    { exitOnFailure: false },
+  );
+  let electronExit = await new Promise((resolve) => electron.once('exit', (code, signal) => resolve({ code: code ?? 0, signal })));
+  if (!shuttingDown && !initialGpuDisabled && electronExit.code !== 0 && isGpuFatalExitCode(electronExit.code)) {
+    console.warn(`[DEV] Electron GPU process exited (code=${electronExit.code}); retrying with software rendering (AI_DISABLE_GPU=1)...`);
+    electron = start(
+      electronCommand,
+      ['electron/main.cjs', ...softwareGpuArgs],
+      { ...codingAuthEnvironment, AI_ELECTRON_DEV_LAUNCHER: '1', AI_DISABLE_GPU: '1' },
+      { exitOnFailure: false },
+    );
+    electronExit = await new Promise((resolve) => electron.once('exit', (code, signal) => resolve({ code: code ?? 0, signal })));
+  }
+  if (!shuttingDown && electronExit.code !== 0) {
+    console.error(`[DEV] Child exited unexpectedly: ${electronCommand} electron/main.cjs code=${electronExit.code} signal=${electronExit.signal || 'none'}`);
+    await shutdown(electronExit.code || 1);
+  } else {
+    await shutdown(0);
+  }
 } catch (error) {
   console.error(`[DEV] ${error.message}`);
   await shutdown(1);

@@ -815,10 +815,225 @@ try {
         assert.equal(host.getHostPublisherEpoch(), null);
         assert.equal(host.getHostHeartbeatTimer(), null);
       }
+
+      // Heartbeat resilience: transient TimeoutError (code 23) retries up to 2 times without noisy logs
+      {
+        assert.ok(main.BROKER_HEARTBEAT_TIMEOUT_MS >= 8000, 'Main broker heartbeat timeout must be >= 8000ms');
+        assert.ok(host.HOST_HEARTBEAT_TIMEOUT_MS >= 8000, 'Host broker heartbeat timeout must be >= 8000ms');
+        assert.ok(main.BROKER_HEARTBEAT_INTERVAL_MS >= 3000, 'Heartbeat interval stays bounded');
+
+        let mainAttempts = 0;
+        const warnings = [];
+        const origWarn = console.warn;
+        console.warn = (...args) => warnings.push(args.join(' '));
+        try {
+          globalThis.fetch = async (url, options) => {
+            if (String(url).includes('/api/coding/broker/epoch')) {
+              mainAttempts += 1;
+              if (mainAttempts <= 2) {
+                const err = new Error('The operation was aborted due to timeout');
+                err.name = 'TimeoutError';
+                err.code = 23;
+                throw err;
+              }
+              return { ok: true, status: 200, json: async () => ({ status: 'ACTIVE', epoch: 301 }) };
+            }
+            return originalFetch(url, options);
+          };
+          main.setBrokerStateForTest({
+            trustedBroker: { endpoint: 'http://127.0.0.1:19999', registeredProjects: () => [], stop: async () => {} },
+            brokerShutdownStarted: false,
+            brokerPublisherStatus: 'ACTIVE',
+            brokerPublisherEpoch: 301,
+          });
+          const res = await main.renewBrokerHeartbeatOnce('http://127.0.0.1:3001', 301);
+          assert.equal(res?.ok, true, 'Main heartbeat must recover after 2 transient timeout retries');
+          assert.equal(mainAttempts, 3, 'Main heartbeat must retry twice before succeeding');
+          assert.equal(warnings.length, 0, 'Recovered heartbeat retry must not log a warning');
+
+          let hostAttempts = 0;
+          globalThis.fetch = async (url, options) => {
+            if (String(url).includes('/api/coding/broker/epoch')) {
+              hostAttempts += 1;
+              if (hostAttempts <= 2) {
+                const err = new Error('The operation was aborted due to timeout');
+                err.name = 'TimeoutError';
+                err.code = 23;
+                throw err;
+              }
+              return { ok: true, status: 200, json: async () => ({ status: 'ACTIVE', epoch: 302 }) };
+            }
+            return originalFetch(url, options);
+          };
+          host.setHostStateForTest({
+            broker: { endpoint: 'http://127.0.0.1:19999', registeredProjects: () => [], stop: async () => {}, unregisterProject: async () => {} },
+            stopping: false,
+            hostPublisherStatus: 'ACTIVE',
+            hostPublisherEpoch: 302,
+          });
+          const hostRes = await host.renewHostHeartbeatOnce(302);
+          assert.equal(hostRes?.ok, true, 'Standalone host heartbeat must recover after 2 transient timeout retries');
+          assert.equal(hostAttempts, 3);
+        } finally {
+          console.warn = origWarn;
+          await main.disableTrustedBroker();
+          await host.shutdown();
+        }
+      }
     } finally {
       globalThis.fetch = originalFetch;
       Module._load = originalLoad;
     }
+  }
+
+  // Multi-project desktop authorization retention & scoped revocation
+  {
+    const multiOwner = 30010;
+    const secondWindowOwner = 30011;
+    const workspaceC = await fs.mkdtemp(path.join(fixtureRoot, 'workspace-c-'));
+
+    const regA = await broker.registerProject({ root: workspaceA, registrationOwnerId: multiOwner });
+    assert.ok(broker.registeredProjects().some((p) => p.projectId === regA.projectId));
+
+    const regB = await broker.registerProject({ root: workspaceB, registrationOwnerId: multiOwner });
+    assert.notEqual(regB.projectId, regA.projectId);
+    const afterB = broker.registeredProjects();
+    assert.equal(afterB.some((p) => p.projectId === regA.projectId), true, 'Project A must remain registered after authorizing B');
+    assert.equal(afterB.some((p) => p.projectId === regB.projectId), true, 'Project B must be registered');
+
+    // Duplicate registration of A is idempotent (no duplicate entry)
+    const rootRegistrationCount = broker.registeredProjects().filter((p) => p.rootHash === regA.rootHash).length;
+    const regADup = await broker.registerProject({ root: workspaceA, registrationOwnerId: multiOwner });
+    assert.equal(regADup.projectId, regA.projectId);
+    assert.equal(
+      broker.registeredProjects().filter((p) => p.rootHash === regA.rootHash).length,
+      rootRegistrationCount,
+      'Duplicate A registration must not create duplicate entries',
+    );
+
+    // Retained project A can still issue a browser lease even when B was previously active
+    const retainedLease = await broker.issueLease({ projectId: regA.projectId, origin });
+    const retainedLeaseState = broker.leases.get(retainedLease.brokerSessionId);
+    assert.equal(retainedLeaseState.rootHash, regA.rootHash);
+    await broker.releaseLease(retainedLeaseState);
+
+    // Multiple Electron windows maintain isolated owner registries
+    const regOtherWindow = await broker.registerProject({ root: workspaceC, registrationOwnerId: secondWindowOwner });
+    assert.equal(broker.registeredProjects().some((p) => p.projectId === regOtherWindow.projectId), true);
+
+    // Explicit revocation of A removes only A; B and secondWindowOwner's C remain registered
+    const revokedA = await broker.unregisterProject(multiOwner, { root: workspaceA, revoke: true });
+    assert.equal(revokedA, true);
+    const afterRevokeA = broker.registeredProjects();
+    assert.equal(afterRevokeA.some((p) => p.projectId === regA.projectId), false, 'Revoked A must be removed');
+    assert.equal(afterRevokeA.some((p) => p.projectId === regB.projectId), true, 'B must remain registered after revoking A');
+    assert.equal(afterRevokeA.some((p) => p.projectId === regOtherWindow.projectId), true, 'Other window project C must remain registered');
+
+    // Revoked A cannot issue a lease
+    await assert.rejects(
+      () => broker.issueLease({ projectId: regA.projectId, origin }),
+      /not registered/i,
+    );
+
+    // Clean up remaining test projects
+    await broker.unregisterProject(multiOwner, { root: workspaceB, revoke: true });
+    await broker.unregisterProject(secondWindowOwner, { root: workspaceC, revoke: true });
+  }
+
+  // Explicit revocation invalidates in-flight registerProject paused at barrier
+  {
+    const raceOwner = 30012;
+    const safeOwner = 30013;
+    const raceBarrier = createBarrier();
+
+    // Seed safeOwner project B to verify unrelated owner isolation
+    const safeRegB = await broker.registerProject({ root: workspaceB, registrationOwnerId: safeOwner });
+    // Seed raceOwner with workspaceA, then start an in-flight re-registration paused at barrier
+    const initialRegA = await broker.registerProject({ root: workspaceA, registrationOwnerId: raceOwner });
+    const inFlightRegA = broker.registerProject({
+      root: workspaceA,
+      registrationOwnerId: raceOwner,
+      barrier: raceBarrier.wait,
+    });
+
+    // Explicitly revoke workspaceA while in-flight registration is paused at barrier
+    const revoked = await broker.unregisterProject(raceOwner, { root: workspaceA, revoke: true });
+    assert.equal(revoked, true);
+    assert.equal(broker.registeredProjects().some((p) => p.projectId === initialRegA.projectId), false);
+
+    // Resume the pending registration: it must return STALE and NOT resurrect workspaceA
+    raceBarrier.release();
+    const raceResult = await inFlightRegA;
+    assert.equal(raceResult?.stale, true);
+    assert.equal(raceResult?.status, 'STALE');
+    assert.equal(
+      broker.authorizedProjectsByOwner.get(raceOwner)?.has(initialRegA.rootHash) ?? false,
+      false,
+      'Revoked A must not be resurrected by stale registration',
+    );
+    assert.equal(broker.registeredProjects().some((p) => p.projectId === safeRegB.projectId), true, 'Unrelated owner B must remain unaffected');
+
+    // Also verify first-time in-flight registration paused at barrier is invalidated by revoke:true
+    const firstBarrier = createBarrier();
+    const firstInFlight = broker.registerProject({
+      root: workspaceA,
+      registrationOwnerId: raceOwner,
+      barrier: firstBarrier.wait,
+    });
+    await broker.unregisterProject(raceOwner, { root: workspaceA, revoke: true });
+    firstBarrier.release();
+    const firstRaceResult = await firstInFlight;
+    assert.equal(firstRaceResult?.stale, true);
+    assert.equal(
+      broker.authorizedProjectsByOwner.get(raceOwner)?.has(initialRegA.rootHash) ?? false,
+      false,
+      'First-time in-flight registration must not resurrect after revoke',
+    );
+
+    await broker.unregisterProject(safeOwner, { root: workspaceB, revoke: true });
+  }
+
+  // Per-project revocation isolation: revoking A or nonexistent root must not invalidate in-flight B for same owner
+  {
+    const sameOwner = 30014;
+    const otherOwner = 30015;
+    const seedOther = await broker.registerProject({ root: workspaceA, registrationOwnerId: otherOwner });
+    const seedA = await broker.registerProject({ root: workspaceA, registrationOwnerId: sameOwner });
+
+    // Case 2: B registration paused; revoke A for same owner -> B succeeds, A stays revoked
+    const barrierB = createBarrier();
+    const inFlightB = broker.registerProject({
+      root: workspaceB,
+      registrationOwnerId: sameOwner,
+      barrier: barrierB.wait,
+    });
+    const revokedA = await broker.unregisterProject(sameOwner, { root: workspaceA, revoke: true });
+    assert.equal(revokedA, true);
+    barrierB.release();
+    const resultB = await inFlightB;
+    assert.equal(resultB?.stale, undefined, 'Revoking A must not invalidate in-flight B for same owner');
+    assert.ok(resultB?.projectId);
+    assert.equal(broker.registeredProjects().some((p) => p.projectId === resultB.projectId), true);
+    assert.equal(broker.registeredProjects().some((p) => p.projectId === seedA.projectId), false);
+    assert.equal(broker.registeredProjects().some((p) => p.projectId === seedOther.projectId), true, 'Different owner remains unaffected');
+
+    // Case 3: B registration paused; revoke nonexistent/invalid root -> B succeeds
+    const nonexistentRoot = path.join(fixtureRoot, `nonexistent-${randomBytes(4).toString('hex')}`);
+    const barrierB2 = createBarrier();
+    const inFlightB2 = broker.registerProject({
+      root: workspaceB,
+      registrationOwnerId: sameOwner,
+      barrier: barrierB2.wait,
+    });
+    const revokedMissing = await broker.unregisterProject(sameOwner, { root: nonexistentRoot, revoke: true });
+    assert.equal(revokedMissing, false);
+    barrierB2.release();
+    const resultB2 = await inFlightB2;
+    assert.equal(resultB2?.stale, undefined, 'Revoking nonexistent root must not invalidate in-flight B');
+    assert.equal(resultB2.projectId, resultB.projectId);
+
+    await broker.unregisterProject(sameOwner, { root: workspaceB, revoke: true });
+    await broker.unregisterProject(otherOwner, { root: workspaceA, revoke: true });
   }
 
   console.log('Trusted desktop broker threat tests passed (deterministic test delegate; no provider call).');

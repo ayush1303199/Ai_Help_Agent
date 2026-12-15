@@ -21,6 +21,9 @@ if (!authToken || !mutationHandshakeSecret) {
 }
 
 const backendUrl = new URL(services.http.baseUrl);
+if (backendUrl.hostname === 'localhost') {
+  backendUrl.hostname = '127.0.0.1';
+}
 const backendBaseUrl = backendUrl.origin;
 const rendererHost = String(services.devServer.host || '127.0.0.1');
 const rendererPort = services.devServer.port;
@@ -105,14 +108,25 @@ async function authorizeMutation({
 }
 
 const hostPublisherId = crypto.randomUUID();
+const hostPublisherSession = process.env.AI_CODING_PUBLISHER_SESSION_ID || null;
 let hostPublisherStatus = 'IDLE';
 let hostPublisherEpoch = null;
 let hostPublisherSequence = 0;
 let hostPublicationLock = Promise.resolve();
 const HOST_HEARTBEAT_INTERVAL_MS = 3000;
+const HOST_HEARTBEAT_TIMEOUT_MS = Math.max(8000, Number(electronSettings.portConnectTimeoutMs) || 8000);
+const HOST_HEARTBEAT_RETRY_DELAYS_MS = [500, 1500];
 let hostHeartbeatTimer = null;
-let hostHeartbeatInFlight = false;
+let inFlightRenewal = null;
 let hostLifecycleToken = 0;
+
+function isTransientBrokerTimeout(error) {
+  const code = error?.cause?.code ?? error?.code;
+  return error?.name === 'TimeoutError'
+    || code === 23
+    || code === 'ETIMEDOUT'
+    || /aborted due to timeout/i.test(String(error?.message || ''));
+}
 
 function stopHostHeartbeat() {
   if (hostHeartbeatTimer) {
@@ -121,22 +135,11 @@ function stopHostHeartbeat() {
   }
 }
 
-function startHostHeartbeat() {
-  stopHostHeartbeat();
-  if (hostPublisherStatus !== 'ACTIVE' || !broker?.endpoint || stopping) return;
-  hostHeartbeatTimer = setInterval(async () => {
-    if (hostPublisherStatus !== 'ACTIVE' || !broker?.endpoint || stopping) {
-      stopHostHeartbeat();
-      return;
-    }
-    if (hostHeartbeatInFlight) return;
-    hostHeartbeatInFlight = true;
+async function renewHostHeartbeatOnce(expectedEpoch) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= HOST_HEARTBEAT_RETRY_DELAYS_MS.length; attempt++) {
+    if (hostPublisherStatus !== 'ACTIVE' || !broker?.endpoint || stopping || hostPublisherEpoch !== expectedEpoch) return null;
     try {
-      const expectedEpoch = hostPublisherEpoch;
-      if (expectedEpoch === null) {
-        stopHostHeartbeat();
-        return;
-      }
       const response = await fetch(new URL('/api/coding/broker/epoch', backendBaseUrl), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': authToken },
@@ -145,22 +148,54 @@ function startHostHeartbeat() {
           mode: 'renew',
           epoch: expectedEpoch,
         }),
-        signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs || 5000),
+        signal: AbortSignal.timeout(HOST_HEARTBEAT_TIMEOUT_MS),
       });
-      if (!response.ok) {
-        if (response.status === 409) {
+      return response;
+    } catch (error) {
+      lastError = error;
+      if (isTransientBrokerTimeout(error) && attempt < HOST_HEARTBEAT_RETRY_DELAYS_MS.length && !stopping && hostPublisherEpoch === expectedEpoch) {
+        await wait(HOST_HEARTBEAT_RETRY_DELAYS_MS[attempt]);
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastError;
+}
+
+function startHostHeartbeat() {
+  stopHostHeartbeat();
+  if (hostPublisherStatus !== 'ACTIVE' || !broker?.endpoint || stopping) return;
+  hostHeartbeatTimer = setInterval(() => {
+    if (hostPublisherStatus !== 'ACTIVE' || !broker?.endpoint || stopping) {
+      stopHostHeartbeat();
+      return;
+    }
+    if (inFlightRenewal) return;
+    const expectedEpoch = hostPublisherEpoch;
+    if (expectedEpoch === null) {
+      stopHostHeartbeat();
+      return;
+    }
+    inFlightRenewal = (async () => {
+      try {
+        const response = await renewHostHeartbeatOnce(expectedEpoch);
+        if (response && !response.ok && response.status === 409 && hostPublisherEpoch === expectedEpoch) {
           const data = await response.json().catch(() => null);
           console.warn('[CODING][BROKER] Standalone host lease renewal rejected; entering STANDBY:', data?.detail || response.statusText);
           hostPublisherStatus = 'STANDBY';
           hostPublisherEpoch = null;
           stopHostHeartbeat();
         }
+      } catch (error) {
+        if (stopping || hostPublisherEpoch !== expectedEpoch) return;
+        const code = error?.cause?.code || error?.code;
+        const detail = error?.cause?.message || error?.message || String(error);
+        console.warn('[CODING][BROKER] Standalone host heartbeat network error:', code ? `${detail} (${code})` : detail);
+      } finally {
+        inFlightRenewal = null;
       }
-    } catch (error) {
-      console.warn('[CODING][BROKER] Standalone host heartbeat network error:', error.message);
-    } finally {
-      hostHeartbeatInFlight = false;
-    }
+    })();
   }, HOST_HEARTBEAT_INTERVAL_MS);
   if (hostHeartbeatTimer?.unref) {
     hostHeartbeatTimer.unref();
@@ -176,8 +211,13 @@ async function acquireHostPublisherEpoch(mode = 'acquire') {
     response = await fetch(new URL('/api/coding/broker/epoch', backendBaseUrl), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': authToken },
-      body: JSON.stringify({ publisherId: hostPublisherId, mode }),
-      signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs || 10000),
+      body: JSON.stringify({
+        publisherId: hostPublisherId,
+        publisherPid: process.pid,
+        ...(hostPublisherSession ? { publisherSession: hostPublisherSession } : {}),
+        mode,
+      }),
+      signal: AbortSignal.timeout(HOST_HEARTBEAT_TIMEOUT_MS),
     });
   } catch (error) {
     if (stopping || hostLifecycleToken !== currentLifecycle || broker !== currentBroker) {
@@ -250,8 +290,10 @@ async function publishRegistry() {
         epoch: hostPublisherEpoch,
         sequence: seq,
         publisherId: hostPublisherId,
+        publisherPid: process.pid,
+        ...(hostPublisherSession ? { publisherSession: hostPublisherSession } : {}),
       }),
-      signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs || 10000),
+      signal: AbortSignal.timeout(HOST_HEARTBEAT_TIMEOUT_MS),
     });
     if (!response.ok) {
       if (response.status === 409) {
@@ -291,15 +333,27 @@ async function publishRegistry() {
             epoch: hostPublisherEpoch,
             sequence: retrySeq,
             publisherId: hostPublisherId,
+            publisherPid: process.pid,
+            ...(hostPublisherSession ? { publisherSession: hostPublisherSession } : {}),
           }),
-          signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs || 10000),
+          signal: AbortSignal.timeout(HOST_HEARTBEAT_TIMEOUT_MS),
         });
-        if (retryResp.ok) return;
+        if (retryResp.ok) {
+          const retryData = await retryResp.json().catch(() => null);
+          if (Number.isInteger(retryData?.epoch) && retryData.epoch !== hostPublisherEpoch && !stopping) {
+            hostPublisherEpoch = retryData.epoch;
+          }
+          return;
+        }
         const retryDetail = await retryResp.text().catch(() => '');
         throw new Error(`Standalone broker registration retry failed (${retryResp.status})${retryDetail ? `: ${retryDetail.slice(0, 300)}` : ''}.`);
       }
       const detail = await response.text().catch(() => '');
       throw new Error(`Standalone broker registration failed (${response.status})${detail ? `: ${detail.slice(0, 300)}` : ''}.`);
+    }
+    const regData = await response.json().catch(() => null);
+    if (Number.isInteger(regData?.epoch) && regData.epoch !== hostPublisherEpoch && !stopping) {
+      hostPublisherEpoch = regData.epoch;
     }
   };
   const currentTask = hostPublicationLock.then(runPublish, runPublish);
@@ -310,24 +364,46 @@ async function publishRegistry() {
 async function syncAttachedProject() {
   const response = await fetch(new URL('/api/coding/project-state', backendBaseUrl), {
     headers: { 'X-Coding-Auth': authToken },
-    signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs || 10000),
+    signal: AbortSignal.timeout(HOST_HEARTBEAT_TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`Attached project lookup failed (${response.status}).`);
   const state = await response.json();
   const nextRoot = state?.status === 'PROJECT_ATTACHED' && typeof state.projectRoot === 'string'
     ? await fs.realpath(state.projectRoot)
     : null;
-  if (nextRoot === currentRoot) return;
-  if (currentRoot) await broker.unregisterProject(registrationOwnerId);
-  currentRoot = null;
+  const candidateRoots = [
+    ...(Array.isArray(state?.registeredProjects) ? state.registeredProjects : []),
+    ...(Array.isArray(state?.attachedProjects) ? state.attachedProjects : []),
+    typeof state?.projectRoot === 'string' ? state.projectRoot : null,
+  ].filter((root) => typeof root === 'string' && root.trim());
+  if (
+    currentRoot
+    && nextRoot
+    && rootIdentity(currentRoot) !== rootIdentity(nextRoot)
+    && process.env.AI_CODING_DEV_BROWSER_ATTACH !== '1'
+  ) {
+    await broker.unregisterProject(registrationOwnerId);
+    currentRoot = null;
+  }
+  const seenRoots = new Set();
+  for (const root of candidateRoots) {
+    try {
+      const canonicalRoot = await fs.realpath(root);
+      const key = rootIdentity(canonicalRoot);
+      if (seenRoots.has(key)) continue;
+      seenRoots.add(key);
+      await broker.registerProject({
+        root: canonicalRoot,
+        registrationOwnerId,
+      });
+    } catch (_) {}
+  }
   if (nextRoot) {
     const stat = await fs.stat(nextRoot);
     if (!stat.isDirectory()) throw new Error('The attached browser workspace is not a directory.');
-    await broker.registerProject({
-      root: nextRoot,
-      registrationOwnerId,
-    });
     currentRoot = nextRoot;
+  } else {
+    currentRoot = null;
   }
   await publishRegistry();
 }
@@ -451,9 +527,12 @@ module.exports = {
   syncAttachedProject,
   mutationProof,
   acquireHostPublisherEpoch,
+  renewHostHeartbeatOnce,
   shutdown,
   startHostHeartbeat,
   stopHostHeartbeat,
+  HOST_HEARTBEAT_TIMEOUT_MS,
+  HOST_HEARTBEAT_INTERVAL_MS,
   getHostPublisherStatus: () => hostPublisherStatus,
   getHostPublisherEpoch: () => hostPublisherEpoch,
   getHostHeartbeatTimer: () => hostHeartbeatTimer,

@@ -116,8 +116,15 @@ class FakeWebContents extends EventEmitter {
     this.id = windows.length + 1;
     this.url = `http://${services.devServer.host}:${services.devServer.port}/`;
     this.sentMessages = [];
+    this.destroyed = false;
   }
   getURL() { return this.url; }
+  isDestroyed() { return this.destroyed; }
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.emit('destroyed');
+  }
   send(channel, ...args) { this.sentMessages.push({ channel, args }); }
   setWindowOpenHandler() {}
   loadURL(url) { this.url = url; }
@@ -134,6 +141,11 @@ class FakeBrowserWindow extends EventEmitter {
   loadURL(url) { this.webContents.loadURL(url); }
   loadFile() {}
   isDestroyed() { return this.destroyed; }
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.webContents.destroy();
+  }
   isVisible() { return true; }
   hide() {}
   show() {}
@@ -773,6 +785,7 @@ try {
   Module._load = originalLoad;
   developerFiles.runVerification = originalRunVerification;
   globalThis.fetch = originalFetch;
+  for (const window of windows) window.destroy();
   if (mainLoaded) {
     const closeHandler = electronMock.app.listeners('before-quit')[0];
     closeHandler?.({ preventDefault() {} });

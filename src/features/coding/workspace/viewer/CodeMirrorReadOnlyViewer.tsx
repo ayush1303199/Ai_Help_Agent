@@ -52,6 +52,7 @@ export interface CodeMirrorReadOnlyViewerProps {
   onRequestHover?: (pos: { line: number; column: number }) => Promise<ViewerHoverInfo | null>;
   onRequestDefinition?: (pos: { line: number; column: number }) => Promise<void> | void;
   onToggleBreakpoint?: (line: number) => void;
+  onSaveDraft?: (content: string) => void | Promise<void>;
 }
 
 class GhostTextWidget extends WidgetType {
@@ -201,6 +202,7 @@ export function CodeMirrorReadOnlyViewer({
   onRequestHover,
   onRequestDefinition,
   onToggleBreakpoint,
+  onSaveDraft,
 }: CodeMirrorReadOnlyViewerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const editorViewRef = useRef<EditorView | null>(null);
@@ -220,6 +222,7 @@ export function CodeMirrorReadOnlyViewer({
     onRequestHover,
     onRequestDefinition,
     onToggleBreakpoint,
+    onSaveDraft,
   });
   callbacksRef.current = {
     onDraftChange,
@@ -231,6 +234,7 @@ export function CodeMirrorReadOnlyViewer({
     onRequestHover,
     onRequestDefinition,
     onToggleBreakpoint,
+    onSaveDraft,
   };
 
   useEffect(() => {
@@ -250,6 +254,14 @@ export function CodeMirrorReadOnlyViewer({
     };
 
     const inlineKeymap = Prec.highest(keymap.of([
+      {
+        key: 'Mod-s',
+        run: (view) => {
+          if (!editableDraft || !callbacksRef.current.onSaveDraft) return false;
+          void callbacksRef.current.onSaveDraft(view.state.doc.toString());
+          return true;
+        },
+      },
       {
         key: 'Mod-k',
         run: (view) => {

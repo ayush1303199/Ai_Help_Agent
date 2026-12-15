@@ -343,6 +343,8 @@ interface Window {
     registerDeveloperMutationConnection: (connectionId: string) => Promise<{ registered: boolean }>;
     attachDeveloperProject: (projectRoot: string) => Promise<{ status: string; projectRoot: string | null; reason?: string | null; brokerSyncStatus?: string; brokerSyncError?: string | null }>;
     clearDeveloperProject: () => Promise<void>;
+    revokeDeveloperProject?: (projectRoot: string) => Promise<{ revoked: boolean }>;
+    showDeveloperProjectInFolder?: () => Promise<{ shown: boolean }>;
     listDeveloperDirectory: (relativePath?: string) => Promise<Array<{ name: string; type: 'file' | 'directory'; size?: number }>>;
     readDeveloperFile: (relativePath: string) => Promise<{ path: string; content: string }>;
     searchDeveloperCode: (query: string, scope?: string) => Promise<{ query: string; scope?: string; results: Array<{ path: string; line: number; text: string; matchType: 'filename' | 'content' | 'scope-fallback' }>; filesVisited: number; truncated: boolean }>;

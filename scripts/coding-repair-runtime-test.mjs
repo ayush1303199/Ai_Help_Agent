@@ -160,7 +160,7 @@ window.electronAPI = {
     assert.equal(rootPath, projectRoot);
     reattachCalls += 1;
     backendProjectAvailable = true;
-    return { status: 'PROJECT_ATTACHED', projectRoot };
+    return { status: 'PROJECT_ATTACHED', projectRoot, brokerSyncStatus: 'SYNCED' };
   },
   clearDeveloperProject: async () => {
     backendProjectAvailable = false;
@@ -895,7 +895,10 @@ try {
   await act(async () => {
     current.workspace.onSendMessage();
   });
-  await waitForReact(() => providerRequests.length === 1 && current.workspace.proposal?.id === 'proposal-1', 'The initial proposal was not prepared.');
+  await waitForReact(
+    () => providerRequests.length === 1 && current.workspace.proposal?.id === 'proposal-1',
+    `The initial proposal was not prepared (requests=${providerRequests.length}, proposal=${JSON.stringify(current.workspace.proposal)}, error=${current.workspace.errorMessage}, status=${current.workspace.statusMessage}).`,
+  );
   await act(async () => {
     current.workspace.onApproveProposal();
   });

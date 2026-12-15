@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -267,26 +268,79 @@ namespace AiHelpAgent.NativeSupervisor
             }
         }
 
-        private string ReadBoundedLine(NamedPipeServerStream pipe, int maxBytes, out bool tooLarge)
+        private string ReadBoundedLine(
+            NamedPipeServerStream pipe,
+            byte[] readBuf,
+            ref int bufOffset,
+            ref int bufCount,
+            int maxBytes,
+            out bool tooLarge)
         {
             tooLarge = false;
             List<byte> buffer = new List<byte>(256);
-            while (_isRunning && pipe.IsConnected)
+            while (_isRunning && (bufCount > 0 || pipe.IsConnected))
             {
-                int b = pipe.ReadByte();
-                if (b == -1) { if (buffer.Count == 0) return null; break; }
-                if (b == '\n') break;
-                if (buffer.Count >= maxBytes)
+                if (bufCount == 0)
+                {
+                    if (!pipe.IsConnected) break;
+                    int read = pipe.Read(readBuf, 0, readBuf.Length);
+                    if (read <= 0)
+                    {
+                        if (buffer.Count == 0) return null;
+                        break;
+                    }
+                    bufOffset = 0;
+                    bufCount = read;
+                }
+
+                int nlIndex = Array.IndexOf(readBuf, (byte)'\n', bufOffset, bufCount);
+                if (nlIndex >= 0)
+                {
+                    int chunkLen = nlIndex - bufOffset;
+                    int newOffset = nlIndex + 1;
+                    int newCount = bufCount - (chunkLen + 1);
+                    if (buffer.Count + chunkLen > maxBytes)
+                    {
+                        bufOffset = newOffset;
+                        bufCount = newCount;
+                        tooLarge = true;
+                        return null;
+                    }
+                    for (int i = 0; i < chunkLen; i++)
+                    {
+                        buffer.Add(readBuf[bufOffset + i]);
+                    }
+                    bufOffset = newOffset;
+                    bufCount = newCount;
+                    break;
+                }
+
+                if (buffer.Count + bufCount > maxBytes)
                 {
                     tooLarge = true;
+                    bufOffset = 0;
+                    bufCount = 0;
                     while (_isRunning && pipe.IsConnected)
                     {
-                        int drain = pipe.ReadByte();
-                        if (drain == -1 || drain == '\n') break;
+                        int drainRead = pipe.Read(readBuf, 0, readBuf.Length);
+                        if (drainRead <= 0) break;
+                        int drainNl = Array.IndexOf(readBuf, (byte)'\n', 0, drainRead);
+                        if (drainNl >= 0)
+                        {
+                            bufOffset = drainNl + 1;
+                            bufCount = drainRead - bufOffset;
+                            break;
+                        }
                     }
                     return null;
                 }
-                buffer.Add((byte)b);
+
+                for (int i = 0; i < bufCount; i++)
+                {
+                    buffer.Add(readBuf[bufOffset + i]);
+                }
+                bufOffset = 0;
+                bufCount = 0;
             }
             int len = buffer.Count;
             if (len > 0 && buffer[len - 1] == '\r') len--;
@@ -298,11 +352,14 @@ namespace AiHelpAgent.NativeSupervisor
             try
             {
                 ClientPeerInfo peer = null;
+                byte[] readBuf = new byte[4096];
+                int bufOffset = 0;
+                int bufCount = 0;
 
-                while (_isRunning && pipe.IsConnected)
+                while (_isRunning && (bufCount > 0 || pipe.IsConnected))
                 {
                     bool tooLarge;
-                    string line = ReadBoundedLine(pipe, MaxIpcLineBytes, out tooLarge);
+                    string line = ReadBoundedLine(pipe, readBuf, ref bufOffset, ref bufCount, MaxIpcLineBytes, out tooLarge);
                     if (tooLarge)
                     {
                         Dictionary<string, object> bigResp = new Dictionary<string, object>();
@@ -459,55 +516,58 @@ namespace AiHelpAgent.NativeSupervisor
                 return failed;
             }
 
-            if (clientProcess.HasExited)
+            using (clientProcess)
             {
-                ClientPeerInfo failed = new ClientPeerInfo();
-                failed.IsAuthorized = false;
-                failed.RejectionReason = "Client process has exited: PID reuse detected.";
-                return failed;
-            }
-
-            string clientImagePath = string.Empty;
-            try
-            {
-                StringBuilder sb = new StringBuilder(1024);
-                IntPtr hProcess = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, clientPid);
-                if (hProcess != IntPtr.Zero)
+                if (clientProcess.HasExited)
                 {
-                    try
+                    ClientPeerInfo failed = new ClientPeerInfo();
+                    failed.IsAuthorized = false;
+                    failed.RejectionReason = "Client process has exited: PID reuse detected.";
+                    return failed;
+                }
+
+                string clientImagePath = string.Empty;
+                try
+                {
+                    StringBuilder sb = new StringBuilder(1024);
+                    IntPtr hProcess = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, clientPid);
+                    if (hProcess != IntPtr.Zero)
                     {
-                        int size = sb.Capacity;
-                        if (NativeMethods.QueryFullProcessImageName(hProcess, 0, sb, ref size))
+                        try
                         {
-                            clientImagePath = sb.ToString();
+                            int size = sb.Capacity;
+                            if (NativeMethods.QueryFullProcessImageName(hProcess, 0, sb, ref size))
+                            {
+                                clientImagePath = sb.ToString();
+                            }
+                        }
+                        finally
+                        {
+                            NativeMethods.CloseHandle(hProcess);
                         }
                     }
-                    finally
-                    {
-                        NativeMethods.CloseHandle(hProcess);
-                    }
                 }
-            }
-            catch { }
+                catch { }
 
-            DateTime creationTimeUtc;
-            try
-            {
-                creationTimeUtc = clientProcess.StartTime.ToUniversalTime();
-            }
-            catch
-            {
-                creationTimeUtc = DateTime.UtcNow;
-            }
+                DateTime creationTimeUtc;
+                try
+                {
+                    creationTimeUtc = clientProcess.StartTime.ToUniversalTime();
+                }
+                catch
+                {
+                    creationTimeUtc = DateTime.UtcNow;
+                }
 
-            ClientPeerInfo peer = new ClientPeerInfo();
-            peer.IsAuthorized = true;
-            peer.Pid = clientPid;
-            peer.TokenUserSid = clientTokenUserSid;
-            peer.AccountName = clientAccountName;
-            peer.ExecutablePath = clientImagePath;
-            peer.CreationTimeUtc = creationTimeUtc.ToString("o");
-            return peer;
+                ClientPeerInfo peer = new ClientPeerInfo();
+                peer.IsAuthorized = true;
+                peer.Pid = clientPid;
+                peer.TokenUserSid = clientTokenUserSid;
+                peer.AccountName = clientAccountName;
+                peer.ExecutablePath = clientImagePath;
+                peer.CreationTimeUtc = creationTimeUtc.ToString("o");
+                return peer;
+            }
         }
     }
 
@@ -525,9 +585,13 @@ namespace AiHelpAgent.NativeSupervisor
     public class ExecutionEngine
     {
         private readonly object _lock = new object();
+        private readonly object _aclLock = new object();
+        private readonly object _envBuildLock = new object();
+        private readonly object _loopbackConfigLock = new object();
         private readonly HashSet<string> _consumedGrants = new HashSet<string>();
         private readonly Dictionary<string, ExecutionGrantRecord> _issuedGrants = new Dictionary<string, ExecutionGrantRecord>();
         private readonly Dictionary<string, WorkerRecord> _activeWorkers = new Dictionary<string, WorkerRecord>();
+        private Stopwatch _shutdownRetryBudget;
         private readonly Dictionary<string, QuarantineRecord> _quarantinedResources = new Dictionary<string, QuarantineRecord>();
         private readonly Dictionary<string, HcsComputeSystemRecord> _activeHcsSystems = new Dictionary<string, HcsComputeSystemRecord>();
         private readonly Dictionary<string, HcsComputeSystemRecord> _quarantinedHcsSystems = new Dictionary<string, HcsComputeSystemRecord>();
@@ -640,28 +704,111 @@ namespace AiHelpAgent.NativeSupervisor
             }
         }
 
-        private static void StreamFromPipeToRingBuffer(IntPtr hPipe, Action<string> onChunk)
+        private void StreamFromPipeToRingBuffer(
+            WorkerRecord worker,
+            bool readStdout,
+            Action<string> onChunk)
         {
-            if (hPipe == IntPtr.Zero || onChunk == null) return;
+            if (worker == null || onChunk == null) return;
             byte[] buffer = new byte[4096];
+            Decoder utf8Decoder = Encoding.UTF8.GetDecoder();
+            char[] charBuf = new char[Encoding.UTF8.GetMaxCharCount(buffer.Length)];
             try
             {
                 while (true)
                 {
-                    uint bytesRead = 0;
-                    bool success = NativeMethods.ReadFile(hPipe, buffer, (uint)buffer.Length, out bytesRead, IntPtr.Zero);
-                    if (!success || bytesRead == 0)
+                    IntPtr hPipe = IntPtr.Zero;
+                    lock (_lock)
+                    {
+                        bool closeFailed = readStdout
+                            ? worker.StdoutReadHandleCloseFailed
+                            : worker.StderrReadHandleCloseFailed;
+                        hPipe = readStdout ? worker.StdoutReadHandle : worker.StderrReadHandle;
+                        if (closeFailed || hPipe == IntPtr.Zero)
+                        {
+                            hPipe = IntPtr.Zero;
+                        }
+                    }
+
+                    if (hPipe == IntPtr.Zero)
                     {
                         break;
                     }
-                    string text = Encoding.UTF8.GetString(buffer, 0, (int)bytesRead);
-                    onChunk(text);
+
+                    uint bytesRead = 0;
+                    bool readOk = NativeMethods.ReadFile(
+                        hPipe,
+                        buffer,
+                        (uint)buffer.Length,
+                        out bytesRead,
+                        IntPtr.Zero);
+
+                    if (!readOk || bytesRead == 0)
+                    {
+                        int pipeReadWin32Error = !readOk ? Marshal.GetLastWin32Error() : 0;
+                        // 109 = ERROR_BROKEN_PIPE, 995 = ERROR_OPERATION_ABORTED, 6 = ERROR_INVALID_HANDLE (normal teardown)
+                        if (pipeReadWin32Error != 0 &&
+                            pipeReadWin32Error != 109 &&
+                            pipeReadWin32Error != 995 &&
+                            pipeReadWin32Error != 6)
+                        {
+                            Console.Error.WriteLine(
+                                "[Supervisor] Worker " +
+                                (readStdout ? "stdout" : "stderr") +
+                                " pipe read failed with Win32 error " +
+                                pipeReadWin32Error + ".");
+                        }
+                        break;
+                    }
+
+                    int charCount = utf8Decoder.GetChars(buffer, 0, (int)bytesRead, charBuf, 0, false);
+                    if (charCount > 0)
+                    {
+                        onChunk(new string(charBuf, 0, charCount));
+                    }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("[Supervisor] Worker output reader failed: " + ex.Message);
+            }
+            finally
+            {
+                try { worker.OutputAvailableEvent.Set(); } catch { }
+            }
         }
 
-        private static bool HasReparsePointOrJunction(string path)
+        private uint WaitForWorkerProcess(WorkerRecord worker, uint timeoutMs)
+        {
+            Stopwatch waitTimer = Stopwatch.StartNew();
+            while (true)
+            {
+                uint waitSlice = timeoutMs == 0
+                    ? 0
+                    : Math.Min(50u, timeoutMs - Math.Min(timeoutMs, (uint)waitTimer.ElapsedMilliseconds));
+                uint waitResult;
+                lock (_lock)
+                {
+                    if (worker == null ||
+                        worker.ProcessHandleCloseFailed ||
+                        worker.ProcessHandle == IntPtr.Zero)
+                    {
+                        return uint.MaxValue;
+                    }
+
+                    waitResult = NativeMethods.WaitForSingleObject(worker.ProcessHandle, waitSlice);
+                }
+
+                if (waitResult != NativeMethods.WAIT_TIMEOUT ||
+                    timeoutMs == 0 ||
+                    waitTimer.ElapsedMilliseconds >= timeoutMs)
+                {
+                    return waitResult;
+                }
+            }
+        }
+
+        private static bool HasPathOrAncestorReparsePoint(string path)
         {
             if (string.IsNullOrEmpty(path)) return false;
             try
@@ -672,10 +819,7 @@ namespace AiHelpAgent.NativeSupervisor
                 if (strippedDrive.Contains(":")) return true;
 
                 string fullPath = Path.GetFullPath(path);
-                DirectoryInfo current = new DirectoryInfo(fullPath);
-
-                // 1. Check current directory and ancestors up to drive root
-                DirectoryInfo ancestor = current;
+                DirectoryInfo ancestor = new DirectoryInfo(fullPath);
                 while (ancestor != null)
                 {
                     if (ancestor.Exists && (ancestor.Attributes & FileAttributes.ReparsePoint) != 0)
@@ -684,6 +828,23 @@ namespace AiHelpAgent.NativeSupervisor
                     }
                     ancestor = ancestor.Parent;
                 }
+            }
+            catch
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static bool HasReparsePointOrJunction(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            try
+            {
+                if (HasPathOrAncestorReparsePoint(path)) return true;
+
+                string fullPath = Path.GetFullPath(path);
+                DirectoryInfo current = new DirectoryInfo(fullPath);
 
                 // 2. Child directory inspection: dynamic recursive scan (BFS) with visited set cycle protection
                 if (current.Exists)
@@ -699,7 +860,7 @@ namespace AiHelpAgent.NativeSupervisor
 
                     HashSet<string> skipDirNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
                     {
-                        "node_modules", ".git", ".next", "dist", "build", "out", "__pycache__", ".venv", "vendor"
+                        "node_modules", ".git", ".next", "dist", "build", "out", "__pycache__", ".venv", "venv", "vendor"
                     };
 
                     while (queue.Count > 0 && inspectedCount < maxInspectedDirs && DateTime.UtcNow < scanDeadline)
@@ -815,6 +976,9 @@ namespace AiHelpAgent.NativeSupervisor
 
                 case "WRITE_WORKER_STDIN":
                     return HandleWriteWorkerStdin(request);
+
+                case "RESIZE_WORKER_PTY":
+                    return HandleResizeWorkerPty(request);
 
                 case "TERMINATE_WORKER":
                     return HandleTerminateWorker(request);
@@ -1243,17 +1407,49 @@ namespace AiHelpAgent.NativeSupervisor
 
             NativeMethods.JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new NativeMethods.JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
             info.BasicLimitInformation.LimitFlags = NativeMethods.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
-                                                    NativeMethods.JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+                                                    NativeMethods.JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION |
+                                                    NativeMethods.JOB_OBJECT_LIMIT_ACTIVE_PROCESS |
+                                                    NativeMethods.JOB_OBJECT_LIMIT_JOB_MEMORY;
+            info.BasicLimitInformation.ActiveProcessLimit = 64;
+            long jobMemoryLimit = 2L * 1024L * 1024L * 1024L;
+            if (req.ContainsKey("jobMemoryBytes") && req["jobMemoryBytes"] != null)
+            {
+                long requestedJobMemory;
+                if (long.TryParse(req["jobMemoryBytes"].ToString(), out requestedJobMemory))
+                {
+                    jobMemoryLimit = Math.Max(256L * 1024L * 1024L, Math.Min(8L * 1024L * 1024L * 1024L, requestedJobMemory));
+                }
+            }
+            info.JobMemoryLimit = new UIntPtr((ulong)jobMemoryLimit);
             int length = Marshal.SizeOf(typeof(NativeMethods.JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
             IntPtr pInfo = Marshal.AllocHGlobal(length);
+            bool jobLimitsConfigured = false;
+            int jobLimitsWin32Error = 0;
             try
             {
                 Marshal.StructureToPtr(info, pInfo, false);
-                NativeMethods.SetInformationJobObject(hJob, NativeMethods.JobObjectExtendedLimitInformation, pInfo, (uint)length);
+                jobLimitsConfigured = NativeMethods.SetInformationJobObject(
+                    hJob,
+                    NativeMethods.JobObjectExtendedLimitInformation,
+                    pInfo,
+                    (uint)length);
+                if (!jobLimitsConfigured)
+                {
+                    jobLimitsWin32Error = Marshal.GetLastWin32Error();
+                }
             }
             finally
             {
                 Marshal.FreeHGlobal(pInfo);
+            }
+            if (!jobLimitsConfigured)
+            {
+                NativeMethods.CloseHandle(hJob);
+                Dictionary<string, object> jobLimitsErr = new Dictionary<string, object>();
+                jobLimitsErr["allocated"] = false;
+                jobLimitsErr["error"] = "Failed to configure JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.";
+                jobLimitsErr["win32Error"] = jobLimitsWin32Error;
+                return jobLimitsErr;
             }
 
             WorkerRecord worker = new WorkerRecord();
@@ -1303,6 +1499,25 @@ namespace AiHelpAgent.NativeSupervisor
 
             lock (_lock)
             {
+                WorkerRecord existingWorker;
+                if (_activeWorkers.TryGetValue(workerId, out existingWorker))
+                {
+                    bool existingCleanupConfirmed = existingWorker != null &&
+                        existingWorker.IsTerminated &&
+                        string.Equals(existingWorker.LifecycleState, "TERMINATED", StringComparison.Ordinal) &&
+                        existingWorker.ProcessHandle == IntPtr.Zero &&
+                        existingWorker.JobHandle == IntPtr.Zero &&
+                        (existingWorker.AuthoritativeExitRecorded || existingWorker.ShutdownWaitExitConfirmed);
+                    if (!existingCleanupConfirmed)
+                    {
+                        NativeMethods.CloseHandle(hJob);
+                        Dictionary<string, object> duplicateWorkerErr = new Dictionary<string, object>();
+                        duplicateWorkerErr["allocated"] = false;
+                        duplicateWorkerErr["reasonCode"] = "WORKER_ID_ALREADY_ACTIVE";
+                        duplicateWorkerErr["error"] = "Worker ID is already registered and cleanup is not confirmed.";
+                        return duplicateWorkerErr;
+                    }
+                }
                 _activeWorkers[workerId] = worker;
             }
 
@@ -1352,29 +1567,221 @@ namespace AiHelpAgent.NativeSupervisor
                 }
             }
 
-            bool jobValid = worker != null && worker.JobHandle != IntPtr.Zero;
-
+            bool jobValid;
+            bool runtimeProofsVerified;
+            bool runtimeProofPending;
+            lock (_lock)
+            {
+                jobValid = worker != null &&
+                    worker.JobHandle != IntPtr.Zero &&
+                    !worker.JobHandleCloseFailed;
+                runtimeProofsVerified = HasVerifiedAppContainerRuntimeProofs(worker);
+                runtimeProofPending = !isSyntheticTest &&
+                    worker != null &&
+                    !worker.ProcessCreated &&
+                    jobValid &&
+                    !string.IsNullOrWhiteSpace(worker.WorkspaceRoot);
+            }
             Dictionary<string, object> res = new Dictionary<string, object>();
             res["ok"] = true;
-            res["processContainment"] = jobValid ? "JOB_OBJECT_CONTAINMENT_VERIFIED" : "JOB_OBJECT_HANDLE_INVALID";
+            res["hostFallback"] = "ZERO";
+            if (worker != null)
+            {
+                AddIsolationTelemetry(res, worker);
+            }
+            else
+            {
+                AddIsolationTelemetry(res, null);
+            }
+            res["workerId"] = worker == null ? workerId : worker.WorkerId;
             res["jobHandleValid"] = jobValid;
-            res["killOnJobClose"] = jobValid;
-            res["childProcessContainment"] = jobValid ? "ENFORCED_VIA_JOB_OBJECT" : "UNENFORCED";
+            res["killOnJobClose"] = worker != null && worker.JobKillOnCloseVerified;
+            res["childProcessContainment"] = worker != null && worker.JobMembershipVerified
+                ? "JOB_OBJECT_KILL_ON_JOB_CLOSE"
+                : "UNVERIFIED";
+            res["appContainerIdentityVerified"] = worker != null && worker.AppContainerIdentityVerified;
+            res["processSecurityEnvironmentVerified"] = worker != null && worker.ProcessSecurityEnvironmentVerified;
+            if (worker != null && !string.IsNullOrEmpty(worker.AppContainerIdentityReason))
+            {
+                res["appContainerIdentityReason"] = worker.AppContainerIdentityReason;
+            }
+            if (worker != null && !string.IsNullOrEmpty(worker.ProcessSecurityEnvironmentReason))
+            {
+                res["processSecurityEnvironmentReason"] = worker.ProcessSecurityEnvironmentReason;
+            }
             res["vmBoundaryEnforced"] = false;
-            res["hostFilesystemIsolation"] = "UNENFORCED_BY_JOB_OBJECT";
-            res["networkEgressIsolation"] = "UNENFORCED_BY_JOB_OBJECT";
-            res["effectiveIsolationVerified"] = isSyntheticTest ? jobValid : false;
-            res["isolationState"] = isSyntheticTest ? "SYNTHETIC_TEST_BOUNDARY" : (jobValid ? "JOB_OBJECT_CONTAINED" : "PROCESS_LIFECYCLE_CONTAINED_VM_ISOLATION_NOT_ESTABLISHED");
-            res["processIsolationGate"] = isSyntheticTest ? "SYNTHETIC_ALLOW" : "BLOCKED";
-            res["reasonCode"] = isSyntheticTest ? (jobValid ? "JOB_OBJECT_CONTAINMENT_ACTIVE" : "MISSING_HYPERVISOR_VM_BOUNDARY") : "MISSING_HYPERVISOR_VM_BOUNDARY";
-            res["jobObjectContainmentEnforced"] = jobValid;
-            res["missingBoundaries"] = new string[] {
-                "HYPERVISOR_VM_BOUNDARY",
-                "HOST_FILESYSTEM_WRITE_PROTECTION",
-                "NETWORK_EGRESS_FIREWALL_RESTRICTION"
-            };
-            res["reason"] = "Job Object enforces process lifecycle containment only; genuine Windows Sandbox VM boundary, host filesystem isolation, and network egress isolation are NOT established.";
+            res["hostFilesystemIsolation"] = worker != null &&
+                worker.WorkspaceAceApplied &&
+                worker.WorkspaceAceVerified &&
+                !worker.WorkspaceAceRevoked
+                ? "WORKSPACE_ROOT_SCOPED_ONLY"
+                : "UNVERIFIED";
+            res["networkEgressIsolation"] = worker != null &&
+                worker.AppContainerTokenVerified &&
+                worker.CapabilityCountZero
+                ? "NO_APPCONTAINER_NETWORK_CAPABILITY"
+                : "UNVERIFIED";
+            res["runtimeProofPending"] = runtimeProofPending;
+            res["effectiveIsolationVerified"] = isSyntheticTest
+                ? jobValid
+                : runtimeProofsVerified;
+            res["isolationState"] = isSyntheticTest
+                ? "SYNTHETIC_TEST_BOUNDARY"
+                : (runtimeProofsVerified
+                    ? "APPCONTAINER_JOB_CONTAINED"
+                    : (runtimeProofPending ? "RUNTIME_PROOFS_PENDING" : "ISOLATION_EVIDENCE_INSUFFICIENT"));
+            res["processIsolationGate"] = isSyntheticTest
+                ? "SYNTHETIC_ALLOW"
+                : (runtimeProofsVerified ? "APPCONTAINER_JOB_CONTAINED" : "BLOCKED");
+            res["reasonCode"] = isSyntheticTest
+                ? (jobValid ? "SYNTHETIC_JOB_OBJECT_ACTIVE" : "SYNTHETIC_JOB_OBJECT_INVALID")
+                : (runtimeProofsVerified
+                    ? "APPCONTAINER_JOB_CONTAINED"
+                    : (runtimeProofPending ? "RUNTIME_PROOFS_PENDING" : "ISOLATION_EVIDENCE_INSUFFICIENT"));
+            res["jobObjectContainmentEnforced"] = worker != null &&
+                worker.JobMembershipVerified &&
+                worker.JobKillOnCloseVerified;
+            List<string> missingBoundaries = new List<string>();
+            if (!runtimeProofsVerified)
+            {
+                if (worker == null || !worker.AppContainerTokenVerified) missingBoundaries.Add("APPCONTAINER_TOKEN_IDENTITY");
+                if (worker == null || !worker.JobMembershipVerified || !worker.JobKillOnCloseVerified) missingBoundaries.Add("JOB_OBJECT_MEMBERSHIP_AND_KILL_ON_CLOSE");
+                if (worker == null || !worker.WorkspaceAceApplied || !worker.WorkspaceAceVerified || worker.WorkspaceAceRevoked) missingBoundaries.Add("APPCONTAINER_WORKSPACE_ACE");
+                if (worker == null || !worker.CapabilityCountZero) missingBoundaries.Add("ZERO_APPCONTAINER_CAPABILITIES");
+            }
+            missingBoundaries.Add("HYPERVISOR_VM_BOUNDARY");
+            missingBoundaries.Add("NETWORK_EGRESS_FIREWALL_RESTRICTION");
+            res["missingBoundaries"] = missingBoundaries.ToArray();
+            res["reason"] = runtimeProofsVerified
+                ? "AppContainer token, kill-on-close Job membership, and scoped workspace ACE were independently verified; VM isolation and network egress firewall enforcement are not established."
+                : (runtimeProofPending
+                    ? "Per-process AppContainer, Job membership, workspace ACE, and capability proofs are checked by the supervisor after process creation and before resume."
+                    : "Required per-process AppContainer, Job membership, workspace ACE, and capability proofs are not established.");
             return res;
+        }
+
+        private static bool VerifyPostLaunchAppContainerIdentity(
+            IntPtr processHandle,
+            IntPtr expectedAppContainerSid,
+            out bool isAppContainer,
+            out bool actualSidMatches,
+            out string reason)
+        {
+            isAppContainer = false;
+            actualSidMatches = false;
+            reason = "AppContainer process identity verification failed.";
+            if (processHandle == IntPtr.Zero)
+            {
+                reason = "Process handle was invalid.";
+                return false;
+            }
+            if (expectedAppContainerSid == IntPtr.Zero)
+            {
+                reason = "Expected AppContainer SID was invalid.";
+                return false;
+            }
+
+            IntPtr hToken = IntPtr.Zero;
+            IntPtr sidBuffer = IntPtr.Zero;
+            try
+            {
+                if (!NativeMethods.OpenProcessToken(processHandle, NativeMethods.TOKEN_QUERY, out hToken) || hToken == IntPtr.Zero)
+                {
+                    reason = "Process token could not be opened.";
+                    return false;
+                }
+
+                int isAppContainerValue = 0;
+                int tokenLength = Marshal.SizeOf(typeof(int));
+                IntPtr isAppContainerBuffer = Marshal.AllocHGlobal(tokenLength);
+                try
+                {
+                    Marshal.WriteInt32(isAppContainerBuffer, 0);
+                    if (!NativeMethods.GetTokenInformation(
+                        hToken,
+                        NativeMethods.TokenIsAppContainer,
+                        isAppContainerBuffer,
+                        (uint)tokenLength,
+                        out tokenLength))
+                    {
+                        reason = "TokenIsAppContainer could not be queried.";
+                        return false;
+                    }
+                    isAppContainerValue = Marshal.ReadInt32(isAppContainerBuffer);
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(isAppContainerBuffer);
+                }
+
+                isAppContainer = isAppContainerValue != 0;
+                if (!isAppContainer)
+                {
+                    reason = "Created process token is not an AppContainer token.";
+                    return false;
+                }
+
+                int sidReturnLength = 0;
+                NativeMethods.GetTokenInformation(
+                    hToken,
+                    NativeMethods.TokenAppContainerSid,
+                    IntPtr.Zero,
+                    0,
+                    out sidReturnLength);
+                if (sidReturnLength <= 0)
+                {
+                    reason = "TokenAppContainerSid length could not be established.";
+                    return false;
+                }
+
+                sidBuffer = Marshal.AllocHGlobal(sidReturnLength);
+                int sidBufferLength = sidReturnLength;
+                if (!NativeMethods.GetTokenInformation(
+                    hToken,
+                    NativeMethods.TokenAppContainerSid,
+                    sidBuffer,
+                    (uint)sidBufferLength,
+                    out sidReturnLength))
+                {
+                    reason = "TokenAppContainerSid could not be queried.";
+                    return false;
+                }
+
+                IntPtr actualAppContainerSid = Marshal.ReadIntPtr(sidBuffer);
+                if (actualAppContainerSid == IntPtr.Zero)
+                {
+                    reason = "Process token returned an invalid AppContainer SID.";
+                    return false;
+                }
+
+                actualSidMatches = NativeMethods.EqualSid(actualAppContainerSid, expectedAppContainerSid);
+                if (!actualSidMatches)
+                {
+                    reason = "Process token AppContainer SID differs from the launch SID.";
+                    return false;
+                }
+
+                reason = "Process token AppContainer SID matches the launch SID.";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                reason = "AppContainer process identity verification threw: " + ex.Message;
+                return false;
+            }
+            finally
+            {
+                if (sidBuffer != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(sidBuffer);
+                    sidBuffer = IntPtr.Zero;
+                }
+                if (hToken != IntPtr.Zero)
+                {
+                    NativeMethods.CloseHandle(hToken);
+                    hToken = IntPtr.Zero;
+                }
+            }
         }
 
         private Dictionary<string, object> HandleExecuteOperation(Dictionary<string, object> req)
@@ -1404,6 +1811,19 @@ namespace AiHelpAgent.NativeSupervisor
                 err["error"] = "WORKER_NOT_CONTAINED";
                 err["reason"] = "Operation rejected: worker is not assigned to an active Windows Job Object containment boundary.";
                 return err;
+            }
+
+            if (HasLatchedWorkerHandleCloseFailure(worker))
+            {
+                Dictionary<string, object> handleErr = new Dictionary<string, object>();
+                handleErr["ok"] = false;
+                handleErr["exitCode"] = -1;
+                handleErr["error"] = "WORKER_HANDLE_QUARANTINED";
+                handleErr["reasonCode"] = "WORKER_HANDLE_QUARANTINED";
+                handleErr["reason"] = "Operation rejected because a worker handle close failed and the handle is quarantined.";
+                handleErr["processIsolationGate"] = "BLOCKED";
+                handleErr["hostFallback"] = "ZERO";
+                return handleErr;
             }
 
             if (worker.IsTerminated)
@@ -1467,11 +1887,50 @@ namespace AiHelpAgent.NativeSupervisor
                 }
             }
 
-            if (worker.ProcessHandle != IntPtr.Zero)
+            lock (_lock)
             {
-                uint exitCode = 0;
-                if (NativeMethods.GetExitCodeProcess(worker.ProcessHandle, out exitCode) && exitCode != 259)
+                if (worker.ProcessHandleCloseFailed)
                 {
+                    Dictionary<string, object> handleErr = new Dictionary<string, object>();
+                    handleErr["ok"] = false;
+                    handleErr["exitCode"] = -1;
+                    handleErr["error"] = "WORKER_HANDLE_QUARANTINED";
+                    handleErr["reasonCode"] = "WORKER_HANDLE_QUARANTINED";
+                    handleErr["reason"] = "Operation rejected because the worker process handle is quarantined.";
+                    handleErr["processIsolationGate"] = "BLOCKED";
+                    handleErr["hostFallback"] = "ZERO";
+                    return handleErr;
+                }
+
+                if (worker.ProcessHandle != IntPtr.Zero)
+                {
+                    uint exitCode = 0;
+                    if (!NativeMethods.GetExitCodeProcess(worker.ProcessHandle, out exitCode))
+                    {
+                        int statusWin32Error = Marshal.GetLastWin32Error();
+                        Dictionary<string, object> statusErr = new Dictionary<string, object>();
+                        statusErr["ok"] = false;
+                        statusErr["exitCode"] = -1;
+                        statusErr["error"] = "WORKER_PROCESS_STATUS_UNAVAILABLE";
+                        statusErr["win32Error"] = statusWin32Error;
+                        statusErr["processIsolationGate"] = "BLOCKED";
+                        statusErr["hostFallback"] = "ZERO";
+                        return statusErr;
+                    }
+
+                    if (exitCode == 259)
+                    {
+                        Dictionary<string, object> runningErr = new Dictionary<string, object>();
+                        runningErr["ok"] = false;
+                        runningErr["exitCode"] = -1;
+                        runningErr["error"] = "WORKER_PROCESS_ALREADY_RUNNING";
+                        runningErr["reasonCode"] = "WORKER_PROCESS_ALREADY_RUNNING";
+                        runningErr["reason"] = "A live process handle is already registered for this worker; it cannot be replaced.";
+                        runningErr["processIsolationGate"] = "BLOCKED";
+                        runningErr["hostFallback"] = "ZERO";
+                        return runningErr;
+                    }
+
                     worker.IsTerminated = true;
                     Dictionary<string, object> procErr = new Dictionary<string, object>();
                     procErr["ok"] = false; procErr["exitCode"] = (int)exitCode;
@@ -1542,12 +2001,37 @@ namespace AiHelpAgent.NativeSupervisor
 
             if ((launchContainedProcess || explicitNonSynthetic) && !string.IsNullOrEmpty(commandLine))
             {
-                int timeoutMs = 5000;
+                int timeoutMs = 30000;
                 if (req.ContainsKey("timeoutMs") && req["timeoutMs"] != null)
                 {
                     int.TryParse(req["timeoutMs"].ToString(), out timeoutMs);
                     if (timeoutMs <= 0) timeoutMs = 1000;
-                    if (timeoutMs > 30000) timeoutMs = 30000;
+                    if (timeoutMs > 300000) timeoutMs = 300000;
+                }
+
+                bool isPersistentRequested = string.Equals(
+                    worker.ExecutionKind,
+                    "PERSISTENT_SERVICE",
+                    StringComparison.OrdinalIgnoreCase);
+                bool usePty = false;
+                if (isPersistentRequested && req.ContainsKey("usePty") && req["usePty"] != null)
+                {
+                    bool.TryParse(req["usePty"].ToString(), out usePty);
+                }
+                short ptyCols = 120;
+                short ptyRows = 30;
+                if (usePty)
+                {
+                    int parsedCols = 120;
+                    int parsedRows = 30;
+                    if (req.ContainsKey("cols") && req["cols"] != null) int.TryParse(req["cols"].ToString(), out parsedCols);
+                    if (req.ContainsKey("rows") && req["rows"] != null) int.TryParse(req["rows"].ToString(), out parsedRows);
+                    if (parsedCols < 20) parsedCols = 20;
+                    if (parsedCols > 400) parsedCols = 400;
+                    if (parsedRows < 5) parsedRows = 5;
+                    if (parsedRows > 150) parsedRows = 150;
+                    ptyCols = (short)parsedCols;
+                    ptyRows = (short)parsedRows;
                 }
 
                 ReapQuarantinedPipeHandles();
@@ -1565,132 +2049,753 @@ namespace AiHelpAgent.NativeSupervisor
                     }
                 }
 
-                NativeMethods.SECURITY_ATTRIBUTES saAttr = new NativeMethods.SECURITY_ATTRIBUTES();
-                saAttr.nLength = Marshal.SizeOf(typeof(NativeMethods.SECURITY_ATTRIBUTES));
-                saAttr.bInheritHandle = true;
-                saAttr.lpSecurityDescriptor = IntPtr.Zero;
-
                 IntPtr hStdinRead = IntPtr.Zero;
                 IntPtr hStdinWrite = IntPtr.Zero;
                 IntPtr hStdoutRead = IntPtr.Zero;
                 IntPtr hStdoutWrite = IntPtr.Zero;
                 IntPtr hStderrRead = IntPtr.Zero;
                 IntPtr hStderrWrite = IntPtr.Zero;
+                IntPtr hPseudoConsole = IntPtr.Zero;
 
-                if (!NativeMethods.CreatePipe(out hStdinRead, out hStdinWrite, ref saAttr, 0) ||
-                    !NativeMethods.CreatePipe(out hStdoutRead, out hStdoutWrite, ref saAttr, 0) ||
-                    !NativeMethods.CreatePipe(out hStderrRead, out hStderrWrite, ref saAttr, 0))
+                if (usePty)
                 {
-                    if (hStdinRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdinRead);
-                    if (hStdinWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdinWrite);
-                    if (hStdoutRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutRead);
-                    if (hStdoutWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutWrite);
-                    if (hStderrRead != IntPtr.Zero) NativeMethods.CloseHandle(hStderrRead);
-                    if (hStderrWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStderrWrite);
+                    NativeMethods.SECURITY_ATTRIBUTES saPty = new NativeMethods.SECURITY_ATTRIBUTES();
+                    saPty.nLength = Marshal.SizeOf(typeof(NativeMethods.SECURITY_ATTRIBUTES));
+                    saPty.bInheritHandle = false;
+                    saPty.lpSecurityDescriptor = IntPtr.Zero;
 
-                    Dictionary<string, object> pipeErr = new Dictionary<string, object>();
-                    pipeErr["ok"] = false; pipeErr["exitCode"] = -1;
-                    pipeErr["error"] = "PIPE_CREATE_FAILED";
-                    pipeErr["win32Error"] = Marshal.GetLastWin32Error();
-                    pipeErr["processIsolationGate"] = "BLOCKED";
-                    pipeErr["vmBoundaryEnforced"] = false;
-                    return pipeErr;
+                    IntPtr hPtyInRead = IntPtr.Zero;
+                    IntPtr hPtyOutWrite = IntPtr.Zero;
+                    if (!NativeMethods.CreatePipe(out hPtyInRead, out hStdinWrite, ref saPty, 0) ||
+                        !NativeMethods.CreatePipe(out hStdoutRead, out hPtyOutWrite, ref saPty, 0))
+                    {
+                        if (hPtyInRead != IntPtr.Zero) NativeMethods.CloseHandle(hPtyInRead);
+                        if (hStdinWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdinWrite);
+                        if (hStdoutRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutRead);
+                        if (hPtyOutWrite != IntPtr.Zero) NativeMethods.CloseHandle(hPtyOutWrite);
+                        Dictionary<string, object> pipeErr = new Dictionary<string, object>();
+                        pipeErr["ok"] = false; pipeErr["exitCode"] = -1;
+                        pipeErr["error"] = "PIPE_CREATE_FAILED";
+                        pipeErr["win32Error"] = Marshal.GetLastWin32Error();
+                        pipeErr["processIsolationGate"] = "BLOCKED";
+                        pipeErr["vmBoundaryEnforced"] = false;
+                        pipeErr["hostFallback"] = "ZERO";
+                        return pipeErr;
+                    }
+
+                    int ptyHr = NativeMethods.CreatePseudoConsole(
+                        new NativeMethods.COORD { X = ptyCols, Y = ptyRows },
+                        hPtyInRead,
+                        hPtyOutWrite,
+                        0,
+                        out hPseudoConsole);
+                    NativeMethods.CloseHandle(hPtyInRead);
+                    NativeMethods.CloseHandle(hPtyOutWrite);
+
+                    if (ptyHr != 0 || hPseudoConsole == IntPtr.Zero)
+                    {
+                        if (hPseudoConsole != IntPtr.Zero) NativeMethods.ClosePseudoConsole(hPseudoConsole);
+                        if (hStdinWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdinWrite);
+                        if (hStdoutRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutRead);
+                        Dictionary<string, object> ptyErr = new Dictionary<string, object>();
+                        ptyErr["ok"] = false; ptyErr["exitCode"] = -1;
+                        ptyErr["error"] = "CONPTY_CREATE_FAILED";
+                        ptyErr["win32Error"] = ptyHr;
+                        ptyErr["processIsolationGate"] = "BLOCKED";
+                        ptyErr["vmBoundaryEnforced"] = false;
+                        ptyErr["hostFallback"] = "ZERO";
+                        return ptyErr;
+                    }
                 }
+                else
+                {
+                    NativeMethods.SECURITY_ATTRIBUTES saAttr = new NativeMethods.SECURITY_ATTRIBUTES();
+                    saAttr.nLength = Marshal.SizeOf(typeof(NativeMethods.SECURITY_ATTRIBUTES));
+                    saAttr.bInheritHandle = true;
+                    saAttr.lpSecurityDescriptor = IntPtr.Zero;
 
-                NativeMethods.SetHandleInformation(hStdinWrite, NativeMethods.HANDLE_FLAG_INHERIT, 0);
-                NativeMethods.SetHandleInformation(hStdoutRead, NativeMethods.HANDLE_FLAG_INHERIT, 0);
-                NativeMethods.SetHandleInformation(hStderrRead, NativeMethods.HANDLE_FLAG_INHERIT, 0);
+                    if (!NativeMethods.CreatePipe(out hStdinRead, out hStdinWrite, ref saAttr, 0) ||
+                        !NativeMethods.CreatePipe(out hStdoutRead, out hStdoutWrite, ref saAttr, 0) ||
+                        !NativeMethods.CreatePipe(out hStderrRead, out hStderrWrite, ref saAttr, 0))
+                    {
+                        if (hStdinRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdinRead);
+                        if (hStdinWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdinWrite);
+                        if (hStdoutRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutRead);
+                        if (hStdoutWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutWrite);
+                        if (hStderrRead != IntPtr.Zero) NativeMethods.CloseHandle(hStderrRead);
+                        if (hStderrWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStderrWrite);
+
+                        Dictionary<string, object> pipeErr = new Dictionary<string, object>();
+                        pipeErr["ok"] = false; pipeErr["exitCode"] = -1;
+                        pipeErr["error"] = "PIPE_CREATE_FAILED";
+                        pipeErr["win32Error"] = Marshal.GetLastWin32Error();
+                        pipeErr["processIsolationGate"] = "BLOCKED";
+                        pipeErr["vmBoundaryEnforced"] = false;
+                        return pipeErr;
+                    }
+
+                    NativeMethods.SetHandleInformation(hStdinWrite, NativeMethods.HANDLE_FLAG_INHERIT, 0);
+                    NativeMethods.SetHandleInformation(hStdoutRead, NativeMethods.HANDLE_FLAG_INHERIT, 0);
+                    NativeMethods.SetHandleInformation(hStderrRead, NativeMethods.HANDLE_FLAG_INHERIT, 0);
+                }
 
                 NativeMethods.STARTUPINFO si = new NativeMethods.STARTUPINFO();
                 si.cb = Marshal.SizeOf(typeof(NativeMethods.STARTUPINFO));
-                si.hStdInput = hStdinRead;
-                si.hStdOutput = hStdoutWrite;
-                si.hStdError = hStderrWrite;
-                si.dwFlags |= NativeMethods.STARTF_USESTDHANDLES;
+                // Bind AppContainer child to WinSta0\Default so user32.dll DLL init never fails
+                // with 0xC0000142 (STATUS_DLL_INIT_FAILED) on custom/sandboxed host desktops.
+                si.lpDesktop = "WinSta0\\Default";
+                if (usePty)
+                {
+                    // Set STARTF_USESTDHANDLES with zero handles so Windows does not copy the
+                    // parent service's DEVNULL std handles over ConPTY's attached console handles.
+                    si.dwFlags |= NativeMethods.STARTF_USESTDHANDLES;
+                }
+                else
+                {
+                    si.hStdInput = hStdinRead;
+                    si.hStdOutput = hStdoutWrite;
+                    si.hStdError = hStderrWrite;
+                    si.dwFlags |= NativeMethods.STARTF_USESTDHANDLES;
+                }
 
                 NativeMethods.STARTUPINFOEX siEx = new NativeMethods.STARTUPINFOEX();
                 siEx.StartupInfo = si;
                 siEx.StartupInfo.cb = Marshal.SizeOf(typeof(NativeMethods.STARTUPINFOEX));
 
-                IntPtr lpSize = IntPtr.Zero;
-                NativeMethods.InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref lpSize);
-                IntPtr lpAttributeList = Marshal.AllocHGlobal(lpSize);
-                bool attrInitOk = NativeMethods.InitializeProcThreadAttributeList(lpAttributeList, 1, 0, ref lpSize);
-                IntPtr[] handlesToInherit = new IntPtr[] { hStdinRead, hStdoutWrite, hStderrWrite };
-                GCHandle pinnedHandles = GCHandle.Alloc(handlesToInherit, GCHandleType.Pinned);
-                bool attrUpdateOk = false;
-                if (attrInitOk)
-                {
-                    attrUpdateOk = NativeMethods.UpdateProcThreadAttribute(
-                        lpAttributeList, 0, (IntPtr)NativeMethods.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                        pinnedHandles.AddrOfPinnedObject(), (IntPtr)(IntPtr.Size * handlesToInherit.Length),
-                        IntPtr.Zero, IntPtr.Zero);
-                }
-
-                if (!attrInitOk || !attrUpdateOk)
-                {
-                    pinnedHandles.Free();
-                    if (attrInitOk) NativeMethods.DeleteProcThreadAttributeList(lpAttributeList);
-                    Marshal.FreeHGlobal(lpAttributeList);
-                    NativeMethods.CloseHandle(hStdinRead);
-                    NativeMethods.CloseHandle(hStdinWrite);
-                    NativeMethods.CloseHandle(hStdoutRead);
-                    NativeMethods.CloseHandle(hStderrRead);
-                    NativeMethods.CloseHandle(hStdoutWrite);
-                    NativeMethods.CloseHandle(hStderrWrite);
-                    Dictionary<string, object> attrErr = new Dictionary<string, object>();
-                    attrErr["ok"] = false; attrErr["exitCode"] = -1;
-                    attrErr["error"] = "ATTRIBUTE_LIST_INIT_FAILED";
-                    attrErr["win32Error"] = Marshal.GetLastWin32Error();
-                    attrErr["processIsolationGate"] = "BLOCKED";
-                    attrErr["vmBoundaryEnforced"] = false;
-                    return attrErr;
-                }
-
-                siEx.lpAttributeList = lpAttributeList;
-
+                IntPtr appContainerSid = IntPtr.Zero;
+                IntPtr lpAttributeList = IntPtr.Zero;
+                IntPtr pSecCap = IntPtr.Zero;
+                IntPtr lpEnvironment = IntPtr.Zero;
+                GCHandle pinnedHandles = default(GCHandle);
+                bool pinnedHandlesAllocated = false;
+                bool attrInitOk = false;
+                string acName = "AiHelpAgent.Sandbox." + worker.WorkerId;
                 NativeMethods.PROCESS_INFORMATION pi = new NativeMethods.PROCESS_INFORMATION();
                 bool started = false;
+                bool processHandleStored = false;
+                bool processLaunchRejected = false;
+                string processLaunchError = null;
+                int processLaunchWin32Error = 0;
+                uint configuredCapabilityCount = uint.MaxValue;
+                int acHr = 0;
                 try
                 {
+                    try
+                    {
+                    acHr = NativeMethods.CreateAppContainerProfile(
+                        acName, "AI Help Agent Sandbox", "AppContainer isolation for Coding Agent worker",
+                        IntPtr.Zero, 0, out appContainerSid);
+                    if (acHr == unchecked((int)0x800700B7) || appContainerSid == IntPtr.Zero)
+                    {
+                        acHr = NativeMethods.DeriveAppContainerSidFromAppContainerName(acName, out appContainerSid);
+                    }
+                    worker.AppContainerProfileName = acName;
+                    if (appContainerSid == IntPtr.Zero)
+                    {
+                        if (hPseudoConsole != IntPtr.Zero) { NativeMethods.ClosePseudoConsole(hPseudoConsole); hPseudoConsole = IntPtr.Zero; }
+                        if (hStdinRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdinRead);
+                        if (hStdinWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdinWrite);
+                        if (hStdoutRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutRead);
+                        if (hStderrRead != IntPtr.Zero) NativeMethods.CloseHandle(hStderrRead);
+                        if (hStdoutWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutWrite);
+                        if (hStderrWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStderrWrite);
+                        Dictionary<string, object> acErr = new Dictionary<string, object>();
+                        acErr["ok"] = false; acErr["exitCode"] = -1;
+                        acErr["error"] = "APPCONTAINER_SETUP_FAILED";
+                        acErr["win32Error"] = acHr;
+                        acErr["processIsolationGate"] = "BLOCKED";
+                        acErr["vmBoundaryEnforced"] = false;
+                        acErr["hostFallback"] = "ZERO";
+                        return acErr;
+                    }
+
+                    int attrCount = 2;
+                    IntPtr lpSize = IntPtr.Zero;
+                    NativeMethods.InitializeProcThreadAttributeList(IntPtr.Zero, attrCount, 0, ref lpSize);
+                    if (lpSize == IntPtr.Zero)
+                    {
+                        throw new InvalidOperationException("ProcThreadAttributeList size was not established.");
+                    }
+                    lpAttributeList = Marshal.AllocHGlobal(lpSize);
+                    attrInitOk = NativeMethods.InitializeProcThreadAttributeList(lpAttributeList, attrCount, 0, ref lpSize);
+                    bool attrUpdateOk = false;
+                    if (attrInitOk)
+                    {
+                        if (usePty)
+                        {
+                            attrUpdateOk = NativeMethods.UpdateProcThreadAttribute(
+                                lpAttributeList, 0, (IntPtr)NativeMethods.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                                hPseudoConsole, (IntPtr)IntPtr.Size,
+                                IntPtr.Zero, IntPtr.Zero);
+                        }
+                        else
+                        {
+                            IntPtr[] handlesToInherit = new IntPtr[] { hStdinRead, hStdoutWrite, hStderrWrite };
+                            pinnedHandles = GCHandle.Alloc(handlesToInherit, GCHandleType.Pinned);
+                            pinnedHandlesAllocated = true;
+                            attrUpdateOk = NativeMethods.UpdateProcThreadAttribute(
+                                lpAttributeList, 0, (IntPtr)NativeMethods.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                pinnedHandles.AddrOfPinnedObject(), (IntPtr)(IntPtr.Size * handlesToInherit.Length),
+                                IntPtr.Zero, IntPtr.Zero);
+                        }
+                        if (attrUpdateOk && appContainerSid != IntPtr.Zero)
+                        {
+                            NativeMethods.SECURITY_CAPABILITIES secCap = new NativeMethods.SECURITY_CAPABILITIES();
+                            secCap.AppContainerSid = appContainerSid;
+                            secCap.Capabilities = IntPtr.Zero;
+                            secCap.CapabilityCount = 0;
+                            secCap.Reserved = 0;
+                            configuredCapabilityCount = secCap.CapabilityCount;
+                            pSecCap = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(NativeMethods.SECURITY_CAPABILITIES)));
+                            Marshal.StructureToPtr(secCap, pSecCap, false);
+                            attrUpdateOk = NativeMethods.UpdateProcThreadAttribute(
+                                lpAttributeList, 0, (IntPtr)NativeMethods.PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                                pSecCap, (IntPtr)Marshal.SizeOf(typeof(NativeMethods.SECURITY_CAPABILITIES)),
+                                IntPtr.Zero, IntPtr.Zero);
+                        }
+                    }
+
+                    if (!attrInitOk || !attrUpdateOk)
+                    {
+                        if (hPseudoConsole != IntPtr.Zero) { NativeMethods.ClosePseudoConsole(hPseudoConsole); hPseudoConsole = IntPtr.Zero; }
+                        if (hStdinRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdinRead);
+                        if (hStdinWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdinWrite);
+                        if (hStdoutRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutRead);
+                        if (hStderrRead != IntPtr.Zero) NativeMethods.CloseHandle(hStderrRead);
+                        if (hStdoutWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutWrite);
+                        if (hStderrWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStderrWrite);
+                        Dictionary<string, object> attrErr = new Dictionary<string, object>();
+                        attrErr["ok"] = false; attrErr["exitCode"] = -1;
+                        attrErr["error"] = "ATTRIBUTE_LIST_INIT_FAILED";
+                        attrErr["win32Error"] = Marshal.GetLastWin32Error();
+                        attrErr["processIsolationGate"] = "BLOCKED";
+                        attrErr["vmBoundaryEnforced"] = false;
+                        return attrErr;
+                    }
+
+                    siEx.lpAttributeList = lpAttributeList;
+                    if (string.Equals(worker.ExecutionKind, "PERSISTENT_SERVICE", StringComparison.Ordinal) &&
+                        appContainerSid != IntPtr.Zero)
+                    {
+                        TryApplyLoopbackExemption(worker, appContainerSid);
+                    }
+
                     string workingDir = string.IsNullOrWhiteSpace(worker.WorkspaceRoot) ? null : worker.WorkspaceRoot;
-                    started = NativeMethods.CreateProcess(
-                        null, commandLine, IntPtr.Zero, IntPtr.Zero, true,
-                        NativeMethods.CREATE_SUSPENDED | NativeMethods.CREATE_NO_WINDOW | NativeMethods.EXTENDED_STARTUPINFO_PRESENT,
-                        IntPtr.Zero, workingDir, ref siEx, out pi);
+                    string workspaceAceGrantReason;
+                    if (!TryGrantWorkspaceAce(worker, appContainerSid, out workspaceAceGrantReason))
+                    {
+                        if (worker.LoopbackExemptionApplied)
+                        {
+                            string loopbackRollbackReason;
+                            TryRevokeLoopbackExemption(worker, out loopbackRollbackReason);
+                        }
+                        bool workspaceAceRevoked = false;
+                        string workspaceAceRevokeReason = null;
+                        if (worker.GrantedWorkspaceAce != null)
+                        {
+                            workspaceAceRevoked = TryRevokeWorkspaceAce(worker, out workspaceAceRevokeReason);
+                        }
+                        if (hPseudoConsole != IntPtr.Zero) { NativeMethods.ClosePseudoConsole(hPseudoConsole); hPseudoConsole = IntPtr.Zero; }
+                        if (hStdinRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdinRead);
+                        if (hStdinWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdinWrite);
+                        if (hStdoutRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutRead);
+                        if (hStderrRead != IntPtr.Zero) NativeMethods.CloseHandle(hStderrRead);
+                        if (hStdoutWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutWrite);
+                        if (hStderrWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStderrWrite);
+                        Dictionary<string, object> workspaceAceErr = new Dictionary<string, object>();
+                        workspaceAceErr["ok"] = false;
+                        workspaceAceErr["exitCode"] = -1;
+                        workspaceAceErr["error"] = "APPCONTAINER_WORKSPACE_ACE_GRANT_FAILED";
+                        workspaceAceErr["reason"] = workspaceAceGrantReason;
+                        workspaceAceErr["workspaceAceRevoked"] = workspaceAceRevoked;
+                        workspaceAceErr["workspaceAceRevokeReason"] = workspaceAceRevokeReason;
+                        workspaceAceErr["processIsolationGate"] = "BLOCKED";
+                        workspaceAceErr["vmBoundaryEnforced"] = false;
+                        workspaceAceErr["hostFallback"] = "ZERO";
+                        return workspaceAceErr;
+                    }
+
+                    string toolchainSetupReason;
+                    if (!TryGrantWorkerToolchainReadExecute(
+                        worker,
+                        appContainerSid,
+                        out toolchainSetupReason))
+                    {
+                        string toolchainCleanupReason;
+                        bool toolchainAceRevoked = TryRevokeWorkerToolchainReadExecute(
+                            worker,
+                            out toolchainCleanupReason);
+                        string workspaceCleanupReason;
+                        bool workspaceAceRevoked = TryRevokeWorkspaceAce(
+                            worker,
+                            out workspaceCleanupReason);
+                        string profileCleanupReason;
+                        bool appContainerProfileDeleted = TryDeleteAppContainerProfile(
+                            worker,
+                            out profileCleanupReason);
+                        string loopbackCleanupReason = null;
+                        bool loopbackRevoked = !worker.LoopbackExemptionApplied ||
+                            TryRevokeLoopbackExemption(worker, out loopbackCleanupReason);
+                        if (!toolchainAceRevoked)
+                        {
+                            toolchainSetupReason += " Toolchain ACE revocation failed: " + toolchainCleanupReason;
+                        }
+                        if (!workspaceAceRevoked)
+                        {
+                            toolchainSetupReason += " Workspace ACE revocation failed: " + workspaceCleanupReason;
+                        }
+                        if (!appContainerProfileDeleted)
+                        {
+                            toolchainSetupReason += " AppContainer profile cleanup failed: " + profileCleanupReason;
+                        }
+                        if (!loopbackRevoked)
+                        {
+                            toolchainSetupReason += " Loopback exemption revocation failed: " + loopbackCleanupReason;
+                        }
+                        if (hPseudoConsole != IntPtr.Zero) { NativeMethods.ClosePseudoConsole(hPseudoConsole); hPseudoConsole = IntPtr.Zero; }
+                        if (hStdinRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdinRead);
+                        if (hStdinWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdinWrite);
+                        if (hStdoutRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutRead);
+                        if (hStderrRead != IntPtr.Zero) NativeMethods.CloseHandle(hStderrRead);
+                        if (hStdoutWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutWrite);
+                        if (hStderrWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStderrWrite);
+                        Dictionary<string, object> toolchainErr = new Dictionary<string, object>();
+                        toolchainErr["ok"] = false;
+                        toolchainErr["exitCode"] = -1;
+                        toolchainErr["error"] = "APPCONTAINER_TOOLCHAIN_ACCESS_SETUP_FAILED";
+                        toolchainErr["reason"] = toolchainSetupReason;
+                        toolchainErr["processIsolationGate"] = "BLOCKED";
+                        toolchainErr["vmBoundaryEnforced"] = false;
+                        toolchainErr["hostFallback"] = "ZERO";
+                        return toolchainErr;
+                    }
+
+                    string tempSetupReason;
+                    if (!TryCreateAndGrantWorkerTemp(worker, appContainerSid, out tempSetupReason))
+                    {
+                        string tempCleanupReason;
+                        bool tempCleanupComplete = TryCleanupWorkerTemp(worker, out tempCleanupReason);
+                        string toolchainCleanupReason;
+                        bool toolchainAceRevoked = TryRevokeWorkerToolchainReadExecute(
+                            worker,
+                            out toolchainCleanupReason);
+                        string workspaceAceRevokeReason;
+                        bool workspaceAceRevoked = TryRevokeWorkspaceAce(worker, out workspaceAceRevokeReason);
+                        string profileDeleteReason;
+                        bool appContainerProfileDeleted = TryDeleteAppContainerProfile(worker, out profileDeleteReason);
+                        string loopbackCleanupReason = null;
+                        bool loopbackRevoked = !worker.LoopbackExemptionApplied ||
+                            TryRevokeLoopbackExemption(worker, out loopbackCleanupReason);
+                        if (!tempCleanupComplete)
+                        {
+                            tempSetupReason += " Worker TEMP cleanup failed: " + tempCleanupReason;
+                        }
+                        if (!toolchainAceRevoked)
+                        {
+                            tempSetupReason += " Toolchain ACE revocation failed: " + toolchainCleanupReason;
+                        }
+                        if (!workspaceAceRevoked)
+                        {
+                            tempSetupReason += " Workspace ACE revocation failed: " + workspaceAceRevokeReason;
+                        }
+                        if (!appContainerProfileDeleted)
+                        {
+                            tempSetupReason += " AppContainer profile cleanup failed: " + profileDeleteReason;
+                        }
+                        if (!loopbackRevoked)
+                        {
+                            tempSetupReason += " Loopback exemption revocation failed: " + loopbackCleanupReason;
+                        }
+                        if (hPseudoConsole != IntPtr.Zero) { NativeMethods.ClosePseudoConsole(hPseudoConsole); hPseudoConsole = IntPtr.Zero; }
+                        if (hStdinRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdinRead);
+                        if (hStdinWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdinWrite);
+                        if (hStdoutRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutRead);
+                        if (hStderrRead != IntPtr.Zero) NativeMethods.CloseHandle(hStderrRead);
+                        if (hStdoutWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutWrite);
+                        if (hStderrWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStderrWrite);
+                        Dictionary<string, object> tempErr = new Dictionary<string, object>();
+                        tempErr["ok"] = false;
+                        tempErr["exitCode"] = -1;
+                        tempErr["error"] = "APPCONTAINER_TEMP_SETUP_FAILED";
+                        tempErr["reason"] = tempSetupReason;
+                        tempErr["workerTempCleanupComplete"] = tempCleanupComplete;
+                        tempErr["processIsolationGate"] = "BLOCKED";
+                        tempErr["vmBoundaryEnforced"] = false;
+                        tempErr["hostFallback"] = "ZERO";
+                        return tempErr;
+                    }
+
+                    string environmentReason;
+                    lpEnvironment = BuildMinimalUnicodeEnvironment(worker, out environmentReason);
+                    if (lpEnvironment == IntPtr.Zero)
+                    {
+                        string tempCleanupReason;
+                        bool tempCleanupComplete = TryCleanupWorkerTemp(worker, out tempCleanupReason);
+                        string toolchainCleanupReason;
+                        bool toolchainAceRevoked = TryRevokeWorkerToolchainReadExecute(
+                            worker,
+                            out toolchainCleanupReason);
+                        string workspaceAceRevokeReason;
+                        bool workspaceAceRevoked = TryRevokeWorkspaceAce(worker, out workspaceAceRevokeReason);
+                        string profileDeleteReason;
+                        bool appContainerProfileDeleted = TryDeleteAppContainerProfile(worker, out profileDeleteReason);
+                        string loopbackCleanupReason = null;
+                        bool loopbackRevoked = !worker.LoopbackExemptionApplied ||
+                            TryRevokeLoopbackExemption(worker, out loopbackCleanupReason);
+                        if (!tempCleanupComplete)
+                        {
+                            environmentReason += " Worker TEMP cleanup failed: " + tempCleanupReason;
+                        }
+                        if (!toolchainAceRevoked)
+                        {
+                            environmentReason += " Toolchain ACE revocation failed: " + toolchainCleanupReason;
+                        }
+                        if (!workspaceAceRevoked)
+                        {
+                            environmentReason += " Workspace ACE revocation failed: " + workspaceAceRevokeReason;
+                        }
+                        if (!appContainerProfileDeleted)
+                        {
+                            environmentReason += " AppContainer profile cleanup failed: " + profileDeleteReason;
+                        }
+                        if (!loopbackRevoked)
+                        {
+                            environmentReason += " Loopback exemption revocation failed: " + loopbackCleanupReason;
+                        }
+                        if (hPseudoConsole != IntPtr.Zero) { NativeMethods.ClosePseudoConsole(hPseudoConsole); hPseudoConsole = IntPtr.Zero; }
+                        if (hStdinRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdinRead);
+                        if (hStdinWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdinWrite);
+                        if (hStdoutRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutRead);
+                        if (hStderrRead != IntPtr.Zero) NativeMethods.CloseHandle(hStderrRead);
+                        if (hStdoutWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutWrite);
+                        if (hStderrWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStderrWrite);
+                        Dictionary<string, object> envErr = new Dictionary<string, object>();
+                        envErr["ok"] = false;
+                        envErr["exitCode"] = -1;
+                        envErr["error"] = "APPCONTAINER_ENVIRONMENT_SETUP_FAILED";
+                        envErr["reason"] = environmentReason;
+                        envErr["processIsolationGate"] = "BLOCKED";
+                        envErr["vmBoundaryEnforced"] = false;
+                        envErr["hostFallback"] = "ZERO";
+                        return envErr;
+                    }
+
+                    lock (_lock)
+                    {
+                        if (_shutdownRetryBudget != null)
+                        {
+                            processLaunchRejected = true;
+                            processLaunchError = "SUPERVISOR_SHUTTING_DOWN";
+                        }
+                        else if (worker.ProcessHandleCloseFailed)
+                        {
+                            processLaunchRejected = true;
+                            processLaunchError = "WORKER_HANDLE_QUARANTINED";
+                        }
+                        else if (worker.ProcessHandle != IntPtr.Zero)
+                        {
+                            processLaunchRejected = true;
+                            processLaunchError = "WORKER_PROCESS_ALREADY_RUNNING";
+                        }
+                        else
+                        {
+                            uint creationFlags = NativeMethods.CREATE_SUSPENDED |
+                                NativeMethods.EXTENDED_STARTUPINFO_PRESENT |
+                                NativeMethods.CREATE_UNICODE_ENVIRONMENT;
+                            if (!usePty)
+                            {
+                                creationFlags |= NativeMethods.CREATE_NO_WINDOW;
+                            }
+                            started = NativeMethods.CreateProcess(
+                                null, commandLine, IntPtr.Zero, IntPtr.Zero, !usePty,
+                                creationFlags,
+                                lpEnvironment, workingDir, ref siEx, out pi);
+                            if (!started)
+                            {
+                                processLaunchWin32Error = Marshal.GetLastWin32Error();
+                            }
+                            else
+                            {
+                                worker.ProcessHandle = pi.hProcess;
+                                worker.ProcessCreationTimeUtc = TryGetProcessCreationTimeUtc(worker.ProcessHandle);
+                                worker.ProcessCreated = true;
+                                worker.TerminationWaitExitConfirmed = false;
+                                worker.ShutdownWaitExitConfirmed = false;
+                                worker.AuthoritativeExitRecorded = false;
+                                processHandleStored = true;
+                            }
+                        }
+                    }
+
+                    if (started)
+                    {
+                        bool isAppContainer;
+                        bool actualSidMatches;
+                        string identityReason;
+                        bool identityVerified;
+                        lock (_lock)
+                        {
+                            if (worker.ProcessHandleCloseFailed ||
+                                worker.ProcessHandle == IntPtr.Zero)
+                            {
+                                isAppContainer = false;
+                                actualSidMatches = false;
+                                identityReason = "The worker process handle became unavailable before identity verification.";
+                                identityVerified = false;
+                            }
+                            else
+                            {
+                                identityVerified = VerifyPostLaunchAppContainerIdentity(
+                                    worker.ProcessHandle,
+                                    appContainerSid,
+                                    out isAppContainer,
+                                    out actualSidMatches,
+                                    out identityReason);
+                            }
+                        }
+
+                        lock (_lock)
+                        {
+                            worker.AppContainerIdentityVerified = identityVerified;
+                            worker.AppContainerIdentityReason = identityReason;
+                            worker.ProcessSecurityEnvironmentVerified = false;
+                            worker.ProcessSecurityEnvironmentReason =
+                                "NOT_VERIFIED: AppContainer identity and security-capabilities attribute application do not independently establish a Windows Process Security Environment.";
+                        }
+
+                        if (!identityVerified)
+                        {
+                            bool processTerminationAttempted = false;
+                            bool processTerminationSucceeded = false;
+                            bool processExitConfirmed = false;
+                            bool processHandleCleanupSucceeded = false;
+                            int processTerminationWin32Error = 0;
+                            if (pi.hThread != IntPtr.Zero)
+                            {
+                                NativeMethods.CloseHandle(pi.hThread);
+                                pi.hThread = IntPtr.Zero;
+                            }
+                            lock (_lock)
+                            {
+                                worker.WorkerPid = (int)pi.dwProcessId;
+                            }
+                            lock (_lock)
+                            {
+                                if (!worker.ProcessHandleCloseFailed &&
+                                    worker.ProcessHandle != IntPtr.Zero)
+                                {
+                                    processTerminationAttempted = true;
+                                    processTerminationSucceeded =
+                                        NativeMethods.TerminateProcess(worker.ProcessHandle, 1);
+                                    if (!processTerminationSucceeded)
+                                    {
+                                        processTerminationWin32Error = Marshal.GetLastWin32Error();
+                                    }
+                                }
+                                else if (worker.ProcessHandleCloseFailed)
+                                {
+                                    processTerminationWin32Error = worker.ProcessHandleCloseWin32Error;
+                                }
+                            }
+
+                            if (processTerminationSucceeded)
+                            {
+                                uint terminationWait = WaitForWorkerProcess(worker, 1000);
+                                processExitConfirmed = terminationWait == NativeMethods.WAIT_OBJECT_0;
+                                lock (_lock)
+                                {
+                                    if (processExitConfirmed)
+                                    {
+                                        worker.TerminationWaitExitConfirmed = true;
+                                        if (worker.ProcessHandle == IntPtr.Zero &&
+                                            !worker.ProcessHandleCloseFailed)
+                                        {
+                                            processHandleCleanupSucceeded = true;
+                                        }
+                                        else if (!worker.ProcessHandleCloseFailed)
+                                        {
+                                            processHandleCleanupSucceeded = TryCloseHandle(
+                                                ref worker.ProcessHandle,
+                                                ref worker.ProcessHandleCloseFailed,
+                                                ref worker.ProcessHandleCloseWin32Error);
+                                        }
+                                    }
+                                }
+                            }
+                            if (hPseudoConsole != IntPtr.Zero) { NativeMethods.ClosePseudoConsole(hPseudoConsole); hPseudoConsole = IntPtr.Zero; }
+                            if (hStdinRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdinRead);
+                            if (hStdinWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdinWrite);
+                            if (hStdoutRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutRead);
+                            if (hStdoutWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutWrite);
+                            if (hStderrRead != IntPtr.Zero) NativeMethods.CloseHandle(hStderrRead);
+                            if (hStderrWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStderrWrite);
+                            hStdinRead = IntPtr.Zero;
+                            hStdinWrite = IntPtr.Zero;
+                            hStdoutRead = IntPtr.Zero;
+                            hStdoutWrite = IntPtr.Zero;
+                            hStderrRead = IntPtr.Zero;
+                            hStderrWrite = IntPtr.Zero;
+
+                            bool jobHandleCleanupSucceeded = true;
+                            lock (_lock)
+                            {
+                                if (!TryCloseHandle(
+                                    ref worker.JobHandle,
+                                    ref worker.JobHandleCloseFailed,
+                                    ref worker.JobHandleCloseWin32Error))
+                                {
+                                    jobHandleCleanupSucceeded = false;
+                                }
+                            }
+                            bool cleanupSafe = processExitConfirmed &&
+                                processHandleCleanupSucceeded &&
+                                jobHandleCleanupSucceeded;
+                            bool workspaceAceRevoked = false;
+                            string workspaceAceRevokeReason = null;
+                            if (cleanupSafe)
+                            {
+                                workspaceAceRevoked = TryRevokeWorkspaceAce(
+                                    worker,
+                                    out workspaceAceRevokeReason);
+                            }
+                            string workerTempCleanupReason = null;
+                            bool workerTempCleanupComplete = cleanupSafe &&
+                                TryCleanupWorkerTemp(worker, out workerTempCleanupReason);
+                            string toolchainCleanupReason = null;
+                            bool toolchainAceRevoked = cleanupSafe &&
+                                TryRevokeWorkerToolchainReadExecute(worker, out toolchainCleanupReason);
+                            string appContainerProfileDeleteReason = null;
+                            bool appContainerProfileDeleted = cleanupSafe &&
+                                TryDeleteAppContainerProfile(worker, out appContainerProfileDeleteReason);
+                            string loopbackRevokeReason = null;
+                            bool loopbackExemptionRevoked = !worker.LoopbackExemptionApplied ||
+                                (cleanupSafe && TryRevokeLoopbackExemption(worker, out loopbackRevokeReason));
+                            bool identityCleanupComplete = cleanupSafe &&
+                                workspaceAceRevoked &&
+                                workerTempCleanupComplete &&
+                                toolchainAceRevoked &&
+                                appContainerProfileDeleted &&
+                                loopbackExemptionRevoked;
+                            lock (_lock)
+                            {
+                                worker.IsTerminated = identityCleanupComplete;
+                                worker.LifecycleState = identityCleanupComplete
+                                    ? "TERMINATED_APPCONTAINER_IDENTITY_FAILED"
+                                    : "TERMINATION_FAILED_CLEANUP_INCOMPLETE";
+                            }
+
+                            Dictionary<string, object> identityErr = new Dictionary<string, object>();
+                            identityErr["ok"] = false; identityErr["exitCode"] = -1;
+                            identityErr["error"] = "APPCONTAINER_IDENTITY_VERIFICATION_FAILED";
+                            identityErr["reason"] = identityReason;
+                            identityErr["appContainerIdentityVerified"] = false;
+                            identityErr["pseVerified"] = false;
+                            identityErr["processTerminationAttempted"] = processTerminationAttempted;
+                            identityErr["processTerminationSucceeded"] = processTerminationSucceeded;
+                            identityErr["processTerminationWin32Error"] = processTerminationWin32Error;
+                            identityErr["terminationStatus"] = processExitConfirmed
+                                ? "SUCCEEDED"
+                                : (processTerminationSucceeded ? "UNCONFIRMED" : "FAILED");
+                            identityErr["processExitConfirmed"] = processExitConfirmed;
+                            identityErr["cleanupStatus"] = identityCleanupComplete ? "COMPLETE" : "INCOMPLETE";
+                            identityErr["workspaceAceRevoked"] = workspaceAceRevoked;
+                            identityErr["workspaceAceRevokeReason"] = workspaceAceRevokeReason;
+                            identityErr["loopbackExemptionRevoked"] = loopbackExemptionRevoked;
+                            if (!string.IsNullOrEmpty(loopbackRevokeReason))
+                            {
+                                identityErr["loopbackExemptionRevokeReason"] = loopbackRevokeReason;
+                            }
+                            identityErr["processHandleCloseFailed"] = worker.ProcessHandleCloseFailed;
+                            identityErr["processHandleCloseWin32Error"] = worker.ProcessHandleCloseWin32Error;
+                            identityErr["jobHandleCloseFailed"] = worker.JobHandleCloseFailed;
+                            identityErr["jobHandleCloseWin32Error"] = worker.JobHandleCloseWin32Error;
+                            identityErr["lifecycleState"] = worker.LifecycleState;
+                            identityErr["processHandlePreserved"] = worker.ProcessHandle != IntPtr.Zero;
+                            identityErr["workerPid"] = worker.WorkerPid;
+                            identityErr["processIsolationGate"] = "BLOCKED";
+                            identityErr["vmBoundaryEnforced"] = false;
+                            identityErr["hostFallback"] = "ZERO";
+                            return identityErr;
+                        }
+
+                        lock (_lock)
+                        {
+                            worker.AppContainerIdentityVerified = true;
+                            worker.ProcessSecurityEnvironmentVerified = false;
+                        }
+                    }
                 }
                 finally
                 {
-                    pinnedHandles.Free();
-                    NativeMethods.DeleteProcThreadAttributeList(lpAttributeList);
-                    Marshal.FreeHGlobal(lpAttributeList);
+                    if (pinnedHandlesAllocated)
+                    {
+                        pinnedHandles.Free();
+                        pinnedHandlesAllocated = false;
+                    }
+                    if (attrInitOk && lpAttributeList != IntPtr.Zero)
+                    {
+                        NativeMethods.DeleteProcThreadAttributeList(lpAttributeList);
+                    }
+                    if (lpAttributeList != IntPtr.Zero)
+                    {
+                        Marshal.FreeHGlobal(lpAttributeList);
+                        lpAttributeList = IntPtr.Zero;
+                    }
+                    if (pSecCap != IntPtr.Zero)
+                    {
+                        Marshal.FreeHGlobal(pSecCap);
+                        pSecCap = IntPtr.Zero;
+                    }
                 }
 
                 // Parent closes child side of stdin (hStdinRead) and child copies of stdout/stderr writes
-                NativeMethods.CloseHandle(hStdinRead);
-                hStdinRead = IntPtr.Zero;
-                NativeMethods.CloseHandle(hStdoutWrite);
-                hStdoutWrite = IntPtr.Zero;
-                NativeMethods.CloseHandle(hStderrWrite);
-                hStderrWrite = IntPtr.Zero;
+                if (hStdinRead != IntPtr.Zero) { NativeMethods.CloseHandle(hStdinRead); hStdinRead = IntPtr.Zero; }
+                if (hStdoutWrite != IntPtr.Zero) { NativeMethods.CloseHandle(hStdoutWrite); hStdoutWrite = IntPtr.Zero; }
+                if (hStderrWrite != IntPtr.Zero) { NativeMethods.CloseHandle(hStderrWrite); hStderrWrite = IntPtr.Zero; }
 
                 if (!started)
                 {
-                    NativeMethods.CloseHandle(hStdinWrite);
-                    NativeMethods.CloseHandle(hStdoutRead);
-                    NativeMethods.CloseHandle(hStderrRead);
+                    if (hPseudoConsole != IntPtr.Zero) { NativeMethods.ClosePseudoConsole(hPseudoConsole); hPseudoConsole = IntPtr.Zero; }
+                    if (hStdinWrite != IntPtr.Zero) { NativeMethods.CloseHandle(hStdinWrite); hStdinWrite = IntPtr.Zero; }
+                    if (hStdoutRead != IntPtr.Zero) { NativeMethods.CloseHandle(hStdoutRead); hStdoutRead = IntPtr.Zero; }
+                    if (hStderrRead != IntPtr.Zero) { NativeMethods.CloseHandle(hStderrRead); hStderrRead = IntPtr.Zero; }
+                    bool workspaceAceRevoked = false;
+                    string workspaceAceRevokeReason = null;
+                    if (!worker.ProcessCreated)
+                    {
+                        Dictionary<string, object> rollback = HandleTerminateWorker(
+                            new Dictionary<string, object> { { "workerId", worker.WorkerId } });
+                        workspaceAceRevoked = rollback.ContainsKey("workspaceAceRevoked") &&
+                            Convert.ToBoolean(rollback["workspaceAceRevoked"]);
+                        workspaceAceRevokeReason = GetStringVal(rollback, "workspaceAceRevokeReason");
+                    }
                     Dictionary<string, object> startErr = new Dictionary<string, object>();
                     startErr["ok"] = false; startErr["exitCode"] = -1;
-                    startErr["error"] = "PROCESS_CREATE_FAILED";
-                    startErr["win32Error"] = Marshal.GetLastWin32Error();
+                    startErr["error"] = processLaunchRejected
+                        ? processLaunchError
+                        : "PROCESS_CREATE_FAILED";
+                    startErr["win32Error"] = processLaunchWin32Error;
                     startErr["processIsolationGate"] = "BLOCKED";
                     startErr["vmBoundaryEnforced"] = false;
+                    startErr["hostFallback"] = "ZERO";
+                    startErr["workspaceAceRevoked"] = workspaceAceRevoked;
+                    startErr["workspaceAceRevokeReason"] = workspaceAceRevokeReason;
                     return startErr;
                 }
 
                 worker.WorkerPid = (int)pi.dwProcessId;
-                worker.ProcessHandle = pi.hProcess;
-                worker.ProcessCreationTimeUtc = TryGetProcessCreationTimeUtc(pi.hProcess);
+                if (!processHandleStored)
+                {
+                    Dictionary<string, object> processHandleErr = new Dictionary<string, object>();
+                    processHandleErr["ok"] = false;
+                    processHandleErr["exitCode"] = -1;
+                    processHandleErr["error"] = "WORKER_HANDLE_QUARANTINED";
+                    processHandleErr["reasonCode"] = "WORKER_HANDLE_QUARANTINED";
+                    processHandleErr["reason"] = "The process handle close failed; its reference cannot be replaced.";
+                    processHandleErr["processIsolationGate"] = "BLOCKED";
+                    processHandleErr["hostFallback"] = "ZERO";
+                    return processHandleErr;
+                }
 
                 Thread stdoutThread = null;
                 Thread stderrThread = null;
@@ -1702,63 +2807,190 @@ namespace AiHelpAgent.NativeSupervisor
                 bool stderrTruncated = false;
                 bool stdoutJoined = false;
                 bool stderrJoined = false;
+                bool processExitConfirmedForCleanup = false;
+                bool isPersistentWorker = string.Equals(
+                    worker.ExecutionKind,
+                    "PERSISTENT_SERVICE",
+                    StringComparison.OrdinalIgnoreCase);
+                bool persistentPipesTransferred = false;
 
                 try
                 {
-                    if (!NativeMethods.AssignProcessToJobObject(worker.JobHandle, pi.hProcess))
+                    bool persistentPipesStored = !isPersistentWorker;
+                    if (isPersistentWorker)
                     {
-                        NativeMethods.TerminateProcess(pi.hProcess, 1);
-                        worker.ProcessHandle = IntPtr.Zero;
-                        worker.IsTerminated = true;
-                        worker.LifecycleState = "TERMINATED_JOB_FAILED";
-                        if (worker.StdinWriteHandle != IntPtr.Zero)
+                        lock (_lock)
                         {
-                            NativeMethods.CloseHandle(worker.StdinWriteHandle);
-                            worker.StdinWriteHandle = IntPtr.Zero;
+                            if (!worker.StdinWriteHandleCloseFailed &&
+                                !worker.StdoutReadHandleCloseFailed &&
+                                !worker.StderrReadHandleCloseFailed &&
+                                worker.StdinWriteHandle == IntPtr.Zero &&
+                                worker.StdoutReadHandle == IntPtr.Zero &&
+                                worker.StderrReadHandle == IntPtr.Zero)
+                            {
+                                worker.StdinWriteHandle = hStdinWrite;
+                                worker.StdoutReadHandle = hStdoutRead;
+                                worker.StderrReadHandle = hStderrRead;
+                                worker.PseudoConsoleHandle = hPseudoConsole;
+                                worker.UsePty = usePty;
+                                hStdinWrite = IntPtr.Zero;
+                                hStdoutRead = IntPtr.Zero;
+                                hStderrRead = IntPtr.Zero;
+                                hPseudoConsole = IntPtr.Zero;
+                                persistentPipesStored = true;
+                                persistentPipesTransferred = true;
+                            }
                         }
-                        if (worker.StdoutReadHandle != IntPtr.Zero)
-                        {
-                            NativeMethods.CloseHandle(worker.StdoutReadHandle);
-                            worker.StdoutReadHandle = IntPtr.Zero;
-                        }
-                        if (worker.StderrReadHandle != IntPtr.Zero)
-                        {
-                            NativeMethods.CloseHandle(worker.StderrReadHandle);
-                            worker.StderrReadHandle = IntPtr.Zero;
-                        }
-                        Dictionary<string, object> assignErr = new Dictionary<string, object>();
-                        assignErr["ok"] = false; assignErr["exitCode"] = -1;
-                        assignErr["error"] = "JOB_ASSIGNMENT_FAILED";
-                        assignErr["win32Error"] = Marshal.GetLastWin32Error();
-                        assignErr["processIsolationGate"] = "BLOCKED";
-                        assignErr["vmBoundaryEnforced"] = false;
-                        return assignErr;
                     }
 
-                    bool isPersistentWorker = string.Equals(worker.ExecutionKind, "PERSISTENT_SERVICE", StringComparison.OrdinalIgnoreCase);
+                    bool assignedToJob = false;
+                    int assignWin32Error = worker.JobHandleCloseWin32Error;
+                    lock (_lock)
+                    {
+                        if (persistentPipesStored &&
+                            !worker.JobHandleCloseFailed &&
+                            !worker.ProcessHandleCloseFailed &&
+                            worker.JobHandle != IntPtr.Zero &&
+                            worker.ProcessHandle != IntPtr.Zero)
+                        {
+                            assignedToJob = NativeMethods.AssignProcessToJobObject(worker.JobHandle, worker.ProcessHandle);
+                            if (!assignedToJob)
+                            {
+                                assignWin32Error = Marshal.GetLastWin32Error();
+                            }
+                        }
+                    }
+
+                    bool appContainerTokenVerified = false;
+                    bool jobMembershipApiVerified = false;
+                    bool jobMembershipVerified = false;
+                    bool jobKillOnCloseVerified = false;
+                    bool workspaceAceApplied = false;
+                    bool capabilityCountZero = configuredCapabilityCount == 0;
+                    string tokenProofReason = "AppContainer token proof was not performed.";
+                    string jobProofReason = "Job membership proof was not performed.";
+                    string workspaceAceProofReason = "Workspace ACE proof was not performed.";
+                    if (assignedToJob)
+                    {
+                        bool isAppContainer = false;
+                        bool actualSidMatches = false;
+                        lock (_lock)
+                        {
+                            appContainerTokenVerified =
+                                !worker.ProcessHandleCloseFailed &&
+                                worker.ProcessHandle != IntPtr.Zero &&
+                                VerifyPostLaunchAppContainerIdentity(
+                                    worker.ProcessHandle,
+                                    appContainerSid,
+                                    out isAppContainer,
+                                    out actualSidMatches,
+                                    out tokenProofReason) &&
+                                isAppContainer &&
+                                actualSidMatches;
+
+                            bool inJob;
+                            jobMembershipVerified = VerifyJobMembership(
+                                worker.ProcessHandle,
+                                worker.JobHandle,
+                                out inJob,
+                                out jobKillOnCloseVerified,
+                                out jobProofReason);
+                            jobMembershipApiVerified = inJob;
+                        }
+                        workspaceAceApplied = TryVerifyWorkspaceAce(worker, out workspaceAceProofReason);
+                        lock (_lock)
+                        {
+                            worker.AppContainerIdentityVerified = appContainerTokenVerified;
+                            worker.AppContainerTokenVerified = appContainerTokenVerified;
+                            worker.AppContainerIdentityReason = tokenProofReason;
+                            worker.JobMembershipApiVerified = jobMembershipApiVerified;
+                            worker.JobMembershipVerified = jobMembershipVerified;
+                            worker.JobKillOnCloseVerified = jobKillOnCloseVerified;
+                            worker.WorkspaceAceVerified = workspaceAceApplied;
+                            worker.CapabilityCountZero = capabilityCountZero;
+                        }
+                    }
+
+                    bool runtimeProofsVerified =
+                        appContainerTokenVerified &&
+                        jobMembershipVerified &&
+                        workspaceAceApplied &&
+                        capabilityCountZero;
+                    if (!assignedToJob || !runtimeProofsVerified)
+                    {
+                        if (pi.hThread != IntPtr.Zero)
+                        {
+                            NativeMethods.CloseHandle(pi.hThread);
+                            pi.hThread = IntPtr.Zero;
+                        }
+                        if (!persistentPipesTransferred)
+                        {
+                            if (hPseudoConsole != IntPtr.Zero) NativeMethods.ClosePseudoConsole(hPseudoConsole);
+                            if (hStdinWrite != IntPtr.Zero) NativeMethods.CloseHandle(hStdinWrite);
+                            if (hStdoutRead != IntPtr.Zero) NativeMethods.CloseHandle(hStdoutRead);
+                            if (hStderrRead != IntPtr.Zero) NativeMethods.CloseHandle(hStderrRead);
+                            hPseudoConsole = IntPtr.Zero;
+                            hStdinWrite = IntPtr.Zero;
+                            hStdoutRead = IntPtr.Zero;
+                            hStderrRead = IntPtr.Zero;
+                        }
+
+                        Dictionary<string, object> terminationResult = HandleTerminateWorker(
+                            new Dictionary<string, object> { { "workerId", worker.WorkerId } });
+                        string proofFailureReason = !assignedToJob
+                            ? "AssignProcessToJobObject failed with Win32 error " + assignWin32Error + "."
+                            : string.Join(" ", new string[]
+                            {
+                                appContainerTokenVerified ? null : tokenProofReason,
+                                jobMembershipVerified ? null : jobProofReason,
+                                workspaceAceApplied ? null : workspaceAceProofReason,
+                                capabilityCountZero ? null : "SECURITY_CAPABILITIES.CapabilityCount was not zero."
+                            });
+                        Dictionary<string, object> proofErr = new Dictionary<string, object>();
+                        proofErr["ok"] = false;
+                        proofErr["exitCode"] = -1;
+                        proofErr["error"] = assignedToJob
+                            ? "APPCONTAINER_RUNTIME_PROOF_FAILED"
+                            : "JOB_ASSIGNMENT_FAILED";
+                        proofErr["reason"] = proofFailureReason;
+                        proofErr["terminationResult"] = terminationResult;
+                        proofErr["workspaceAceRevoked"] =
+                            terminationResult.ContainsKey("workspaceAceRevoked") &&
+                            Convert.ToBoolean(terminationResult["workspaceAceRevoked"]);
+                        proofErr["processIsolationGate"] = "BLOCKED";
+                        proofErr["hostFallback"] = "ZERO";
+                        AddIsolationTelemetry(proofErr, worker);
+                        if (!assignedToJob) proofErr["win32Error"] = assignWin32Error;
+                        return proofErr;
+                    }
 
                     if (isPersistentWorker)
                     {
-                        worker.StdinWriteHandle = hStdinWrite;
-                        worker.StdoutReadHandle = hStdoutRead;
-                        worker.StderrReadHandle = hStderrRead;
-
                         stdoutThread = new Thread(() =>
                         {
-                            stdoutNativeThreadId = NativeMethods.GetCurrentThreadId();
-                            StreamFromPipeToRingBuffer(hStdoutRead, (chunk) =>
+                            uint tid = NativeMethods.GetCurrentThreadId();
+                            stdoutNativeThreadId = tid;
+                            worker.StdoutNativeThreadId = tid;
+                            StreamFromPipeToRingBuffer(worker, true, (chunk) =>
                             {
                                 worker.OutputRingBuffer.AppendStdout(chunk);
+                                worker.OutputAvailableEvent.Set();
                             });
                         });
-                        stderrThread = new Thread(() =>
+                        if (worker.StderrReadHandle != IntPtr.Zero)
                         {
-                            stderrNativeThreadId = NativeMethods.GetCurrentThreadId();
-                            StreamFromPipeToRingBuffer(hStderrRead, (chunk) =>
+                            stderrThread = new Thread(() =>
                             {
-                                worker.OutputRingBuffer.AppendStderr(chunk);
+                                uint tid = NativeMethods.GetCurrentThreadId();
+                                stderrNativeThreadId = tid;
+                                worker.StderrNativeThreadId = tid;
+                                StreamFromPipeToRingBuffer(worker, false, (chunk) =>
+                                {
+                                    worker.OutputRingBuffer.AppendStderr(chunk);
+                                    worker.OutputAvailableEvent.Set();
+                                });
                             });
-                        });
+                        }
                         worker.StdoutBackgroundThread = stdoutThread;
                         worker.StderrBackgroundThread = stderrThread;
                     }
@@ -1777,36 +3009,119 @@ namespace AiHelpAgent.NativeSupervisor
                     }
 
                     stdoutThread.IsBackground = true;
-                    stderrThread.IsBackground = true;
                     stdoutThread.Start();
-                    stderrThread.Start();
+                    if (stderrThread != null)
+                    {
+                        stderrThread.IsBackground = true;
+                        stderrThread.Start();
+                    }
 
                     uint resumeRes = NativeMethods.ResumeThread(pi.hThread);
                     if (resumeRes == 0xFFFFFFFF || resumeRes == unchecked((uint)-1))
                     {
-                        NativeMethods.TerminateProcess(pi.hProcess, 1);
-                        worker.ProcessHandle = IntPtr.Zero;
-                        worker.IsTerminated = true;
-                        worker.LifecycleState = "TERMINATED_RESUME_FAILED";
-                        if (worker.StdinWriteHandle != IntPtr.Zero)
+                        int resumeWin32Error = Marshal.GetLastWin32Error();
+                        string pipeCloseFailure = null;
+                        int pipeCloseWin32Error = 0;
+                        bool loopbackExemptionApplied = false;
+                        lock (_lock)
                         {
-                            NativeMethods.CloseHandle(worker.StdinWriteHandle);
-                            worker.StdinWriteHandle = IntPtr.Zero;
+                            if (!worker.ProcessHandleCloseFailed &&
+                                worker.ProcessHandle != IntPtr.Zero &&
+                                !NativeMethods.TerminateProcess(worker.ProcessHandle, 1))
+                            {
+                                resumeWin32Error = Marshal.GetLastWin32Error();
+                            }
+                            if (!worker.JobHandleCloseFailed &&
+                                worker.JobHandle != IntPtr.Zero)
+                            {
+                                NativeMethods.TerminateJobObject(worker.JobHandle, 1);
+                            }
+                            WaitForWorkerProcess(worker, 2000);
+                            ClosePseudoConsoleAndCancelReadersLocked(worker);
+                            if (!TryCloseHandle(
+                                ref worker.ProcessHandle,
+                                ref worker.ProcessHandleCloseFailed,
+                                ref worker.ProcessHandleCloseWin32Error))
+                            {
+                                AppendCloseFailure(
+                                    ref pipeCloseFailure,
+                                    ref pipeCloseWin32Error,
+                                    "ProcessHandle",
+                                    worker.ProcessHandleCloseWin32Error);
+                            }
+                            if (!TryCloseHandle(
+                                ref worker.JobHandle,
+                                ref worker.JobHandleCloseFailed,
+                                ref worker.JobHandleCloseWin32Error))
+                            {
+                                AppendCloseFailure(
+                                    ref pipeCloseFailure,
+                                    ref pipeCloseWin32Error,
+                                    "JobHandle",
+                                    worker.JobHandleCloseWin32Error);
+                            }
+                            if (!TryCloseHandle(
+                                ref worker.StdinWriteHandle,
+                                ref worker.StdinWriteHandleCloseFailed,
+                                ref worker.StdinWriteHandleCloseWin32Error))
+                            {
+                                AppendCloseFailure(
+                                    ref pipeCloseFailure,
+                                    ref pipeCloseWin32Error,
+                                    "StdinWriteHandle",
+                                    worker.StdinWriteHandleCloseWin32Error);
+                            }
+                            if (!TryCloseHandle(
+                                ref worker.StdoutReadHandle,
+                                ref worker.StdoutReadHandleCloseFailed,
+                                ref worker.StdoutReadHandleCloseWin32Error))
+                            {
+                                AppendCloseFailure(
+                                    ref pipeCloseFailure,
+                                    ref pipeCloseWin32Error,
+                                    "StdoutReadHandle",
+                                    worker.StdoutReadHandleCloseWin32Error);
+                            }
+                            if (!TryCloseHandle(
+                                ref worker.StderrReadHandle,
+                                ref worker.StderrReadHandleCloseFailed,
+                                ref worker.StderrReadHandleCloseWin32Error))
+                            {
+                                AppendCloseFailure(
+                                    ref pipeCloseFailure,
+                                    ref pipeCloseWin32Error,
+                                    "StderrReadHandle",
+                                    worker.StderrReadHandleCloseWin32Error);
+                            }
+                            loopbackExemptionApplied = worker.LoopbackExemptionApplied;
                         }
-                        if (worker.StdoutReadHandle != IntPtr.Zero)
+                        string dummyOut;
+                        bool workspaceAceRevokedOnResume = TryRevokeWorkspaceAce(worker, out dummyOut);
+                        bool workerTempCleanedOnResume = TryCleanupWorkerTemp(worker, out dummyOut);
+                        bool toolchainRevokedOnResume = TryRevokeWorkerToolchainReadExecute(worker, out dummyOut);
+                        bool profileDeletedOnResume = TryDeleteAppContainerProfile(worker, out dummyOut);
+                        bool loopbackRevokedOnResume = !loopbackExemptionApplied ||
+                            TryRevokeLoopbackExemption(worker, out dummyOut);
+                        bool fullCleanupComplete = string.IsNullOrEmpty(pipeCloseFailure) &&
+                            workspaceAceRevokedOnResume &&
+                            workerTempCleanedOnResume &&
+                            toolchainRevokedOnResume &&
+                            profileDeletedOnResume &&
+                            loopbackRevokedOnResume;
+                        lock (_lock)
                         {
-                            NativeMethods.CloseHandle(worker.StdoutReadHandle);
-                            worker.StdoutReadHandle = IntPtr.Zero;
-                        }
-                        if (worker.StderrReadHandle != IntPtr.Zero)
-                        {
-                            NativeMethods.CloseHandle(worker.StderrReadHandle);
-                            worker.StderrReadHandle = IntPtr.Zero;
+                            worker.IsTerminated = fullCleanupComplete;
+                            worker.LifecycleState = fullCleanupComplete
+                                ? "TERMINATED_RESUME_FAILED"
+                                : "TERMINATION_FAILED_CLEANUP_INCOMPLETE";
                         }
                         Dictionary<string, object> resErr = new Dictionary<string, object>();
                         resErr["ok"] = false; resErr["exitCode"] = -1;
                         resErr["error"] = "RESUME_THREAD_FAILED";
-                        resErr["win32Error"] = Marshal.GetLastWin32Error();
+                        resErr["win32Error"] = resumeWin32Error;
+                        resErr["pipeHandleCleanupStatus"] = string.IsNullOrEmpty(pipeCloseFailure) ? "COMPLETE" : "INCOMPLETE";
+                        resErr["pipeHandleCleanupFailureReason"] = pipeCloseFailure;
+                        resErr["pipeHandleCleanupWin32Error"] = pipeCloseWin32Error;
                         resErr["processIsolationGate"] = "BLOCKED";
                         resErr["vmBoundaryEnforced"] = false;
                         return resErr;
@@ -1817,41 +3132,87 @@ namespace AiHelpAgent.NativeSupervisor
                         bool earlyExited = false;
                         for (int poll = 0; poll < 15; poll++)
                         {
-                            uint earlyWait = NativeMethods.WaitForSingleObject(pi.hProcess, 50);
+                            uint earlyWait = WaitForWorkerProcess(worker, 50);
                             if (earlyWait == NativeMethods.WAIT_OBJECT_0)
                             {
                                 earlyExited = true;
+                                break;
+                            }
+                            if (earlyWait != NativeMethods.WAIT_TIMEOUT)
+                            {
                                 break;
                             }
                         }
 
                         if (earlyExited)
                         {
+                            processExitConfirmedForCleanup = true;
                             Thread.Sleep(100);
                             uint procExitImmediate = 1;
-                            NativeMethods.GetExitCodeProcess(pi.hProcess, out procExitImmediate);
-                            worker.IsTerminated = true;
-                            worker.AuthoritativeExitRecorded = true;
-                            worker.AuthoritativeExitCode = (int)procExitImmediate;
-                            worker.LifecycleState = "EXITED_IMMEDIATELY";
-                            NativeMethods.CloseHandle(pi.hProcess);
-                            worker.ProcessHandle = IntPtr.Zero;
-
-                            if (worker.StdinWriteHandle != IntPtr.Zero)
+                            string earlyCloseFailure = null;
+                            int earlyCloseWin32Error = 0;
+                            lock (_lock)
                             {
-                                NativeMethods.CloseHandle(worker.StdinWriteHandle);
-                                worker.StdinWriteHandle = IntPtr.Zero;
+                                if (!worker.ProcessHandleCloseFailed &&
+                                    worker.ProcessHandle != IntPtr.Zero)
+                                {
+                                    NativeMethods.GetExitCodeProcess(worker.ProcessHandle, out procExitImmediate);
+                                }
+                                worker.IsTerminated = true;
+                                worker.AuthoritativeExitRecorded = true;
+                                worker.AuthoritativeExitCode = (int)procExitImmediate;
+                                worker.LifecycleState = "EXITED_IMMEDIATELY";
+                                ClosePseudoConsoleAndCancelReadersLocked(worker);
+                                if (!TryCloseHandle(
+                                    ref worker.ProcessHandle,
+                                    ref worker.ProcessHandleCloseFailed,
+                                    ref worker.ProcessHandleCloseWin32Error))
+                                {
+                                    AppendCloseFailure(
+                                        ref earlyCloseFailure,
+                                        ref earlyCloseWin32Error,
+                                        "ProcessHandle",
+                                        worker.ProcessHandleCloseWin32Error);
+                                }
+                                if (!TryCloseHandle(
+                                    ref worker.StdinWriteHandle,
+                                    ref worker.StdinWriteHandleCloseFailed,
+                                    ref worker.StdinWriteHandleCloseWin32Error))
+                                {
+                                    AppendCloseFailure(
+                                        ref earlyCloseFailure,
+                                        ref earlyCloseWin32Error,
+                                        "StdinWriteHandle",
+                                        worker.StdinWriteHandleCloseWin32Error);
+                                }
+                                if (!TryCloseHandle(
+                                    ref worker.StdoutReadHandle,
+                                    ref worker.StdoutReadHandleCloseFailed,
+                                    ref worker.StdoutReadHandleCloseWin32Error))
+                                {
+                                    AppendCloseFailure(
+                                        ref earlyCloseFailure,
+                                        ref earlyCloseWin32Error,
+                                        "StdoutReadHandle",
+                                        worker.StdoutReadHandleCloseWin32Error);
+                                }
+                                if (!TryCloseHandle(
+                                    ref worker.StderrReadHandle,
+                                    ref worker.StderrReadHandleCloseFailed,
+                                    ref worker.StderrReadHandleCloseWin32Error))
+                                {
+                                    AppendCloseFailure(
+                                        ref earlyCloseFailure,
+                                        ref earlyCloseWin32Error,
+                                        "StderrReadHandle",
+                                        worker.StderrReadHandleCloseWin32Error);
+                                }
+                                if (!string.IsNullOrEmpty(earlyCloseFailure))
+                                {
+                                    worker.LifecycleState = "TERMINATION_FAILED_CLEANUP_INCOMPLETE";
+                                }
                             }
-                            if (worker.StdoutReadHandle != IntPtr.Zero)
-                            {
-                                NativeMethods.CloseHandle(worker.StdoutReadHandle);
-                                worker.StdoutReadHandle = IntPtr.Zero;
-                            }
-                            if (worker.StderrReadHandle != IntPtr.Zero)
-                            {
-                                NativeMethods.CloseHandle(worker.StderrReadHandle);
-                                worker.StderrReadHandle = IntPtr.Zero;
-                            }
+                            if (worker.ProcessHandle == IntPtr.Zero) pi.hProcess = IntPtr.Zero;
 
                             string earlyOut = worker.OutputRingBuffer != null ? worker.OutputRingBuffer.GetStdout() : "";
                             string earlyErr = worker.OutputRingBuffer != null ? worker.OutputRingBuffer.GetStderr() : "";
@@ -1863,7 +3224,10 @@ namespace AiHelpAgent.NativeSupervisor
                             earlyFail["reasonCode"] = "PROCESS_EXITED_EARLY";
                             earlyFail["reason"] = "Persistent service process exited immediately upon launch.";
                             earlyFail["serviceStarted"] = false;
-                            earlyFail["lifecycleState"] = "EXITED_IMMEDIATELY";
+                            earlyFail["lifecycleState"] = worker.LifecycleState;
+                            earlyFail["processAndPipeCleanupStatus"] = string.IsNullOrEmpty(earlyCloseFailure) ? "COMPLETE" : "INCOMPLETE";
+                            earlyFail["processAndPipeCleanupFailureReason"] = earlyCloseFailure;
+                            earlyFail["processAndPipeCleanupWin32Error"] = earlyCloseWin32Error;
                             earlyFail["containedByJobObject"] = true;
                             earlyFail["workerId"] = worker.WorkerId;
                             earlyFail["workerPid"] = (int)pi.dwProcessId;
@@ -1875,7 +3239,6 @@ namespace AiHelpAgent.NativeSupervisor
 
                         worker.IsTerminated = false;
                         worker.LifecycleState = "RUNNING";
-                        worker.ProcessHandle = pi.hProcess;
 
                         Dictionary<string, object> svcJobRes = new Dictionary<string, object>();
                         svcJobRes["ok"] = true;
@@ -1890,7 +3253,12 @@ namespace AiHelpAgent.NativeSupervisor
                         svcJobRes["containedByJobObject"] = true;
                         svcJobRes["childProcessSpawned"] = true;
                         svcJobRes["isSynthetic"] = false;
-                        svcJobRes["processIsolationGate"] = "JOB_OBJECT_CONTAINED";
+                        svcJobRes["usePty"] = worker.UsePty;
+                        svcJobRes["appContainerIdentityVerified"] = worker.AppContainerIdentityVerified;
+                        svcJobRes["processSecurityEnvironmentVerified"] = worker.ProcessSecurityEnvironmentVerified;
+                        svcJobRes["appContainerIdentityReason"] = worker.AppContainerIdentityReason ?? "";
+                        svcJobRes["processSecurityEnvironmentReason"] = worker.ProcessSecurityEnvironmentReason ?? "";
+                        AddIsolationTelemetry(svcJobRes, worker);
                         svcJobRes["stdout"] = worker.OutputRingBuffer != null ? worker.OutputRingBuffer.GetStdout() : "";
                         svcJobRes["stderr"] = worker.OutputRingBuffer != null ? worker.OutputRingBuffer.GetStderr() : "";
                         return svcJobRes;
@@ -1902,20 +3270,38 @@ namespace AiHelpAgent.NativeSupervisor
                         hStdinWrite = IntPtr.Zero;
                     }
 
-                    uint waitRes = NativeMethods.WaitForSingleObject(pi.hProcess, (uint)timeoutMs);
+                    uint waitRes = WaitForWorkerProcess(worker, (uint)timeoutMs);
                     bool timedOut = (waitRes == NativeMethods.WAIT_TIMEOUT);
                     bool termConfirmed = false;
+                    int processTerminationWin32Error = 0;
                     string lifecycleState = "RUNNING";
                     if (timedOut)
                     {
                         lifecycleState = "TERMINATION_REQUESTED";
-                        if (!NativeMethods.TerminateProcess(pi.hProcess, 137))
+                        bool processTerminationSucceeded = false;
+                        lock (_lock)
+                        {
+                            if (!worker.ProcessHandleCloseFailed &&
+                                worker.ProcessHandle != IntPtr.Zero)
+                            {
+                                processTerminationSucceeded = NativeMethods.TerminateProcess(worker.ProcessHandle, 137);
+                                if (!processTerminationSucceeded)
+                                {
+                                    processTerminationWin32Error = Marshal.GetLastWin32Error();
+                                }
+                            }
+                            else
+                            {
+                                processTerminationWin32Error = worker.ProcessHandleCloseWin32Error;
+                            }
+                        }
+                        if (!processTerminationSucceeded)
                         {
                             lifecycleState = "TERMINATION_API_FAILED";
                         }
                         else
                         {
-                            uint termWait = NativeMethods.WaitForSingleObject(pi.hProcess, 1000);
+                            uint termWait = WaitForWorkerProcess(worker, 1000);
                             if (termWait == NativeMethods.WAIT_OBJECT_0)
                             {
                                 lifecycleState = "EXITED";
@@ -1942,7 +3328,13 @@ namespace AiHelpAgent.NativeSupervisor
                     }
 
                     uint procExit = 1;
-                    bool exitCodeRetrieved = NativeMethods.GetExitCodeProcess(pi.hProcess, out procExit);
+                    bool exitCodeRetrieved;
+                    lock (_lock)
+                    {
+                        exitCodeRetrieved = !worker.ProcessHandleCloseFailed &&
+                            worker.ProcessHandle != IntPtr.Zero &&
+                            NativeMethods.GetExitCodeProcess(worker.ProcessHandle, out procExit);
+                    }
                     if (!exitCodeRetrieved && lifecycleState == "EXITED")
                     {
                         lifecycleState = "GET_EXIT_CODE_FAILED";
@@ -1982,11 +3374,47 @@ namespace AiHelpAgent.NativeSupervisor
                             ? "INCOMPLETE_UNJOINED_READER"
                             : "INCOMPLETE_TIMEOUT");
 
-                    worker.IsTerminated = termConfirmed;
-                    worker.AuthoritativeExitRecorded = termConfirmed && exitCodeRetrieved;
-                    worker.AuthoritativeExitCode = worker.AuthoritativeExitRecorded ? (int?)procExit : null;
-                    worker.LifecycleState = lifecycleState;
-                    worker.ProcessHandle = IntPtr.Zero;
+                    string processHandleCleanupFailure = null;
+                    int processHandleCleanupWin32Error = 0;
+                    lock (_lock)
+                    {
+                        processExitConfirmedForCleanup = termConfirmed ||
+                            worker.TerminationWaitExitConfirmed ||
+                            worker.ShutdownWaitExitConfirmed;
+                        worker.IsTerminated = processExitConfirmedForCleanup;
+                        if (termConfirmed)
+                        {
+                            worker.TerminationWaitExitConfirmed = true;
+                        }
+                        if (termConfirmed && exitCodeRetrieved)
+                        {
+                            worker.AuthoritativeExitRecorded = true;
+                            worker.AuthoritativeExitCode = (int)procExit;
+                        }
+                        if (termConfirmed ||
+                            (!worker.TerminationWaitExitConfirmed && !worker.ShutdownWaitExitConfirmed))
+                        {
+                            worker.LifecycleState = lifecycleState;
+                        }
+                        if (!isPersistentWorker && processExitConfirmedForCleanup &&
+                            !TryCloseHandle(
+                                ref worker.ProcessHandle,
+                                ref worker.ProcessHandleCloseFailed,
+                                ref worker.ProcessHandleCloseWin32Error))
+                        {
+                            AppendCloseFailure(
+                                ref processHandleCleanupFailure,
+                                ref processHandleCleanupWin32Error,
+                                "ProcessHandle",
+                                worker.ProcessHandleCloseWin32Error);
+                            lifecycleState = "TERMINATION_FAILED_CLEANUP_INCOMPLETE";
+                            worker.LifecycleState = lifecycleState;
+                        }
+                        else if (!isPersistentWorker && processExitConfirmedForCleanup)
+                        {
+                            pi.hProcess = IntPtr.Zero;
+                        }
+                    }
 
                     lock (_lock)
                     {
@@ -1997,7 +3425,18 @@ namespace AiHelpAgent.NativeSupervisor
                     }
 
                     Dictionary<string, object> jobRes = new Dictionary<string, object>();
-                    jobRes["ok"] = !timedOut && exitCodeRetrieved && procExit == 0 && outputCaptureCompleted;
+                    jobRes["ok"] = !timedOut &&
+                        exitCodeRetrieved &&
+                        procExit == 0 &&
+                        outputCaptureCompleted &&
+                        string.IsNullOrEmpty(processHandleCleanupFailure);
+                    jobRes["processHandleCleanupStatus"] = string.IsNullOrEmpty(processHandleCleanupFailure)
+                        ? (processExitConfirmedForCleanup ? "CLOSED" : "PRESERVED_EXIT_UNCONFIRMED")
+                        : "INCOMPLETE";
+                    jobRes["processHandleCloseFailed"] = worker.ProcessHandleCloseFailed;
+                    jobRes["processHandleCloseWin32Error"] = worker.ProcessHandleCloseWin32Error;
+                    jobRes["processHandleCleanupFailureReason"] = processHandleCleanupFailure;
+                    jobRes["processHandleCleanupWin32Error"] = processHandleCleanupWin32Error;
                     jobRes["exitCode"] = (int)procExit;
                     jobRes["actualExitCode"] = (timedOut || !exitCodeRetrieved) ? null : (int?)procExit;
                     jobRes["stdout"] = stdoutResult ?? "";
@@ -2008,14 +3447,21 @@ namespace AiHelpAgent.NativeSupervisor
                     jobRes["timedOut"] = timedOut;
                     jobRes["cancelled"] = false;
                     jobRes["terminationConfirmed"] = termConfirmed;
+                    jobRes["processTerminationWin32Error"] = processTerminationWin32Error;
                     jobRes["lifecycleState"] = lifecycleState;
                     jobRes["executionStatus"] = timedOut ? "TIMED_OUT" : (procExit == 0 ? "COMPLETED" : "FAILED");
                     jobRes["containedByJobObject"] = true;
+                    jobRes["appContainerIdentityVerified"] = worker.AppContainerIdentityVerified;
+                    jobRes["processSecurityEnvironmentVerified"] = worker.ProcessSecurityEnvironmentVerified;
+                    jobRes["appContainerIdentityReason"] = worker.AppContainerIdentityReason ?? "";
+                    jobRes["processSecurityEnvironmentReason"] = worker.ProcessSecurityEnvironmentReason ?? "";
                     jobRes["vmBoundaryEnforced"] = false;
                     jobRes["processIsolationGate"] = "BLOCKED";
                     jobRes["workerPid"] = (int)pi.dwProcessId;
+                    jobRes["workerId"] = worker.WorkerId;
                     jobRes["childProcessSpawned"] = true;
                     jobRes["isSynthetic"] = false;
+                    AddIsolationTelemetry(jobRes, worker);
                     return jobRes;
                 }
                 finally
@@ -2082,10 +3528,37 @@ namespace AiHelpAgent.NativeSupervisor
                     if (pi.hThread != IntPtr.Zero) NativeMethods.CloseHandle(pi.hThread);
                     if (!isPersistent)
                     {
-                        if (pi.hProcess != IntPtr.Zero) NativeMethods.CloseHandle(pi.hProcess);
-                        worker.ProcessHandle = IntPtr.Zero;
+                        lock (_lock)
+                        {
+                            if (processExitConfirmedForCleanup &&
+                                pi.hProcess != IntPtr.Zero &&
+                                !worker.ProcessHandleCloseFailed)
+                            {
+                                if (TryCloseHandle(
+                                    ref worker.ProcessHandle,
+                                    ref worker.ProcessHandleCloseFailed,
+                                    ref worker.ProcessHandleCloseWin32Error))
+                                {
+                                    pi.hProcess = IntPtr.Zero;
+                                }
+                            }
+                        }
                     }
                     ReapQuarantinedPipeHandles();
+                }
+            }
+                finally
+                {
+                    if (lpEnvironment != IntPtr.Zero)
+                    {
+                        NativeMethods.DestroyEnvironmentBlock(lpEnvironment);
+                        lpEnvironment = IntPtr.Zero;
+                    }
+                    if (appContainerSid != IntPtr.Zero)
+                    {
+                        NativeMethods.FreeSid(appContainerSid);
+                        appContainerSid = IntPtr.Zero;
+                    }
                 }
             }
 
@@ -2218,7 +3691,7 @@ namespace AiHelpAgent.NativeSupervisor
                     wsErr["reason"] = "workspaceRoot is required to query worker status for this worker.";
                     return wsErr;
                 }
-                if (HasReparsePointOrJunction(reqWs))
+                if (HasPathOrAncestorReparsePoint(reqWs))
                 {
                     Dictionary<string, object> repErr = new Dictionary<string, object>();
                     repErr["ok"] = false;
@@ -2252,33 +3725,44 @@ namespace AiHelpAgent.NativeSupervisor
             bool isProcessAlive = false;
             int? exitCodeVal = worker.AuthoritativeExitCode;
             string lifecycle = worker.LifecycleState ?? (worker.IsTerminated ? "TERMINATED" : "ALLOCATED");
+            bool processHandleCloseFailed;
+            bool processHandleUsable;
 
-            if (worker.ProcessHandle != IntPtr.Zero)
+            lock (_lock)
             {
-                uint exitCode = 0;
-                if (NativeMethods.GetExitCodeProcess(worker.ProcessHandle, out exitCode))
+                processHandleCloseFailed = worker.ProcessHandleCloseFailed;
+                processHandleUsable = worker.ProcessHandle != IntPtr.Zero && !processHandleCloseFailed;
+                if (processHandleUsable)
                 {
-                    if (exitCode == 259) // STILL_ACTIVE
+                    uint exitCode = 0;
+                    if (NativeMethods.GetExitCodeProcess(worker.ProcessHandle, out exitCode))
                     {
-                        isProcessAlive = true;
-                        lifecycle = "RUNNING";
-                        exitCodeVal = null;
+                        if (exitCode == 259) // STILL_ACTIVE
+                        {
+                            isProcessAlive = true;
+                            if (!string.Equals(worker.LifecycleState, "TERMINATION_FAILED_CLEANUP_INCOMPLETE", StringComparison.Ordinal))
+                            {
+                                lifecycle = "RUNNING";
+                            }
+                            exitCodeVal = null;
+                        }
+                        else
+                        {
+                            isProcessAlive = false;
+                            lifecycle = "EXITED";
+                            exitCodeVal = (int)exitCode;
+                            worker.AuthoritativeExitRecorded = true;
+                            worker.AuthoritativeExitCode = (int)exitCode;
+                        }
                     }
-                    else
+                    if (!worker.ProcessCreationTimeUtc.HasValue)
                     {
-                        isProcessAlive = false;
-                        lifecycle = "EXITED";
-                        exitCodeVal = (int)exitCode;
-                        worker.AuthoritativeExitRecorded = true;
-                        worker.AuthoritativeExitCode = (int)exitCode;
+                        worker.ProcessCreationTimeUtc = TryGetProcessCreationTimeUtc(worker.ProcessHandle);
                     }
-                }
-                if (!worker.ProcessCreationTimeUtc.HasValue)
-                {
-                    worker.ProcessCreationTimeUtc = TryGetProcessCreationTimeUtc(worker.ProcessHandle);
                 }
             }
-            else
+
+            if (!processHandleUsable && !processHandleCloseFailed)
             {
                 if (string.Equals(worker.ExecutionKind, "PERSISTENT_SERVICE", StringComparison.OrdinalIgnoreCase) && !worker.IsTerminated && !worker.AuthoritativeExitRecorded)
                 {
@@ -2305,13 +3789,140 @@ namespace AiHelpAgent.NativeSupervisor
             res["isAlive"] = isProcessAlive;
             res["isTerminated"] = worker.IsTerminated || (!isProcessAlive && worker.AuthoritativeExitRecorded);
             res["lifecycleState"] = lifecycle;
+            res["terminationFailureReason"] = worker.TerminationFailureReason ?? "";
+            res["terminationWin32Error"] = worker.TerminationWin32Error;
+            res["jobTerminationAttempted"] = worker.JobTerminationAttempted;
+            res["jobTerminationSucceeded"] = worker.JobTerminationSucceeded;
+            res["jobTerminationWin32Error"] = worker.JobTerminationWin32Error;
             res["exitCode"] = exitCodeVal;
-            res["jobHandleValid"] = worker.JobHandle != IntPtr.Zero;
-            res["processHandleValid"] = worker.ProcessHandle != IntPtr.Zero;
-            res["containedByJobObject"] = worker.JobHandle != IntPtr.Zero;
+            lock (_lock)
+            {
+                res["jobHandleCloseFailed"] = worker.JobHandleCloseFailed;
+                res["jobHandleCloseWin32Error"] = worker.JobHandleCloseWin32Error;
+                res["processHandleCloseFailed"] = worker.ProcessHandleCloseFailed;
+                res["processHandleCloseWin32Error"] = worker.ProcessHandleCloseWin32Error;
+                res["stdinWriteHandleCloseFailed"] = worker.StdinWriteHandleCloseFailed;
+                res["stdinWriteHandleCloseWin32Error"] = worker.StdinWriteHandleCloseWin32Error;
+                res["stdoutReadHandleCloseFailed"] = worker.StdoutReadHandleCloseFailed;
+                res["stdoutReadHandleCloseWin32Error"] = worker.StdoutReadHandleCloseWin32Error;
+                res["stderrReadHandleCloseFailed"] = worker.StderrReadHandleCloseFailed;
+                res["stderrReadHandleCloseWin32Error"] = worker.StderrReadHandleCloseWin32Error;
+                res["jobHandleValid"] = worker.JobHandle != IntPtr.Zero && !worker.JobHandleCloseFailed;
+                res["processHandleValid"] = worker.ProcessHandle != IntPtr.Zero && !worker.ProcessHandleCloseFailed;
+                res["containedByJobObject"] = worker.JobHandle != IntPtr.Zero && !worker.JobHandleCloseFailed;
+            }
+            res["appContainerIdentityVerified"] = worker.AppContainerIdentityVerified;
+            res["processSecurityEnvironmentVerified"] = worker.ProcessSecurityEnvironmentVerified;
+            res["appContainerIdentityReason"] = worker.AppContainerIdentityReason ?? "";
+            res["processSecurityEnvironmentReason"] = worker.ProcessSecurityEnvironmentReason ?? "";
             res["authoritativeExitRecorded"] = worker.AuthoritativeExitRecorded;
-            res["stdout"] = worker.OutputRingBuffer != null ? worker.OutputRingBuffer.GetStdout() : "";
-            res["stderr"] = worker.OutputRingBuffer != null ? worker.OutputRingBuffer.GetStderr() : "";
+            long stdoutOffset = 0;
+            if (req.ContainsKey("stdoutOffset") && req["stdoutOffset"] != null)
+            {
+                long parsedOut;
+                if (long.TryParse(req["stdoutOffset"].ToString(), out parsedOut) && parsedOut > 0)
+                {
+                    stdoutOffset = parsedOut;
+                }
+            }
+            long stderrOffset = 0;
+            if (req.ContainsKey("stderrOffset") && req["stderrOffset"] != null)
+            {
+                long parsedErr;
+                if (long.TryParse(req["stderrOffset"].ToString(), out parsedErr) && parsedErr > 0)
+                {
+                    stderrOffset = parsedErr;
+                }
+            }
+            int waitMs = 0;
+            if (req.ContainsKey("waitMs") && req["waitMs"] != null)
+            {
+                int parsedWait;
+                if (int.TryParse(req["waitMs"].ToString(), out parsedWait) && parsedWait > 0)
+                {
+                    waitMs = Math.Min(250, parsedWait);
+                }
+            }
+
+            long nextStdoutOffset = 0;
+            long nextStderrOffset = 0;
+            string deltaStdout = worker.OutputRingBuffer != null
+                ? worker.OutputRingBuffer.ReadStdoutFrom(stdoutOffset, out nextStdoutOffset)
+                : "";
+            string deltaStderr = worker.OutputRingBuffer != null
+                ? worker.OutputRingBuffer.ReadStderrFrom(stderrOffset, out nextStderrOffset)
+                : "";
+
+            if (waitMs > 0 && deltaStdout.Length == 0 && deltaStderr.Length == 0 && isProcessAlive)
+            {
+                worker.OutputAvailableEvent.Reset();
+                deltaStdout = worker.OutputRingBuffer != null
+                    ? worker.OutputRingBuffer.ReadStdoutFrom(stdoutOffset, out nextStdoutOffset)
+                    : "";
+                deltaStderr = worker.OutputRingBuffer != null
+                    ? worker.OutputRingBuffer.ReadStderrFrom(stderrOffset, out nextStderrOffset)
+                    : "";
+
+                lock (_lock)
+                {
+                    if (worker.ProcessHandle != IntPtr.Zero && !worker.ProcessHandleCloseFailed)
+                    {
+                        uint codeCheck = 0;
+                        if (NativeMethods.GetExitCodeProcess(worker.ProcessHandle, out codeCheck) && codeCheck != 259)
+                        {
+                            isProcessAlive = false;
+                            lifecycle = "EXITED";
+                            exitCodeVal = (int)codeCheck;
+                            worker.AuthoritativeExitRecorded = true;
+                            worker.AuthoritativeExitCode = (int)codeCheck;
+                        }
+                    }
+                    else if (worker.IsTerminated || worker.AuthoritativeExitRecorded)
+                    {
+                        isProcessAlive = false;
+                    }
+                }
+
+                if (deltaStdout.Length == 0 && deltaStderr.Length == 0 && isProcessAlive)
+                {
+                    worker.OutputAvailableEvent.Wait(waitMs);
+                    deltaStdout = worker.OutputRingBuffer != null
+                        ? worker.OutputRingBuffer.ReadStdoutFrom(stdoutOffset, out nextStdoutOffset)
+                        : "";
+                    deltaStderr = worker.OutputRingBuffer != null
+                        ? worker.OutputRingBuffer.ReadStderrFrom(stderrOffset, out nextStderrOffset)
+                        : "";
+
+                    lock (_lock)
+                    {
+                        if (worker.ProcessHandle != IntPtr.Zero && !worker.ProcessHandleCloseFailed)
+                        {
+                            uint codeCheck = 0;
+                            if (NativeMethods.GetExitCodeProcess(worker.ProcessHandle, out codeCheck) && codeCheck != 259)
+                            {
+                                isProcessAlive = false;
+                                lifecycle = "EXITED";
+                                exitCodeVal = (int)codeCheck;
+                                worker.AuthoritativeExitRecorded = true;
+                                worker.AuthoritativeExitCode = (int)codeCheck;
+                            }
+                        }
+                        else if (worker.IsTerminated || worker.AuthoritativeExitRecorded)
+                        {
+                            isProcessAlive = false;
+                        }
+                    }
+                    res["isAlive"] = isProcessAlive;
+                    res["isTerminated"] = worker.IsTerminated || (!isProcessAlive && worker.AuthoritativeExitRecorded);
+                    res["lifecycleState"] = lifecycle;
+                    res["exitCode"] = exitCodeVal;
+                }
+            }
+
+            res["stdout"] = deltaStdout;
+            res["stderr"] = deltaStderr;
+            res["nextStdoutOffset"] = nextStdoutOffset;
+            res["nextStderrOffset"] = nextStderrOffset;
             return res;
         }
 
@@ -2369,7 +3980,7 @@ namespace AiHelpAgent.NativeSupervisor
             string reqWs = GetStringVal(req, "workspaceRoot");
             if (!string.IsNullOrEmpty(reqWs) && !string.IsNullOrEmpty(worker.WorkspaceRoot))
             {
-                if (HasReparsePointOrJunction(reqWs))
+                if (HasPathOrAncestorReparsePoint(reqWs))
                 {
                     Dictionary<string, object> repErr = new Dictionary<string, object>();
                     repErr["ok"] = false;
@@ -2389,6 +4000,19 @@ namespace AiHelpAgent.NativeSupervisor
                 }
             }
 
+            if (worker.StdinWriteHandleCloseFailed)
+            {
+                Dictionary<string, object> quarantinedErr = new Dictionary<string, object>();
+                quarantinedErr["ok"] = false;
+                quarantinedErr["error"] = "STDIN_HANDLE_QUARANTINED";
+                quarantinedErr["reasonCode"] = "STDIN_HANDLE_QUARANTINED";
+                quarantinedErr["reason"] = "Worker stdin handle close failed; the preserved reference is unavailable for use.";
+                quarantinedErr["win32Error"] = worker.StdinWriteHandleCloseWin32Error;
+                quarantinedErr["processIsolationGate"] = "BLOCKED";
+                quarantinedErr["hostFallback"] = "ZERO";
+                return quarantinedErr;
+            }
+
             if (worker.IsTerminated || worker.StdinWriteHandle == IntPtr.Zero)
             {
                 Dictionary<string, object> closedErr = new Dictionary<string, object>();
@@ -2405,7 +4029,40 @@ namespace AiHelpAgent.NativeSupervisor
 
             byte[] bytes = Encoding.UTF8.GetBytes(input);
             uint written = 0;
-            bool success = NativeMethods.WriteFile(worker.StdinWriteHandle, bytes, (uint)bytes.Length, out written, IntPtr.Zero);
+            bool success;
+            int writeWin32Error = 0;
+            lock (_lock)
+            {
+                if (worker.StdinWriteHandleCloseFailed ||
+                    worker.StdinWriteHandle == IntPtr.Zero ||
+                    worker.IsTerminated)
+                {
+                    Dictionary<string, object> unavailableErr = new Dictionary<string, object>();
+                    unavailableErr["ok"] = false;
+                    unavailableErr["error"] = worker.StdinWriteHandleCloseFailed
+                        ? "STDIN_HANDLE_QUARANTINED"
+                        : "STDIN_CLOSED";
+                    unavailableErr["reasonCode"] = unavailableErr["error"];
+                    unavailableErr["reason"] = worker.StdinWriteHandleCloseFailed
+                        ? "Worker stdin handle close failed; the preserved reference is unavailable for use."
+                        : "Worker stdin pipe is closed or worker has terminated.";
+                    unavailableErr["win32Error"] = worker.StdinWriteHandleCloseWin32Error;
+                    unavailableErr["processIsolationGate"] = "BLOCKED";
+                    unavailableErr["hostFallback"] = "ZERO";
+                    return unavailableErr;
+                }
+
+                success = NativeMethods.WriteFile(
+                    worker.StdinWriteHandle,
+                    bytes,
+                    (uint)bytes.Length,
+                    out written,
+                    IntPtr.Zero);
+                if (!success)
+                {
+                    writeWin32Error = Marshal.GetLastWin32Error();
+                }
+            }
 
             Dictionary<string, object> res = new Dictionary<string, object>();
             res["ok"] = success;
@@ -2413,8 +4070,122 @@ namespace AiHelpAgent.NativeSupervisor
             res["bytesWritten"] = (int)written;
             if (!success)
             {
-                res["win32Error"] = Marshal.GetLastWin32Error();
+                res["win32Error"] = writeWin32Error;
                 res["error"] = "WRITE_FAILED";
+            }
+            return res;
+        }
+
+        private Dictionary<string, object> HandleResizeWorkerPty(Dictionary<string, object> req)
+        {
+            string workerId = GetStringVal(req, "workerId");
+            if (string.IsNullOrEmpty(workerId))
+            {
+                Dictionary<string, object> err = new Dictionary<string, object>();
+                err["ok"] = false;
+                err["error"] = "WORKER_ID_REQUIRED";
+                err["reasonCode"] = "WORKER_ID_REQUIRED";
+                return err;
+            }
+
+            string sessionId = GetStringVal(req, "sessionId");
+            if (string.IsNullOrEmpty(sessionId))
+            {
+                Dictionary<string, object> err = new Dictionary<string, object>();
+                err["ok"] = false;
+                err["error"] = "SESSION_ID_REQUIRED";
+                err["reasonCode"] = "SESSION_ID_REQUIRED";
+                return err;
+            }
+
+            WorkerRecord worker = null;
+            lock (_lock)
+            {
+                _activeWorkers.TryGetValue(workerId, out worker);
+            }
+
+            if (worker == null)
+            {
+                Dictionary<string, object> notFound = new Dictionary<string, object>();
+                notFound["ok"] = false;
+                notFound["found"] = false;
+                notFound["error"] = "WORKER_NOT_FOUND";
+                notFound["reasonCode"] = "WORKER_NOT_FOUND";
+                return notFound;
+            }
+
+            if (!string.IsNullOrEmpty(worker.SessionId) && !string.Equals(sessionId, worker.SessionId, StringComparison.Ordinal))
+            {
+                Dictionary<string, object> sessErr = new Dictionary<string, object>();
+                sessErr["ok"] = false;
+                sessErr["error"] = "SESSION_MISMATCH";
+                sessErr["reasonCode"] = "SESSION_MISMATCH";
+                return sessErr;
+            }
+
+            string reqWs = GetStringVal(req, "workspaceRoot");
+            if (!string.IsNullOrEmpty(worker.WorkspaceRoot))
+            {
+                if (string.IsNullOrEmpty(reqWs))
+                {
+                    Dictionary<string, object> wsErr = new Dictionary<string, object>();
+                    wsErr["ok"] = false;
+                    wsErr["error"] = "WORKSPACE_ROOT_REQUIRED";
+                    wsErr["reasonCode"] = "WORKSPACE_ROOT_REQUIRED";
+                    return wsErr;
+                }
+                if (HasPathOrAncestorReparsePoint(reqWs))
+                {
+                    Dictionary<string, object> repErr = new Dictionary<string, object>();
+                    repErr["ok"] = false;
+                    repErr["error"] = "WORKSPACE_REPARSE_POINT_REJECTED";
+                    repErr["reasonCode"] = "WORKSPACE_REPARSE_POINT_REJECTED";
+                    return repErr;
+                }
+                if (!string.Equals(Path.GetFullPath(reqWs), worker.WorkspaceRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    Dictionary<string, object> wsErr = new Dictionary<string, object>();
+                    wsErr["ok"] = false;
+                    wsErr["error"] = "WORKSPACE_ROOT_MISMATCH";
+                    wsErr["reasonCode"] = "WORKSPACE_ROOT_MISMATCH";
+                    return wsErr;
+                }
+            }
+
+            int cols = 120;
+            int rows = 30;
+            if (req.ContainsKey("cols") && req["cols"] != null) int.TryParse(req["cols"].ToString(), out cols);
+            if (req.ContainsKey("rows") && req["rows"] != null) int.TryParse(req["rows"].ToString(), out rows);
+            if (cols < 20) cols = 20;
+            if (cols > 400) cols = 400;
+            if (rows < 5) rows = 5;
+            if (rows > 150) rows = 150;
+
+            int hr = 0;
+            lock (_lock)
+            {
+                if (worker.IsTerminated || worker.PseudoConsoleHandle == IntPtr.Zero)
+                {
+                    Dictionary<string, object> noPty = new Dictionary<string, object>();
+                    noPty["ok"] = false;
+                    noPty["error"] = "PTY_NOT_ACTIVE";
+                    noPty["reasonCode"] = "PTY_NOT_ACTIVE";
+                    return noPty;
+                }
+                hr = NativeMethods.ResizePseudoConsole(
+                    worker.PseudoConsoleHandle,
+                    new NativeMethods.COORD { X = (short)cols, Y = (short)rows });
+            }
+
+            Dictionary<string, object> res = new Dictionary<string, object>();
+            res["ok"] = (hr == 0);
+            res["workerId"] = workerId;
+            res["cols"] = cols;
+            res["rows"] = rows;
+            if (hr != 0)
+            {
+                res["error"] = "RESIZE_PSEUDOCONSOLE_FAILED";
+                res["hresult"] = hr;
             }
             return res;
         }
@@ -2430,25 +4201,52 @@ namespace AiHelpAgent.NativeSupervisor
                 return err;
             }
 
-            WorkerRecord worker = null;
+            Console.Error.WriteLine("[Supervisor] Worker termination requested " + workerId);
+            WorkerRecord worker;
             lock (_lock)
             {
-                _activeWorkers.TryGetValue(workerId, out worker);
+                if (!_activeWorkers.TryGetValue(workerId, out worker) || worker == null)
+                {
+                    Dictionary<string, object> notFound = new Dictionary<string, object>();
+                    notFound["terminated"] = true;
+                    notFound["terminationConfirmed"] = true;
+                    notFound["lifecycleState"] = "WORKER_NOT_FOUND";
+                    notFound["workerId"] = workerId;
+                    notFound["exitCode"] = 0;
+                    return notFound;
+                }
             }
 
-            if (worker != null)
+            lock (worker)
             {
-                bool termConfirmed = false;
-                string lifecycleState = "RUNNING";
-                int exitCode = 0;
 
-                if (worker.ProcessHandle != IntPtr.Zero)
+                bool termConfirmed = false;
+                int exitCode = 0;
+                bool terminationAttempted = false;
+                bool terminationSucceeded = false;
+                int terminationWin32Error = 0;
+                string failureReason = null;
+
+                if (worker.ProcessHandleCloseFailed)
+                {
+                    termConfirmed = worker.TerminationWaitExitConfirmed || worker.ShutdownWaitExitConfirmed;
+                    if (termConfirmed)
+                    {
+                        exitCode = worker.AuthoritativeExitCode ?? 0;
+                    }
+                    else
+                    {
+                        terminationWin32Error = worker.ProcessHandleCloseWin32Error;
+                        failureReason = "Process handle close previously failed; the preserved handle cannot be reused to confirm exit.";
+                    }
+                }
+                else if (worker.ProcessHandle != IntPtr.Zero)
                 {
                     uint preWait = NativeMethods.WaitForSingleObject(worker.ProcessHandle, 0);
                     if (preWait == NativeMethods.WAIT_OBJECT_0)
                     {
-                        lifecycleState = "EXITED";
                         termConfirmed = true;
+                        worker.TerminationWaitExitConfirmed = true;
                         worker.AuthoritativeExitRecorded = true;
                         uint pCode = 0;
                         if (NativeMethods.GetExitCodeProcess(worker.ProcessHandle, out pCode))
@@ -2459,18 +4257,20 @@ namespace AiHelpAgent.NativeSupervisor
                     }
                     else
                     {
-                        bool termSucceeded = NativeMethods.TerminateProcess(worker.ProcessHandle, 1);
-                        if (!termSucceeded)
+                        terminationAttempted = true;
+                        terminationSucceeded = NativeMethods.TerminateProcess(worker.ProcessHandle, 1);
+                        if (!terminationSucceeded)
                         {
-                            lifecycleState = "TERMINATION_API_FAILED";
+                            terminationWin32Error = Marshal.GetLastWin32Error();
+                            failureReason = "TerminateProcess failed before process exit was confirmed.";
                         }
                         else
                         {
                             uint termWait = NativeMethods.WaitForSingleObject(worker.ProcessHandle, 1000);
                             if (termWait == NativeMethods.WAIT_OBJECT_0)
                             {
-                                lifecycleState = "EXITED";
                                 termConfirmed = true;
+                                worker.TerminationWaitExitConfirmed = true;
                                 worker.AuthoritativeExitRecorded = true;
                                 uint pCode = 1;
                                 NativeMethods.GetExitCodeProcess(worker.ProcessHandle, out pCode);
@@ -2479,59 +4279,329 @@ namespace AiHelpAgent.NativeSupervisor
                             }
                             else if (termWait == NativeMethods.WAIT_TIMEOUT)
                             {
-                                lifecycleState = "TERMINATION_UNCONFIRMED";
+                                failureReason = "Process termination was requested but exit was not confirmed before timeout.";
                             }
                             else
                             {
-                                lifecycleState = "WAIT_FAILED";
+                                terminationWin32Error = Marshal.GetLastWin32Error();
+                                failureReason = "Waiting for process exit failed.";
                             }
                         }
                     }
-                    NativeMethods.CloseHandle(worker.ProcessHandle);
-                    worker.ProcessHandle = IntPtr.Zero;
+                }
+                else if (!worker.ProcessCreated)
+                {
+                    termConfirmed = true;
+                }
+                else if (worker.TerminationWaitExitConfirmed || worker.ShutdownWaitExitConfirmed)
+                {
+                    termConfirmed = true;
+                    exitCode = worker.AuthoritativeExitCode ?? 0;
+                }
+                else if (worker.AuthoritativeExitRecorded)
+                {
+                    termConfirmed = true;
+                    exitCode = worker.AuthoritativeExitCode ?? 0;
                 }
                 else
                 {
-                    if (worker.AuthoritativeExitRecorded)
+                    failureReason = "Process handle is unavailable; process exit cannot be confirmed.";
+                }
+
+                if (!termConfirmed)
+                {
+                    worker.IsTerminated = false;
+                    worker.LifecycleState = "TERMINATION_FAILED_CLEANUP_INCOMPLETE";
+                    worker.TerminationFailureReason = failureReason;
+                    worker.TerminationWin32Error = terminationWin32Error;
+
+                    Dictionary<string, object> incompleteRes = new Dictionary<string, object>();
+                    incompleteRes["terminated"] = false;
+                    incompleteRes["terminationConfirmed"] = false;
+                    incompleteRes["processTerminationAttempted"] = terminationAttempted;
+                    incompleteRes["processTerminationSucceeded"] = terminationSucceeded;
+                    incompleteRes["win32Error"] = terminationWin32Error;
+                    incompleteRes["failureReason"] = failureReason;
+                    incompleteRes["cleanupStatus"] = "INCOMPLETE";
+                    incompleteRes["jobTerminationAttempted"] = worker.JobTerminationAttempted;
+                    incompleteRes["jobTerminationSucceeded"] = worker.JobTerminationSucceeded;
+                    incompleteRes["jobTerminationWin32Error"] = worker.JobTerminationWin32Error;
+                    incompleteRes["lifecycleState"] = worker.LifecycleState;
+                    incompleteRes["processHandlePreserved"] = worker.ProcessHandle != IntPtr.Zero;
+                    incompleteRes["processHandleCloseFailed"] = worker.ProcessHandleCloseFailed;
+                    incompleteRes["processHandleCloseWin32Error"] = worker.ProcessHandleCloseWin32Error;
+                    incompleteRes["jobHandlePreserved"] = worker.JobHandle != IntPtr.Zero;
+                    incompleteRes["jobHandleCloseFailed"] = worker.JobHandleCloseFailed;
+                    incompleteRes["jobHandleCloseWin32Error"] = worker.JobHandleCloseWin32Error;
+                    incompleteRes["stdinWriteHandlePreserved"] = worker.StdinWriteHandle != IntPtr.Zero;
+                    incompleteRes["stdinWriteHandleCloseWin32Error"] = worker.StdinWriteHandleCloseWin32Error;
+                    incompleteRes["stdoutReadHandlePreserved"] = worker.StdoutReadHandle != IntPtr.Zero;
+                    incompleteRes["stdoutReadHandleCloseWin32Error"] = worker.StdoutReadHandleCloseWin32Error;
+                    incompleteRes["stderrReadHandlePreserved"] = worker.StderrReadHandle != IntPtr.Zero;
+                    incompleteRes["stderrReadHandleCloseWin32Error"] = worker.StderrReadHandleCloseWin32Error;
+                    incompleteRes["workspaceAceRevoked"] = worker.WorkspaceAceRevoked;
+                    incompleteRes["processSecurityEnvironmentVerified"] = worker.ProcessSecurityEnvironmentVerified;
+                    incompleteRes["processSecurityEnvironmentReason"] = worker.ProcessSecurityEnvironmentReason ?? "";
+                    incompleteRes["hostFallback"] = "ZERO";
+                    incompleteRes["workerId"] = workerId;
+                    return incompleteRes;
+                }
+
+                Console.Error.WriteLine("[Supervisor] Worker termination confirmed " + workerId);
+                string closeFailureReason = null;
+                int closeFailureWin32Error = 0;
+                lock (_lock)
+                {
+                    if (!TryCloseHandle(
+                        ref worker.ProcessHandle,
+                        ref worker.ProcessHandleCloseFailed,
+                        ref worker.ProcessHandleCloseWin32Error))
                     {
-                        lifecycleState = "ALREADY_EXITED";
-                        termConfirmed = true;
-                        exitCode = worker.AuthoritativeExitCode ?? 0;
+                        AppendCloseFailure(
+                            ref closeFailureReason,
+                            ref closeFailureWin32Error,
+                            "ProcessHandle",
+                            worker.ProcessHandleCloseWin32Error);
                     }
-                    else
+                }
+
+                bool shouldCloseJobHandle = false;
+                if (worker.JobHandleCloseFailed)
+                {
+                    AppendCloseFailure(
+                        ref closeFailureReason,
+                        ref closeFailureWin32Error,
+                        "JobHandle",
+                        worker.JobHandleCloseWin32Error);
+                }
+                else if (worker.JobHandle != IntPtr.Zero)
+                {
+                    if (!worker.JobTerminationAttempted || !worker.JobTerminationSucceeded)
                     {
-                        lifecycleState = "HANDLE_UNAVAILABLE";
-                        termConfirmed = false;
+                        worker.JobTerminationAttempted = true;
+                        worker.JobTerminationSucceeded = NativeMethods.TerminateJobObject(worker.JobHandle, 0);
+                        worker.JobTerminationWin32Error = worker.JobTerminationSucceeded
+                            ? 0
+                            : Marshal.GetLastWin32Error();
+                    }
+
+                    if (!worker.JobTerminationSucceeded)
+                    {
+                        worker.IsTerminated = termConfirmed;
+                        worker.LifecycleState = "TERMINATION_FAILED_CLEANUP_INCOMPLETE";
+                        worker.TerminationFailureReason = "TerminateJobObject failed after process exit was confirmed.";
+                        if (!string.IsNullOrEmpty(closeFailureReason))
+                        {
+                            worker.TerminationFailureReason += " " + closeFailureReason;
+                        }
+                        worker.TerminationWin32Error = worker.JobTerminationWin32Error;
+
+                        Dictionary<string, object> jobTerminationErr = new Dictionary<string, object>();
+                        jobTerminationErr["terminated"] = termConfirmed;
+                        jobTerminationErr["terminationConfirmed"] = termConfirmed;
+                        jobTerminationErr["processExitConfirmed"] = termConfirmed;
+                        jobTerminationErr["processTerminationAttempted"] = terminationAttempted;
+                        jobTerminationErr["processTerminationSucceeded"] = terminationSucceeded;
+                        jobTerminationErr["jobTerminationAttempted"] = worker.JobTerminationAttempted;
+                        jobTerminationErr["jobTerminationSucceeded"] = false;
+                        jobTerminationErr["jobTerminationWin32Error"] = worker.JobTerminationWin32Error;
+                        jobTerminationErr["processHandleCloseWin32Error"] = worker.ProcessHandleCloseWin32Error;
+                        jobTerminationErr["processHandleCloseFailed"] = worker.ProcessHandleCloseFailed;
+                        jobTerminationErr["jobHandleCloseFailed"] = worker.JobHandleCloseFailed;
+                        jobTerminationErr["jobHandleCloseWin32Error"] = worker.JobHandleCloseWin32Error;
+                        jobTerminationErr["failureReason"] = worker.TerminationFailureReason;
+                        jobTerminationErr["cleanupStatus"] = "INCOMPLETE";
+                        jobTerminationErr["lifecycleState"] = worker.LifecycleState;
+                        jobTerminationErr["processHandlePreserved"] = worker.ProcessHandle != IntPtr.Zero;
+                        jobTerminationErr["jobHandlePreserved"] = worker.JobHandle != IntPtr.Zero;
+                        jobTerminationErr["workspaceAceRevoked"] = worker.WorkspaceAceRevoked;
+                        jobTerminationErr["processSecurityEnvironmentVerified"] = worker.ProcessSecurityEnvironmentVerified;
+                        jobTerminationErr["processSecurityEnvironmentReason"] = worker.ProcessSecurityEnvironmentReason ?? "";
+                        jobTerminationErr["hostFallback"] = "ZERO";
+                        jobTerminationErr["workerId"] = workerId;
+                        return jobTerminationErr;
+                    }
+
+                    shouldCloseJobHandle = true;
+                }
+
+                lock (_lock)
+                {
+                    if (shouldCloseJobHandle &&
+                        !TryCloseHandle(
+                            ref worker.JobHandle,
+                            ref worker.JobHandleCloseFailed,
+                            ref worker.JobHandleCloseWin32Error))
+                    {
+                        AppendCloseFailure(
+                            ref closeFailureReason,
+                            ref closeFailureWin32Error,
+                            "JobHandle",
+                            worker.JobHandleCloseWin32Error);
+                    }
+                    ClosePseudoConsoleAndCancelReadersLocked(worker);
+                    if (!TryCloseHandle(
+                        ref worker.StdinWriteHandle,
+                        ref worker.StdinWriteHandleCloseFailed,
+                        ref worker.StdinWriteHandleCloseWin32Error))
+                    {
+                        AppendCloseFailure(
+                            ref closeFailureReason,
+                            ref closeFailureWin32Error,
+                            "StdinWriteHandle",
+                            worker.StdinWriteHandleCloseWin32Error);
+                    }
+                    if (!TryCloseHandle(
+                        ref worker.StdoutReadHandle,
+                        ref worker.StdoutReadHandleCloseFailed,
+                        ref worker.StdoutReadHandleCloseWin32Error))
+                    {
+                        AppendCloseFailure(
+                            ref closeFailureReason,
+                            ref closeFailureWin32Error,
+                            "StdoutReadHandle",
+                            worker.StdoutReadHandleCloseWin32Error);
+                    }
+                    if (!TryCloseHandle(
+                        ref worker.StderrReadHandle,
+                        ref worker.StderrReadHandleCloseFailed,
+                        ref worker.StderrReadHandleCloseWin32Error))
+                    {
+                        AppendCloseFailure(
+                            ref closeFailureReason,
+                            ref closeFailureWin32Error,
+                            "StderrReadHandle",
+                            worker.StderrReadHandleCloseWin32Error);
                     }
                 }
 
-                if (worker.JobHandle != IntPtr.Zero)
+                bool jobCleanupConfirmed = !worker.ProcessCreated ||
+                    worker.JobTerminationSucceeded ||
+                    (worker.JobHandle == IntPtr.Zero && !worker.JobHandleCloseFailed);
+                Console.Error.WriteLine(
+                    "[Supervisor] Worker job cleanup " + workerId +
+                    " Confirmed=" + jobCleanupConfirmed);
+                string workspaceAceRevokeReason = null;
+                bool workspaceAceRevoked = jobCleanupConfirmed &&
+                    TryRevokeWorkspaceAce(worker, out workspaceAceRevokeReason);
+                Console.Error.WriteLine(
+                    "[Supervisor] Worker workspace ACE cleanup " + workerId +
+                    " Revoked=" + workspaceAceRevoked);
+                if (!jobCleanupConfirmed)
                 {
-                    NativeMethods.TerminateJobObject(worker.JobHandle, 0);
-                    NativeMethods.CloseHandle(worker.JobHandle);
-                    worker.JobHandle = IntPtr.Zero;
+                    workspaceAceRevokeReason = "Job termination or kill-on-close cleanup is not confirmed; the workspace ACE was retained.";
+                }
+                if (!workspaceAceRevoked)
+                {
+                    closeFailureReason = string.IsNullOrEmpty(closeFailureReason)
+                        ? "Workspace ACE revocation failed: " + workspaceAceRevokeReason
+                        : closeFailureReason + " Workspace ACE revocation failed: " + workspaceAceRevokeReason;
+                }
+                string toolchainAceRevokeReason = null;
+                bool toolchainAceRevoked = jobCleanupConfirmed &&
+                    TryRevokeWorkerToolchainReadExecute(worker, out toolchainAceRevokeReason);
+                Console.Error.WriteLine(
+                    "[Supervisor] Worker toolchain ACE cleanup " + workerId +
+                    " Revoked=" + toolchainAceRevoked);
+                if (!jobCleanupConfirmed)
+                {
+                    toolchainAceRevokeReason = "Job termination or kill-on-close cleanup is not confirmed; the toolchain ACE was retained.";
+                }
+                if (!toolchainAceRevoked)
+                {
+                    closeFailureReason = string.IsNullOrEmpty(closeFailureReason)
+                        ? "Toolchain ACE revocation failed: " + toolchainAceRevokeReason
+                        : closeFailureReason + " Toolchain ACE revocation failed: " + toolchainAceRevokeReason;
+                }
+                string workerTempCleanupReason = null;
+                bool workerTempCleanupComplete = jobCleanupConfirmed &&
+                    TryCleanupWorkerTemp(worker, out workerTempCleanupReason);
+                Console.Error.WriteLine(
+                    "[Supervisor] Worker TEMP cleanup " + workerId +
+                    " Complete=" + workerTempCleanupComplete);
+                if (!workerTempCleanupComplete)
+                {
+                    closeFailureReason = string.IsNullOrEmpty(closeFailureReason)
+                        ? "Worker TEMP cleanup failed: " + workerTempCleanupReason
+                        : closeFailureReason + " Worker TEMP cleanup failed: " + workerTempCleanupReason;
+                }
+                string appContainerProfileDeleteReason = null;
+                bool appContainerProfileDeleted = jobCleanupConfirmed &&
+                    TryDeleteAppContainerProfile(worker, out appContainerProfileDeleteReason);
+                Console.Error.WriteLine(
+                    "[Supervisor] Worker AppContainer profile cleanup " + workerId +
+                    " Deleted=" + appContainerProfileDeleted);
+                if (!appContainerProfileDeleted)
+                {
+                    closeFailureReason = string.IsNullOrEmpty(closeFailureReason)
+                        ? "AppContainer profile cleanup failed: " + appContainerProfileDeleteReason
+                        : closeFailureReason + " AppContainer profile cleanup failed: " + appContainerProfileDeleteReason;
+                }
+                string loopbackRevokeReason = null;
+                bool loopbackRevoked = !worker.LoopbackExemptionApplied ||
+                    (jobCleanupConfirmed && TryRevokeLoopbackExemption(worker, out loopbackRevokeReason));
+                if (worker.LoopbackExemptionApplied && !jobCleanupConfirmed)
+                {
+                    loopbackRevokeReason = "Job termination or kill-on-close cleanup is not confirmed; the loopback exemption was retained.";
+                }
+                if (!loopbackRevoked)
+                {
+                    closeFailureReason = string.IsNullOrEmpty(closeFailureReason)
+                        ? "Loopback exemption revocation failed: " + loopbackRevokeReason
+                        : closeFailureReason + " Loopback exemption revocation failed: " + loopbackRevokeReason;
                 }
 
-                // Clean up worker pipe handles
-                if (worker.StdinWriteHandle != IntPtr.Zero)
+
+                if (!string.IsNullOrEmpty(closeFailureReason))
                 {
-                    NativeMethods.CloseHandle(worker.StdinWriteHandle);
-                    worker.StdinWriteHandle = IntPtr.Zero;
-                }
-                if (worker.StdoutReadHandle != IntPtr.Zero)
-                {
-                    NativeMethods.CloseHandle(worker.StdoutReadHandle);
-                    worker.StdoutReadHandle = IntPtr.Zero;
-                }
-                if (worker.StderrReadHandle != IntPtr.Zero)
-                {
-                    NativeMethods.CloseHandle(worker.StderrReadHandle);
-                    worker.StderrReadHandle = IntPtr.Zero;
+                    worker.IsTerminated = termConfirmed;
+                    worker.LifecycleState = "TERMINATION_FAILED_CLEANUP_INCOMPLETE";
+                    worker.TerminationFailureReason = closeFailureReason;
+                    worker.TerminationWin32Error = closeFailureWin32Error;
+
+                    Dictionary<string, object> closeFailureRes = new Dictionary<string, object>();
+                    closeFailureRes["terminated"] = termConfirmed;
+                    closeFailureRes["terminationConfirmed"] = termConfirmed;
+                    closeFailureRes["processExitConfirmed"] = termConfirmed;
+                    closeFailureRes["processTerminationAttempted"] = terminationAttempted;
+                    closeFailureRes["processTerminationSucceeded"] = terminationSucceeded;
+                    closeFailureRes["win32Error"] = closeFailureWin32Error;
+                    closeFailureRes["processHandleCloseWin32Error"] = worker.ProcessHandleCloseWin32Error;
+                    closeFailureRes["jobHandleCloseWin32Error"] = worker.JobHandleCloseWin32Error;
+                    closeFailureRes["failureReason"] = worker.TerminationFailureReason;
+                    closeFailureRes["cleanupStatus"] = "INCOMPLETE";
+                    closeFailureRes["lifecycleState"] = worker.LifecycleState;
+                    closeFailureRes["processHandlePreserved"] = worker.ProcessHandle != IntPtr.Zero;
+                    closeFailureRes["jobHandlePreserved"] = worker.JobHandle != IntPtr.Zero;
+                    closeFailureRes["processHandleCloseFailed"] = worker.ProcessHandleCloseFailed;
+                    closeFailureRes["processHandleCloseWin32Error"] = worker.ProcessHandleCloseWin32Error;
+                    closeFailureRes["jobHandleCloseFailed"] = worker.JobHandleCloseFailed;
+                    closeFailureRes["jobHandleCloseWin32Error"] = worker.JobHandleCloseWin32Error;
+                    closeFailureRes["stdinWriteHandlePreserved"] = worker.StdinWriteHandle != IntPtr.Zero;
+                    closeFailureRes["stdinWriteHandleCloseWin32Error"] = worker.StdinWriteHandleCloseWin32Error;
+                    closeFailureRes["stdoutReadHandlePreserved"] = worker.StdoutReadHandle != IntPtr.Zero;
+                    closeFailureRes["stdoutReadHandleCloseWin32Error"] = worker.StdoutReadHandleCloseWin32Error;
+                    closeFailureRes["stderrReadHandlePreserved"] = worker.StderrReadHandle != IntPtr.Zero;
+                    closeFailureRes["stderrReadHandleCloseWin32Error"] = worker.StderrReadHandleCloseWin32Error;
+                    closeFailureRes["workspaceAceRevoked"] = workspaceAceRevoked;
+                    closeFailureRes["workspaceAceRevokeReason"] = workspaceAceRevokeReason;
+                    closeFailureRes["toolchainAceRevoked"] = toolchainAceRevoked;
+                    closeFailureRes["toolchainAceRevokeReason"] = toolchainAceRevokeReason;
+                    closeFailureRes["processSecurityEnvironmentVerified"] = worker.ProcessSecurityEnvironmentVerified;
+                    closeFailureRes["processSecurityEnvironmentReason"] = worker.ProcessSecurityEnvironmentReason ?? "";
+                    closeFailureRes["hostFallback"] = "ZERO";
+                    closeFailureRes["workerId"] = workerId;
+                    closeFailureRes["loopbackExemptionApplied"] = worker.LoopbackExemptionApplied;
+                    closeFailureRes["loopbackExemptionRevoked"] = worker.LoopbackExemptionRevoked;
+                    closeFailureRes["loopbackExemptionStatus"] = worker.LoopbackExemptionStatus ?? "";
+                    closeFailureRes["loopbackExemptionWin32Error"] = worker.LoopbackExemptionWin32Error;
+                    return closeFailureRes;
                 }
 
-                worker.IsTerminated = termConfirmed;
-                worker.LifecycleState = lifecycleState;
-
+                worker.IsTerminated = true;
+                worker.LifecycleState = "TERMINATED";
+                worker.TerminationFailureReason = null;
+                worker.TerminationWin32Error = 0;
                 lock (_lock)
                 {
                     if (!string.IsNullOrEmpty(worker.GrantId))
@@ -2542,21 +4612,30 @@ namespace AiHelpAgent.NativeSupervisor
                 }
 
                 Dictionary<string, object> res = new Dictionary<string, object>();
-                res["terminated"] = termConfirmed;
-                res["terminationConfirmed"] = termConfirmed;
-                res["lifecycleState"] = lifecycleState;
+                res["terminated"] = true;
+                res["terminationConfirmed"] = true;
+                res["cleanupStatus"] = "COMPLETE";
+                res["jobTerminationAttempted"] = worker.JobTerminationAttempted;
+                res["jobTerminationSucceeded"] = worker.JobTerminationSucceeded;
+                res["jobTerminationWin32Error"] = worker.JobTerminationWin32Error;
+                res["lifecycleState"] = worker.LifecycleState;
                 res["workerId"] = workerId;
                 res["exitCode"] = exitCode;
+                res["workspaceAceRevoked"] = workspaceAceRevoked;
+                res["workspaceAceRevokeReason"] = workspaceAceRevokeReason;
+                res["toolchainAceRevoked"] = toolchainAceRevoked;
+                res["toolchainAceRevokeReason"] = toolchainAceRevokeReason;
+                res["workerTempAceRevoked"] = worker.WorkerTempAceRevoked;
+                res["workerTempDirectoryDeleted"] = worker.WorkerTempDirectoryDeleted;
+                res["workerTempCleanupReason"] = worker.WorkerTempCleanupReason ?? "";
+                res["appContainerProfileDeleted"] = worker.AppContainerProfileDeleted;
+                res["appContainerProfileDeleteWin32Error"] = worker.AppContainerProfileDeleteWin32Error;
+                res["loopbackExemptionApplied"] = worker.LoopbackExemptionApplied;
+                res["loopbackExemptionRevoked"] = worker.LoopbackExemptionRevoked;
+                res["loopbackExemptionStatus"] = worker.LoopbackExemptionStatus ?? "";
+                res["loopbackExemptionWin32Error"] = worker.LoopbackExemptionWin32Error;
                 return res;
             }
-
-            Dictionary<string, object> notFound = new Dictionary<string, object>();
-            notFound["terminated"] = true;
-            notFound["terminationConfirmed"] = true;
-            notFound["lifecycleState"] = "WORKER_NOT_FOUND";
-            notFound["workerId"] = workerId;
-            notFound["exitCode"] = 0;
-            return notFound;
         }
 
         private Dictionary<string, object> HandleVerifyRelease(Dictionary<string, object> req)
@@ -2571,8 +4650,34 @@ namespace AiHelpAgent.NativeSupervisor
                 }
             }
 
-            bool handlesClosed = worker == null || (worker.JobHandle == IntPtr.Zero && worker.ProcessHandle == IntPtr.Zero);
-            bool released = handlesClosed && (worker == null || worker.AuthoritativeExitRecorded || worker.IsTerminated);
+            bool handlesClosed = worker == null ||
+                (worker.JobHandle == IntPtr.Zero &&
+                 worker.ProcessHandle == IntPtr.Zero &&
+                 worker.StdinWriteHandle == IntPtr.Zero &&
+                 worker.StdoutReadHandle == IntPtr.Zero &&
+                 worker.StderrReadHandle == IntPtr.Zero);
+            bool workspaceAceRevoked = worker == null ||
+                worker.GrantedWorkspaceAce == null ||
+                worker.WorkspaceAceRevoked;
+            bool workerTempReleased = worker == null ||
+                (string.IsNullOrEmpty(worker.WorkerTempRoot) ||
+                 (worker.WorkerTempAceRevoked && worker.WorkerTempDirectoryDeleted));
+            bool toolchainAceRevoked = worker == null ||
+                string.IsNullOrEmpty(worker.ToolchainDirectoryRoot) ||
+                worker.ToolchainDirectoryAceRevoked;
+            bool appContainerProfileReleased = worker == null ||
+                (string.IsNullOrEmpty(worker.AppContainerProfileName) ||
+                 worker.AppContainerProfileDeleted);
+            bool loopbackExemptionReleased = worker == null ||
+                !worker.LoopbackExemptionApplied ||
+                worker.LoopbackExemptionRevoked;
+            bool released = handlesClosed &&
+                workspaceAceRevoked &&
+                workerTempReleased &&
+                toolchainAceRevoked &&
+                appContainerProfileReleased &&
+                loopbackExemptionReleased &&
+                (worker == null || worker.AuthoritativeExitRecorded || worker.IsTerminated);
 
             Dictionary<string, object> res = new Dictionary<string, object>();
             res["ok"] = released;
@@ -2580,10 +4685,23 @@ namespace AiHelpAgent.NativeSupervisor
             res["workerId"] = workerId;
             res["activeProcessesRemaining"] = released ? 0 : 1;
             res["jobClosed"] = handlesClosed;
+            res["workspaceAceRevoked"] = workspaceAceRevoked;
+            res["workerTempAceRevoked"] = workerTempReleased;
+            res["workerTempDirectoryDeleted"] = worker == null || worker.WorkerTempDirectoryDeleted;
+            res["toolchainAceRevoked"] = toolchainAceRevoked;
+            res["appContainerProfileDeleted"] = appContainerProfileReleased;
+            res["loopbackExemptionApplied"] = worker != null && worker.LoopbackExemptionApplied;
+            res["loopbackExemptionRevoked"] = loopbackExemptionReleased;
+            res["loopbackExemptionStatus"] = worker != null ? (worker.LoopbackExemptionStatus ?? "") : "";
+            res["loopbackExemptionWin32Error"] = worker != null ? worker.LoopbackExemptionWin32Error : 0;
             res["lifecycleState"] = worker != null ? worker.LifecycleState : "RELEASED";
             if (!released)
             {
-                res["reason"] = "Worker Job Object, process handle, or OS termination remains unverified.";
+                res["reason"] = !toolchainAceRevoked
+                    ? "Worker toolchain read/execute ACE remains or could not be revoked."
+                    : !loopbackExemptionReleased
+                        ? "Worker AppContainer loopback exemption remains or could not be revoked."
+                        : "Worker Job Object, process handle, or OS termination remains unverified.";
             }
             return res;
         }
@@ -3257,41 +5375,2370 @@ namespace AiHelpAgent.NativeSupervisor
             return res;
         }
 
+        private static bool TryCloseHandle(
+            ref IntPtr handle,
+            ref bool closeFailed,
+            ref int closeWin32Error)
+        {
+            if (closeFailed)
+            {
+                return false;
+            }
+
+            if (handle == IntPtr.Zero)
+            {
+                return true;
+            }
+
+            if (!NativeMethods.CloseHandle(handle))
+            {
+                closeWin32Error = Marshal.GetLastWin32Error();
+                closeFailed = true;
+                return false;
+            }
+
+            handle = IntPtr.Zero;
+            closeWin32Error = 0;
+            return true;
+        }
+
+        private static void SetDirectoryAccessControlPreservingDaclControlState(
+            string directoryPath,
+            DirectorySecurity security)
+        {
+            const ushort daclControlBits = 0x1500;
+            const uint daclSecurityInformation = 0x00000004;
+            ushort originalControl = GetSecurityDescriptorControl(security);
+
+            Directory.SetAccessControl(directoryPath, security);
+
+            DirectorySecurity currentSecurity = Directory.GetAccessControl(directoryPath);
+            byte[] descriptor = currentSecurity.GetSecurityDescriptorBinaryForm();
+            IntPtr descriptorPtr = Marshal.AllocHGlobal(descriptor.Length);
+            try
+            {
+                Marshal.Copy(descriptor, 0, descriptorPtr, descriptor.Length);
+                ushort currentControl;
+                uint revision;
+                if (!NativeMethods.GetSecurityDescriptorControl(
+                    descriptorPtr,
+                    out currentControl,
+                    out revision))
+                {
+                    int win32Error = Marshal.GetLastWin32Error();
+                    throw new InvalidOperationException(
+                        "GetSecurityDescriptorControl failed (Win32 error " + win32Error + ").");
+                }
+
+                if ((currentControl & daclControlBits) != (originalControl & daclControlBits))
+                {
+                    if (!NativeMethods.SetSecurityDescriptorControl(
+                        descriptorPtr,
+                        daclControlBits,
+                        (ushort)(originalControl & daclControlBits)))
+                    {
+                        int win32Error = Marshal.GetLastWin32Error();
+                        throw new InvalidOperationException(
+                            "SetSecurityDescriptorControl failed (Win32 error " + win32Error + ").");
+                    }
+
+                    if (!NativeMethods.SetFileSecurity(
+                        directoryPath,
+                        daclSecurityInformation,
+                        descriptorPtr))
+                    {
+                        int win32Error = Marshal.GetLastWin32Error();
+                        throw new InvalidOperationException(
+                            "SetFileSecurity failed (Win32 error " + win32Error + ").");
+                    }
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(descriptorPtr);
+            }
+
+            ushort verifiedControl = GetSecurityDescriptorControl(
+                Directory.GetAccessControl(directoryPath));
+            if ((verifiedControl & daclControlBits) != (originalControl & daclControlBits))
+            {
+                throw new InvalidOperationException(
+                    "The directory DACL control state changed while applying the workspace ACE.");
+            }
+        }
+
+        private static void SetDirectorySingleObjectDacl(string directoryPath, DirectorySecurity security)
+        {
+            const uint daclSecurityInformation = 0x00000004;
+            byte[] descriptor = security.GetSecurityDescriptorBinaryForm();
+            IntPtr descriptorPtr = Marshal.AllocHGlobal(descriptor.Length);
+            try
+            {
+                Marshal.Copy(descriptor, 0, descriptorPtr, descriptor.Length);
+                if (!NativeMethods.SetFileSecurity(directoryPath, daclSecurityInformation, descriptorPtr))
+                {
+                    int win32Error = Marshal.GetLastWin32Error();
+                    throw new UnauthorizedAccessException("SetFileSecurity failed (Win32 error " + win32Error + ").");
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(descriptorPtr);
+            }
+        }
+
+        private static void SetFileAccessControlPreservingDaclControlState(
+            string filePath,
+            FileSecurity security)
+        {
+            const ushort daclControlBits = 0x1500;
+            const uint daclSecurityInformation = 0x00000004;
+            ushort originalControl = GetSecurityDescriptorControl(security);
+
+            File.SetAccessControl(filePath, security);
+
+            FileSecurity currentSecurity = File.GetAccessControl(filePath);
+            byte[] descriptor = currentSecurity.GetSecurityDescriptorBinaryForm();
+            IntPtr descriptorPtr = Marshal.AllocHGlobal(descriptor.Length);
+            try
+            {
+                Marshal.Copy(descriptor, 0, descriptorPtr, descriptor.Length);
+                ushort currentControl;
+                uint revision;
+                if (!NativeMethods.GetSecurityDescriptorControl(
+                    descriptorPtr,
+                    out currentControl,
+                    out revision))
+                {
+                    int win32Error = Marshal.GetLastWin32Error();
+                    throw new InvalidOperationException(
+                        "GetSecurityDescriptorControl failed (Win32 error " + win32Error + ").");
+                }
+
+                if ((currentControl & daclControlBits) != (originalControl & daclControlBits))
+                {
+                    if (!NativeMethods.SetSecurityDescriptorControl(
+                        descriptorPtr,
+                        daclControlBits,
+                        (ushort)(originalControl & daclControlBits)))
+                    {
+                        int win32Error = Marshal.GetLastWin32Error();
+                        throw new InvalidOperationException(
+                            "SetSecurityDescriptorControl failed (Win32 error " + win32Error + ").");
+                    }
+
+                    if (!NativeMethods.SetFileSecurity(
+                        filePath,
+                        daclSecurityInformation,
+                        descriptorPtr))
+                    {
+                        int win32Error = Marshal.GetLastWin32Error();
+                        throw new InvalidOperationException(
+                            "SetFileSecurity failed (Win32 error " + win32Error + ").");
+                    }
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(descriptorPtr);
+            }
+
+            ushort verifiedControl = GetSecurityDescriptorControl(File.GetAccessControl(filePath));
+            if ((verifiedControl & daclControlBits) != (originalControl & daclControlBits))
+            {
+                throw new InvalidOperationException(
+                    "The file DACL control state changed while applying the toolchain ACE.");
+            }
+        }
+
+        private static ushort GetSecurityDescriptorControl(FileSystemSecurity security)
+        {
+            byte[] descriptor = security.GetSecurityDescriptorBinaryForm();
+            IntPtr descriptorPtr = Marshal.AllocHGlobal(descriptor.Length);
+            try
+            {
+                Marshal.Copy(descriptor, 0, descriptorPtr, descriptor.Length);
+                ushort control;
+                uint revision;
+                if (!NativeMethods.GetSecurityDescriptorControl(descriptorPtr, out control, out revision))
+                {
+                    int win32Error = Marshal.GetLastWin32Error();
+                    throw new InvalidOperationException(
+                        "GetSecurityDescriptorControl failed (Win32 error " + win32Error + ").");
+                }
+                return control;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(descriptorPtr);
+            }
+        }
+
+        private IntPtr BuildMinimalUnicodeEnvironment(WorkerRecord worker, out string reason)
+        {
+            reason = null;
+            if (worker == null || string.IsNullOrWhiteSpace(worker.WorkerTempRoot))
+            {
+                reason = "Per-worker TEMP directory is unavailable.";
+                return IntPtr.Zero;
+            }
+
+            lock (_envBuildLock)
+            {
+                Dictionary<string, string> savedValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                savedValues["TEMP"] = Environment.GetEnvironmentVariable("TEMP");
+                savedValues["TMP"] = Environment.GetEnvironmentVariable("TMP");
+                savedValues["PATH"] = Environment.GetEnvironmentVariable("PATH");
+                savedValues["NODE_OPTIONS"] = Environment.GetEnvironmentVariable("NODE_OPTIONS");
+                IntPtr nativeEnvironment = IntPtr.Zero;
+                try
+                {
+                    IDictionary environment = Environment.GetEnvironmentVariables();
+                    foreach (DictionaryEntry item in environment)
+                    {
+                        string name = item.Key as string;
+                        if (string.IsNullOrEmpty(name)) continue;
+                        string upperName = name.ToUpperInvariant();
+                        bool secretName =
+                            upperName.Contains("TOKEN") ||
+                            upperName.Contains("SECRET") ||
+                            upperName.Contains("PASSWORD") ||
+                            upperName.Contains("PASSWD") ||
+                            upperName.Contains("PRIVATE_KEY") ||
+                            upperName.Contains("API_KEY") ||
+                            upperName.Contains("CREDENTIAL") ||
+                            upperName.Contains("AUTH") ||
+                            upperName.Contains("DATABASE_URL") ||
+                            upperName.StartsWith("AWS_", StringComparison.Ordinal) ||
+                            upperName.StartsWith("AZURE_", StringComparison.Ordinal) ||
+                            upperName.StartsWith("GCP_", StringComparison.Ordinal) ||
+                            upperName == "GOOGLE_APPLICATION_CREDENTIALS" ||
+                            upperName == "NPM_TOKEN" ||
+                            upperName == "GH_TOKEN" ||
+                            upperName == "GITHUB_TOKEN" ||
+                            upperName.StartsWith("OPENAI_", StringComparison.Ordinal) ||
+                            upperName.StartsWith("ANTHROPIC_", StringComparison.Ordinal) ||
+                            upperName.StartsWith("GEMINI_", StringComparison.Ordinal);
+                        if (secretName)
+                        {
+                            savedValues[name] = item.Value as string;
+                            Environment.SetEnvironmentVariable(name, null);
+                        }
+                    }
+
+                    Environment.SetEnvironmentVariable("TEMP", worker.WorkerTempRoot);
+                    Environment.SetEnvironmentVariable("TMP", worker.WorkerTempRoot);
+                    string childPath = savedValues["PATH"];
+                    if (!string.IsNullOrWhiteSpace(worker.ToolchainDirectoryRoot))
+                    {
+                        childPath = string.IsNullOrWhiteSpace(childPath)
+                            ? worker.ToolchainDirectoryRoot
+                            : worker.ToolchainDirectoryRoot + ";" + childPath;
+                    }
+                    Environment.SetEnvironmentVariable("PATH", childPath);
+                    if (!string.IsNullOrWhiteSpace(worker.ToolchainDirectoryRoot))
+                    {
+                        Environment.SetEnvironmentVariable(
+                            "NODE_OPTIONS",
+                            "--preserve-symlinks --preserve-symlinks-main");
+                    }
+                    if (!NativeMethods.CreateEnvironmentBlock(out nativeEnvironment, IntPtr.Zero, true))
+                    {
+                        int win32Error = Marshal.GetLastWin32Error();
+                        reason = "CreateEnvironmentBlock failed with Win32 error " + win32Error + ".";
+                        return IntPtr.Zero;
+                    }
+                    return nativeEnvironment;
+                }
+                finally
+                {
+                    foreach (KeyValuePair<string, string> saved in savedValues)
+                    {
+                        Environment.SetEnvironmentVariable(saved.Key, saved.Value);
+                    }
+                    if (!string.Equals(
+                            Environment.GetEnvironmentVariable("TEMP"),
+                            savedValues["TEMP"],
+                            StringComparison.Ordinal) ||
+                        !string.Equals(
+                            Environment.GetEnvironmentVariable("TMP"),
+                            savedValues["TMP"],
+                            StringComparison.Ordinal) ||
+                        !string.Equals(
+                            Environment.GetEnvironmentVariable("PATH"),
+                            savedValues["PATH"],
+                            StringComparison.Ordinal) ||
+                        !string.Equals(
+                            Environment.GetEnvironmentVariable("NODE_OPTIONS"),
+                            savedValues["NODE_OPTIONS"],
+                            StringComparison.Ordinal))
+                    {
+                        string restorationFailure =
+                            "Supervisor TEMP/TMP/PATH/NODE_OPTIONS environment values were not restored after building the worker environment.";
+                        if (nativeEnvironment != IntPtr.Zero &&
+                            !NativeMethods.DestroyEnvironmentBlock(nativeEnvironment))
+                        {
+                            restorationFailure += " Environment block cleanup failed with Win32 error " +
+                                Marshal.GetLastWin32Error() + ".";
+                        }
+                        throw new InvalidOperationException(restorationFailure);
+                    }
+                }
+            }
+        }
+
+        private static bool IsPathUnderRoot(string path, string root)
+        {
+            if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(root))
+            {
+                return false;
+            }
+
+            string fullPath = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar);
+            string fullRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
+            return fullPath.StartsWith(
+                fullRoot + Path.DirectorySeparatorChar,
+                StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool PathExists(string path)
+        {
+            try
+            {
+                File.GetAttributes(path);
+                return true;
+            }
+            catch (FileNotFoundException)
+            {
+                return false;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return false;
+            }
+        }
+
+        private static string ResolveFinalDirectoryPath(string path)
+        {
+            const uint fileReadAttributes = 0x00000080;
+            const uint shareReadWriteDelete = 0x00000007;
+            const uint openExisting = 3;
+            const uint fileFlagBackupSemantics = 0x02000000;
+            IntPtr directoryHandle = NativeMethods.CreateFile(
+                path,
+                fileReadAttributes,
+                shareReadWriteDelete,
+                IntPtr.Zero,
+                openExisting,
+                fileFlagBackupSemantics,
+                IntPtr.Zero);
+            if (directoryHandle == new IntPtr(-1))
+            {
+                int win32Error = Marshal.GetLastWin32Error();
+                throw new IOException(
+                    "Opening the Node.js toolchain directory failed with Win32 error " + win32Error + ".");
+            }
+
+            string resolvedPath;
+            try
+            {
+                StringBuilder finalPath = new StringBuilder(32768);
+                uint pathLength = NativeMethods.GetFinalPathNameByHandle(
+                    directoryHandle,
+                    finalPath,
+                    (uint)finalPath.Capacity,
+                    0);
+                if (pathLength == 0 || pathLength >= (uint)finalPath.Capacity)
+                {
+                    int win32Error = Marshal.GetLastWin32Error();
+                    throw new IOException(
+                        "Resolving the Node.js toolchain directory failed with Win32 error " + win32Error + ".");
+                }
+
+                string pathValue = finalPath.ToString();
+                if (pathValue.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+                {
+                    pathValue = @"\\" + pathValue.Substring(8);
+                }
+                else if (pathValue.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase))
+                {
+                    pathValue = pathValue.Substring(4);
+                }
+                resolvedPath = Path.GetFullPath(pathValue);
+            }
+            finally
+            {
+                if (!NativeMethods.CloseHandle(directoryHandle))
+                {
+                    int win32Error = Marshal.GetLastWin32Error();
+                    throw new IOException(
+                        "Closing the Node.js toolchain directory handle failed with Win32 error " +
+                        win32Error + ".");
+                }
+            }
+
+            return resolvedPath;
+        }
+
+        private static string FindNodeToolchainDirectory()
+        {
+            string pathValue = Environment.GetEnvironmentVariable("PATH");
+            if (string.IsNullOrWhiteSpace(pathValue))
+            {
+                return null;
+            }
+
+            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string programFilesX86 = Environment.GetEnvironmentVariable("ProgramFiles(x86)");
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string[] allowedRoots = new string[] { programFiles, programFilesX86, userProfile, localAppData };
+            string[] pathEntries = pathValue.Split(Path.PathSeparator);
+            foreach (string pathEntry in pathEntries)
+            {
+                string candidate = (pathEntry ?? string.Empty).Trim().Trim('"');
+                if (candidate.Length == 0 || !Directory.Exists(candidate))
+                {
+                    continue;
+                }
+
+                string fullCandidate = Path.GetFullPath(candidate);
+                bool underTrustedRoot = false;
+                foreach (string allowedRoot in allowedRoots)
+                {
+                    if (IsPathUnderRoot(fullCandidate, allowedRoot))
+                    {
+                        underTrustedRoot = true;
+                        break;
+                    }
+                }
+                if (underTrustedRoot &&
+                    File.Exists(Path.Combine(fullCandidate, "node.exe")) &&
+                    File.Exists(Path.Combine(fullCandidate, "npm.cmd")))
+                {
+                    return fullCandidate;
+                }
+            }
+
+            return null;
+        }
+
+        private bool TryGrantWorkerToolchainReadExecute(
+            WorkerRecord worker,
+            IntPtr appContainerSid,
+            out string reason)
+        {
+            reason = null;
+            if (worker == null || appContainerSid == IntPtr.Zero)
+            {
+                reason = "Worker or AppContainer SID is unavailable for toolchain access.";
+                return false;
+            }
+
+            try
+            {
+                string toolchainDirectory = FindNodeToolchainDirectory();
+                if (string.IsNullOrWhiteSpace(toolchainDirectory))
+                {
+                    worker.ToolchainDirectoryAceRevoked = true;
+                    return true;
+                }
+                toolchainDirectory = ResolveFinalDirectoryPath(toolchainDirectory);
+                string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                bool trustedToolchainRoot =
+                    IsPathUnderRoot(toolchainDirectory, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles)) ||
+                    IsPathUnderRoot(toolchainDirectory, Environment.GetEnvironmentVariable("ProgramFiles(x86)")) ||
+                    IsPathUnderRoot(toolchainDirectory, userProfile) ||
+                    IsPathUnderRoot(toolchainDirectory, localAppData);
+                if (!trustedToolchainRoot ||
+                    !File.Exists(Path.Combine(toolchainDirectory, "node.exe")) ||
+                    !File.Exists(Path.Combine(toolchainDirectory, "npm.cmd")))
+                {
+                    reason = "The resolved Node.js toolchain directory is outside the approved install roots.";
+                    return false;
+                }
+                if (HasReparsePointOrJunction(toolchainDirectory))
+                {
+                    reason = "The Node.js toolchain directory failed reparse-point validation.";
+                    return false;
+                }
+
+                SecurityIdentifier sid = new SecurityIdentifier(appContainerSid);
+                string nodeExecutable = Path.Combine(toolchainDirectory, "node.exe");
+                string npmCommand = Path.Combine(toolchainDirectory, "npm.cmd");
+                string nodeModules = Path.Combine(toolchainDirectory, "node_modules");
+                string npmPackage = Path.Combine(nodeModules, "npm");
+                if (!Directory.Exists(nodeModules) ||
+                    !Directory.Exists(npmPackage) ||
+                    !IsPathUnderRoot(npmPackage, toolchainDirectory))
+                {
+                    reason = "The Node.js npm package directory is unavailable or outside the approved toolchain root.";
+                    return false;
+                }
+
+                List<KeyValuePair<string, bool>> targets = new List<KeyValuePair<string, bool>>();
+                HashSet<string> targetPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                targetPaths.Add(toolchainDirectory);
+                targets.Add(new KeyValuePair<string, bool>(toolchainDirectory, true));
+
+                string[] requiredDirectories = new string[] { nodeModules };
+                foreach (string directory in requiredDirectories)
+                {
+                    if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        reason = "The Node.js npm directory failed reparse-point validation.";
+                        return false;
+                    }
+                    if (targetPaths.Add(directory))
+                    {
+                        targets.Add(new KeyValuePair<string, bool>(directory, true));
+                    }
+                }
+                targetPaths.Add(npmPackage);
+                targets.Add(new KeyValuePair<string, bool>(npmPackage, true));
+
+                string[] requiredFiles = new string[] { nodeExecutable, npmCommand };
+                foreach (string file in requiredFiles)
+                {
+                    if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        reason = "A Node.js toolchain executable failed reparse-point validation.";
+                        return false;
+                    }
+                    if (targetPaths.Add(file))
+                    {
+                        targets.Add(new KeyValuePair<string, bool>(file, false));
+                    }
+                }
+
+                string[] optionalToolchainShims = new string[]
+                {
+                    Path.Combine(toolchainDirectory, "npm.ps1"),
+                    Path.Combine(toolchainDirectory, "npx.cmd"),
+                    Path.Combine(toolchainDirectory, "npx.ps1"),
+                };
+                foreach (string shimFile in optionalToolchainShims)
+                {
+                    if (!File.Exists(shimFile))
+                    {
+                        continue;
+                    }
+                    if ((File.GetAttributes(shimFile) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        reason = "A Node.js toolchain shim failed reparse-point validation.";
+                        return false;
+                    }
+                    if (targetPaths.Add(shimFile))
+                    {
+                        targets.Add(new KeyValuePair<string, bool>(shimFile, false));
+                    }
+                }
+
+                if (Directory.GetAccessControl(npmPackage).AreAccessRulesProtected)
+                {
+                    reason = "The npm package directory blocks inherited toolchain access.";
+                    return false;
+                }
+
+                FileSystemAccessRule rule = new FileSystemAccessRule(
+                    sid,
+                    FileSystemRights.ReadAndExecute,
+                    InheritanceFlags.None,
+                    PropagationFlags.None,
+                    AccessControlType.Allow);
+                FileSystemAccessRule npmPackageRule = new FileSystemAccessRule(
+                    sid,
+                    FileSystemRights.ReadAndExecute,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow);
+                List<WorkerToolchainAceGrant> appliedGrants = new List<WorkerToolchainAceGrant>();
+                try
+                {
+                    lock (_aclLock)
+                    {
+                        foreach (KeyValuePair<string, bool> target in targets)
+                        {
+                            if ((File.GetAttributes(target.Key) & FileAttributes.ReparsePoint) != 0)
+                            {
+                                reason = "A Node.js toolchain target became a reparse point during ACL setup.";
+                                return false;
+                            }
+
+                            WorkerToolchainAceGrant grant = new WorkerToolchainAceGrant();
+                            grant.Path = target.Key;
+                            grant.IsDirectory = target.Value;
+                            FileSystemAccessRule targetRule = string.Equals(
+                                target.Key,
+                                npmPackage,
+                                StringComparison.OrdinalIgnoreCase)
+                                ? npmPackageRule
+                                : rule;
+                            grant.AccessRule = targetRule;
+
+                            if (grant.IsDirectory)
+                            {
+                                DirectorySecurity security = Directory.GetAccessControl(grant.Path);
+                                if (HasWorkspaceSidRule(security, sid))
+                                {
+                                    reason = "A per-worker AppContainer ACE already exists on a Node.js toolchain directory.";
+                                    return false;
+                                }
+                                appliedGrants.Add(grant);
+                                security.AddAccessRule(targetRule);
+                                SetDirectoryAccessControlPreservingDaclControlState(grant.Path, security);
+                                if (!HasExactWorkspaceAce(Directory.GetAccessControl(grant.Path), targetRule))
+                                {
+                                    reason = "The exact per-worker read/execute ACE was not applied to a Node.js toolchain directory.";
+                                    return false;
+                                }
+                            }
+                            else
+                            {
+                                FileSecurity security = File.GetAccessControl(grant.Path);
+                                if (HasWorkspaceSidRule(security, sid))
+                                {
+                                    reason = "A per-worker AppContainer ACE already exists on a Node.js toolchain file.";
+                                    return false;
+                                }
+                                appliedGrants.Add(grant);
+                                security.AddAccessRule(targetRule);
+                                SetFileAccessControlPreservingDaclControlState(grant.Path, security);
+                                if (!HasExactWorkspaceAce(File.GetAccessControl(grant.Path), targetRule))
+                                {
+                                    reason = "The exact per-worker read/execute ACE was not applied to a Node.js toolchain file.";
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    lock (_lock)
+                    {
+                        worker.ToolchainDirectoryRoot = toolchainDirectory;
+                        worker.GrantedToolchainDirectorySid = sid;
+                        worker.GrantedToolchainDirectoryAce = rule;
+                        worker.ToolchainDirectoryAceRevoked = false;
+                        worker.ToolchainAceGrants.Clear();
+                        worker.ToolchainAceGrants.AddRange(appliedGrants);
+                    }
+                }
+
+                Console.Error.WriteLine(
+                    "[Supervisor] Worker toolchain read/execute ACE granted " +
+                    worker.WorkerId + " Path=" + toolchainDirectory +
+                    " SID=" + sid.Value +
+                    " TargetCount=" + targets.Count);
+                return true;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                reason = "Node.js toolchain ACL grant was denied: " + ex.Message;
+            }
+            catch (IOException ex)
+            {
+                reason = "Node.js toolchain ACL grant failed: " + ex.Message;
+            }
+            catch (System.Security.SecurityException ex)
+            {
+                reason = "Node.js toolchain ACL grant failed security validation: " + ex.Message;
+            }
+            catch (ArgumentException ex)
+            {
+                reason = "Node.js toolchain ACL grant received an invalid path: " + ex.Message;
+            }
+            catch (InvalidOperationException ex)
+            {
+                reason = "Node.js toolchain ACL grant could not be completed: " + ex.Message;
+            }
+
+            return false;
+        }
+
+        private bool TryRevokeWorkerToolchainReadExecute(WorkerRecord worker, out string reason)
+        {
+            reason = null;
+            if (worker == null)
+            {
+                reason = "Worker record is unavailable for toolchain ACE revocation.";
+                return false;
+            }
+
+            lock (_lock)
+            {
+                if (worker.ToolchainDirectoryAceRevoked ||
+                    worker.ToolchainAceGrants.Count == 0)
+                {
+                    worker.ToolchainDirectoryAceRevoked = true;
+                    return true;
+                }
+            }
+
+            List<WorkerToolchainAceGrant> snapshot;
+            lock (_lock)
+            {
+                snapshot = new List<WorkerToolchainAceGrant>(worker.ToolchainAceGrants);
+            }
+            int grantCount = snapshot.Count;
+            List<string> failures = new List<string>();
+            List<WorkerToolchainAceGrant> revokedGrants = new List<WorkerToolchainAceGrant>();
+            lock (_aclLock)
+            {
+                for (int i = snapshot.Count - 1; i >= 0; i--)
+                {
+                    WorkerToolchainAceGrant grant = snapshot[i];
+                    string grantReason;
+                    if (TryRevokeWorkerToolchainAce(grant, out grantReason))
+                    {
+                        revokedGrants.Add(grant);
+                    }
+                    else
+                    {
+                        failures.Add(grant.Path + ": " + grantReason);
+                    }
+                }
+            }
+            lock (_lock)
+            {
+                foreach (WorkerToolchainAceGrant revokedGrant in revokedGrants)
+                {
+                    worker.ToolchainAceGrants.Remove(revokedGrant);
+                }
+                worker.ToolchainDirectoryAceRevoked = worker.ToolchainAceGrants.Count == 0;
+            }
+
+            if (failures.Count > 0)
+            {
+                reason = string.Join(" ", failures.ToArray());
+                Console.Error.WriteLine(
+                    "[Supervisor] Worker toolchain read/execute ACE revocation failed " +
+                    worker.WorkerId + " SID=" +
+                    (worker.GrantedToolchainDirectorySid == null
+                        ? "unavailable"
+                        : worker.GrantedToolchainDirectorySid.Value) +
+                    " Remaining=" + worker.ToolchainAceGrants.Count +
+                    " Reason=" + reason);
+                return false;
+            }
+
+            Console.Error.WriteLine(
+                "[Supervisor] Worker toolchain read/execute ACE revoked " +
+                worker.WorkerId + " Path=" + worker.ToolchainDirectoryRoot +
+                " SID=" +
+                (worker.GrantedToolchainDirectorySid == null
+                    ? "unavailable"
+                    : worker.GrantedToolchainDirectorySid.Value) +
+                " TargetCount=" + grantCount);
+            return true;
+        }
+
+        private static bool TryRevokeWorkerToolchainAce(
+            WorkerToolchainAceGrant grant,
+            out string reason)
+        {
+            reason = null;
+            try
+            {
+                if (!PathExists(grant.Path))
+                {
+                    return true;
+                }
+                if ((File.GetAttributes(grant.Path) & FileAttributes.ReparsePoint) != 0)
+                {
+                    reason = "The toolchain target became a reparse point; its ACE was retained.";
+                    return false;
+                }
+
+                if (grant.IsDirectory)
+                {
+                    DirectorySecurity security = Directory.GetAccessControl(grant.Path);
+                    if (HasExactWorkspaceAce(security, grant.AccessRule))
+                    {
+                        security.RemoveAccessRuleSpecific(grant.AccessRule);
+                        SetDirectoryAccessControlPreservingDaclControlState(grant.Path, security);
+                    }
+                    if (HasExactWorkspaceAce(Directory.GetAccessControl(grant.Path), grant.AccessRule))
+                    {
+                        reason = "The exact per-worker toolchain directory ACE remains after revocation.";
+                        return false;
+                    }
+                }
+                else
+                {
+                    FileSecurity security = File.GetAccessControl(grant.Path);
+                    if (HasExactWorkspaceAce(security, grant.AccessRule))
+                    {
+                        security.RemoveAccessRuleSpecific(grant.AccessRule);
+                        SetFileAccessControlPreservingDaclControlState(grant.Path, security);
+                    }
+                    if (HasExactWorkspaceAce(File.GetAccessControl(grant.Path), grant.AccessRule))
+                    {
+                        reason = "The exact per-worker toolchain file ACE remains after revocation.";
+                        return false;
+                    }
+                }
+                return true;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                reason = "Toolchain ACE revocation was denied: " + ex.Message;
+            }
+            catch (IOException ex)
+            {
+                reason = "Toolchain ACE revocation failed: " + ex.Message;
+            }
+            catch (System.Security.SecurityException ex)
+            {
+                reason = "Toolchain ACE revocation failed security validation: " + ex.Message;
+            }
+            catch (ArgumentException ex)
+            {
+                reason = "Toolchain ACE revocation received an invalid path: " + ex.Message;
+            }
+            catch (InvalidOperationException ex)
+            {
+                reason = "Toolchain ACE revocation could not be completed: " + ex.Message;
+            }
+
+            return false;
+        }
+
+        private bool TryCreateAndGrantWorkerTemp(WorkerRecord worker, IntPtr appContainerSid, out string reason)
+        {
+            reason = null;
+            if (worker == null || appContainerSid == IntPtr.Zero)
+            {
+                reason = "Worker or AppContainer SID is unavailable.";
+                return false;
+            }
+
+            try
+            {
+                string tempRoot = Path.Combine(Path.GetTempPath(), "AiHelpAgent-WorkerTemp", worker.WorkerId);
+                worker.WorkerTempRoot = tempRoot;
+                worker.WorkerTempAceRevoked = false;
+                worker.WorkerTempDirectoryDeleted = false;
+                lock (_lock)
+                {
+                    Directory.CreateDirectory(tempRoot);
+                }
+                if (HasReparsePointOrJunction(tempRoot))
+                {
+                    reason = "Per-worker TEMP directory failed reparse-point validation.";
+                    return false;
+                }
+
+                SecurityIdentifier sid = new SecurityIdentifier(appContainerSid);
+                FileSystemAccessRule rule = new FileSystemAccessRule(
+                    sid,
+                    FileSystemRights.Modify,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow);
+
+                lock (_lock)
+                {
+                    DirectorySecurity security = Directory.GetAccessControl(tempRoot);
+                    security.AddAccessRule(rule);
+                    SetDirectoryAccessControlPreservingDaclControlState(tempRoot, security);
+
+                    DirectorySecurity verified = Directory.GetAccessControl(tempRoot);
+                    if (!HasExactWorkspaceAce(verified, rule))
+                    {
+                        reason = "The exact per-worker TEMP ACE was not present after applying the ACL update.";
+                        return false;
+                    }
+                    worker.GrantedTempSid = sid;
+                    worker.GrantedTempAce = rule;
+                    worker.WorkerTempAceRevoked = false;
+                    worker.WorkerTempDirectoryDeleted = false;
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                reason = "Per-worker TEMP setup failed: " + ex.Message;
+                return false;
+            }
+        }
+
+        private bool TryCleanupWorkerTemp(WorkerRecord worker, out string reason)
+        {
+            reason = null;
+            if (worker == null)
+            {
+                reason = "Worker record is unavailable.";
+                return false;
+            }
+
+            try
+            {
+                if (string.IsNullOrWhiteSpace(worker.WorkerTempRoot))
+                {
+                    worker.WorkerTempAceRevoked = worker.GrantedTempAce == null;
+                    worker.WorkerTempDirectoryDeleted = worker.GrantedTempAce == null;
+                    if (!worker.WorkerTempDirectoryDeleted)
+                    {
+                        reason = "Per-worker TEMP path is unavailable while an ACE grant is recorded.";
+                        worker.WorkerTempCleanupReason = reason;
+                        return false;
+                    }
+                    worker.WorkerTempCleanupReason = "COMPLETE";
+                    return true;
+                }
+
+                if (PathExists(worker.WorkerTempRoot))
+                {
+                    FileAttributes attributes = File.GetAttributes(worker.WorkerTempRoot);
+                    if ((attributes & FileAttributes.Directory) == 0)
+                    {
+                        reason = "Per-worker TEMP path is not a directory.";
+                        return false;
+                    }
+                    if ((attributes & FileAttributes.ReparsePoint) != 0 ||
+                        HasReparsePointOrJunction(worker.WorkerTempRoot))
+                    {
+                        reason = "Per-worker TEMP directory failed reparse-point validation; recursive deletion was refused.";
+                        return false;
+                    }
+
+                    if (worker.GrantedTempAce != null)
+                    {
+                        DirectorySecurity security = Directory.GetAccessControl(worker.WorkerTempRoot);
+                        if (HasWorkspaceSidRule(security, worker.GrantedTempSid))
+                        {
+                            security.RemoveAccessRuleSpecific(worker.GrantedTempAce);
+                            SetDirectoryAccessControlPreservingDaclControlState(worker.WorkerTempRoot, security);
+                        }
+                        DirectorySecurity verified = Directory.GetAccessControl(worker.WorkerTempRoot);
+                        if (HasExactWorkspaceAce(verified, worker.GrantedTempAce) ||
+                            HasWorkspaceSidRule(verified, worker.GrantedTempSid))
+                        {
+                            reason = "The per-worker TEMP AppContainer ACE remains after revocation.";
+                            return false;
+                        }
+                    }
+                    worker.WorkerTempAceRevoked = true;
+                    lock (_lock)
+                    {
+                        Directory.Delete(worker.WorkerTempRoot, true);
+                    }
+                }
+
+                if (PathExists(worker.WorkerTempRoot))
+                {
+                    reason = "Per-worker TEMP path remains after cleanup.";
+                    worker.WorkerTempDirectoryDeleted = false;
+                    worker.WorkerTempCleanupReason = reason;
+                    return false;
+                }
+
+                worker.WorkerTempAceRevoked = true;
+                worker.WorkerTempDirectoryDeleted = true;
+                string sharedTempRoot = Path.GetDirectoryName(worker.WorkerTempRoot);
+                if (Directory.Exists(sharedTempRoot) &&
+                    string.Equals(
+                        Path.GetFileName(sharedTempRoot),
+                        "AiHelpAgent-WorkerTemp",
+                        StringComparison.OrdinalIgnoreCase) &&
+                    Directory.GetFileSystemEntries(sharedTempRoot).Length == 0)
+                {
+                    lock (_lock)
+                    {
+                        Directory.Delete(sharedTempRoot, false);
+                    }
+                }
+                worker.WorkerTempCleanupReason = "COMPLETE";
+                return true;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                reason = "Per-worker TEMP cleanup was denied: " + ex.Message;
+            }
+            catch (IOException ex)
+            {
+                reason = "Per-worker TEMP cleanup failed: " + ex.Message;
+            }
+            catch (System.Security.SecurityException ex)
+            {
+                reason = "Per-worker TEMP cleanup failed security validation: " + ex.Message;
+            }
+            catch (ArgumentException ex)
+            {
+                reason = "Per-worker TEMP cleanup received an invalid path: " + ex.Message;
+            }
+            catch (InvalidOperationException ex)
+            {
+                reason = "Per-worker TEMP cleanup failed: " + ex.Message;
+            }
+
+            worker.WorkerTempCleanupReason = reason;
+            worker.WorkerTempDirectoryDeleted = false;
+            return false;
+        }
+
+        private bool TryDeleteAppContainerProfile(WorkerRecord worker, out string reason)
+        {
+            reason = null;
+            if (worker == null)
+            {
+                reason = "Worker record is unavailable.";
+                return false;
+            }
+            if (worker.AppContainerProfileDeleted)
+            {
+                return true;
+            }
+            if (string.IsNullOrWhiteSpace(worker.AppContainerProfileName))
+            {
+                reason = "AppContainer profile name is unavailable.";
+                return true;
+            }
+
+            int hr = NativeMethods.DeleteAppContainerProfile(worker.AppContainerProfileName);
+            if (hr == 0)
+            {
+                worker.AppContainerProfileDeleted = true;
+                worker.AppContainerProfileDeleteWin32Error = 0;
+                return true;
+            }
+
+            worker.AppContainerProfileDeleted = false;
+            worker.AppContainerProfileDeleteWin32Error = hr;
+            reason = "DeleteAppContainerProfile failed with HRESULT " + hr.ToString("X8") + ".";
+            return false;
+        }
+
+        private bool TryGrantWorkspaceAce(WorkerRecord worker, IntPtr appContainerSid, out string reason)
+        {
+            reason = null;
+            if (worker == null || appContainerSid == IntPtr.Zero ||
+                string.IsNullOrWhiteSpace(worker.WorkspaceRoot) ||
+                !Directory.Exists(worker.WorkspaceRoot) ||
+                HasReparsePointOrJunction(worker.WorkspaceRoot))
+            {
+                reason = "Workspace root or AppContainer SID is unavailable or failed reparse-point validation.";
+                return false;
+            }
+
+            try
+            {
+                SecurityIdentifier sid = new SecurityIdentifier(appContainerSid);
+                FileSystemAccessRule rule = new FileSystemAccessRule(
+                    sid,
+                    FileSystemRights.Modify,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow);
+
+                lock (_aclLock)
+                {
+                    if (worker.GrantedWorkspaceAce != null)
+                    {
+                        reason = "A workspace ACE is already tracked for this worker.";
+                        return false;
+                    }
+
+                    DirectorySecurity security = Directory.GetAccessControl(worker.WorkspaceRoot);
+                    if (HasWorkspaceSidRule(security, sid))
+                    {
+                        reason = "An ACE for this worker AppContainer SID already exists; refusing to claim or alter it.";
+                        return false;
+                    }
+
+                    worker.GrantedWorkspaceSid = sid;
+                    worker.GrantedWorkspaceAce = rule;
+                    worker.WorkspaceAceApplied = false;
+                    worker.WorkspaceAceVerified = false;
+                    worker.WorkspaceAceRevoked = false;
+
+                    security.AddAccessRule(rule);
+                    SetDirectoryAccessControlPreservingDaclControlState(worker.WorkspaceRoot, security);
+
+                    DirectorySecurity verifiedSecurity = Directory.GetAccessControl(worker.WorkspaceRoot);
+                    if (!HasExactWorkspaceAce(verifiedSecurity, rule))
+                    {
+                        reason = "The exact AppContainer workspace ACE was not present after applying the ACL update.";
+                        return false;
+                    }
+
+                    worker.WorkspaceAceApplied = true;
+                    string denyReason;
+                    if (!TryApplyWorkspaceSensitiveDenyAces(worker, sid, out denyReason))
+                    {
+                        string unusedRevokeReason;
+                        TryRevokeWorkspaceSensitiveDenyAces(worker, out unusedRevokeReason);
+                        security.RemoveAccessRuleSpecific(rule);
+                        SetDirectoryAccessControlPreservingDaclControlState(worker.WorkspaceRoot, security);
+                        worker.WorkspaceAceApplied = false;
+                        worker.GrantedWorkspaceAce = null;
+                        worker.GrantedWorkspaceSid = null;
+                        reason = denyReason;
+                        return false;
+                    }
+                    // Grant non-inherited FILE_TRAVERSE ("This folder only") on ancestor directories
+                    // (e.g. C:\Users\Admin, C:\Users\Admin\Downloads) because AppContainer tokens lack
+                    // SeChangeNotifyPrivilege; never grants read/list/write on ancestors.
+                    FileSystemAccessRule traverseRule = new FileSystemAccessRule(
+                        sid,
+                        FileSystemRights.Traverse | FileSystemRights.ReadAttributes | FileSystemRights.Synchronize,
+                        InheritanceFlags.None,
+                        PropagationFlags.None,
+                        AccessControlType.Allow);
+                    List<string> traverseDirs = new List<string>();
+                    DirectoryInfo ancestor = Directory.GetParent(worker.WorkspaceRoot);
+                    while (ancestor != null && ancestor.Parent != null)
+                    {
+                        try
+                        {
+                            DirectorySecurity ancestorSec = Directory.GetAccessControl(ancestor.FullName);
+                            if (!HasExactWorkspaceAce(ancestorSec, traverseRule))
+                            {
+                                ancestorSec.AddAccessRule(traverseRule);
+                                SetDirectorySingleObjectDacl(ancestor.FullName, ancestorSec);
+                                traverseDirs.Add(ancestor.FullName);
+                            }
+                        }
+                        catch (UnauthorizedAccessException) { }
+                        catch (IOException) { }
+                        ancestor = ancestor.Parent;
+                    }
+                    worker.GrantedTraverseDirectories = traverseDirs;
+                    worker.GrantedTraverseAce = traverseRule;
+                    return true;
+                }
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                reason = "Workspace ACL update was denied: " + ex.Message;
+            }
+            catch (IOException ex)
+            {
+                reason = "Workspace ACL update failed: " + ex.Message;
+            }
+            catch (System.Security.SecurityException ex)
+            {
+                reason = "Workspace ACL update failed security validation: " + ex.Message;
+            }
+            catch (ArgumentException ex)
+            {
+                reason = "Workspace ACL update received an invalid path or SID: " + ex.Message;
+            }
+            catch (InvalidOperationException ex)
+            {
+                reason = "Workspace ACL update could not be completed: " + ex.Message;
+            }
+            return false;
+        }
+
+        private static bool IsSensitiveWorkspaceEntryName(string entryName)
+        {
+            if (string.IsNullOrWhiteSpace(entryName)) return false;
+            string name = entryName.Trim().ToLowerInvariant();
+            if (name == ".env" || name.StartsWith(".env.")) return true;
+            return name == ".ssh" ||
+                name == ".gnupg" ||
+                name == ".aws" ||
+                name == ".azure" ||
+                name == ".kube" ||
+                name == ".npmrc" ||
+                name == ".pypirc" ||
+                name == ".netrc" ||
+                name == ".git-credentials" ||
+                name == "id_rsa" ||
+                name == "id_ed25519";
+        }
+
+        private static bool ShouldSkipSensitiveTraversalDir(string dirName)
+        {
+            if (string.IsNullOrWhiteSpace(dirName)) return true;
+            string name = dirName.Trim().ToLowerInvariant();
+            return name == "node_modules" ||
+                name == ".git" ||
+                name == "venv" ||
+                name == ".venv" ||
+                name == "dist" ||
+                name == "build" ||
+                name == "target" ||
+                name == "bin" ||
+                name == "obj" ||
+                name == ".next" ||
+                name == ".turbo" ||
+                name == ".cache" ||
+                name == "coverage" ||
+                name == "out" ||
+                name == "__pycache__";
+        }
+
+        private bool TryApplyWorkspaceSensitiveDenyAces(WorkerRecord worker, SecurityIdentifier sid, out string reason)
+        {
+            reason = null;
+            if (worker == null || sid == null || string.IsNullOrWhiteSpace(worker.WorkspaceRoot))
+            {
+                return true;
+            }
+            try
+            {
+                const int maxDepth = 6;
+                const int maxEntries = 10000;
+                int visitedEntries = 0;
+                Queue<KeyValuePair<string, int>> pendingDirs = new Queue<KeyValuePair<string, int>>();
+                pendingDirs.Enqueue(new KeyValuePair<string, int>(worker.WorkspaceRoot, 0));
+
+                while (pendingDirs.Count > 0 && visitedEntries < maxEntries)
+                {
+                    KeyValuePair<string, int> current = pendingDirs.Dequeue();
+                    string dirPath = current.Key;
+                    int depth = current.Value;
+                    if (depth > maxDepth)
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        if ((File.GetAttributes(dirPath) & FileAttributes.ReparsePoint) != 0)
+                        {
+                            continue;
+                        }
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+                    foreach (string entryPath in Directory.GetFileSystemEntries(dirPath))
+                    {
+                        visitedEntries++;
+                        if (visitedEntries > maxEntries) break;
+                        string entryName = Path.GetFileName(entryPath);
+                        try
+                        {
+                            if ((File.GetAttributes(entryPath) & FileAttributes.ReparsePoint) != 0)
+                            {
+                                continue;
+                            }
+                        }
+                        catch
+                        {
+                            continue;
+                        }
+                        if (IsSensitiveWorkspaceEntryName(entryName))
+                        {
+                            if (File.Exists(entryPath))
+                            {
+                                FileSecurity fileSecurity = File.GetAccessControl(entryPath);
+                                FileSystemAccessRule denyRule = new FileSystemAccessRule(
+                                    sid,
+                                    FileSystemRights.FullControl,
+                                    AccessControlType.Deny);
+                                fileSecurity.AddAccessRule(denyRule);
+                                File.SetAccessControl(entryPath, fileSecurity);
+                                worker.SensitivePathDenyGrants.Add(new WorkerToolchainAceGrant
+                                {
+                                    Path = entryPath,
+                                    IsDirectory = false,
+                                    AccessRule = denyRule,
+                                });
+                            }
+                            else if (Directory.Exists(entryPath))
+                            {
+                                DirectorySecurity dirSecurity = Directory.GetAccessControl(entryPath);
+                                FileSystemAccessRule denyRule = new FileSystemAccessRule(
+                                    sid,
+                                    FileSystemRights.FullControl,
+                                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                                    PropagationFlags.None,
+                                    AccessControlType.Deny);
+                                dirSecurity.AddAccessRule(denyRule);
+                                SetDirectoryAccessControlPreservingDaclControlState(entryPath, dirSecurity);
+                                worker.SensitivePathDenyGrants.Add(new WorkerToolchainAceGrant
+                                {
+                                    Path = entryPath,
+                                    IsDirectory = true,
+                                    AccessRule = denyRule,
+                                });
+                            }
+                            continue;
+                        }
+                        if (depth < maxDepth && Directory.Exists(entryPath) && !ShouldSkipSensitiveTraversalDir(entryName))
+                        {
+                            pendingDirs.Enqueue(new KeyValuePair<string, int>(entryPath, depth + 1));
+                        }
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                reason = "Workspace sensitive-path Deny ACL setup failed: " + ex.Message;
+                return false;
+            }
+        }
+
+        private bool TryRevokeWorkspaceSensitiveDenyAces(WorkerRecord worker, out string reason)
+        {
+            reason = null;
+            if (worker == null || worker.SensitivePathDenyGrants == null || worker.SensitivePathDenyGrants.Count == 0)
+            {
+                return true;
+            }
+            List<string> failures = new List<string>();
+            List<WorkerToolchainAceGrant> remaining = new List<WorkerToolchainAceGrant>();
+            foreach (WorkerToolchainAceGrant grant in worker.SensitivePathDenyGrants)
+            {
+                if (grant == null || grant.AccessRule == null || string.IsNullOrWhiteSpace(grant.Path))
+                {
+                    continue;
+                }
+                try
+                {
+                    if (grant.IsDirectory)
+                    {
+                        if (!Directory.Exists(grant.Path) || HasReparsePointOrJunction(grant.Path)) continue;
+                        DirectorySecurity dirSecurity = Directory.GetAccessControl(grant.Path);
+                        dirSecurity.RemoveAccessRuleSpecific(grant.AccessRule);
+                        SetDirectoryAccessControlPreservingDaclControlState(grant.Path, dirSecurity);
+                    }
+                    else
+                    {
+                        if (!File.Exists(grant.Path) || HasReparsePointOrJunction(grant.Path)) continue;
+                        FileSecurity fileSecurity = File.GetAccessControl(grant.Path);
+                        fileSecurity.RemoveAccessRuleSpecific(grant.AccessRule);
+                        File.SetAccessControl(grant.Path, fileSecurity);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    failures.Add(grant.Path + ": " + ex.Message);
+                    remaining.Add(grant);
+                }
+            }
+            worker.SensitivePathDenyGrants = remaining;
+            if (failures.Count > 0)
+            {
+                reason = string.Join("; ", failures.ToArray());
+                return false;
+            }
+            return true;
+        }
+
+        private bool TryVerifyWorkspaceAce(WorkerRecord worker, out string reason)
+        {
+            reason = null;
+            if (worker == null || worker.GrantedWorkspaceSid == null ||
+                worker.GrantedWorkspaceAce == null || worker.WorkspaceAceRevoked ||
+                string.IsNullOrWhiteSpace(worker.WorkspaceRoot) ||
+                !Directory.Exists(worker.WorkspaceRoot) ||
+                HasReparsePointOrJunction(worker.WorkspaceRoot))
+            {
+                reason = "The tracked workspace ACE is unavailable or the workspace failed reparse-point validation.";
+                if (worker != null) worker.WorkspaceAceVerified = false;
+                return false;
+            }
+
+            try
+            {
+                lock (_aclLock)
+                {
+                    DirectorySecurity security = Directory.GetAccessControl(worker.WorkspaceRoot);
+                    worker.WorkspaceAceVerified = worker.WorkspaceAceApplied &&
+                        HasExactWorkspaceAce(security, worker.GrantedWorkspaceAce);
+                }
+                if (!worker.WorkspaceAceVerified)
+                {
+                    reason = "The exact AppContainer workspace ACE is not present on the workspace root.";
+                }
+                return worker.WorkspaceAceVerified;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                reason = "Workspace ACL could not be read: " + ex.Message;
+            }
+            catch (IOException ex)
+            {
+                reason = "Workspace ACL could not be read: " + ex.Message;
+            }
+            catch (System.Security.SecurityException ex)
+            {
+                reason = "Workspace ACL read failed security validation: " + ex.Message;
+            }
+            catch (ArgumentException ex)
+            {
+                reason = "Workspace ACL read received an invalid path: " + ex.Message;
+            }
+            if (worker != null) worker.WorkspaceAceVerified = false;
+            return false;
+        }
+
+        private bool TryRevokeWorkspaceAce(WorkerRecord worker, out string reason)
+        {
+            reason = null;
+            if (worker == null)
+            {
+                reason = "Worker record is unavailable for workspace ACE revocation.";
+                return false;
+            }
+
+            lock (_lock)
+            {
+                if (worker.WorkspaceAceRevoked || worker.GrantedWorkspaceAce == null)
+                {
+                    worker.WorkspaceAceRevoked = true;
+                    worker.WorkspaceAceApplied = false;
+                    worker.WorkspaceAceVerified = false;
+                    return true;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(worker.WorkspaceRoot) ||
+                !Directory.Exists(worker.WorkspaceRoot) ||
+                HasReparsePointOrJunction(worker.WorkspaceRoot))
+            {
+                reason = "Workspace root is unavailable or failed reparse-point validation; its ACE was retained.";
+                return false;
+            }
+
+            try
+            {
+                lock (_aclLock)
+                {
+                    string denyRevokeReason;
+                    if (!TryRevokeWorkspaceSensitiveDenyAces(worker, out denyRevokeReason))
+                    {
+                        reason = denyRevokeReason;
+                        return false;
+                    }
+                    DirectorySecurity security = Directory.GetAccessControl(worker.WorkspaceRoot);
+                    if (HasExactWorkspaceAce(security, worker.GrantedWorkspaceAce))
+                    {
+                        security.RemoveAccessRuleSpecific(worker.GrantedWorkspaceAce);
+                        SetDirectoryAccessControlPreservingDaclControlState(worker.WorkspaceRoot, security);
+                    }
+
+                    DirectorySecurity verifiedSecurity = Directory.GetAccessControl(worker.WorkspaceRoot);
+                    if (HasExactWorkspaceAce(verifiedSecurity, worker.GrantedWorkspaceAce))
+                    {
+                        reason = "The exact AppContainer workspace ACE remains after revocation.";
+                        return false;
+                    }
+
+                    if (worker.GrantedTraverseDirectories != null && worker.GrantedTraverseAce != null)
+                    {
+                        foreach (string travDir in worker.GrantedTraverseDirectories)
+                        {
+                            try
+                            {
+                                if (!Directory.Exists(travDir)) continue;
+                                DirectorySecurity travSec = Directory.GetAccessControl(travDir);
+                                if (HasExactWorkspaceAce(travSec, worker.GrantedTraverseAce))
+                                {
+                                    travSec.RemoveAccessRuleSpecific(worker.GrantedTraverseAce);
+                                    SetDirectorySingleObjectDacl(travDir, travSec);
+                                }
+                            }
+                            catch (UnauthorizedAccessException) { }
+                            catch (IOException) { }
+                        }
+                        worker.GrantedTraverseDirectories = null;
+                        worker.GrantedTraverseAce = null;
+                    }
+
+                    worker.WorkspaceAceApplied = false;
+                    worker.WorkspaceAceVerified = false;
+                    worker.WorkspaceAceRevoked = true;
+                    return true;
+                }
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                reason = "Workspace ACE revocation was denied: " + ex.Message;
+            }
+            catch (IOException ex)
+            {
+                reason = "Workspace ACE revocation failed: " + ex.Message;
+            }
+            catch (System.Security.SecurityException ex)
+            {
+                reason = "Workspace ACE revocation failed security validation: " + ex.Message;
+            }
+            catch (ArgumentException ex)
+            {
+                reason = "Workspace ACE revocation received an invalid path: " + ex.Message;
+            }
+            catch (InvalidOperationException ex)
+            {
+                reason = "Workspace ACE revocation could not be completed: " + ex.Message;
+            }
+            return false;
+        }
+
+        private static bool HasWorkspaceSidRule(FileSystemSecurity security, SecurityIdentifier sid)
+        {
+            AuthorizationRuleCollection rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier));
+            foreach (AuthorizationRule authorizationRule in rules)
+            {
+                FileSystemAccessRule rule = authorizationRule as FileSystemAccessRule;
+                SecurityIdentifier ruleSid = rule == null ? null : rule.IdentityReference as SecurityIdentifier;
+                if (ruleSid != null && ruleSid.Equals(sid))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool HasExactWorkspaceAce(FileSystemSecurity security, FileSystemAccessRule expected)
+        {
+            AuthorizationRuleCollection rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier));
+            foreach (AuthorizationRule authorizationRule in rules)
+            {
+                FileSystemAccessRule actual = authorizationRule as FileSystemAccessRule;
+                SecurityIdentifier actualSid = actual == null ? null : actual.IdentityReference as SecurityIdentifier;
+                SecurityIdentifier expectedSid = expected.IdentityReference as SecurityIdentifier;
+                if (actual != null &&
+                    !actual.IsInherited &&
+                    actualSid != null &&
+                    expectedSid != null &&
+                    actualSid.Equals(expectedSid) &&
+                    actual.AccessControlType == expected.AccessControlType &&
+                    actual.FileSystemRights == expected.FileSystemRights &&
+                    actual.InheritanceFlags == expected.InheritanceFlags &&
+                    actual.PropagationFlags == expected.PropagationFlags)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool VerifyJobMembership(
+            IntPtr processHandle,
+            IntPtr jobHandle,
+            out bool inJob,
+            out bool killOnJobClose,
+            out string reason)
+        {
+            inJob = false;
+            killOnJobClose = false;
+            reason = "Job membership verification failed.";
+            if (processHandle == IntPtr.Zero || jobHandle == IntPtr.Zero)
+            {
+                reason = "Process or Job Object handle is unavailable.";
+                return false;
+            }
+
+            if (!NativeMethods.IsProcessInJob(processHandle, jobHandle, out inJob))
+            {
+                int error = Marshal.GetLastWin32Error();
+                reason = "IsProcessInJob failed with Win32 error " + error + ".";
+                return false;
+            }
+            if (!inJob)
+            {
+                reason = "The process is not a member of its assigned Job Object.";
+                return false;
+            }
+
+            int length = Marshal.SizeOf(typeof(NativeMethods.JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+            IntPtr pInfo = Marshal.AllocHGlobal(length);
+            try
+            {
+                uint returnedLength;
+                if (!NativeMethods.QueryInformationJobObject(
+                    jobHandle,
+                    NativeMethods.JobObjectExtendedLimitInformation,
+                    pInfo,
+                    (uint)length,
+                    out returnedLength))
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    reason = "QueryInformationJobObject failed with Win32 error " + error + ".";
+                    return false;
+                }
+
+                NativeMethods.JOBOBJECT_EXTENDED_LIMIT_INFORMATION info =
+                    (NativeMethods.JOBOBJECT_EXTENDED_LIMIT_INFORMATION)Marshal.PtrToStructure(
+                        pInfo,
+                        typeof(NativeMethods.JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+                killOnJobClose =
+                    (info.BasicLimitInformation.LimitFlags & NativeMethods.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0;
+                if (!killOnJobClose)
+                {
+                    reason = "JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE is not active.";
+                    return false;
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(pInfo);
+            }
+
+            reason = "Process membership and kill-on-Job-close limit were verified.";
+            return true;
+        }
+
+        private static bool HasVerifiedAppContainerRuntimeProofs(WorkerRecord worker)
+        {
+            return worker != null &&
+                worker.AppContainerTokenVerified &&
+                worker.JobMembershipVerified &&
+                worker.WorkspaceAceVerified &&
+                worker.CapabilityCountZero;
+        }
+
+        private bool TryApplyLoopbackExemption(WorkerRecord worker, IntPtr appContainerSid)
+        {
+            if (worker == null || appContainerSid == IntPtr.Zero) return false;
+            if (!string.Equals(worker.ExecutionKind, "PERSISTENT_SERVICE", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            lock (_loopbackConfigLock)
+            {
+                SecurityIdentifier targetSid = new SecurityIdentifier(appContainerSid);
+                byte[] sidBytes = new byte[targetSid.BinaryLength];
+                targetSid.GetBinaryForm(sidBytes, 0);
+                worker.LoopbackExemptionSidBytes = sidBytes;
+
+                uint numPublicAppCs = 0;
+                IntPtr pExistingSids = IntPtr.Zero;
+                IntPtr pTargetSid = IntPtr.Zero;
+                try
+                {
+                    uint getErr = NativeMethods.NetworkIsolationGetAppContainerConfig(out numPublicAppCs, out pExistingSids);
+                    if (getErr != 0)
+                    {
+                        worker.LoopbackExemptionApplied = false;
+                        worker.LoopbackExemptionRevoked = false;
+                        worker.LoopbackExemptionWin32Error = (int)getErr;
+                        worker.LoopbackExemptionStatus = getErr == 5 ? "REQUIRES_ELEVATED_SERVICE" : "FAILED";
+                        return false;
+                    }
+
+                    int structSize = Marshal.SizeOf(typeof(NativeMethods.SID_AND_ATTRIBUTES));
+                    List<NativeMethods.SID_AND_ATTRIBUTES> updated = new List<NativeMethods.SID_AND_ATTRIBUTES>();
+                    bool alreadyPresent = false;
+                    for (uint i = 0; i < numPublicAppCs; i++)
+                    {
+                        IntPtr entryPtr = new IntPtr(pExistingSids.ToInt64() + (long)i * structSize);
+                        NativeMethods.SID_AND_ATTRIBUTES entry = (NativeMethods.SID_AND_ATTRIBUTES)Marshal.PtrToStructure(
+                            entryPtr,
+                            typeof(NativeMethods.SID_AND_ATTRIBUTES));
+                        if (entry.Sid != IntPtr.Zero)
+                        {
+                            try
+                            {
+                                if (new SecurityIdentifier(entry.Sid).Equals(targetSid))
+                                {
+                                    alreadyPresent = true;
+                                }
+                            }
+                            catch
+                            {
+                            }
+                        }
+                        updated.Add(entry);
+                    }
+
+                    if (!alreadyPresent)
+                    {
+                        pTargetSid = Marshal.AllocHGlobal(sidBytes.Length);
+                        Marshal.Copy(sidBytes, 0, pTargetSid, sidBytes.Length);
+                        NativeMethods.SID_AND_ATTRIBUTES added = new NativeMethods.SID_AND_ATTRIBUTES();
+                        added.Sid = pTargetSid;
+                        added.Attributes = 0;
+                        updated.Add(added);
+
+                        uint setErr = NativeMethods.NetworkIsolationSetAppContainerConfig(
+                            (uint)updated.Count,
+                            updated.ToArray());
+                        if (setErr != 0)
+                        {
+                            worker.LoopbackExemptionApplied = false;
+                            worker.LoopbackExemptionRevoked = false;
+                            worker.LoopbackExemptionWin32Error = (int)setErr;
+                            worker.LoopbackExemptionStatus = setErr == 5 ? "REQUIRES_ELEVATED_SERVICE" : "FAILED";
+                            return false;
+                        }
+                    }
+
+                    worker.LoopbackExemptionApplied = true;
+                    worker.LoopbackExemptionRevoked = false;
+                    worker.LoopbackExemptionStatus = "APPLIED";
+                    worker.LoopbackExemptionWin32Error = 0;
+                    return true;
+                }
+                finally
+                {
+                    if (pTargetSid != IntPtr.Zero) Marshal.FreeHGlobal(pTargetSid);
+                    if (pExistingSids != IntPtr.Zero) NativeMethods.HeapFree(NativeMethods.GetProcessHeap(), 0, pExistingSids);
+                }
+            }
+        }
+
+        private bool TryRevokeLoopbackExemption(WorkerRecord worker, out string reason)
+        {
+            reason = null;
+            if (worker == null || !worker.LoopbackExemptionApplied || worker.LoopbackExemptionRevoked)
+            {
+                return true;
+            }
+            if (worker.LoopbackExemptionSidBytes == null || worker.LoopbackExemptionSidBytes.Length == 0)
+            {
+                worker.LoopbackExemptionRevoked = true;
+                return true;
+            }
+
+            lock (_loopbackConfigLock)
+            {
+                SecurityIdentifier targetSid = new SecurityIdentifier(worker.LoopbackExemptionSidBytes, 0);
+                uint numPublicAppCs = 0;
+                IntPtr pExistingSids = IntPtr.Zero;
+                try
+                {
+                    uint getErr = NativeMethods.NetworkIsolationGetAppContainerConfig(out numPublicAppCs, out pExistingSids);
+                    if (getErr != 0)
+                    {
+                        worker.LoopbackExemptionWin32Error = (int)getErr;
+                        reason = "NetworkIsolationGetAppContainerConfig failed with Win32 error " + getErr + ".";
+                        return false;
+                    }
+
+                    int structSize = Marshal.SizeOf(typeof(NativeMethods.SID_AND_ATTRIBUTES));
+                    List<NativeMethods.SID_AND_ATTRIBUTES> filtered = new List<NativeMethods.SID_AND_ATTRIBUTES>();
+                    bool removedAny = false;
+                    for (uint i = 0; i < numPublicAppCs; i++)
+                    {
+                        IntPtr entryPtr = new IntPtr(pExistingSids.ToInt64() + (long)i * structSize);
+                        NativeMethods.SID_AND_ATTRIBUTES entry = (NativeMethods.SID_AND_ATTRIBUTES)Marshal.PtrToStructure(
+                            entryPtr,
+                            typeof(NativeMethods.SID_AND_ATTRIBUTES));
+                        bool isTarget = false;
+                        if (entry.Sid != IntPtr.Zero)
+                        {
+                            try
+                            {
+                                isTarget = new SecurityIdentifier(entry.Sid).Equals(targetSid);
+                            }
+                            catch
+                            {
+                            }
+                        }
+                        if (isTarget)
+                        {
+                            removedAny = true;
+                        }
+                        else
+                        {
+                            filtered.Add(entry);
+                        }
+                    }
+
+                    if (removedAny)
+                    {
+                        uint setErr = NativeMethods.NetworkIsolationSetAppContainerConfig(
+                            (uint)filtered.Count,
+                            filtered.Count > 0 ? filtered.ToArray() : new NativeMethods.SID_AND_ATTRIBUTES[0]);
+                        if (setErr != 0)
+                        {
+                            worker.LoopbackExemptionWin32Error = (int)setErr;
+                            reason = "NetworkIsolationSetAppContainerConfig failed with Win32 error " + setErr + ".";
+                            return false;
+                        }
+                    }
+
+                    worker.LoopbackExemptionRevoked = true;
+                    worker.LoopbackExemptionWin32Error = 0;
+                    return true;
+                }
+                finally
+                {
+                    if (pExistingSids != IntPtr.Zero) NativeMethods.HeapFree(NativeMethods.GetProcessHeap(), 0, pExistingSids);
+                }
+            }
+        }
+
+        private static void AddIsolationTelemetry(Dictionary<string, object> result, WorkerRecord worker)
+        {
+            bool runtimeProofsVerified = HasVerifiedAppContainerRuntimeProofs(worker);
+            bool tokenIsolationVerified = worker != null &&
+                worker.AppContainerTokenVerified &&
+                worker.CapabilityCountZero;
+            result["appContainerTokenVerified"] = worker != null && worker.AppContainerTokenVerified;
+            result["jobMembershipVerified"] = worker != null && worker.JobMembershipVerified;
+            result["jobMembershipApiVerified"] = worker != null && worker.JobMembershipApiVerified;
+            result["jobKillOnCloseVerified"] = worker != null && worker.JobKillOnCloseVerified;
+            result["workspaceAceApplied"] = worker != null &&
+                worker.WorkspaceAceApplied &&
+                worker.WorkspaceAceVerified &&
+                !worker.WorkspaceAceRevoked;
+            result["workspaceAceRevoked"] = worker != null && worker.WorkspaceAceRevoked;
+            result["capabilityCountZero"] = worker != null && worker.CapabilityCountZero;
+            result["workerTempRoot"] = worker != null ? worker.WorkerTempRoot ?? "" : "";
+            result["workerTempAceRevoked"] = worker != null && worker.WorkerTempAceRevoked;
+            result["workerTempDirectoryDeleted"] = worker != null && worker.WorkerTempDirectoryDeleted;
+            result["environmentScrubbed"] = true;
+            result["appContainerProfileDeleted"] = worker != null && worker.AppContainerProfileDeleted;
+            result["appContainerProfileDeleteWin32Error"] = worker != null
+                ? worker.AppContainerProfileDeleteWin32Error
+                : 0;
+            result["loopbackExemptionApplied"] = worker != null && worker.LoopbackExemptionApplied;
+            result["loopbackExemptionRevoked"] = worker != null && worker.LoopbackExemptionRevoked;
+            result["loopbackExemptionStatus"] = worker != null ? (worker.LoopbackExemptionStatus ?? "") : "";
+            result["loopbackExemptionWin32Error"] = worker != null ? worker.LoopbackExemptionWin32Error : 0;
+            result["processContainment"] = worker != null &&
+                worker.JobMembershipVerified &&
+                worker.JobKillOnCloseVerified
+                ? "JOB_OBJECT_KILL_ON_JOB_CLOSE"
+                : "UNVERIFIED";
+            result["tokenIsolation"] = tokenIsolationVerified
+                ? "APPCONTAINER_CAPABILITY_NONE"
+                : "UNVERIFIED";
+            result["filesystemScope"] = worker != null &&
+                worker.WorkspaceAceApplied &&
+                worker.WorkspaceAceVerified &&
+                !worker.WorkspaceAceRevoked
+                ? "APPCONTAINER_SCOPED_WORKSPACE_ACE"
+                : "UNVERIFIED";
+            result["filesystemScopeNote"] = "The worker ACE is scoped to WorkspaceRoot; existing host principals and ACEs are unchanged.";
+            result["networkIsolation"] = tokenIsolationVerified
+                ? "APPCONTAINER_NO_NETWORK_CAPABILITY"
+                : "UNVERIFIED";
+            result["networkIsolationNote"] = "No AppContainer network capability was granted; this is not a VM-level egress firewall.";
+            result["vmBoundaryEnforced"] = false;
+            result["hostFallback"] = "ZERO";
+            result["effectiveIsolationVerified"] = runtimeProofsVerified;
+            result["processIsolationGate"] = runtimeProofsVerified
+                ? "APPCONTAINER_JOB_CONTAINED"
+                : "BLOCKED";
+        }
+
+        private static bool HasLatchedWorkerHandleCloseFailure(WorkerRecord worker)
+        {
+            return worker != null &&
+                (worker.ProcessHandleCloseFailed ||
+                 worker.JobHandleCloseFailed ||
+                 worker.StdinWriteHandleCloseFailed ||
+                 worker.StdoutReadHandleCloseFailed ||
+                 worker.StderrReadHandleCloseFailed);
+        }
+
+        private static void ClosePseudoConsoleAndCancelReadersLocked(WorkerRecord worker)
+        {
+            if (worker == null) return;
+            if (worker.PseudoConsoleHandle != IntPtr.Zero)
+            {
+                try { NativeMethods.ClosePseudoConsole(worker.PseudoConsoleHandle); } catch { }
+                worker.PseudoConsoleHandle = IntPtr.Zero;
+            }
+            try { worker.OutputAvailableEvent.Set(); } catch { }
+            if (worker.StdoutBackgroundThread != null &&
+                worker.StdoutBackgroundThread.IsAlive &&
+                worker.StdoutNativeThreadId != 0)
+            {
+                IntPtr hTh = NativeMethods.OpenThread(
+                    NativeMethods.THREAD_TERMINATE | NativeMethods.THREAD_QUERY_INFORMATION,
+                    false,
+                    worker.StdoutNativeThreadId);
+                if (hTh != IntPtr.Zero)
+                {
+                    try { NativeMethods.CancelSynchronousIo(hTh); } catch { }
+                    NativeMethods.CloseHandle(hTh);
+                }
+            }
+            if (worker.StderrBackgroundThread != null &&
+                worker.StderrBackgroundThread.IsAlive &&
+                worker.StderrNativeThreadId != 0)
+            {
+                IntPtr hTh = NativeMethods.OpenThread(
+                    NativeMethods.THREAD_TERMINATE | NativeMethods.THREAD_QUERY_INFORMATION,
+                    false,
+                    worker.StderrNativeThreadId);
+                if (hTh != IntPtr.Zero)
+                {
+                    try { NativeMethods.CancelSynchronousIo(hTh); } catch { }
+                    NativeMethods.CloseHandle(hTh);
+                }
+            }
+        }
+
+        private static void AppendCloseFailure(
+            ref string failureReason,
+            ref int failureWin32Error,
+            string handleName,
+            int closeWin32Error)
+        {
+            string detail = "CloseHandle failed for " + handleName +
+                " (Win32Error=" + closeWin32Error + ").";
+            failureReason = string.IsNullOrEmpty(failureReason)
+                ? detail
+                : failureReason + " " + detail;
+            if (failureWin32Error == 0)
+            {
+                failureWin32Error = closeWin32Error;
+            }
+        }
+
         public void ShutdownAllWorkers()
         {
             lock (_lock)
             {
-                foreach (WorkerRecord worker in _activeWorkers.Values)
+                const int maxAttempts = 3;
+                const int retryBudgetMs = 5000;
+                const int maxProcessWaitPerAttemptMs = 250;
+                if (_shutdownRetryBudget == null)
                 {
-                    if (worker.JobHandle != IntPtr.Zero)
+                    _shutdownRetryBudget = Stopwatch.StartNew();
+                }
+                Stopwatch retryBudget = _shutdownRetryBudget;
+                List<string> pendingWorkerIds = new List<string>(_activeWorkers.Keys);
+                int attemptsUsed = 0;
+                foreach (WorkerRecord activeWorker in _activeWorkers.Values)
+                {
+                    attemptsUsed = Math.Max(attemptsUsed, activeWorker.ShutdownTerminationAttempts);
+                }
+
+                for (int attempt = 1;
+                     attempt <= maxAttempts &&
+                     pendingWorkerIds.Count > 0 &&
+                     retryBudget.ElapsedMilliseconds < retryBudgetMs;
+                     attempt++)
+                {
+                    attemptsUsed = attempt;
+                    List<string> stillPendingWorkerIds = new List<string>();
+                    foreach (string workerId in pendingWorkerIds)
                     {
-                        NativeMethods.TerminateJobObject(worker.JobHandle, 0);
-                        NativeMethods.CloseHandle(worker.JobHandle);
-                        worker.JobHandle = IntPtr.Zero;
+                        WorkerRecord worker;
+                        if (!_activeWorkers.TryGetValue(workerId, out worker) || worker == null)
+                        {
+                            continue;
+                        }
+
+                        int workerAttempts = worker.ShutdownTerminationAttempts;
+                        attemptsUsed = Math.Max(attemptsUsed, workerAttempts);
+                        if (workerAttempts >= maxAttempts || retryBudget.ElapsedMilliseconds >= retryBudgetMs)
+                        {
+                            stillPendingWorkerIds.Add(workerId);
+                            continue;
+                        }
+                        workerAttempts++;
+                        worker.ShutdownTerminationAttempts = workerAttempts;
+                        attemptsUsed = Math.Max(attemptsUsed, workerAttempts);
+
+                        bool jobTerminationAttempted = worker.JobTerminationAttempted;
+                        bool jobTerminationSucceeded = worker.JobTerminationSucceeded;
+                        int jobTerminationWin32Error = worker.JobTerminationWin32Error;
+                        if (worker.JobHandle != IntPtr.Zero &&
+                            !worker.JobHandleCloseFailed &&
+                            (!jobTerminationAttempted || !jobTerminationSucceeded))
+                        {
+                            jobTerminationAttempted = true;
+                            jobTerminationSucceeded = NativeMethods.TerminateJobObject(worker.JobHandle, 0);
+                            jobTerminationWin32Error = jobTerminationSucceeded ? 0 : Marshal.GetLastWin32Error();
+                            worker.JobTerminationAttempted = jobTerminationAttempted;
+                            worker.JobTerminationSucceeded = jobTerminationSucceeded;
+                            worker.JobTerminationWin32Error = jobTerminationWin32Error;
+                        }
+
+                        bool processNeverCreated = !worker.ProcessCreated;
+                        bool exitConfirmed = processNeverCreated || worker.ShutdownWaitExitConfirmed;
+                        bool terminationAttempted = false;
+                        bool terminationSucceeded = false;
+                        int terminationWin32Error = 0;
+                        string processFailureReason = null;
+
+                        if (!exitConfirmed && worker.ProcessHandleCloseFailed)
+                        {
+                            terminationWin32Error = worker.ProcessHandleCloseWin32Error;
+                            processFailureReason = "CloseHandle previously failed for the process handle; it will not be reused.";
+                        }
+                        else if (!exitConfirmed && worker.ProcessHandle != IntPtr.Zero)
+                        {
+                            uint preWait = NativeMethods.WaitForSingleObject(worker.ProcessHandle, 0);
+                            if (preWait == NativeMethods.WAIT_OBJECT_0)
+                            {
+                                exitConfirmed = true;
+                                worker.ShutdownWaitExitConfirmed = true;
+                            }
+                            else
+                            {
+                                exitConfirmed = false;
+                                worker.ShutdownWaitExitConfirmed = false;
+                                if (preWait != NativeMethods.WAIT_TIMEOUT)
+                                {
+                                    terminationWin32Error = Marshal.GetLastWin32Error();
+                                    processFailureReason = "Waiting for process exit failed during supervisor shutdown.";
+                                }
+
+                                if (retryBudget.ElapsedMilliseconds >= retryBudgetMs)
+                                {
+                                    processFailureReason = "Shutdown retry budget expired before process termination could be confirmed.";
+                                }
+                                else
+                                {
+                                    terminationAttempted = true;
+                                    terminationSucceeded = NativeMethods.TerminateProcess(worker.ProcessHandle, 1);
+                                    if (!terminationSucceeded)
+                                    {
+                                        terminationWin32Error = Marshal.GetLastWin32Error();
+                                        processFailureReason = "TerminateProcess failed during supervisor shutdown.";
+                                    }
+                                    else
+                                    {
+                                        int remainingBudgetMs = retryBudgetMs - (int)retryBudget.ElapsedMilliseconds;
+                                        uint processWaitMs = (uint)Math.Min(maxProcessWaitPerAttemptMs, Math.Max(0, remainingBudgetMs));
+                                        uint termWait = NativeMethods.WaitForSingleObject(worker.ProcessHandle, processWaitMs);
+                                        if (termWait == NativeMethods.WAIT_OBJECT_0)
+                                        {
+                                            exitConfirmed = true;
+                                            worker.ShutdownWaitExitConfirmed = true;
+                                        }
+                                        else if (termWait == NativeMethods.WAIT_TIMEOUT)
+                                        {
+                                            exitConfirmed = false;
+                                            worker.ShutdownWaitExitConfirmed = false;
+                                            processFailureReason = "Process exit was not confirmed before the shutdown retry wait timed out.";
+                                        }
+                                        else
+                                        {
+                                            exitConfirmed = false;
+                                            worker.ShutdownWaitExitConfirmed = false;
+                                            terminationWin32Error = Marshal.GetLastWin32Error();
+                                            processFailureReason = "Waiting for process exit failed during supervisor shutdown.";
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        string closeFailureReason = null;
+                        int closeFailureWin32Error = 0;
+                        if (exitConfirmed)
+                        {
+                            if (!processNeverCreated)
+                            {
+                                worker.AuthoritativeExitRecorded = true;
+                                uint pCode = 0;
+                                if (!worker.ProcessHandleCloseFailed &&
+                                    worker.ProcessHandle != IntPtr.Zero &&
+                                    NativeMethods.GetExitCodeProcess(worker.ProcessHandle, out pCode))
+                                {
+                                    worker.AuthoritativeExitCode = (int)pCode;
+                                }
+                            }
+                            if (!TryCloseHandle(
+                                ref worker.ProcessHandle,
+                                ref worker.ProcessHandleCloseFailed,
+                                ref worker.ProcessHandleCloseWin32Error))
+                            {
+                                AppendCloseFailure(
+                                    ref closeFailureReason,
+                                    ref closeFailureWin32Error,
+                                    "ProcessHandle",
+                                    worker.ProcessHandleCloseWin32Error);
+                            }
+
+                            if (worker.JobHandle != IntPtr.Zero &&
+                                jobTerminationAttempted &&
+                                !jobTerminationSucceeded)
+                            {
+                                worker.IsTerminated = true;
+                                worker.LifecycleState = "SHUTDOWN_CLEANUP_INCOMPLETE";
+                                worker.TerminationFailureReason = "TerminateJobObject failed after process exit was confirmed.";
+                                if (!string.IsNullOrEmpty(closeFailureReason))
+                                {
+                                    worker.TerminationFailureReason += " " + closeFailureReason;
+                                }
+                                worker.TerminationWin32Error = jobTerminationWin32Error;
+                                stillPendingWorkerIds.Add(workerId);
+                                continue;
+                            }
+
+                            if (!TryCloseHandle(
+                                ref worker.JobHandle,
+                                ref worker.JobHandleCloseFailed,
+                                ref worker.JobHandleCloseWin32Error))
+                            {
+                                AppendCloseFailure(
+                                    ref closeFailureReason,
+                                    ref closeFailureWin32Error,
+                                    "JobHandle",
+                                    worker.JobHandleCloseWin32Error);
+                            }
+                            ClosePseudoConsoleAndCancelReadersLocked(worker);
+                            if (!TryCloseHandle(
+                                ref worker.StdinWriteHandle,
+                                ref worker.StdinWriteHandleCloseFailed,
+                                ref worker.StdinWriteHandleCloseWin32Error))
+                            {
+                                AppendCloseFailure(
+                                    ref closeFailureReason,
+                                    ref closeFailureWin32Error,
+                                    "StdinWriteHandle",
+                                    worker.StdinWriteHandleCloseWin32Error);
+                            }
+                            if (!TryCloseHandle(
+                                ref worker.StdoutReadHandle,
+                                ref worker.StdoutReadHandleCloseFailed,
+                                ref worker.StdoutReadHandleCloseWin32Error))
+                            {
+                                AppendCloseFailure(
+                                    ref closeFailureReason,
+                                    ref closeFailureWin32Error,
+                                    "StdoutReadHandle",
+                                    worker.StdoutReadHandleCloseWin32Error);
+                            }
+                            if (!TryCloseHandle(
+                                ref worker.StderrReadHandle,
+                                ref worker.StderrReadHandleCloseFailed,
+                                ref worker.StderrReadHandleCloseWin32Error))
+                            {
+                                AppendCloseFailure(
+                                    ref closeFailureReason,
+                                    ref closeFailureWin32Error,
+                                    "StderrReadHandle",
+                                    worker.StderrReadHandleCloseWin32Error);
+                            }
+                            bool jobCleanupConfirmed = processNeverCreated ||
+                                worker.JobTerminationSucceeded ||
+                                (worker.JobHandle == IntPtr.Zero && !worker.JobHandleCloseFailed);
+                            string workspaceAceRevokeReason = null;
+                            bool workspaceAceRevoked = jobCleanupConfirmed &&
+                                TryRevokeWorkspaceAce(worker, out workspaceAceRevokeReason);
+                            if (!jobCleanupConfirmed)
+                            {
+                                workspaceAceRevokeReason = "Job termination or kill-on-close cleanup is not confirmed; the workspace ACE was retained.";
+                            }
+                            if (!workspaceAceRevoked)
+                            {
+                                closeFailureReason = string.IsNullOrEmpty(closeFailureReason)
+                                    ? "Workspace ACE revocation failed: " + workspaceAceRevokeReason
+                                    : closeFailureReason + " Workspace ACE revocation failed: " + workspaceAceRevokeReason;
+                            }
+                            string toolchainAceRevokeReason = null;
+                            bool toolchainAceRevoked = jobCleanupConfirmed &&
+                                TryRevokeWorkerToolchainReadExecute(worker, out toolchainAceRevokeReason);
+                            if (!jobCleanupConfirmed)
+                            {
+                                toolchainAceRevokeReason = "Job termination or kill-on-close cleanup is not confirmed; the toolchain ACE was retained.";
+                            }
+                            if (!toolchainAceRevoked)
+                            {
+                                closeFailureReason = string.IsNullOrEmpty(closeFailureReason)
+                                    ? "Toolchain ACE revocation failed: " + toolchainAceRevokeReason
+                                    : closeFailureReason + " Toolchain ACE revocation failed: " + toolchainAceRevokeReason;
+                            }
+                            string workerTempCleanupReason = null;
+                            bool workerTempCleanupComplete = jobCleanupConfirmed &&
+                                TryCleanupWorkerTemp(worker, out workerTempCleanupReason);
+                            if (!jobCleanupConfirmed)
+                            {
+                                workerTempCleanupReason = "Job termination or kill-on-close cleanup is not confirmed; the worker TEMP directory was retained.";
+                            }
+                            if (!workerTempCleanupComplete)
+                            {
+                                closeFailureReason = string.IsNullOrEmpty(closeFailureReason)
+                                    ? "Worker TEMP cleanup failed: " + workerTempCleanupReason
+                                    : closeFailureReason + " Worker TEMP cleanup failed: " + workerTempCleanupReason;
+                            }
+                            string appContainerProfileDeleteReason = null;
+                            bool appContainerProfileDeleted = jobCleanupConfirmed &&
+                                TryDeleteAppContainerProfile(worker, out appContainerProfileDeleteReason);
+                            if (!jobCleanupConfirmed)
+                            {
+                                appContainerProfileDeleteReason = "Job termination or kill-on-close cleanup is not confirmed; the AppContainer profile was retained.";
+                            }
+                            if (!appContainerProfileDeleted)
+                            {
+                                closeFailureReason = string.IsNullOrEmpty(closeFailureReason)
+                                    ? "AppContainer profile cleanup failed: " + appContainerProfileDeleteReason
+                                    : closeFailureReason + " AppContainer profile cleanup failed: " + appContainerProfileDeleteReason;
+                            }
+                            string loopbackRevokeReason = null;
+                            bool loopbackRevoked = !worker.LoopbackExemptionApplied ||
+                                (jobCleanupConfirmed && TryRevokeLoopbackExemption(worker, out loopbackRevokeReason));
+                            if (worker.LoopbackExemptionApplied && !jobCleanupConfirmed)
+                            {
+                                loopbackRevokeReason = "Job termination or kill-on-close cleanup is not confirmed; the loopback exemption was retained.";
+                            }
+                            if (!loopbackRevoked)
+                            {
+                                closeFailureReason = string.IsNullOrEmpty(closeFailureReason)
+                                    ? "Loopback exemption revocation failed: " + loopbackRevokeReason
+                                    : closeFailureReason + " Loopback exemption revocation failed: " + loopbackRevokeReason;
+                            }
+                            if (!string.IsNullOrEmpty(closeFailureReason))
+                            {
+                                worker.IsTerminated = true;
+                                worker.LifecycleState = "SHUTDOWN_CLEANUP_INCOMPLETE";
+                                worker.TerminationFailureReason = closeFailureReason;
+                                worker.TerminationWin32Error = closeFailureWin32Error;
+                                stillPendingWorkerIds.Add(workerId);
+                                continue;
+                            }
+                            worker.IsTerminated = true;
+                            worker.LifecycleState = "TERMINATED";
+                            worker.TerminationFailureReason = null;
+                            worker.TerminationWin32Error = 0;
+                            Console.Error.WriteLine(
+                                "[Supervisor] Worker cleanup complete " + workerId +
+                                " WorkspaceAceRevoked=" + worker.WorkspaceAceRevoked +
+                                " WorkerTempDirectoryDeleted=" + worker.WorkerTempDirectoryDeleted +
+                                " AppContainerProfileDeleted=" + worker.AppContainerProfileDeleted);
+                            _activeWorkers.Remove(workerId);
+                            continue;
+                        }
+
+                        worker.IsTerminated = false;
+                        worker.LifecycleState = "SHUTDOWN_CLEANUP_INCOMPLETE";
+                        string incompleteReason = processFailureReason ??
+                            "Process exit was not confirmed during supervisor shutdown.";
+                        int incompleteWin32Error = terminationWin32Error != 0
+                            ? terminationWin32Error
+                            : (jobTerminationAttempted && !jobTerminationSucceeded ? jobTerminationWin32Error : 0);
+                        if (worker.JobHandleCloseFailed)
+                        {
+                            AppendCloseFailure(
+                                ref incompleteReason,
+                                ref incompleteWin32Error,
+                                "JobHandle",
+                                worker.JobHandleCloseWin32Error);
+                        }
+                        if (worker.StdinWriteHandleCloseFailed)
+                        {
+                            AppendCloseFailure(
+                                ref incompleteReason,
+                                ref incompleteWin32Error,
+                                "StdinWriteHandle",
+                                worker.StdinWriteHandleCloseWin32Error);
+                        }
+                        if (worker.StdoutReadHandleCloseFailed)
+                        {
+                            AppendCloseFailure(
+                                ref incompleteReason,
+                                ref incompleteWin32Error,
+                                "StdoutReadHandle",
+                                worker.StdoutReadHandleCloseWin32Error);
+                        }
+                        if (worker.StderrReadHandleCloseFailed)
+                        {
+                            AppendCloseFailure(
+                                ref incompleteReason,
+                                ref incompleteWin32Error,
+                                "StderrReadHandle",
+                                worker.StderrReadHandleCloseWin32Error);
+                        }
+                        if (!worker.WorkspaceAceRevoked && worker.GrantedWorkspaceAce != null)
+                        {
+                            incompleteReason += " Workspace ACE remains until worker exit is confirmed.";
+                        }
+                        worker.TerminationWin32Error = incompleteWin32Error;
+                        worker.TerminationFailureReason = incompleteReason;
+                        if (jobTerminationAttempted && !jobTerminationSucceeded)
+                        {
+                            worker.TerminationFailureReason += " TerminateJobObject failed with Win32Error=" +
+                                jobTerminationWin32Error + ".";
+                        }
+                        stillPendingWorkerIds.Add(workerId);
+
+                        Console.Error.WriteLine(
+                            "[Supervisor] Shutdown attempt " + workerAttempts + " for worker " + workerId +
+                            ": ProcessExitConfirmed=" + exitConfirmed +
+                            " ProcessTerminationAttempted=" + terminationAttempted +
+                            " ProcessTerminationSucceeded=" + terminationSucceeded +
+                            " ProcessWin32Error=" + terminationWin32Error +
+                            " ProcessHandleCloseFailed=" + worker.ProcessHandleCloseFailed +
+                            " ProcessHandleCloseWin32Error=" + worker.ProcessHandleCloseWin32Error +
+                            " JobTerminationAttempted=" + jobTerminationAttempted +
+                            " JobTerminationSucceeded=" + jobTerminationSucceeded +
+                            " JobTerminationWin32Error=" + jobTerminationWin32Error +
+                            " JobHandleCloseFailed=" + worker.JobHandleCloseFailed +
+                            " JobHandleCloseWin32Error=" + worker.JobHandleCloseWin32Error +
+                            " StdinWriteHandleCloseFailed=" + worker.StdinWriteHandleCloseFailed +
+                            " StdinWriteHandleCloseWin32Error=" + worker.StdinWriteHandleCloseWin32Error +
+                            " StdoutReadHandleCloseFailed=" + worker.StdoutReadHandleCloseFailed +
+                            " StdoutReadHandleCloseWin32Error=" + worker.StdoutReadHandleCloseWin32Error +
+                            " StderrReadHandleCloseFailed=" + worker.StderrReadHandleCloseFailed +
+                            " StderrReadHandleCloseWin32Error=" + worker.StderrReadHandleCloseWin32Error);
                     }
-                    if (worker.ProcessHandle != IntPtr.Zero)
+
+                    pendingWorkerIds = stillPendingWorkerIds;
+                }
+
+                if (pendingWorkerIds.Count == 0)
+                {
+                    Console.Error.WriteLine("[Supervisor] SHUTDOWN_CLEANUP_COMPLETE");
+                    return;
+                }
+
+                string exhaustionReason = "Shutdown cleanup remained incomplete after " +
+                    attemptsUsed + " attempt(s)";
+                if (retryBudget.ElapsedMilliseconds >= retryBudgetMs)
+                {
+                    exhaustionReason += " and the " + retryBudgetMs + " ms retry budget.";
+                }
+                else
+                {
+                    exhaustionReason += " and the " + maxAttempts + "-attempt limit.";
+                }
+
+                foreach (string workerId in pendingWorkerIds)
+                {
+                    WorkerRecord worker;
+                    if (!_activeWorkers.TryGetValue(workerId, out worker) || worker == null)
                     {
-                        NativeMethods.TerminateProcess(worker.ProcessHandle, 1);
-                        NativeMethods.CloseHandle(worker.ProcessHandle);
-                        worker.ProcessHandle = IntPtr.Zero;
+                        continue;
                     }
-                    if (worker.StdinWriteHandle != IntPtr.Zero)
+
+                    worker.IsTerminated = worker.ShutdownWaitExitConfirmed;
+                    worker.LifecycleState = "SHUTDOWN_CLEANUP_INCOMPLETE";
+                    if (string.IsNullOrEmpty(worker.TerminationFailureReason))
                     {
-                        NativeMethods.CloseHandle(worker.StdinWriteHandle);
-                        worker.StdinWriteHandle = IntPtr.Zero;
+                        worker.TerminationFailureReason = exhaustionReason;
                     }
-                    if (worker.StdoutReadHandle != IntPtr.Zero)
+                    else
                     {
-                        NativeMethods.CloseHandle(worker.StdoutReadHandle);
-                        worker.StdoutReadHandle = IntPtr.Zero;
-                    }
-                    if (worker.StderrReadHandle != IntPtr.Zero)
-                    {
-                        NativeMethods.CloseHandle(worker.StderrReadHandle);
-                        worker.StderrReadHandle = IntPtr.Zero;
+                        worker.TerminationFailureReason += " " + exhaustionReason;
                     }
                 }
-                _activeWorkers.Clear();
+
+                Console.Error.WriteLine(
+                    "[Supervisor] SHUTDOWN_CLEANUP_INCOMPLETE unresolvedWorkerIds=" +
+                    string.Join(",", pendingWorkerIds.ToArray()) +
+                    " attempts=" + attemptsUsed +
+                    " retryBudgetMs=" + retryBudgetMs);
+                foreach (string workerId in pendingWorkerIds)
+                {
+                    WorkerRecord worker;
+                    if (_activeWorkers.TryGetValue(workerId, out worker) && worker != null)
+                    {
+                        Console.Error.WriteLine(
+                            "[Supervisor] Unresolved worker " + workerId +
+                            ": ProcessExitConfirmed=" + worker.ShutdownWaitExitConfirmed +
+                            " ProcessHandlePreserved=" + (worker.ProcessHandle != IntPtr.Zero) +
+                            " ProcessHandleCloseFailed=" + worker.ProcessHandleCloseFailed +
+                            " ProcessHandleCloseWin32Error=" + worker.ProcessHandleCloseWin32Error +
+                            " JobHandlePreserved=" + (worker.JobHandle != IntPtr.Zero) +
+                            " JobTerminationAttempted=" + worker.JobTerminationAttempted +
+                            " JobTerminationSucceeded=" + worker.JobTerminationSucceeded +
+                            " JobTerminationWin32Error=" + worker.JobTerminationWin32Error +
+                            " JobHandleCloseFailed=" + worker.JobHandleCloseFailed +
+                            " JobHandleCloseWin32Error=" + worker.JobHandleCloseWin32Error +
+                            " StdinWriteHandlePreserved=" + (worker.StdinWriteHandle != IntPtr.Zero) +
+                            " StdinWriteHandleCloseFailed=" + worker.StdinWriteHandleCloseFailed +
+                            " StdinWriteHandleCloseWin32Error=" + worker.StdinWriteHandleCloseWin32Error +
+                            " StdoutReadHandlePreserved=" + (worker.StdoutReadHandle != IntPtr.Zero) +
+                            " StdoutReadHandleCloseFailed=" + worker.StdoutReadHandleCloseFailed +
+                            " StdoutReadHandleCloseWin32Error=" + worker.StdoutReadHandleCloseWin32Error +
+                            " StderrReadHandlePreserved=" + (worker.StderrReadHandle != IntPtr.Zero) +
+                            " StderrReadHandleCloseFailed=" + worker.StderrReadHandleCloseFailed +
+                            " StderrReadHandleCloseWin32Error=" + worker.StderrReadHandleCloseWin32Error +
+                            " WorkspaceAceRevoked=" + worker.WorkspaceAceRevoked +
+                            " LifecycleState=" + worker.LifecycleState);
+                    }
+                }
             }
         }
 
@@ -3329,6 +7776,8 @@ namespace AiHelpAgent.NativeSupervisor
         private readonly int _maxCapacityBytes;
         private readonly StringBuilder _stdout = new StringBuilder();
         private readonly StringBuilder _stderr = new StringBuilder();
+        private long _stdoutBaseOffset = 0;
+        private long _stderrBaseOffset = 0;
 
         public WorkerOutputRingBuffer(int maxCapacityBytes = 65536)
         {
@@ -3341,7 +7790,7 @@ namespace AiHelpAgent.NativeSupervisor
             lock (_bufLock)
             {
                 _stdout.Append(text);
-                TrimBuffer(_stdout);
+                TrimBuffer(_stdout, ref _stdoutBaseOffset);
             }
         }
 
@@ -3351,17 +7800,39 @@ namespace AiHelpAgent.NativeSupervisor
             lock (_bufLock)
             {
                 _stderr.Append(text);
-                TrimBuffer(_stderr);
+                TrimBuffer(_stderr, ref _stderrBaseOffset);
             }
         }
 
-        private void TrimBuffer(StringBuilder sb)
+        private void TrimBuffer(StringBuilder sb, ref long baseOffset)
         {
             if (sb.Length > _maxCapacityBytes)
             {
                 int excess = sb.Length - _maxCapacityBytes;
                 sb.Remove(0, excess);
+                baseOffset += excess;
             }
+        }
+
+        private static string ReadBufferFrom(StringBuilder sb, long baseOffset, long offset, out long nextOffset)
+        {
+            nextOffset = baseOffset + sb.Length;
+            int startIdx = offset <= baseOffset ? 0 : (int)Math.Min(sb.Length, offset - baseOffset);
+            if (startIdx >= sb.Length)
+            {
+                return "";
+            }
+            return sb.ToString(startIdx, sb.Length - startIdx);
+        }
+
+        public string ReadStdoutFrom(long offset, out long nextOffset)
+        {
+            lock (_bufLock) { return ReadBufferFrom(_stdout, _stdoutBaseOffset, offset, out nextOffset); }
+        }
+
+        public string ReadStderrFrom(long offset, out long nextOffset)
+        {
+            lock (_bufLock) { return ReadBufferFrom(_stderr, _stderrBaseOffset, offset, out nextOffset); }
         }
 
         public string GetStdout()
@@ -3388,21 +7859,88 @@ namespace AiHelpAgent.NativeSupervisor
         public string ServiceId;
         public int WorkerPid;
         public IntPtr ProcessHandle;
+        public bool TerminationWaitExitConfirmed;
+        public bool ProcessHandleCloseFailed;
+        public int ProcessHandleCloseWin32Error;
+        public bool JobHandleCloseFailed;
+        public int JobHandleCloseWin32Error;
+        public bool StdinWriteHandleCloseFailed;
+        public int StdinWriteHandleCloseWin32Error;
+        public bool StdoutReadHandleCloseFailed;
+        public int StdoutReadHandleCloseWin32Error;
+        public bool StderrReadHandleCloseFailed;
+        public int StderrReadHandleCloseWin32Error;
         public DateTime? ProcessCreationTimeUtc;
         public string WorkspaceRoot;
         public string SessionId;
+        public SecurityIdentifier GrantedWorkspaceSid;
+        public FileSystemAccessRule GrantedWorkspaceAce;
+        public List<string> GrantedTraverseDirectories;
+        public FileSystemAccessRule GrantedTraverseAce;
+        public bool WorkspaceAceApplied;
+        public bool WorkspaceAceVerified;
+        public bool WorkspaceAceRevoked;
+        public bool ProcessCreated;
         public bool IsTerminated;
         public bool AuthoritativeExitRecorded;
         public int? AuthoritativeExitCode;
         public string LifecycleState;
+        public string TerminationFailureReason;
+        public int TerminationWin32Error;
+        public bool JobTerminationAttempted;
+        public bool JobTerminationSucceeded;
+        public int JobTerminationWin32Error;
+        public bool ShutdownWaitExitConfirmed;
+        public int ShutdownTerminationAttempts;
+        public bool AppContainerIdentityVerified;
+        public bool AppContainerTokenVerified;
+        public bool JobMembershipApiVerified;
+        public bool JobMembershipVerified;
+        public bool JobKillOnCloseVerified;
+        public bool CapabilityCountZero;
+        public string AppContainerIdentityReason;
+        public bool ProcessSecurityEnvironmentVerified;
+        public string ProcessSecurityEnvironmentReason;
+        public string AppContainerProfileName;
+        public bool AppContainerProfileDeleted;
+        public int AppContainerProfileDeleteWin32Error;
+        public string ToolchainDirectoryRoot;
+        public SecurityIdentifier GrantedToolchainDirectorySid;
+        public FileSystemAccessRule GrantedToolchainDirectoryAce;
+        public bool ToolchainDirectoryAceRevoked;
+        public List<WorkerToolchainAceGrant> ToolchainAceGrants = new List<WorkerToolchainAceGrant>();
+        public List<WorkerToolchainAceGrant> SensitivePathDenyGrants = new List<WorkerToolchainAceGrant>();
+        public string WorkerTempRoot;
+        public SecurityIdentifier GrantedTempSid;
+        public FileSystemAccessRule GrantedTempAce;
+        public bool WorkerTempAceRevoked;
+        public bool WorkerTempDirectoryDeleted;
+        public string WorkerTempCleanupReason;
+        public bool LoopbackExemptionApplied;
+        public bool LoopbackExemptionRevoked;
+        public string LoopbackExemptionStatus;
+        public int LoopbackExemptionWin32Error;
+        public byte[] LoopbackExemptionSidBytes;
 
-        // Interactive Stdin and Output Buffering
+        // Interactive Stdin, ConPTY, and Output Buffering
         public IntPtr StdinWriteHandle = IntPtr.Zero;
         public IntPtr StdoutReadHandle = IntPtr.Zero;
         public IntPtr StderrReadHandle = IntPtr.Zero;
-        public WorkerOutputRingBuffer OutputRingBuffer = new WorkerOutputRingBuffer(65536);
+        public IntPtr PseudoConsoleHandle = IntPtr.Zero;
+        public bool UsePty = false;
+        public uint StdoutNativeThreadId = 0;
+        public uint StderrNativeThreadId = 0;
+        public readonly ManualResetEventSlim OutputAvailableEvent = new ManualResetEventSlim(false);
+        public WorkerOutputRingBuffer OutputRingBuffer = new WorkerOutputRingBuffer(262144);
         public Thread StdoutBackgroundThread = null;
         public Thread StderrBackgroundThread = null;
+    }
+
+    public class WorkerToolchainAceGrant
+    {
+        public string Path;
+        public bool IsDirectory;
+        public FileSystemAccessRule AccessRule;
     }
 
     public class QuarantinedPipeHandle
@@ -3852,9 +8390,30 @@ namespace AiHelpAgent.NativeSupervisor
         public const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
         public const uint JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION = 0x00000400;
         public const uint JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008;
+        public const uint JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetConsoleCtrlHandler(IntPtr HandlerRoutine, bool Add);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern uint WTSGetActiveConsoleSessionId();
+
+        [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr CreateFile(
+            string fileName,
+            uint desiredAccess,
+            uint shareMode,
+            IntPtr securityAttributes,
+            uint creationDisposition,
+            uint flagsAndAttributes,
+            IntPtr templateFile);
+
+        [DllImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern uint GetFinalPathNameByHandle(
+            IntPtr fileHandle,
+            StringBuilder filePath,
+            uint filePathLength,
+            uint flags);
 
         [DllImport("wtsapi32.dll", SetLastError = true)]
         public static extern bool WTSQueryUserToken(uint SessionId, out IntPtr phToken);
@@ -3874,10 +8433,119 @@ namespace AiHelpAgent.NativeSupervisor
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool SetInformationJobObject(IntPtr hJob, int JobObjectInfoClass, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool QueryInformationJobObject(
+            IntPtr hJob,
+            int JobObjectInfoClass,
+            IntPtr lpJobObjectInfo,
+            uint cbJobObjectInfoLength,
+            out uint lpReturnLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool IsProcessInJob(IntPtr processHandle, IntPtr jobHandle, out bool result);
+
         public const uint CREATE_SUSPENDED = 0x00000004;
         public const uint CREATE_NO_WINDOW = 0x08000000;
+        public const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
         public const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
         public const int PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002;
+        public const int PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x00020009;
+        public const int PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016;
+        public const int TOKEN_QUERY = 0x0008;
+        public const int TokenIsAppContainer = 29;
+        public const int TokenAppContainerSid = 31;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct COORD
+        {
+            public short X;
+            public short Y;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern int CreatePseudoConsole(
+            COORD size,
+            IntPtr hInput,
+            IntPtr hOutput,
+            uint dwFlags,
+            out IntPtr phPC);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern int ResizePseudoConsole(
+            IntPtr hPC,
+            COORD size);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern void ClosePseudoConsole(
+            IntPtr hPC);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SECURITY_CAPABILITIES
+        {
+            public IntPtr AppContainerSid;
+            public IntPtr Capabilities;
+            public uint CapabilityCount;
+            public uint Reserved;
+        }
+
+        [DllImport("userenv.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern int CreateAppContainerProfile(
+            string pszAppContainerName,
+            string pszDisplayName,
+            string pszDescription,
+            IntPtr pCapabilities,
+            uint dwCapabilityCount,
+            out IntPtr ppSidAppContainerSid);
+
+        [DllImport("userenv.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern int DeriveAppContainerSidFromAppContainerName(
+            string pszAppContainerName,
+            out IntPtr ppsidAppContainerSid);
+
+        [DllImport("userenv.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern int DeleteAppContainerProfile(string pszAppContainerName);
+
+        [DllImport("userenv.dll", SetLastError = true)]
+        public static extern bool CreateEnvironmentBlock(out IntPtr lpEnvironment, IntPtr hToken, bool bInherit);
+
+        [DllImport("userenv.dll", SetLastError = true)]
+        public static extern bool DestroyEnvironmentBlock(IntPtr lpEnvironment);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern IntPtr FreeSid(IntPtr pSid);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool GetSecurityDescriptorControl(
+            IntPtr pSecurityDescriptor,
+            out ushort pControl,
+            out uint lpdwRevision);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool SetSecurityDescriptorControl(
+            IntPtr pSecurityDescriptor,
+            ushort controlBitsOfInterest,
+            ushort controlBitsOfValue);
+
+        [DllImport("advapi32.dll", EntryPoint = "SetFileSecurityW", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool SetFileSecurity(
+            string lpFileName,
+            uint securityInformation,
+            IntPtr pSecurityDescriptor);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool OpenProcessToken(IntPtr processHandle, int desiredAccess, out IntPtr tokenHandle);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool GetTokenInformation(
+            IntPtr tokenHandle,
+            int tokenInformationClass,
+            IntPtr tokenInformation,
+            uint tokenInformationLength,
+            out int returnLength);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        public static extern bool EqualSid(IntPtr sid1, IntPtr sid2);
+
         public const uint THREAD_TERMINATE = 0x0001;
         public const uint THREAD_QUERY_INFORMATION = 0x0040;
         public const uint SYNCHRONIZE = 0x00100000;
@@ -3908,6 +8576,15 @@ namespace AiHelpAgent.NativeSupervisor
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool ReadFile(IntPtr hFile, [Out] byte[] lpBuffer, uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool PeekNamedPipe(
+            IntPtr hNamedPipe,
+            IntPtr lpBuffer,
+            uint nBufferSize,
+            IntPtr lpBytesRead,
+            out uint lpTotalBytesAvail,
+            IntPtr lpBytesLeftThisMessage);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool WriteFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToWrite, out uint lpNumberOfBytesWritten, IntPtr lpOverlapped);
@@ -4096,6 +8773,29 @@ namespace AiHelpAgent.NativeSupervisor
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern IntPtr LocalFree(IntPtr hMem);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr GetProcessHeap();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool HeapFree(IntPtr hHeap, uint dwFlags, IntPtr lpMem);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SID_AND_ATTRIBUTES
+        {
+            public IntPtr Sid;
+            public uint Attributes;
+        }
+
+        [DllImport("firewallapi.dll", ExactSpelling = true)]
+        public static extern uint NetworkIsolationGetAppContainerConfig(
+            out uint pdwNumPublicAppCs,
+            out IntPtr appContainerSids);
+
+        [DllImport("firewallapi.dll", ExactSpelling = true)]
+        public static extern uint NetworkIsolationSetAppContainerConfig(
+            uint dwNumPublicAppCs,
+            SID_AND_ATTRIBUTES[] appContainerSids);
+
         [DllImport("ole32.dll", ExactSpelling = true)]
         public static extern void CoTaskMemFree(IntPtr pv);
 
@@ -4179,7 +8879,33 @@ namespace AiHelpAgent.NativeSupervisor
         private static string Escape(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";
-            return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "\\r");
+            StringBuilder sb = new StringBuilder(s.Length + 8);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                switch (c)
+                {
+                    case '\\': sb.Append("\\\\"); break;
+                    case '"': sb.Append("\\\""); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    case '\b': sb.Append("\\b"); break;
+                    case '\f': sb.Append("\\f"); break;
+                    default:
+                        if (c < 0x20)
+                        {
+                            sb.Append("\\u");
+                            sb.Append(((int)c).ToString("x4", System.Globalization.CultureInfo.InvariantCulture));
+                        }
+                        else
+                        {
+                            sb.Append(c);
+                        }
+                        break;
+                }
+            }
+            return sb.ToString();
         }
 
         private static string UnescapeString(string raw)
@@ -4195,9 +8921,27 @@ namespace AiHelpAgent.NativeSupervisor
                     {
                         case '"': sb.Append('"'); i++; break;
                         case '\\': sb.Append('\\'); i++; break;
+                        case '/': sb.Append('/'); i++; break;
                         case 'n': sb.Append('\n'); i++; break;
                         case 'r': sb.Append('\r'); i++; break;
                         case 't': sb.Append('\t'); i++; break;
+                        case 'b': sb.Append('\b'); i++; break;
+                        case 'f': sb.Append('\f'); i++; break;
+                        case 'u':
+                            if (i + 5 < raw.Length)
+                            {
+                                string hex = raw.Substring(i + 2, 4);
+                                int codePoint;
+                                if (int.TryParse(hex, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out codePoint))
+                                {
+                                    sb.Append((char)codePoint);
+                                    i += 5;
+                                    break;
+                                }
+                            }
+                            sb.Append('u');
+                            i++;
+                            break;
                         default: sb.Append(next); i++; break;
                     }
                 }
@@ -4321,6 +9065,9 @@ namespace AiHelpAgent.NativeSupervisor
     {
         public static int Main(string[] args)
         {
+            // Ensure Ctrl+C is never silently ignored by ConPTY child processes if the
+            // supervisor was launched with CREATE_NEW_PROCESS_GROUP.
+            try { NativeMethods.SetConsoleCtrlHandler(IntPtr.Zero, false); } catch { }
             if (args != null && args.Length > 0 && (args[0] == "--console" || args[0] == "-c" || args[0] == "/console" || args[0] == "--background" || args[0] == "-b" || args[0] == "/background"))
             {
                 SupervisorService service = new SupervisorService();

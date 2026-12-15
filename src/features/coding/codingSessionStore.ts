@@ -1,9 +1,21 @@
 import { runtimeConfig } from '../../config/runtimeConfig.ts';
 import { writeAppState } from '../../config/appStateStorage.ts';
 
+export interface CodingImageAttachment {
+  id: string;
+  name: string;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  dataBase64: string;
+  sizeBytes?: number;
+}
+
 export interface CodingHistoryMessage {
   role: 'user' | 'assistant';
   content: string;
+  createdAt?: string;
+  feedback?: 'up' | 'down' | null;
+  changedFiles?: Array<{ path: string; additions: number; deletions: number }>;
+  attachments?: CodingImageAttachment[];
 }
 
 export interface CodingPatchRecord {
@@ -14,11 +26,20 @@ export interface CodingPatchRecord {
   verification?: string;
 }
 
+export type CodingTaskLifecycleStatus = 'running' | 'needs_approval' | 'ready_for_review' | 'completed' | 'failed';
+
 export interface CodingConversationState {
   id: string;
+  title?: string;
   messages: CodingHistoryMessage[];
   updatedAt: string;
   projectRoot?: string | null;
+  executionMode?: 'local' | 'worktree';
+  worktreePath?: string;
+  worktreeBranch?: string;
+  lifecycleStatus?: CodingTaskLifecycleStatus;
+  latestActivityLabel?: string;
+  diffTotals?: { additions: number; deletions: number };
   pendingPlan?: Record<string, unknown> | null;
   appliedPatchLog?: CodingPatchRecord[];
   providerNeutralSummary?: string;
@@ -65,10 +86,60 @@ function sanitizePreferenceText(value: unknown): string | null {
   return text;
 }
 
+const TASK_TITLE_STOP_WORDS = new Set([
+  'a', 'an', 'the', 'to', 'of', 'in', 'on', 'at', 'for', 'my', 'this', 'that', 'with', 'from', 'and',
+]);
+
+export function formatAntigravityTaskTitle(rawPrompt: string): string {
+  let cleaned = String(rawPrompt || '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return 'New Coding Task';
+  // Strip leading /slash command & @file/path mentions
+  cleaned = cleaned
+    .replace(/^\/[a-z0-9_-]+\s*/i, '')
+    .replace(/@[A-Za-z0-9_./\\:-]+/g, ' ')
+    .replace(/\b(?:please|can you|could you|would you|hey|hi)\b/gi, ' ')
+    .replace(/\bat the top of\s+[A-Za-z0-9_./\\-]+/gi, ' ')
+    .replace(/\bin\s+[A-Za-z0-9_./\\-]+\.(?:js|jsx|ts|tsx|py|json|md|css|html)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) return 'File Update Task';
+  if (/^(?:describe|explain|summarize|overview|what is)\b.*\bproject\b/i.test(cleaned)) {
+    return 'Project Overview';
+  }
+
+  const rawWords = cleaned.replace(/[?!.,;:]+$/g, '').split(/\s+/).filter(Boolean);
+  const selected = rawWords.slice(0, 5);
+  const titleCased = selected
+    .map((word, index) => {
+      const lower = word.toLowerCase();
+      if (index > 0 && TASK_TITLE_STOP_WORDS.has(lower)) return lower;
+      return lower.charAt(0).toUpperCase() + lower.slice(1);
+    })
+    .join(' ');
+
+  if (titleCased.length <= 36) return titleCased || 'New Coding Task';
+  const truncated = titleCased.slice(0, 36).replace(/\s+\S*$/, '').trim();
+  return truncated || titleCased.slice(0, 36);
+}
+
+function normalizeConversationState(item: CodingConversationState): CodingConversationState {
+  const rawTitle = typeof item.title === 'string' ? item.title.trim() : '';
+  const needsNormalize = !rawTitle || rawTitle.startsWith('@') || rawTitle.startsWith('/');
+  if (!needsNormalize) return item;
+  const firstUser = item.messages.find((m) => m.role === 'user')?.content || rawTitle || '';
+  return {
+    ...item,
+    title: firstUser ? formatAntigravityTaskTitle(firstUser) : 'New Coding Task',
+  };
+}
+
 export function readCodingConversationStates(): CodingConversationState[] {
   try {
     const parsed: unknown = JSON.parse(localStorage.getItem(SESSION_KEY) || '[]');
-    return Array.isArray(parsed) ? parsed.filter(isConversation).slice(0, MAX_SESSIONS) : [];
+    return Array.isArray(parsed)
+      ? parsed.filter(isConversation).slice(0, MAX_SESSIONS).map(normalizeConversationState)
+      : [];
   } catch {
     return [];
   }
@@ -87,7 +158,15 @@ export function upsertCodingConversationState(
   states: CodingConversationState[],
   state: CodingConversationState,
 ): CodingConversationState[] {
-  return [state, ...states.filter((item) => item.id !== state.id)].slice(0, MAX_SESSIONS);
+  const existing = states.find((item) => item.id === state.id);
+  const resolvedTitle = state.title?.trim()
+    || existing?.title?.trim()
+    || formatAntigravityTaskTitle(state.messages.find((m) => m.role === 'user')?.content || '');
+  const normalizedState: CodingConversationState = {
+    ...state,
+    title: resolvedTitle,
+  };
+  return [normalizedState, ...states.filter((item) => item.id !== state.id)].slice(0, MAX_SESSIONS);
 }
 
 export function readCodingPreferences(): CodingPreference[] {
@@ -244,4 +323,368 @@ export function compactCodingConversation(
     compacted: rawTokens > maxTokens,
     estimatedTokens,
   };
+}
+
+export interface SavedCodingProject {
+  root: string;
+  name: string;
+  addedAt: string;
+  lastUsedAt: string;
+}
+
+export interface GlobalProjectCacheEntry {
+  canonicalRoot: string;
+  attachInfo: Record<string, unknown> | null;
+  workflows: unknown[] | null;
+  acceptancePreflight: Record<string, unknown> | null;
+  contextBudget: Record<string, unknown> | null;
+  contextBudgetSignature: string | null;
+  directory: CachedDirectoryEntry[] | null;
+  warmedAt: number;
+}
+
+export interface CachedDirectoryEntry {
+  name: string;
+  type: 'file' | 'directory';
+  [key: string]: unknown;
+}
+
+const PROJECTS_KEY = 'coding-saved-projects-v1';
+
+export const UNASSIGNED_PROJECT_KEY = '__unassigned__';
+
+export const globalProjectCacheByKey = new Map<string, GlobalProjectCacheEntry>();
+export const inFlightWarmByKey = new Map<string, {
+  promise: Promise<unknown>;
+  prewarmOnly: boolean;
+  controller: AbortController;
+  generation: number;
+}>();
+export const inFlightMetaByKey = new Map<string, Promise<unknown>>();
+const projectCacheGenerationByKey = new Map<string, number>();
+
+const EMPTY_PROJECT_CACHE_ENTRY = (canonicalRoot: string): GlobalProjectCacheEntry => ({
+  canonicalRoot,
+  attachInfo: null,
+  workflows: null,
+  acceptancePreflight: null,
+  contextBudget: null,
+  contextBudgetSignature: null,
+  directory: null,
+  warmedAt: 0,
+});
+
+export function getProjectCacheKey(path: string): string {
+  return path.trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+}
+
+export function projectRunKey(root: string | null | undefined): string {
+  if (!root || !root.trim()) return UNASSIGNED_PROJECT_KEY;
+  return getProjectCacheKey(root);
+}
+
+export interface CodingProjectRunStatus {
+  projectRoot: string;
+  conversationId: string;
+  streaming: boolean;
+  busy: boolean;
+  activeRunId: string | null;
+  needsApproval: boolean;
+  attached: boolean;
+  statusMessage: string;
+  errorMessage: string;
+}
+
+export function normalizeProjectRoot(root: string): string {
+  return getProjectCacheKey(root);
+}
+
+export function canonicalProjectRoot(root: string): string {
+  const cleanRoot = root.trim();
+  if (/^[A-Za-z]:[\\/]*$/.test(cleanRoot)) return `${cleanRoot.slice(0, 2)}\\`;
+  return cleanRoot.replace(/[\\/]+$/, '');
+}
+
+export function getGlobalProjectCacheEntry(root: string): GlobalProjectCacheEntry | undefined {
+  const key = getProjectCacheKey(root);
+  return key ? globalProjectCacheByKey.get(key) : undefined;
+}
+
+export function updateGlobalProjectCacheEntry(
+  root: string,
+  updates: Partial<GlobalProjectCacheEntry>,
+): GlobalProjectCacheEntry | undefined {
+  const canonicalRoot = canonicalProjectRoot(updates.canonicalRoot || root);
+  const key = getProjectCacheKey(canonicalRoot);
+  if (!key) return undefined;
+  const next = {
+    ...(globalProjectCacheByKey.get(key) || EMPTY_PROJECT_CACHE_ENTRY(canonicalRoot)),
+    ...updates,
+    canonicalRoot,
+  };
+  globalProjectCacheByKey.set(key, next);
+  return next;
+}
+
+export function isGlobalProjectCacheFresh(
+  entry: GlobalProjectCacheEntry | undefined,
+  now = Date.now(),
+): boolean {
+  return Boolean(entry?.attachInfo && entry.warmedAt > 0 && now - entry.warmedAt < 60_000);
+}
+
+export function isCachedDirectoryEntry(value: unknown): value is CachedDirectoryEntry {
+  if (!value || typeof value !== 'object') return false;
+  const entry = value as Partial<CachedDirectoryEntry>;
+  return typeof entry.name === 'string' && (entry.type === 'file' || entry.type === 'directory');
+}
+
+export async function runProjectAttachSingleFlight<T>(
+  root: string,
+  request: (signal: AbortSignal) => Promise<T>,
+  prewarmOnly: boolean,
+): Promise<T> {
+  const key = getProjectCacheKey(root);
+  if (!key) throw new Error('A project root is required to attach a project.');
+  const existing = inFlightWarmByKey.get(key);
+  if (existing) {
+    await existing.promise;
+    if (existing.controller.signal.aborted) {
+      const error = new Error('Project attachment was cancelled.');
+      error.name = 'AbortError';
+      throw error;
+    }
+    if (existing.prewarmOnly && !prewarmOnly) {
+      return runProjectAttachSingleFlight(root, request, prewarmOnly);
+    }
+    return existing.promise as Promise<T>;
+  }
+  const controller = new AbortController();
+  const generation = projectCacheGenerationByKey.get(key) || 0;
+  const pending = {
+    promise: request(controller.signal),
+    prewarmOnly,
+    controller,
+    generation,
+  };
+  inFlightWarmByKey.set(key, pending);
+  try {
+    const result = await pending.promise as T;
+    if (
+      pending.controller.signal.aborted
+      || (projectCacheGenerationByKey.get(key) || 0) !== pending.generation
+    ) {
+      const error = new Error('Project attachment was cancelled.');
+      error.name = 'AbortError';
+      throw error;
+    }
+    return result;
+  } finally {
+    if (inFlightWarmByKey.get(key) === pending) inFlightWarmByKey.delete(key);
+  }
+}
+
+export function runProjectMetaSingleFlight<T>(
+  root: string | null | undefined,
+  endpoint: string,
+  fetcher: () => Promise<T>,
+): Promise<T> {
+  const rootKey = root ? getProjectCacheKey(root) : UNASSIGNED_PROJECT_KEY;
+  const metaKey = `${rootKey || UNASSIGNED_PROJECT_KEY}::${endpoint}`;
+  const existing = inFlightMetaByKey.get(metaKey);
+  if (existing) {
+    return existing as Promise<T>;
+  }
+  const promise = fetcher().finally(() => {
+    if (inFlightMetaByKey.get(metaKey) === promise) {
+      inFlightMetaByKey.delete(metaKey);
+    }
+  });
+  inFlightMetaByKey.set(metaKey, promise);
+  return promise;
+}
+
+export function evictGlobalProjectCache(root: string): void {
+  const key = getProjectCacheKey(root);
+  if (!key) return;
+  projectCacheGenerationByKey.set(key, (projectCacheGenerationByKey.get(key) || 0) + 1);
+  const pending = inFlightWarmByKey.get(key);
+  pending?.controller.abort();
+  inFlightWarmByKey.delete(key);
+  for (const metaKey of Array.from(inFlightMetaByKey.keys())) {
+    if (metaKey.startsWith(`${key}::`)) {
+      inFlightMetaByKey.delete(metaKey);
+    }
+  }
+  globalProjectCacheByKey.delete(key);
+}
+
+export function getProjectCacheGeneration(root: string): number {
+  return projectCacheGenerationByKey.get(getProjectCacheKey(root)) || 0;
+}
+
+export function dedupeSavedCodingProjects(projects: SavedCodingProject[]): SavedCodingProject[] {
+  const byKey = new Map<string, SavedCodingProject>();
+  for (const entry of projects) {
+    if (!isSavedCodingProject(entry)) continue;
+    const key = getProjectCacheKey(entry.root);
+    if (!key) continue;
+    const cleanRoot = canonicalProjectRoot(entry.root);
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, {
+        ...entry,
+        root: cleanRoot,
+      });
+    } else {
+      const keepNewer = entry.lastUsedAt > existing.lastUsedAt;
+      byKey.set(key, {
+        root: canonicalProjectRoot(keepNewer ? entry.root : existing.root),
+        name: (keepNewer ? entry.name : existing.name) || extractProjectName(entry.root),
+        addedAt: existing.addedAt && entry.addedAt
+          ? (existing.addedAt < entry.addedAt ? existing.addedAt : entry.addedAt)
+          : (existing.addedAt || entry.addedAt),
+        lastUsedAt: keepNewer ? entry.lastUsedAt : existing.lastUsedAt,
+      });
+    }
+  }
+  return Array.from(byKey.values());
+}
+
+export function sameProjectRoot(left: string | null | undefined, right: string | null | undefined): boolean {
+  if (!left || !right) return false;
+  return normalizeProjectRoot(left) === normalizeProjectRoot(right);
+}
+
+export function extractProjectName(root: string): string {
+  const clean = root.trim().replace(/[/\\]+$/, '');
+  return clean.split(/[\\/]/).filter(Boolean).pop() || clean || root;
+}
+
+function isSavedCodingProject(value: unknown): value is SavedCodingProject {
+  if (!value || typeof value !== 'object') return false;
+  const item = value as Partial<SavedCodingProject>;
+  return typeof item.root === 'string'
+    && item.root.trim().length > 0
+    && typeof item.name === 'string'
+    && typeof item.addedAt === 'string'
+    && typeof item.lastUsedAt === 'string';
+}
+
+export function readSavedCodingProjects(): SavedCodingProject[] {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(PROJECTS_KEY) || '[]');
+    if (!Array.isArray(parsed)) return [];
+    return dedupeSavedCodingProjects(parsed.filter(isSavedCodingProject));
+  } catch {
+    return [];
+  }
+}
+
+export function writeSavedCodingProjects(projects: SavedCodingProject[]): boolean {
+  try {
+    const deduped = dedupeSavedCodingProjects(projects).slice(0, MAX_SESSIONS);
+    writeAppState(PROJECTS_KEY, JSON.stringify(deduped));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function upsertSavedCodingProject(
+  projects: SavedCodingProject[],
+  root: string,
+  timestamp = new Date().toISOString(),
+  authoritativeRoot = false,
+): SavedCodingProject[] {
+  const cleanRoot = canonicalProjectRoot(root);
+  if (!cleanRoot) return projects;
+  const key = getProjectCacheKey(cleanRoot);
+  const dedupedProjects = dedupeSavedCodingProjects(projects);
+  const existingIndex = dedupedProjects.findIndex((project) => getProjectCacheKey(project.root) === key);
+  if (existingIndex >= 0) {
+    const existing = dedupedProjects[existingIndex];
+    const nextItem: SavedCodingProject = {
+      root: authoritativeRoot ? cleanRoot : existing.root,
+      name: authoritativeRoot ? extractProjectName(cleanRoot) : existing.name,
+      addedAt: existing.addedAt || timestamp,
+      lastUsedAt: timestamp,
+    };
+    const next = [...dedupedProjects];
+    next[existingIndex] = nextItem;
+    return next.slice(0, MAX_SESSIONS);
+  }
+  const nextItem: SavedCodingProject = {
+    root: cleanRoot,
+    name: extractProjectName(cleanRoot),
+    addedAt: timestamp,
+    lastUsedAt: timestamp,
+  };
+  return [...dedupedProjects, nextItem].slice(0, MAX_SESSIONS);
+}
+
+export function reorderSavedCodingProjects(
+  projects: SavedCodingProject[],
+  fromIndex: number,
+  toIndex: number,
+): SavedCodingProject[] {
+  if (
+    !Number.isInteger(fromIndex)
+    || !Number.isInteger(toIndex)
+    || fromIndex < 0
+    || toIndex < 0
+    || fromIndex >= projects.length
+    || toIndex >= projects.length
+    || fromIndex === toIndex
+  ) {
+    return projects;
+  }
+  const next = [...projects];
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved);
+  return next;
+}
+
+export function moveSavedCodingProject(
+  projects: SavedCodingProject[],
+  projectIdOrRoot: string,
+  direction: 'up' | 'down',
+): SavedCodingProject[] {
+  const key = getProjectCacheKey(projectIdOrRoot);
+  if (!key) return projects;
+  const currentIndex = projects.findIndex((project) => getProjectCacheKey(project.root) === key);
+  if (currentIndex < 0) return projects;
+  const targetIndex = direction === 'up' ? currentIndex - 1 : currentIndex + 1;
+  return reorderSavedCodingProjects(projects, currentIndex, targetIndex);
+}
+
+export function removeSavedCodingProject(
+  projects: SavedCodingProject[],
+  root: string,
+): SavedCodingProject[] {
+  const key = getProjectCacheKey(root);
+  return projects.filter((project) => getProjectCacheKey(project.root) !== key);
+}
+
+export function seedSavedCodingProjectsFromConversations(
+  projects: SavedCodingProject[],
+  conversations: CodingConversationState[],
+): SavedCodingProject[] {
+  const next = dedupeSavedCodingProjects(projects);
+  const seen = new Set(next.map((project) => getProjectCacheKey(project.root)));
+  for (const conversation of conversations) {
+    if (!conversation.projectRoot) continue;
+    const cleanRoot = canonicalProjectRoot(conversation.projectRoot);
+    if (!cleanRoot) continue;
+    const key = getProjectCacheKey(cleanRoot);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    next.push({
+      root: cleanRoot,
+      name: extractProjectName(cleanRoot),
+      addedAt: conversation.updatedAt,
+      lastUsedAt: conversation.updatedAt,
+    });
+  }
+  return next.slice(0, MAX_SESSIONS);
 }

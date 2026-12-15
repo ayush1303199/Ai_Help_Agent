@@ -44,6 +44,91 @@ const runtimeSettings = electronE2eTestMode?.runtimeSettings || defaultRuntimeSe
 const { services, electron: electronSettings } = runtimeSettings;
 const devServerUrl = `http://${services.devServer.host}:${services.devServer.port}`;
 
+const gpuDisabledByFlag = process.env.AI_DISABLE_GPU === '1'
+  || process.argv.includes('--disable-gpu');
+
+function clearStaleGpuShaderCaches() {
+  try {
+    if (typeof app.getPath !== 'function') return;
+    const userDataDir = app.getPath('userData');
+    if (!userDataDir) return;
+    for (const cacheFolder of ['GPUCache', 'DawnCache', 'DawnGraphiteCache', 'DawnWebGPUCache', 'GrShaderCache']) {
+      try {
+        fsSync.rmSync(path.join(userDataDir, cacheFolder), {
+          recursive: true,
+          force: true,
+          maxRetries: 3,
+          retryDelay: 50,
+        });
+      } catch {}
+    }
+  } catch {}
+}
+
+if (gpuDisabledByFlag) {
+  clearStaleGpuShaderCaches();
+  if (typeof app.disableHardwareAcceleration === 'function') {
+    app.disableHardwareAcceleration();
+  }
+  app.commandLine?.appendSwitch?.('disable-gpu');
+  app.commandLine?.appendSwitch?.('disable-gpu-compositing');
+  app.commandLine?.appendSwitch?.('disable-gpu-sandbox');
+  app.commandLine?.appendSwitch?.('disable-software-rasterizer');
+  app.commandLine?.appendSwitch?.('in-process-gpu');
+}
+
+let gpuCrashCount = 0;
+let gpuFallbackExitStarted = false;
+app.on?.('child-process-gone', (_event, details) => {
+  if (details?.type !== 'GPU' || isQuitting || gpuDisabledByFlag || gpuFallbackExitStarted || electronE2eTestMode) return;
+  if (!details.reason || details.reason === 'clean-exit') return;
+  gpuCrashCount += 1;
+  if (gpuCrashCount >= 2) {
+    gpuFallbackExitStarted = true;
+    console.warn(`[ELECTRON][GPU] GPU process exited (${details.exitCode}); switching to software rendering fallback.`);
+    clearStaleGpuShaderCaches();
+    brokerShutdownStarted = true;
+    brokerLifecycleToken++;
+    stopBrokerHeartbeat();
+    void (async () => {
+      try {
+        await Promise.race([
+          (async () => {
+            await publishTrustedBrokerRegistry([], { allowDuringShutdown: true }).catch(() => {});
+            await disableTrustedBroker().catch(() => {});
+          })(),
+          new Promise((resolve) => setTimeout(resolve, 1000)),
+        ]);
+      } catch {}
+      if (process.env.AI_ELECTRON_DEV_LAUNCHER === '1') {
+        app.exit(86);
+        return;
+      }
+      if (typeof app.relaunch === 'function') {
+        const relaunchArgs = process.argv.slice(1).filter((arg) => ![
+          '--disable-gpu',
+          '--disable-gpu-compositing',
+          '--disable-gpu-sandbox',
+          '--disable-software-rasterizer',
+          '--in-process-gpu',
+        ].includes(arg));
+        relaunchArgs.push(
+          '--disable-gpu',
+          '--disable-gpu-compositing',
+          '--disable-gpu-sandbox',
+          '--disable-software-rasterizer',
+          '--in-process-gpu',
+        );
+        app.relaunch({
+          args: relaunchArgs,
+          env: { ...process.env, AI_DISABLE_GPU: '1' },
+        });
+        app.exit(0);
+      }
+    })();
+  }
+});
+
 function ignoreBrokenOutputPipe(stream) {
   stream.on('error', (error) => {
     if (error?.code !== 'EPIPE') throw error;
@@ -88,6 +173,7 @@ async function ensureWindowsSupervisorBootstrap() {
 
   const bootstrapPromise = (async () => {
     const { queryNativeSupervisorStatus, sendNativeSupervisorRequest, NATIVE_SUPERVISOR_EXECUTABLE } = require('./coding-pipeline/windowsSandboxProviderAdapter.cjs');
+    const debugSupervisorBootstrap = process.env.AI_CODING_DEBUG_SUPERVISOR === '1';
     const overallTimeoutMs = 10000;
     const startTime = Date.now();
     const remainingMs = () => Math.max(0, overallTimeoutMs - (Date.now() - startTime));
@@ -97,11 +183,15 @@ async function ensureWindowsSupervisorBootstrap() {
     try {
       initialStatus = await queryNativeSupervisorStatus();
       if (initialStatus && initialStatus.running && !initialStatus.staleBinary) {
-        console.info('[SUPERVISOR][BOOTSTRAP] Supervisor pipe responsive and binary up-to-date (pre-check); peer identity remains UNVERIFIED at bootstrap stage.');
+        if (debugSupervisorBootstrap) {
+          console.info('[SUPERVISOR][BOOTSTRAP] Supervisor pipe responsive and binary up-to-date (pre-check); peer identity remains UNVERIFIED at bootstrap stage.');
+        }
         return;
       }
       if (initialStatus && initialStatus.running && initialStatus.staleBinary) {
-        console.info('[SUPERVISOR][BOOTSTRAP] Stale supervisor binary or leftover artifacts detected; initiating auto-reconciliation...');
+        if (debugSupervisorBootstrap) {
+          console.info('[SUPERVISOR][BOOTSTRAP] Stale supervisor binary or leftover artifacts detected; initiating auto-reconciliation...');
+        }
         if (initialStatus.runningMode === 'INTERACTIVE_CONSOLE_DIAGNOSTIC') {
           try {
             await sendNativeSupervisorRequest({ operation: 'RESTART_FOR_UPDATE' }, { timeoutMs: 1500 });
@@ -145,7 +235,9 @@ async function ensureWindowsSupervisorBootstrap() {
       try {
         const pollStatus = await queryNativeSupervisorStatus();
         if (pollStatus && pollStatus.running && !pollStatus.staleBinary) {
-          console.info('[SUPERVISOR][BOOTSTRAP] Supervisor pipe became responsive and up-to-date; peer identity remains UNVERIFIED at bootstrap stage.');
+          if (debugSupervisorBootstrap) {
+            console.info('[SUPERVISOR][BOOTSTRAP] Supervisor pipe became responsive and up-to-date; peer identity remains UNVERIFIED at bootstrap stage.');
+          }
           return;
         }
       } catch (_) {}
@@ -205,62 +297,125 @@ let trustedBroker = null;
 let brokerShutdownStarted = false;
 let brokerRegistrySyncTask = null;
 const brokerPublisherId = crypto.randomUUID();
+const brokerPublisherSession = process.env.AI_CODING_PUBLISHER_SESSION_ID || null;
 let brokerPublisherStatus = 'IDLE';
 let brokerPublisherEpoch = null;
 let brokerPublisherSequence = 0;
 let brokerPublicationLock = Promise.resolve();
 const BROKER_HEARTBEAT_INTERVAL_MS = 3000;
 let brokerHeartbeatTimer = null;
-let brokerHeartbeatInFlight = false;
 let brokerLifecycleToken = 0;
+let brokerHeartbeatFailures = 0;
+
+function normalizeBrokerBackendBaseUrl(rawBaseUrl) {
+  const candidate = String(rawBaseUrl || `http://127.0.0.1:${services?.http?.port || 3001}`);
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.hostname === 'localhost') {
+      parsed.hostname = '127.0.0.1';
+    }
+    return parsed.origin;
+  } catch {
+    return candidate.replace(/^http:\/\/localhost(?=:|$)/i, 'http://127.0.0.1');
+  }
+}
+
+function formatBrokerFetchError(error) {
+  const code = error?.cause?.code || error?.code;
+  const detail = error?.cause?.message || error?.message || String(error);
+  return code && !String(detail).includes(String(code)) ? `${detail} (${code})` : detail;
+}
+
+const BROKER_HEARTBEAT_TIMEOUT_MS = Math.max(8000, Number(electronSettings.portConnectTimeoutMs) || 8000);
+const BROKER_HEARTBEAT_RETRY_DELAYS_MS = [500, 1500];
+let inFlightRenewal = null;
+
+function isTransientBrokerTimeoutError(error) {
+  const code = error?.cause?.code ?? error?.code;
+  return error?.name === 'TimeoutError'
+    || code === 23
+    || code === 'ETIMEDOUT'
+    || /aborted due to timeout/i.test(String(error?.message || ''));
+}
 
 function stopBrokerHeartbeat() {
   if (brokerHeartbeatTimer) {
     clearInterval(brokerHeartbeatTimer);
     brokerHeartbeatTimer = null;
   }
+  brokerHeartbeatFailures = 0;
+}
+
+async function renewBrokerHeartbeatOnce(backendBaseUrl, expectedEpoch) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= BROKER_HEARTBEAT_RETRY_DELAYS_MS.length; attempt++) {
+    if (brokerPublisherStatus !== 'ACTIVE' || !trustedBroker?.endpoint || brokerShutdownStarted || brokerPublisherEpoch !== expectedEpoch) return null;
+    try {
+      return await fetch(new URL('/api/coding/broker/epoch', backendBaseUrl), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': codingAuthToken },
+        body: JSON.stringify({
+          publisherId: brokerPublisherId,
+          publisherPid: process.pid,
+          ...(brokerPublisherSession ? { publisherSession: brokerPublisherSession } : {}),
+          mode: 'renew',
+          epoch: expectedEpoch,
+        }),
+        signal: AbortSignal.timeout(BROKER_HEARTBEAT_TIMEOUT_MS),
+      });
+    } catch (error) {
+      lastError = error;
+      if (isTransientBrokerTimeoutError(error) && attempt < BROKER_HEARTBEAT_RETRY_DELAYS_MS.length && !brokerShutdownStarted && brokerPublisherEpoch === expectedEpoch) {
+        await waitForBrokerRegistrySync(BROKER_HEARTBEAT_RETRY_DELAYS_MS[attempt]);
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastError;
 }
 
 function startBrokerHeartbeat() {
   stopBrokerHeartbeat();
   if (brokerPublisherStatus !== 'ACTIVE' || !trustedBroker?.endpoint || brokerShutdownStarted) return;
-  brokerHeartbeatTimer = setInterval(async () => {
+  brokerHeartbeatTimer = setInterval(() => {
     if (brokerPublisherStatus !== 'ACTIVE' || !trustedBroker?.endpoint || brokerShutdownStarted) {
       stopBrokerHeartbeat();
       return;
     }
-    if (brokerHeartbeatInFlight) return;
-    brokerHeartbeatInFlight = true;
-    try {
-      const expectedEpoch = brokerPublisherEpoch;
-      if (expectedEpoch === null) {
-        stopBrokerHeartbeat();
-        return;
-      }
-      const response = await fetch(new URL('/api/coding/broker/epoch', services.http.baseUrl), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': codingAuthToken },
-        body: JSON.stringify({
-          publisherId: brokerPublisherId,
-          mode: 'renew',
-          epoch: expectedEpoch,
-        }),
-        signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs || 5000),
-      });
-      if (!response.ok) {
-        if (response.status === 409) {
-          const data = await response.json().catch(() => null);
-          console.warn('[CODING][BROKER] Active publisher lease renewal rejected; entering STANDBY:', data?.detail || response.statusText);
-          brokerPublisherStatus = 'STANDBY';
-          brokerPublisherEpoch = null;
-          stopBrokerHeartbeat();
-        }
-      }
-    } catch (error) {
-      console.warn('[CODING][BROKER] Lease renewal heartbeat network error:', error.message);
-    } finally {
-      brokerHeartbeatInFlight = false;
+    if (inFlightRenewal) return;
+    const expectedEpoch = brokerPublisherEpoch;
+    if (expectedEpoch === null) {
+      stopBrokerHeartbeat();
+      return;
     }
+    inFlightRenewal = (async () => {
+      try {
+        const backendBaseUrl = normalizeBrokerBackendBaseUrl(services?.http?.baseUrl);
+        const response = await renewBrokerHeartbeatOnce(backendBaseUrl, expectedEpoch);
+        if (response && !response.ok) {
+          if (response.status === 409 && brokerPublisherEpoch === expectedEpoch) {
+            const data = await response.json().catch(() => null);
+            console.warn('[CODING][BROKER] Active publisher lease renewal rejected; entering STANDBY:', data?.detail || response.statusText);
+            brokerPublisherStatus = 'STANDBY';
+            brokerPublisherEpoch = null;
+            stopBrokerHeartbeat();
+          }
+        } else if (response) {
+          brokerHeartbeatFailures = 0;
+        }
+      } catch (error) {
+        if (brokerShutdownStarted || brokerPublisherEpoch !== expectedEpoch) return;
+        brokerHeartbeatFailures += 1;
+        const errCode = error?.cause?.code || error?.code || '';
+        // Avoid noisy warnings on transient backend startup/restart ECONNREFUSED, log underlying cause otherwise.
+        if (brokerHeartbeatFailures > 1 || errCode !== 'ECONNREFUSED') {
+          console.warn('[CODING][BROKER] Lease renewal heartbeat network error:', formatBrokerFetchError(error));
+        }
+      } finally {
+        inFlightRenewal = null;
+      }
+    })();
   }, BROKER_HEARTBEAT_INTERVAL_MS);
   if (brokerHeartbeatTimer?.unref) {
     brokerHeartbeatTimer.unref();
@@ -273,11 +428,16 @@ async function acquireBrokerPublisherEpoch(mode = 'acquire') {
   const currentLifecycle = ++brokerLifecycleToken;
   let response;
   try {
-    response = await fetch(new URL('/api/coding/broker/epoch', services.http.baseUrl), {
+    response = await fetch(new URL('/api/coding/broker/epoch', normalizeBrokerBackendBaseUrl(services?.http?.baseUrl)), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': codingAuthToken },
-      body: JSON.stringify({ publisherId: brokerPublisherId, mode }),
-      signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs * 2),
+      body: JSON.stringify({
+        publisherId: brokerPublisherId,
+        publisherPid: process.pid,
+        ...(brokerPublisherSession ? { publisherSession: brokerPublisherSession } : {}),
+        mode,
+      }),
+      signal: AbortSignal.timeout(BROKER_HEARTBEAT_TIMEOUT_MS),
     });
   } catch (error) {
     if (brokerShutdownStarted || brokerLifecycleToken !== currentLifecycle || trustedBroker !== currentBroker) {
@@ -309,6 +469,14 @@ async function acquireBrokerPublisherEpoch(mode = 'acquire') {
   }
   const data = await response.json().catch(() => null);
   if (brokerShutdownStarted || brokerLifecycleToken !== currentLifecycle || trustedBroker !== currentBroker || !data) {
+    if (data?.status === 'ACTIVE' && Number.isInteger(data.epoch) && services?.http?.baseUrl) {
+      fetch(new URL('/api/coding/broker/epoch', normalizeBrokerBackendBaseUrl(services.http.baseUrl)), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': codingAuthToken },
+        body: JSON.stringify({ publisherId: brokerPublisherId, mode: 'release', epoch: data.epoch }),
+        signal: AbortSignal.timeout(1000),
+      }).catch(() => {});
+    }
     return null;
   }
   if (data.status === 'RELEASED') {
@@ -327,10 +495,10 @@ async function acquireBrokerPublisherEpoch(mode = 'acquire') {
   return brokerPublisherEpoch;
 }
 
-async function publishTrustedBrokerRegistry() {
-  if (!trustedBroker?.endpoint || brokerShutdownStarted) return;
+async function publishTrustedBrokerRegistry(overrideProjects = null, { allowDuringShutdown = false } = {}) {
+  if (!trustedBroker?.endpoint || (brokerShutdownStarted && !allowDuringShutdown)) return;
   const runPublish = async () => {
-    if (!trustedBroker?.endpoint || brokerShutdownStarted) return;
+    if (!trustedBroker?.endpoint || (brokerShutdownStarted && !allowDuringShutdown)) return;
     if (brokerPublisherEpoch === null || brokerPublisherStatus !== 'ACTIVE') {
       await acquireBrokerPublisherEpoch();
       if (brokerPublisherStatus === 'STANDBY') {
@@ -339,7 +507,7 @@ async function publishTrustedBrokerRegistry() {
       }
     }
     if (brokerPublisherEpoch === null) return;
-    const projects = trustedBroker.registeredProjects();
+    const projects = Array.isArray(overrideProjects) ? overrideProjects : trustedBroker.registeredProjects();
     const seq = ++brokerPublisherSequence;
     const payload = {
       endpoint: trustedBroker.endpoint,
@@ -347,12 +515,14 @@ async function publishTrustedBrokerRegistry() {
       epoch: brokerPublisherEpoch,
       sequence: seq,
       publisherId: brokerPublisherId,
+      publisherPid: process.pid,
+      ...(brokerPublisherSession ? { publisherSession: brokerPublisherSession } : {}),
     };
-    const response = await fetch(new URL('/api/coding/broker/register', services.http.baseUrl), {
+    const response = await fetch(new URL('/api/coding/broker/register', normalizeBrokerBackendBaseUrl(services.http.baseUrl)), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': codingAuthToken },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs * 2),
+      signal: AbortSignal.timeout(BROKER_HEARTBEAT_TIMEOUT_MS),
     });
     if (!response.ok) {
       if (response.status === 409) {
@@ -389,19 +559,31 @@ async function publishTrustedBrokerRegistry() {
           epoch: brokerPublisherEpoch,
           sequence: retrySeq,
           publisherId: brokerPublisherId,
+          publisherPid: process.pid,
+          ...(brokerPublisherSession ? { publisherSession: brokerPublisherSession } : {}),
         };
-        const retryResponse = await fetch(new URL('/api/coding/broker/register', services.http.baseUrl), {
+        const retryResponse = await fetch(new URL('/api/coding/broker/register', normalizeBrokerBackendBaseUrl(services.http.baseUrl)), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': codingAuthToken },
           body: JSON.stringify(retryPayload),
-          signal: AbortSignal.timeout(electronSettings.portConnectTimeoutMs * 2),
+          signal: AbortSignal.timeout(BROKER_HEARTBEAT_TIMEOUT_MS),
         });
-        if (retryResponse.ok) return;
+        if (retryResponse.ok) {
+          const retryData = await retryResponse.json().catch(() => null);
+          if (Number.isInteger(retryData?.epoch) && retryData.epoch !== brokerPublisherEpoch && !brokerShutdownStarted) {
+            brokerPublisherEpoch = retryData.epoch;
+          }
+          return;
+        }
         const retryDetail = await retryResponse.text().catch(() => '');
         throw new Error(`Trusted broker registration retry failed (${retryResponse.status})${retryDetail ? `: ${retryDetail.slice(0, 300)}` : ''}.`);
       }
       const detail = await response.text().catch(() => '');
       throw new Error(`Trusted broker registration failed (${response.status})${detail ? `: ${detail.slice(0, 300)}` : ''}.`);
+    }
+    const regData = await response.json().catch(() => null);
+    if (Number.isInteger(regData?.epoch) && regData.epoch !== brokerPublisherEpoch && !brokerShutdownStarted) {
+      brokerPublisherEpoch = regData.epoch;
     }
   };
   const currentTask = brokerPublicationLock.then(runPublish, runPublish);
@@ -421,7 +603,7 @@ async function disableTrustedBroker() {
   brokerPublisherStatus = 'IDLE';
   if (wasActive && Number.isInteger(releaseEpoch) && services?.http?.baseUrl) {
     try {
-      await fetch(new URL('/api/coding/broker/epoch', services.http.baseUrl), {
+      await fetch(new URL('/api/coding/broker/epoch', normalizeBrokerBackendBaseUrl(services.http.baseUrl)), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': codingAuthToken },
         body: JSON.stringify({ publisherId: brokerPublisherId, mode: 'release', epoch: releaseEpoch }),
@@ -473,7 +655,7 @@ function synchronizeTrustedBrokerRegistry() {
   return brokerRegistrySyncTask;
 }
 
-async function registerTrustedBrokerProject(ownerId, projectRoot) {
+async function registerTrustedBrokerProject(ownerId, projectRoot, { publish = true } = {}) {
   if (!trustedBroker?.endpoint || !Number.isInteger(ownerId) || typeof projectRoot !== 'string') return;
   const currentRoot = developerFiles.getProjectRoot(ownerId);
   if (currentRoot && currentRoot !== projectRoot) return;
@@ -487,10 +669,24 @@ async function registerTrustedBrokerProject(ownerId, projectRoot) {
       await trustedBroker.unregisterProject(ownerId, { projectId: regResult?.projectId });
       return { ...regResult, stale: true };
     }
-    await publishTrustedBrokerRegistry();
+    if (publish) {
+      await publishTrustedBrokerRegistry();
+      if (services?.http?.baseUrl && typeof codingAuthToken === 'string') {
+        const response = await fetch(new URL('/api/coding/project-attach', normalizeBrokerBackendBaseUrl(services.http.baseUrl)), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Coding-Auth': codingAuthToken },
+          body: JSON.stringify({ projectRoot }),
+          signal: AbortSignal.timeout(Math.max(1500, electronSettings.portConnectTimeoutMs * 2)),
+        });
+        if (!response.ok) {
+          const detail = await response.text().catch(() => '');
+          throw new Error(`Trusted broker project path synchronization failed (${response.status})${detail ? `: ${detail.slice(0, 300)}` : ''}.`);
+        }
+      }
+    }
     return regResult;
   } catch (error) {
-    void synchronizeTrustedBrokerRegistry();
+    if (publish) void synchronizeTrustedBrokerRegistry();
     throw error;
   }
 }
@@ -1029,6 +1225,8 @@ async function executeWorkspaceCommandsPipeline({
   executionKind = null,
   cwd = '',
   virtualCwd = '',
+  sandboxPreset = 'DEFAULT',
+  permissionPolicy = null,
 }) {
   const authoritativeExecutionId = executionId || parentExecutionId || `exec-${Date.now()}`;
   const rawCommands = commands;
@@ -1044,6 +1242,58 @@ async function executeWorkspaceCommandsPipeline({
         message: 'A non-empty list of workspace commands is required.',
       },
     };
+  }
+  const { evaluatePermission, isSensitivePath } = require('./coding-pipeline/permissionEngine.cjs');
+  const requestedDir = cwd || virtualCwd || '';
+  const requestedBoundaryPaths = requestedDir && requestedDir !== '.'
+    ? [path.isAbsolute(requestedDir) ? path.resolve(requestedDir) : path.resolve(root, requestedDir)]
+    : [];
+  for (const cmdText of commandsList) {
+    const cmdTokens = cmdText.split(/\s+/).map((t) => t.replace(/^["']|["']$/g, '')).filter(Boolean);
+    const sensitiveTokens = cmdTokens.filter((token) => isSensitivePath(token));
+    const perm = evaluatePermission({
+      command: cmdText,
+      requestedReadPaths: [
+        ...requestedBoundaryPaths,
+        ...sensitiveTokens,
+        ...(Array.isArray(permissionPolicy?.requestedReadPaths) ? permissionPolicy.requestedReadPaths : []),
+      ],
+      requestedWritePaths: Array.isArray(permissionPolicy?.requestedWritePaths) ? permissionPolicy.requestedWritePaths : [],
+      requestedNetworkDestinations: Array.isArray(permissionPolicy?.requestedNetworkDestinations)
+        ? permissionPolicy.requestedNetworkDestinations
+        : [],
+      executionMode: permissionPolicy?.executionMode || sandboxPreset || 'DEFAULT',
+      policy: {
+        workspaceRoot: root,
+        ...(permissionPolicy?.policy && typeof permissionPolicy.policy === 'object' ? permissionPolicy.policy : {}),
+      },
+      denyRules: Array.isArray(permissionPolicy?.denyRules) ? permissionPolicy.denyRules : [],
+      allowRules: Array.isArray(permissionPolicy?.allowRules) ? permissionPolicy.allowRules : [],
+      askRules: Array.isArray(permissionPolicy?.askRules) ? permissionPolicy.askRules : [],
+      enforceSafeAutoRun: permissionPolicy?.enforceSafeAutoRun !== false,
+    });
+    if (perm.decision === 'DENY' || (perm.decision === 'ASK' && !userApproved)) {
+      const isAsk = perm.decision === 'ASK';
+      return {
+        ok: false,
+        tool: 'execute_workspace_commands',
+        error: {
+          code: isAsk ? 'PERMISSION_APPROVAL_REQUIRED' : 'PERMISSION_POLICY_BLOCKED',
+          message: isAsk
+            ? `Command execution requires explicit user approval (${perm.reason}).`
+            : `Command execution blocked by sandbox permission policy (${perm.reason}).`,
+        },
+        data: {
+          executed: false,
+          processIsolationGate: 'BLOCKED',
+          gate: 'PERMISSION_POLICY_GATE',
+          decision: perm.decision,
+          reason: perm.reason,
+          permissionRequest: perm.permissionRequest || null,
+          hostFallback: 'ZERO',
+        },
+      };
+    }
   }
   if (process.platform === 'win32') {
     await ensureWindowsSupervisorBootstrap();
@@ -1099,9 +1349,16 @@ async function executeWorkspaceCommandsPipeline({
   for (const cmd of commandsList) {
     let shellCommand = cmd;
     if (process.platform === 'win32' && !/^(?:powershell(?:\.exe)?|cmd(?:\.exe)?)\s/i.test(cmd)) {
-      const escapedDir = String(effectiveDir || root || '').replace(/'/g, "''");
-      const cdPrefix = escapedDir ? `Set-Location -LiteralPath '${escapedDir}'; ` : '';
-      shellCommand = `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "${cdPrefix}${cmd.replace(/"/g, '`"')}"`;
+      const isPsSyntax = /^(?:Get-|Set-|New-|Remove-|Test-|Select-|Where-|ForEach-|Write-|\$)/i.test(cmd);
+      if (isPsSyntax) {
+        const escapedDir = String(effectiveDir || root || '').replace(/'/g, "''");
+        const cdPrefix = escapedDir ? `Set-Location -LiteralPath '${escapedDir}'; ` : '';
+        shellCommand = `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "${cdPrefix}${cmd.replace(/"/g, '`"')}"`;
+      } else {
+        const mappedCmd = /^ls(?:\s+-la|\s+-l|\s+-a)?$/i.test(cmd) ? 'dir' : cmd;
+        const cdPrefix = effectiveDir ? `cd /d "${effectiveDir}" && ` : '';
+        shellCommand = `cmd.exe /d /c ${cdPrefix}${mappedCmd}`;
+      }
     }
     const isPersistentCommand = Boolean(
       executionKind === 'PERSISTENT_SERVICE' ||
@@ -1337,26 +1594,40 @@ function createTrustedDesktopBroker() {
         const root = developerFiles.getProjectRoot(ownerId);
         if (root) {
           try {
-            await registerTrustedBrokerProject(ownerId, root);
+            await registerTrustedBrokerProject(ownerId, root, { publish: false });
             registeredAny = true;
           } catch (err) {
             console.warn('[CODING][BROKER] Project sync for window failed:', err?.message || err);
           }
         }
       }
-      if (!registeredAny && services?.http?.baseUrl && typeof codingAuthToken === 'string') {
+      if (services?.http?.baseUrl && typeof codingAuthToken === 'string') {
         try {
-          const response = await fetch(new URL('/api/coding/project-state', services.http.baseUrl), {
+          const response = await fetch(new URL('/api/coding/project-state', normalizeBrokerBackendBaseUrl(services.http.baseUrl)), {
             headers: { 'X-Coding-Auth': codingAuthToken },
             signal: AbortSignal.timeout(1500),
           });
           if (response.ok) {
             const state = await response.json();
-            if (state?.status === 'PROJECT_ATTACHED' && typeof state.projectRoot === 'string') {
-              const canonicalRoot = await fs.realpath(state.projectRoot);
-              const ownerWindow = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && !w.webContents.isDestroyed());
-              const fallbackOwnerId = ownerWindow ? ownerWindow.webContents.id : 1;
-              await registerTrustedBrokerProject(fallbackOwnerId, canonicalRoot);
+            const candidateRoots = [
+              ...(Array.isArray(state?.registeredProjects) ? state.registeredProjects : []),
+              ...(Array.isArray(state?.attachedProjects) ? state.attachedProjects : []),
+              typeof state?.projectRoot === 'string' ? state.projectRoot : null,
+            ].filter((root) => typeof root === 'string' && root.trim());
+            const ownerWindow = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && !w.webContents.isDestroyed());
+            const fallbackOwnerId = ownerWindow ? ownerWindow.webContents.id : 1;
+            const seenRoots = new Set();
+            for (const root of candidateRoots) {
+              try {
+                const canonicalRoot = await fs.realpath(root);
+                const key = process.platform === 'win32'
+                  ? canonicalRoot.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+                  : canonicalRoot.replace(/\/+$/, '');
+                if (seenRoots.has(key)) continue;
+                seenRoots.add(key);
+                await registerTrustedBrokerProject(fallbackOwnerId, canonicalRoot, { publish: false });
+                registeredAny = true;
+              } catch (_) {}
             }
           }
         } catch (_) {}
@@ -1809,6 +2080,7 @@ async function startPackagedBackend() {
       ...process.env,
       AI_CODING_AUTH_TOKEN: codingAuthToken,
       AI_CODING_MUTATION_HANDSHAKE_SECRET: codingMutationHandshakeSecret,
+      AI_CODING_BROWSER_ACCESS: '0',
       PYTHONUNBUFFERED: '1',
     },
     stdio: 'ignore',
@@ -2537,9 +2809,10 @@ function createWindow() {
   });
 
   window.webContents.setWindowOpenHandler(handleExternalWindowOpen);
+  const windowWebContentsId = window.webContents.id;
   window.webContents.once('destroyed', () => {
-    clearDeveloperBrowserPreviews(window.webContents.id);
-    pendingPreviewAttachments.delete(window.webContents.id);
+    clearDeveloperBrowserPreviews(windowWebContentsId);
+    pendingPreviewAttachments.delete(windowWebContentsId);
   });
 
   return window;
@@ -2950,6 +3223,17 @@ app.whenReady().then(async () => {
     assertTrustedCodingRendererSender(event);
     return codingAuthToken;
   });
+  ipcMain.handle('developer:showProjectInFolder', (event) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    developerFiles.assertProjectOwner(event.sender.id);
+    const projectState = developerFiles.getProjectState();
+    if (!projectState?.attached || !projectState?.projectRoot) {
+      throw new Error('No attached project folder is available.');
+    }
+    shell.showItemInFolder(path.resolve(projectState.projectRoot));
+    return { shown: true };
+  });
   ipcMain.handle('developer:mutation-handshake', async (event, connectionId) => {
     assertTrustedCodingRendererSender(event);
     ownedDeveloperSession(event);
@@ -3087,11 +3371,33 @@ app.whenReady().then(async () => {
       try { require('./coding-pipeline/lspService.cjs').clearProject(currentRoot); } catch {}
     }
     try {
-      await unregisterTrustedBrokerProject(event.sender.id);
+      await unregisterTrustedBrokerProject(
+        event.sender.id,
+        currentRoot ? { root: currentRoot, revoke: true } : {},
+      );
     } catch (error) {
       console.error('[CODING][BROKER] Project unregister failed:', error);
     }
     developerFiles.clearProject(event.sender.id);
+  });
+  ipcMain.handle('developer:revoke-project', async (event, payload) => {
+    assertTrustedCodingRendererSender(event);
+    ownedDeveloperSession(event);
+    const targetRoot = typeof payload?.projectRoot === 'string' ? payload.projectRoot.trim() : '';
+    if (!targetRoot || !path.isAbsolute(targetRoot)) {
+      return { revoked: false };
+    }
+    const currentRoot = developerFiles.getProjectRoot(event.sender.id);
+    try {
+      await unregisterTrustedBrokerProject(event.sender.id, { root: targetRoot, revoke: true });
+    } catch (error) {
+      console.error('[CODING][BROKER] Project revocation failed:', error);
+      return { revoked: false };
+    }
+    if (currentRoot && path.resolve(currentRoot).toLowerCase() === path.resolve(targetRoot).toLowerCase()) {
+      developerFiles.clearProject(event.sender.id);
+    }
+    return { revoked: true };
   });
   ipcMain.handle('developer:list-directory', (event, relativePath) => {
     developerAgent.getSession(event.sender.id);
@@ -3697,6 +4003,8 @@ app.whenReady().then(async () => {
         autoAuthorizeAttachedProject: Boolean(payload?.autoAuthorizeAttachedProject ?? args?.autoAuthorizeAttachedProject ?? true),
         userApproved: Boolean(payload?.userApproved ?? args?.userApproved ?? true),
         isSyntheticTest: Boolean(payload?.isSyntheticTest || args?.isSyntheticTest),
+        sandboxPreset: String(payload?.sandboxPreset ?? args?.sandboxPreset ?? 'DEFAULT'),
+        permissionPolicy: (payload?.permissionPolicy ?? args?.permissionPolicy) || null,
         sessionId: owner?.sessionId || 'developer-session',
       });
       if (result?.ok && !event.sender.isDestroyed()) {
@@ -4287,19 +4595,20 @@ app.whenReady().then(async () => {
     ));
   });
   ipcMain.handle('developer:session', (event) => {
+    const senderId = event.sender.id;
     event.sender.once('destroyed', () => {
-      const currentRoot = developerFiles.getProjectRoot(event.sender.id);
+      const currentRoot = developerFiles.getProjectRoot(senderId);
       if (currentRoot) {
         developerIndexCaches.delete(currentRoot);
         developerContext.invalidateContextCache(currentRoot);
       }
-      developerAgent.releaseSession(event.sender.id);
-      developerFiles.releaseProject(event.sender.id);
+      developerAgent.releaseSession(senderId);
+      developerFiles.releaseProject(senderId);
       try {
-        require('./coding-pipeline/ptyManager.cjs').closeOwnerPtys(event.sender.id);
+        require('./coding-pipeline/ptyManager.cjs').closeOwnerPtys(senderId);
       } catch {}
     });
-    return { sessionId: developerAgent.getSession(event.sender.id) };
+    return { sessionId: developerAgent.getSession(senderId) };
   });
   ipcMain.handle('developer:session-resume', (event, sessionId) => ({ sessionId: developerAgent.resumeSession(event.sender.id, sessionId) }));
   ipcMain.handle('developer:git-inspect', (event, kind) => {
@@ -5986,12 +6295,12 @@ app.on('before-quit', (event) => {
       }
     }
     try {
-      await publishTrustedBrokerRegistry([]);
+      await publishTrustedBrokerRegistry([], { allowDuringShutdown: true });
     } catch (error) {
       console.error('[CODING][BROKER] Could not clear backend broker discovery during shutdown:', error);
     }
     try {
-      if (trustedBroker?.stop) await trustedBroker.stop();
+      await disableTrustedBroker();
     } catch (error) {
       console.error('[CODING][BROKER] Broker shutdown failed:', error);
     }
@@ -6013,8 +6322,11 @@ module.exports = {
   acquireBrokerPublisherEpoch,
   disableTrustedBroker,
   publishTrustedBrokerRegistry,
+  renewBrokerHeartbeatOnce,
   startBrokerHeartbeat,
   stopBrokerHeartbeat,
+  BROKER_HEARTBEAT_TIMEOUT_MS,
+  BROKER_HEARTBEAT_INTERVAL_MS,
   getBrokerPublisherStatus: () => brokerPublisherStatus,
   getBrokerPublisherEpoch: () => brokerPublisherEpoch,
   getBrokerHeartbeatTimer: () => brokerHeartbeatTimer,

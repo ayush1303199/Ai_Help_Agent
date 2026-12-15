@@ -1,12 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Copy, Folder, FolderPlus, GripVertical, ListFilter, Loader2, MoreVertical, Paperclip, Pencil, Plus, Search, ThumbsDown, ThumbsUp, Trash2, Undo2, X } from 'lucide-react';
 import { runtimeConfig } from '../../config/runtimeConfig';
-import type { CodingConversationState, CodingPatchRecord, CodingPreference } from './codingSessionStore';
-import { codingFetch, type CodingActivity, type CodingActivityMessage, type CodingProviderRecovery } from './codingTransport';
+import {
+  extractProjectName,
+  formatAntigravityTaskTitle,
+  getGlobalProjectCacheEntry,
+  isGlobalProjectCacheFresh,
+  normalizeProjectRoot,
+  runProjectMetaSingleFlight,
+  sameProjectRoot,
+  updateGlobalProjectCacheEntry,
+  type CodingConversationState,
+  type CodingImageAttachment,
+  type CodingPatchRecord,
+  type CodingPreference,
+  type CodingProjectRunStatus,
+  type SavedCodingProject,
+} from './codingSessionStore';
+import { codingFetch, type CodingActivity, type CodingActivityMessage, type CodingProviderRecovery, type TeamworkIntegrityMode } from './codingTransport';
 import type { DeveloperDiffFile } from './codingDiff';
+import { TeamworkProgressPanel, type TeamworkRunUiState } from './TeamworkProgressPanel';
 import { InlineProposalActionCard } from './InlineProposalActionCard';
 import { CodingExecutionSettingsControl } from './CodingExecutionSettingsControl';
 import type { CodingExecutionSettings } from './codingExecutionSettings';
-import { ProjectFileTreeExplorer } from './ProjectFileTreeExplorer';
+import { evictProjectFileTreeCache, ProjectFileTreeExplorer, prewarmWorkspaceFileTrees } from './ProjectFileTreeExplorer';
+import { openProjectInExplorer } from './workspaceProjectApi';
 import { WorkspaceTerminalPanel } from './WorkspaceTerminalPanel';
 import { TaskActivityPanel } from './TaskActivityPanel';
 import { ClarificationActionCard } from './ClarificationActionCard';
@@ -18,8 +36,15 @@ import { WorkspaceFileViewerPanel } from './workspace/viewer/WorkspaceFileViewer
 import { WorkspaceReviewDiffPanel } from './workspace/review/WorkspaceReviewDiffPanel';
 import { WorkspaceBrowserPreviewPanel } from './workspace/browser/WorkspaceBrowserPreviewPanel';
 import { WorkspaceProblemsPanel } from './workspace/problems/WorkspaceProblemsPanel';
+import { CodingAgentInbox } from './CodingAgentInbox';
+import type { CodingInboxTaskItem } from './useCodingAgentController';
 import { WorkspaceDebugPanel } from './workspace/debug/WorkspaceDebugPanel';
-import { ProjectMemoryScratchpadSection } from './ProjectMemoryScratchpadSection';
+import { WorkspaceMemoryPanel } from './WorkspaceMemoryPanel';
+import {
+  WorkspaceArtifactsPanel,
+  type CodingArtifact,
+  type InlineReviewComment,
+} from './workspace/artifacts/WorkspaceArtifactsPanel';
 
 type WorkspaceResolution = 'UPDATE_AND_INTEGRATE' | 'REPLACE_TARGETS' | 'KEEP_AND_SCAFFOLD';
 
@@ -63,6 +88,8 @@ function codingActivityLabel(item: CodingActivity): string {
     if (item.action.tool === 'proposal_transaction') return 'Proposal transaction';
     if (item.action.tool === 'proposal_apply') return 'Applying approved proposal';
     if (item.action.tool === 'rollback') return 'Restoring approved snapshot';
+    if (item.action.tool === 'call_mcp_tool') return 'MCP';
+    if (item.action.tool === 'list_mcp_tools') return 'Listed MCP tools';
     if (item.action.tool === 'delegate_subagent') return 'Specialist delegation';
     if (item.action.tool === 'save_memory') return 'Saved project memory';
     if (item.action.tool === 'read_memory') return 'Read project memory';
@@ -76,6 +103,12 @@ function codingActivityLabel(item: CodingActivity): string {
     case 'INSPECTING_SYMBOL': return 'Inspected symbol';
     case 'TRACING_CALLER': return 'Traced references';
     case 'VERIFYING':
+      if (item.action.tool === 'verify_in_browser') {
+        if (item.status === 'STARTED') return 'Verifying browser';
+        const cCount = Number((item.result as { consoleErrorCount?: unknown } | undefined)?.consoleErrorCount ?? 0);
+        const hCount = Number((item.result as { httpErrorCount?: unknown } | undefined)?.httpErrorCount ?? 0);
+        return `Verified browser (${cCount} console errors, ${hCount} HTTP errors)`;
+      }
       if (item.action.tool === 'verify_browser_route') {
         return item.status === 'STARTED' ? 'Verifying local route' : 'Verified browser route';
       }
@@ -115,29 +148,6 @@ function codingActivityLabel(item: CodingActivity): string {
   }
 }
 
-function codingActivityIcon(item: CodingActivity): string {
-  if (!('event' in item)) return '🧠';
-  switch (item.activityType) {
-    case 'SEARCHING':
-      if (item.action.tool === 'web_search') return '🌍';
-      return item.action.tool === 'research_docs' ? '📚' : '🔍';
-    case 'READING_FILE': return '📄';
-    case 'DISCOVERING_REPOSITORY': return '📁';
-    case 'INSPECTING_SYMBOL': return '🏷️';
-    case 'TRACING_CALLER': return '🔗';
-    case 'VERIFYING': return item.action.tool === 'verify_browser_route' ? '🌐' : '⚡';
-    case 'INSPECTING_DATABASE': return '🗄️';
-    case 'PROPOSAL': return '✏️';
-    case 'TOOL':
-      if (item.action.tool === 'proposal_apply') return '✏️';
-      if (item.action.tool === 'rollback') return '↩️';
-      if (item.action.tool === 'delegate_subagent') return '🤖';
-      if (item.action.tool === 'save_memory' || item.action.tool === 'read_memory') return '📝';
-      return '🛠️';
-    default: return '⚙️';
-  }
-}
-
 function codingActivityStatus(item: Extract<CodingActivity, { event: 'activity_event' }>) {
   switch (item.status) {
     case 'STARTED': return { icon: '●', label: 'Running', className: 'text-sky-300' };
@@ -174,12 +184,34 @@ function isLoopbackPreviewUrl(value: string): boolean {
   }
 }
 
-function CodingActivityEntry({ item }: { item: CodingActivity }) {
+function getFileExtensionBadge(filePath?: string): string | null {
+  if (!filePath || filePath === '.' || filePath.endsWith('/')) return null;
+  const base = filePath.split(/[\\/]/).pop() || '';
+  const dotIdx = base.lastIndexOf('.');
+  if (dotIdx <= 0 || dotIdx === base.length - 1) return null;
+  return base.slice(dotIdx + 1).toUpperCase().slice(0, 5);
+}
+
+function formatWorkedDuration(ms: number): string {
+  const totalSec = Math.max(1, Math.round(ms / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}m ${secs}s`;
+}
+
+function CodingActivityEntry({
+  item,
+  onOpenFileAtLine,
+}: {
+  item: CodingActivity;
+  onOpenFileAtLine?: (filePath: string, line?: number) => void | Promise<void>;
+}) {
   if (!('event' in item)) {
-    return <div className="flex items-start gap-2 rounded-md border border-slate-800/80 bg-slate-900/40 px-2.5 py-1.5 text-[11px] text-slate-400">
-      <span className="shrink-0" aria-hidden="true">🧠</span>
+    return <div className="flex items-start gap-2 py-1 pl-1 text-[11px] text-slate-400">
+      <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-slate-600" aria-hidden="true" />
       <div className="min-w-0 flex-1">
-        <span className="mr-2 font-semibold text-slate-400">{codingActivityLabel(item)}</span>
+        <span className="mr-1.5 font-medium text-slate-300">{codingActivityLabel(item)}</span>
         <span>{item.message}</span>
         {item.plan && <div className="ml-2 mt-1 border-l border-slate-700 pl-2">
           <p>{String(item.plan.goal || '')}</p>
@@ -192,129 +224,143 @@ function CodingActivityEntry({ item }: { item: CodingActivity }) {
   }
 
   const result = item.result;
-  const startLine = item.action.startLine ?? result?.startLine;
-  const endLine = item.action.endLine ?? result?.endLine;
-  const lineRangeStr = startLine && endLine ? ` — lines ${startLine}–${endLine}` : startLine ? ` — line ${startLine}` : '';
-  const displayTarget = item.action.target
-    ? `${item.action.target}${lineRangeStr}`
-    : (result?.paths && result.paths.length === 1 && lineRangeStr)
-    ? `${result.paths[0]}${lineRangeStr}`
-    : undefined;
+  const isReadFileTool = ['read_file', 'repo_browser.read_file', 'repo_browser.open_file', 'open_file'].includes(item.action.tool);
+  const startLine = item.action.startLine ?? result?.startLine ?? (isReadFileTool && result?.lineCount ? 1 : undefined);
+  const endLine = item.action.endLine ?? result?.endLine ?? (isReadFileTool && result?.lineCount ? result.lineCount : undefined);
+  const lineTag = startLine && endLine ? `#L${startLine}-${endLine}` : startLine ? `#L${startLine}` : '';
+  const targetFile = item.action.target || (result?.paths && result.paths.length === 1 ? result.paths[0] : undefined);
+  const extBadge = getFileExtensionBadge(targetFile);
   const displayCommand = item.action.command || result?.command;
-
-  const details = [
-    result?.count !== undefined ? `${result.count} results` : undefined,
-    result?.rowCount !== undefined ? `${result.rowCount} rows` : undefined,
-    result?.lineCount !== undefined && !lineRangeStr ? `${result.lineCount} lines` : undefined,
-    result?.byteSize !== undefined ? `${result.byteSize} bytes` : undefined,
-    result?.sourceContextTruncated ? 'provider context excerpted' : undefined,
-    result?.databaseType,
-    result?.executionStatus,
-    result?.evidenceState ? `evidence ${result.evidenceState}` : undefined,
-    result?.executed === false ? 'not executed' : result?.executed === true ? 'executed' : undefined,
-    item.repairAttempt !== undefined ? `repair attempt ${item.repairAttempt}` : undefined,
-  ].filter(Boolean);
+  const isRunning = item.status === 'STARTED' || item.status === 'PROGRESS';
+  const isFileTool = Boolean(
+    targetFile
+    && targetFile !== '.'
+    && !targetFile.endsWith('/')
+    && ['read_file', 'repo_browser.read_file', 'repo_browser.open_file', 'open_file', 'edit_file', 'write_file', 'proposal_create'].includes(item.action.tool),
+  );
+  const additions = result?.additions;
+  const deletions = result?.deletions;
+  const hasDiffStats = typeof additions === 'number' || typeof deletions === 'number';
   const status = codingActivityStatus(item);
-  const icon = codingActivityIcon(item);
+  const actionVerb = isRunning
+    ? `Running ${displayCommand ? displayCommand.split(/\s+/)[0] : codingActivityLabel(item)}`
+    : ['read_file', 'repo_browser.read_file', 'repo_browser.open_file', 'open_file'].includes(item.action.tool)
+      ? 'Analyzed'
+      : ['list_directory', 'repo_browser.list_directory'].includes(item.action.tool)
+        ? 'Listed'
+        : ['search_code', 'repo_browser.search_code', 'grep_search'].includes(item.action.tool)
+          ? 'Searched'
+          : ['edit_file', 'write_file', 'proposal_create'].includes(item.action.tool)
+            ? 'Edited'
+            : ['execute_workspace_commands', 'run_verification', 'terminal.run_command'].includes(item.action.tool)
+              ? 'Ran'
+              : item.action.tool === 'call_mcp_tool'
+                ? 'MCP ·'
+                : codingActivityLabel(item);
+  const formattedTarget = ['search_code', 'repo_browser.search_code', 'grep_search'].includes(item.action.tool) && targetFile
+    ? `"${targetFile.replace(/^"+|"+$/g, '')}"`
+    : targetFile;
 
-  return <div className="rounded-lg border border-slate-800/90 bg-slate-950/70 p-2.5 shadow-sm transition hover:border-slate-700/80">
-    <div className="flex flex-wrap items-center justify-between gap-1.5">
-      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-        <span className="text-sm shrink-0" aria-hidden="true">{icon}</span>
-        <span className="font-semibold text-sky-200">{codingActivityLabel(item)}</span>
-        {displayTarget && (
-          <code className="rounded-md border border-slate-700/60 bg-slate-900 px-2 py-0.5 font-mono text-[11px] font-medium text-sky-300 break-all">
-            {displayTarget}
-          </code>
-        )}
-        {displayCommand && (
-          <code className="rounded-md border border-slate-700/60 bg-slate-900/90 px-2 py-0.5 font-mono text-[11px] text-amber-200 break-all">
-            $ {displayCommand}
-          </code>
-        )}
-        {!displayTarget && !displayCommand && item.action.target && (
-          <code className="rounded-md border border-slate-700/60 bg-slate-900 px-2 py-0.5 font-mono text-[11px] font-medium text-sky-300 break-all">
-            {item.action.target}
-          </code>
-        )}
-      </div>
-      <div className="flex items-center gap-1.5">
-        {result?.exitCode !== undefined && result.exitCode !== null && (
-          <span className={`inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-            result.exitCode === 0
-              ? 'border border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-              : 'border border-rose-500/30 bg-rose-500/10 text-rose-300'
-          }`}>
-            exit {result.exitCode}
+  return (
+    <div
+      onClick={isFileTool && targetFile && onOpenFileAtLine ? () => { void onOpenFileAtLine(targetFile, typeof startLine === 'number' ? startLine : undefined); } : undefined}
+      role={isFileTool && onOpenFileAtLine ? 'button' : undefined}
+      tabIndex={isFileTool && onOpenFileAtLine ? 0 : undefined}
+      onKeyDown={isFileTool && targetFile && onOpenFileAtLine ? (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          void onOpenFileAtLine(targetFile, typeof startLine === 'number' ? startLine : undefined);
+        }
+      } : undefined}
+      className={`rounded-md px-2.5 py-1.5 text-[11px] transition ${
+        isRunning
+          ? 'border border-sky-400/70 bg-sky-950/25 shadow-[0_0_12px_rgba(56,189,248,0.18)]'
+          : isFileTool && onOpenFileAtLine
+            ? 'cursor-pointer border border-transparent hover:border-slate-700/80 hover:bg-slate-900/60'
+            : 'border border-transparent'
+      }`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span className={`font-medium ${isRunning ? 'text-sky-300' : 'text-slate-300'}`}>
+            {actionVerb}
           </span>
-        )}
-        <span
-          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-            item.status === 'COMPLETED'
-              ? 'border border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-              : item.status === 'FAILED'
-              ? 'border border-rose-500/30 bg-rose-500/10 text-rose-300'
-              : item.status === 'SKIPPED'
-              ? 'border border-slate-700 bg-slate-800/60 text-slate-400'
-              : item.status === 'BLOCKED'
-              ? 'border border-amber-500/30 bg-amber-500/10 text-amber-300'
-              : 'border border-sky-500/30 bg-sky-500/10 text-sky-300'
-          }`}
-          aria-label={status.label}
-        >
-          <span>{status.icon}</span>
-          <span>{status.label}</span>
-        </span>
-      </div>
-    </div>
-    {details.length > 0 && (
-      <div className="mt-1 flex flex-wrap items-center gap-1.5 pl-6 text-[10px] text-slate-400">
-        {details.map((d, i) => (
-          <span key={i} className="rounded bg-slate-900 px-1.5 py-0.5 text-slate-300 border border-slate-800">
-            {d}
-          </span>
-        ))}
-      </div>
-    )}
-    {item.action.reason && (
-      <p className="mt-1 pl-6 text-[10px] text-slate-500">{item.action.reason}</p>
-    )}
-    {result?.paths && result.paths.length > 0 && !displayTarget && (
-      <div className="mt-1.5 pl-6">
-        <ul className="space-y-0.5 text-[10px] text-slate-400 font-mono">
-          {result.paths.slice(0, 5).map((path) => (
-            <li key={path} className="truncate text-slate-300">
-              📄 {path}
-            </li>
-          ))}
-          {result.paths.length > 5 && (
-            <li className="text-slate-500">
-              + {result.paths.length - 5} more files…
-            </li>
+          {extBadge && (
+            <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-wider text-sky-300">
+              {extBadge}
+            </span>
           )}
-        </ul>
+          {formattedTarget && (
+            <code className="font-mono text-[11px] text-slate-200 break-all">
+              {formattedTarget}
+            </code>
+          )}
+          {lineTag && (
+            <span className="font-mono text-[10px] text-slate-400">
+              {lineTag}
+            </span>
+          )}
+          {hasDiffStats && (
+            <span className="inline-flex items-center gap-1 font-mono text-[10px] font-semibold">
+              <span className="text-emerald-400">+{additions ?? 0}</span>
+              <span className="text-rose-400">-{deletions ?? 0}</span>
+            </span>
+          )}
+          {displayCommand && (
+            <code className="rounded bg-slate-900/90 px-1.5 py-0.5 font-mono text-[10px] text-amber-200 break-all">
+              $ {displayCommand}
+            </code>
+          )}
+          {isRunning && <span className="text-sky-400" aria-hidden="true">&gt;</span>}
+        </div>
+        <div className="flex items-center gap-1.5">
+          {result?.exitCode !== undefined && result.exitCode !== null && (
+            <span className={`font-mono text-[10px] font-semibold ${result.exitCode === 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+              exit {result.exitCode}
+            </span>
+          )}
+          {item.status !== 'COMPLETED' && (
+            <span
+              className={`text-[10px] font-medium ${
+                item.status === 'FAILED'
+                  ? 'text-rose-400'
+                  : item.status === 'BLOCKED'
+                    ? 'text-amber-300'
+                    : isRunning
+                      ? 'text-sky-300'
+                      : 'text-slate-500'
+              }`}
+              aria-label={status.label}
+            >
+              {status.label}
+            </span>
+          )}
+        </div>
       </div>
-    )}
-    {item.action.expectedEvidence && item.action.expectedEvidence.length > 0 && (
-      <p className="mt-1 pl-6 text-[10px] text-slate-500">Evidence sought: {item.action.expectedEvidence.join(', ')}</p>
-    )}
-    {item.status !== 'SKIPPED' && item.error?.message && (
-      <p className="mt-1 pl-6 text-[10px] text-rose-300">{item.error.message}</p>
-    )}
-    {(result?.stderr || (result?.exitCode !== undefined && result.exitCode !== 0 && result?.stdout)) && (
-      <details className="mt-1.5 pl-6 text-[10px]">
-        <summary className="cursor-pointer text-rose-300 hover:text-rose-200">
-          Inspection output
-        </summary>
-        <pre className="mt-1 max-h-36 overflow-auto rounded bg-slate-900 p-2 font-mono text-[10px] text-slate-300 border border-slate-800">
-          {result.stderr || result.stdout}
-        </pre>
-      </details>
-    )}
-    {item.terminalizedLocally && (
-      <p className="mt-1 pl-6 text-[10px] text-amber-300">No terminal result was received.</p>
-    )}
-  </div>;
+      {item.status !== 'SKIPPED' && item.error?.message && (
+        <p className="mt-1 pl-2 text-[10px] text-rose-300">{item.error.message}</p>
+      )}
+      {(result?.stderr || (result?.exitCode !== undefined && result.exitCode !== 0 && result?.stdout)) && (
+        <details className="mt-1 pl-2 text-[10px]">
+          <summary className="cursor-pointer text-rose-300 hover:text-rose-200">
+            Inspection output
+          </summary>
+          <pre className="mt-1 max-h-36 overflow-auto rounded bg-slate-900 p-2 font-mono text-[10px] text-slate-300 border border-slate-800">
+            {result.stderr || result.stdout}
+          </pre>
+        </details>
+      )}
+    </div>
+  );
+}
+
+function isBoilerplateNarration(item: CodingActivityMessage): boolean {
+  const msg = String(item.message || '').trim();
+  if (!msg) return true;
+  if (/^\d+\.\s+(?:Identify|Read|Prepare|Inspect|Verify)\b/i.test(msg)) return true;
+  if (/^(?:Starting the Coding Agent task|Inspecting project evidence|Thinking|Understanding|Planning|Listed directory|Read\s+)/i.test(msg)) return true;
+  if (['reading', 'understanding', 'planning'].includes(String(item.phase || '').toLowerCase())) return true;
+  return false;
 }
 
 function CodingActivityTimeline({
@@ -322,13 +368,24 @@ function CodingActivityTimeline({
   busy,
   streaming,
   content,
+  onOpenFileAtLine,
 }: {
   activity: CodingActivity[];
   busy: boolean;
   streaming: boolean;
   content?: string;
+  onOpenFileAtLine?: (filePath: string, line?: number) => void | Promise<void>;
 }) {
-  const narrationItems = activity.filter(isCodingNarration);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const isTurnActive = Boolean(busy || streaming);
+
+  useEffect(() => {
+    if (!isTurnActive) return undefined;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [isTurnActive]);
+
+  const narrationItems = activity.filter(isCodingNarration).filter((item) => !isBoilerplateNarration(item));
   const hasEngineeringEvidence = narrationItems.some((item) => (
     item.phase === 'Workspace topology'
     || item.phase === 'Cross-file contract'
@@ -338,13 +395,11 @@ function CodingActivityTimeline({
   ));
   const toolItems = activity.filter((item, idx, arr) => {
     if (!('event' in item)) return false;
-    if (idx === 0) return true;
-    const prev = arr[idx - 1];
-    if ('event' in prev) {
-      if (item.status === 'SKIPPED' && prev.status === 'SKIPPED' &&
-          item.action.tool === prev.action.tool && item.action.target === prev.action.target) {
-        return false;
-      }
+    if (item.status === 'SKIPPED') {
+      const hasEarlierMatch = arr.slice(0, idx).some(
+        (prev) => 'event' in prev && prev.action.tool === item.action.tool && prev.action.target === item.action.target,
+      );
+      if (hasEarlierMatch) return false;
     }
     return true;
   });
@@ -352,44 +407,41 @@ function CodingActivityTimeline({
   const totalItems = narrationItems.length + toolItems.length;
   if (totalItems === 0) return null;
 
+  const timestamps = activity
+    .map((item) => (item.timestamp ? Date.parse(item.timestamp) : NaN))
+    .filter((ms) => Number.isFinite(ms));
+  const minTs = timestamps.length > 0 ? Math.min(...timestamps) : nowMs;
+  const maxTs = isTurnActive ? nowMs : (timestamps.length > 0 ? Math.max(...timestamps) : minTs);
+  const durationLabel = formatWorkedDuration(Math.max(1000, maxTs - minTs));
+
   return (
-    <div className="mt-3 space-y-2.5">
-      {totalItems > 0 && (
-        <details
-          className="group rounded-lg border border-slate-800 bg-slate-950/70 transition-colors hover:border-slate-700/80"
-          open={hasEngineeringEvidence || Boolean((busy || streaming) && !content)}
-        >
-          <summary className="flex cursor-pointer select-none items-center justify-between px-3 py-2 text-xs font-medium text-slate-300 hover:text-sky-200">
-            <span className="flex items-center gap-2">
-              <span>🧠</span>
-              <span className="font-semibold text-slate-200">
-                {hasEngineeringEvidence ? 'Engineering Analysis & Inspected Files' : 'Thinking & Investigation Activity'}
-              </span>
-              <span className="font-normal text-[10px] text-slate-500">
-                ({totalItems} {totalItems === 1 ? 'step' : 'steps'})
-              </span>
-            </span>
-            <span className="text-[10px] text-slate-500 transition-transform group-open:rotate-180">▼</span>
-          </summary>
-          <div className="space-y-2 border-t border-slate-800/80 p-2.5">
-            {narrationItems.map((item, idx) => (
-              <div key={`narration-${idx}`} className="flex items-start gap-2 text-[11px] text-slate-400">
-                <span className="mt-0.5 shrink-0 text-slate-500">•</span>
-                <div className="min-w-0 flex-1">
-                  {item.phase && <span className="mr-1.5 font-medium text-slate-300">[{item.phase}]</span>}
-                  <span>{item.message}</span>
-                </div>
-              </div>
-            ))}
-            {toolItems.map((item) => (
-              <CodingActivityEntry
-                key={'event' in item ? `${item.executionId}:${item.activityId}` : item.id}
-                item={item}
-              />
-            ))}
-          </div>
-        </details>
-      )}
+    <div className="mt-2.5">
+      <details
+        className="group"
+        open={hasEngineeringEvidence || Boolean(isTurnActive && !content)}
+      >
+        <summary className="inline-flex cursor-pointer select-none items-center gap-1.5 py-1 text-xs font-medium text-slate-400 hover:text-slate-200">
+          <span>{isTurnActive ? `Working for ${durationLabel}` : `Worked for ${durationLabel}`}</span>
+          <span className="text-[11px] text-slate-500 transition-transform group-open:rotate-90" aria-hidden="true">&gt;</span>
+          <span className="text-[10px] text-slate-600">({totalItems} {totalItems === 1 ? 'step' : 'steps'})</span>
+        </summary>
+        <div className="mt-1 space-y-1 border-l border-slate-800 pl-2.5">
+          {narrationItems.map((item, idx) => (
+            <CodingActivityEntry
+              key={`narration-${idx}`}
+              item={item}
+              onOpenFileAtLine={onOpenFileAtLine}
+            />
+          ))}
+          {toolItems.map((item) => (
+            <CodingActivityEntry
+              key={'event' in item ? `${item.executionId}:${item.activityId}` : item.id}
+              item={item}
+              onOpenFileAtLine={onOpenFileAtLine}
+            />
+          ))}
+        </div>
+      </details>
     </div>
   );
 }
@@ -399,6 +451,10 @@ interface CodingMessage {
   content: string;
   streaming?: boolean;
   requestId?: string;
+  createdAt?: string;
+  feedback?: 'up' | 'down' | null;
+  changedFiles?: Array<{ path: string; additions: number; deletions: number }>;
+  attachments?: CodingImageAttachment[];
 }
 
 interface SearchResult {
@@ -498,27 +554,6 @@ interface CodingAgentWorkspaceProps {
   brokerStatus: 'unknown' | 'syncing' | 'ready' | 'unavailable' | 'unauthorized' | 'untrusted';
   onExecutionSettingsChange: (settings: Partial<CodingExecutionSettings>) => void;
   onSynchronizeBroker: () => void;
-  acceptancePreflight?: {
-    ready: boolean;
-    canRunProjectCommands: boolean;
-    providerConfigured: boolean;
-    projectAttached: boolean;
-    projectStatus: string;
-    projectRoot: string | null;
-    projectIdentity: string;
-    canInspectProject: boolean;
-    sandbox: {
-      available: boolean;
-      verified: boolean;
-      platformRecognized: boolean;
-      platform: string;
-      reason: string | null;
-      capabilityStates?: Record<string, 'SUPPORTED' | 'UNSUPPORTED' | 'BLOCKED' | 'UNCERTAIN' | 'NOT_ESTABLISHED'>;
-    };
-    blockers: Array<{ code: string; message: string }>;
-  } | null;
-  acceptancePreflightBusy?: boolean;
-  onRefreshAcceptancePreflight?: () => void;
   projectCandidates?: string[];
   directory: Array<{ name: string; type: 'file' | 'directory' }>;
   path: string;
@@ -539,10 +574,25 @@ interface CodingAgentWorkspaceProps {
     targets: Array<{ path: string; classification: string }>;
   } | null;
   onChooseWorkspaceResolution: (resolution: WorkspaceResolution) => void;
+  teamworkState?: TeamworkRunUiState | null;
+  onApproveTeamwork?: (runId: string, integrityMode: TeamworkIntegrityMode) => void;
+  onCancelTeamwork?: (runId: string) => void;
+  onDismissTeamwork?: () => void;
+  pendingPermissionPrompt?: {
+    requestId: string;
+    command: string;
+    commandPrefix?: string;
+    tier?: 'SAFE_AUTO_RUN' | 'REQUIRES_APPROVAL' | 'BLOCKED_DESTRUCTIVE';
+    sandboxMode?: string;
+    reason: string;
+    permissionRequest?: Record<string, unknown> | null;
+  } | null;
+  onRespondPermissionPrompt?: (choice: 'allow_once' | 'allow_conversation' | 'allow_workspace' | 'save_rule' | 'deny') => void;
   autoRepairChoice: boolean;
   deleteConfirmed: boolean;
   activity: CodingActivity[];
   busy: boolean;
+  attachingProjectRoot?: string | null;
   streaming: boolean;
   errorMessage?: string;
   statusMessage?: string;
@@ -564,13 +614,17 @@ interface CodingAgentWorkspaceProps {
   onApplySelectedHunks?: (rawDiff: string) => void;
   onSubmitInlineDiffProposal?: (filePath: string, rawDiff: string, summary?: string) => Promise<void>;
   onUndoProposal: () => void;
+  onAcceptHunk?: (filePath: string, hunkIndex: number) => Promise<void>;
+  onRejectHunk?: (filePath: string, hunkIndex: number) => void;
   onRequestRepair: () => void;
   onCancelRepair: () => void;
   onCancelRequest: () => void;
-  onSendMessage: () => void;
+  onSendMessage: (attachments?: CodingImageAttachment[]) => void;
   onClearMessages: () => void;
   onCompactConversation?: () => void;
   onRestoreCheckpointTurn?: (turnIndex: number) => void;
+  onUndoToMessage?: (messageIndex: number, promptContent: string) => void;
+  onRateMessage?: (messageIndex: number, rating: 'up' | 'down') => void;
   workflowCanResume?: boolean;
   onContinueWorkflow?: () => void;
   providerRecovery?: CodingProviderRecovery | null;
@@ -578,8 +632,31 @@ interface CodingAgentWorkspaceProps {
   onExecuteWorkflow?: (userRequest: string, options?: { autoRepairEnabled?: boolean; maxRepairAttempts?: number }) => Promise<unknown>;
   conversations: CodingConversationState[];
   activeConversationId: string;
+  savedProjects?: SavedCodingProject[];
+  attachedProjects?: string[];
+  projectRunStates?: Record<string, CodingProjectRunStatus>;
+  authorizedBrowserRoots?: string[] | null;
+  devBrowserAccess?: boolean;
+  onAddProject?: (targetPath: string) => Promise<boolean | { ok: boolean; error?: string }> | void;
+  onSwitchProject?: (targetRoot: string) => void;
+  onRemoveSavedProject?: (targetRoot: string) => void;
+  onReorderProjects?: (fromIndex: number, toIndex: number) => void;
+  onMoveProject?: (projectIdOrRoot: string, direction: 'up' | 'down') => void;
+  onStartNewConversationInProject?: (targetRoot?: string) => void;
   onRestoreConversation: (session: CodingConversationState) => void;
   onRequestDeleteConversation: (id: string) => void;
+  onRenameConversation?: (id: string, nextTitle: string) => void;
+  isGitRepo?: boolean;
+  executionMode?: 'local' | 'worktree';
+  worktreePath?: string;
+  worktreeBranch?: string;
+  onSetExecutionMode?: (mode: 'local' | 'worktree') => void;
+  onRemoveWorktree?: () => void;
+  onMergeWorktree?: (options?: { squash?: boolean; removeAfterMerge?: boolean }) => Promise<{ ok: boolean; error?: string; conflicts?: string[] }>;
+  inboxTasks?: CodingInboxTaskItem[];
+  inboxUnreadCount?: number;
+  onFocusInboxTask?: (task: CodingInboxTaskItem) => void;
+  onCancelRunByProjectKey?: (runKey: string) => void;
   onCopyMessages: (messages: CodingMessage[], key: string) => Promise<void>;
   copiedItem: string | null;
   codingPreferences: CodingPreference[];
@@ -737,37 +814,30 @@ export function CodingAgentWorkspace({
   brokerStatus,
   onExecutionSettingsChange,
   onSynchronizeBroker,
-  acceptancePreflight,
-  acceptancePreflightBusy = false,
-  onRefreshAcceptancePreflight,
-  projectCandidates = [],
   directory,
   path,
-  filePath,
-  fileContent,
-  searchQuery,
-  searchResults,
   proposal,
   streamingDiffPreview = null,
   clarificationAction,
   onChooseWorkspaceResolution,
+  teamworkState = null,
+  onApproveTeamwork,
+  onCancelTeamwork,
+  onDismissTeamwork,
+  pendingPermissionPrompt = null,
+  onRespondPermissionPrompt,
   autoRepairChoice,
   deleteConfirmed,
   activity,
   busy,
+  attachingProjectRoot = null,
   streaming,
   errorMessage,
   statusMessage,
   onInputChange,
-  onProjectPathChange,
-  onSearchQueryChange,
   onSelectProject,
-  onSelectCandidate,
   onAttachProjectByPath,
   onClearProject,
-  onListDirectory,
-  onReadFile,
-  onSearch,
   onApproveProposal,
   onAutoRepairChange,
   onDeleteConfirmationChange,
@@ -776,6 +846,8 @@ export function CodingAgentWorkspace({
   onApplySelectedHunks,
   onSubmitInlineDiffProposal,
   onUndoProposal,
+  onAcceptHunk,
+  onRejectHunk,
   onRequestRepair,
   onCancelRepair,
   onCancelRequest,
@@ -783,6 +855,8 @@ export function CodingAgentWorkspace({
   onClearMessages,
   onCompactConversation,
   onRestoreCheckpointTurn,
+  onUndoToMessage,
+  onRateMessage,
   workflowCanResume = false,
   onContinueWorkflow,
   providerRecovery = null,
@@ -790,13 +864,33 @@ export function CodingAgentWorkspace({
   onExecuteWorkflow,
   conversations,
   activeConversationId,
+  savedProjects = [],
+  attachedProjects = [],
+  projectRunStates = {},
+  authorizedBrowserRoots = null,
+  devBrowserAccess = false,
+  onAddProject,
+  onSwitchProject,
+  onRemoveSavedProject,
+  onReorderProjects,
+  onMoveProject,
+  onStartNewConversationInProject,
   onRestoreConversation,
   onRequestDeleteConversation,
+  onRenameConversation,
+  isGitRepo = false,
+  executionMode = 'local',
+  worktreePath,
+  worktreeBranch,
+  onSetExecutionMode,
+  onRemoveWorktree,
+  onMergeWorktree,
+  inboxTasks = [],
+  inboxUnreadCount = 0,
+  onFocusInboxTask,
+  onCancelRunByProjectKey,
   onCopyMessages,
   copiedItem,
-  codingPreferences,
-  onToggleCodingPreference,
-  onResetCodingPreferences,
 }: CodingAgentWorkspaceProps) {
   const isTrustedDesktop = Boolean(window.electronAPI);
   const canSelectProject = isTrustedDesktop || (
@@ -804,10 +898,19 @@ export function CodingAgentWorkspace({
     && ['localhost', '127.0.0.1'].includes(window.location.hostname)
     && window.location.port === String(runtimeConfig.services.devServer.port)
   );
-  const isBrowserDevelopment = !isTrustedDesktop && canSelectProject;
-  const workspaceLayout = useWorkspaceLayout();
+  const workspaceLayout = useWorkspaceLayout({ initialCollapsed: true });
   const { toggleCollapse } = workspaceLayout;
-  const [showProjectBar, setShowProjectBar] = useState(false);
+  const [showProjectBar, setShowProjectBar] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1024 : true));
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [composerAttachments, setComposerAttachments] = useState<CodingImageAttachment[]>([]);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [previewImageSrc, setPreviewImageSrc] = useState<string | null>(null);
+  const imageFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [mergeModalOpen, setMergeModalOpen] = useState(false);
+  const [mergeRemoveAfter, setMergeRemoveAfter] = useState(true);
+  const [mergeBusy, setMergeBusy] = useState(false);
+  const [mergeError, setMergeError] = useState<string | null>(null);
+  const [memoryCount, setMemoryCount] = useState<number>(0);
   const [terminalSessions, setTerminalSessions] = useState<Array<{ id: string; name: string }>>([
     { id: 'term-1', name: '1: powershell' },
   ]);
@@ -863,11 +966,15 @@ export function CodingAgentWorkspace({
   const [slashDismissed, setSlashDismissed] = useState<boolean>(false);
   const [contextBudget, setContextBudget] = useState<{
     estimatedTokens: number;
-    maxTokens: number;
-    usagePercent: number;
+    maxTokens: number | null;
+    usagePercent: number | null;
     matchedRuleCount: number;
     matchedRules: Array<{ source: string; matchReason: string }>;
   } | null>(null);
+  const [contextBudgetRequestSeq, setContextBudgetRequestSeq] = useState(0);
+  const contextBudgetFetchedAtRef = useRef(new Map<string, number>());
+  const contextBudgetProjectKeyRef = useRef<string | null>(null);
+  const forcedContextBudgetProjectKeyRef = useRef<string | null>(null);
   const [diskCheckpoints, setDiskCheckpoints] = useState<DiskCheckpointItem[]>([]);
   const [checkpointNotice, setCheckpointNotice] = useState<string>('');
   const [externalMcpSummary, setExternalMcpSummary] = useState<{
@@ -937,11 +1044,95 @@ export function CodingAgentWorkspace({
     }
   }, [projectRoot]);
 
-  const handleOpenFileAtLine = useCallback(async (targetFilePath: string, targetLineNum?: number) => {
+  const handleOpenFileAtLine = useCallback(async (targetFilePath: string, targetLineNum?: number, forceReload = false) => {
     setViewerTargetLine(typeof targetLineNum === 'number' && targetLineNum > 0 ? targetLineNum : null);
-    await fileViewer.openFile(targetFilePath);
+    await fileViewer.openFile(targetFilePath, forceReload ? { forceReload: true } : undefined);
+    workspaceLayout.setIsCollapsed(false);
     workspaceLayout.setActiveTab('viewer');
   }, [fileViewer, workspaceLayout]);
+
+  const autoOpenedActivityIdsRef = useRef<Set<string>>(new Set());
+  const refreshedEditActivityIdsRef = useRef<Set<string>>(new Set());
+  const autoOpenedProposalKeyRef = useRef<string>('');
+  const prevProposalStateRef = useRef<string | null>(null);
+  const prevProposalPathsRef = useRef<string[]>([]);
+
+  useEffect(() => {
+    autoOpenedActivityIdsRef.current.clear();
+    refreshedEditActivityIdsRef.current.clear();
+    autoOpenedProposalKeyRef.current = '';
+    prevProposalStateRef.current = null;
+    prevProposalPathsRef.current = [];
+  }, [projectRoot, activeConversationId]);
+
+  useEffect(() => {
+    if (!projectRoot || !activity.length) return;
+    const fileTools = new Set([
+      'read_file',
+      'repo_browser.read_file',
+      'repo_browser.open_file',
+      'open_file',
+      'edit_file',
+      'write_file',
+    ]);
+    for (let i = activity.length - 1; i >= 0; i -= 1) {
+      const item = activity[i];
+      if (!('event' in item)) continue;
+      if (!fileTools.has(item.action.tool)) continue;
+      const target = item.action.target || item.result?.paths?.[0];
+      if (!target || target === '.' || target.endsWith('/')) continue;
+      const startLine = item.action.startLine ?? item.result?.startLine ?? null;
+      const isEditWrite = item.action.tool === 'edit_file' || item.action.tool === 'write_file';
+      if (isEditWrite && item.status === 'COMPLETED' && !refreshedEditActivityIdsRef.current.has(item.activityId)) {
+        refreshedEditActivityIdsRef.current.add(item.activityId);
+        autoOpenedActivityIdsRef.current.add(item.activityId);
+        void handleOpenFileAtLine(target, typeof startLine === 'number' ? startLine : undefined, true);
+        break;
+      }
+      if (autoOpenedActivityIdsRef.current.has(item.activityId)) break;
+      autoOpenedActivityIdsRef.current.add(item.activityId);
+      void handleOpenFileAtLine(target, typeof startLine === 'number' ? startLine : undefined);
+      break;
+    }
+  }, [activity, handleOpenFileAtLine, projectRoot]);
+
+  useEffect(() => {
+    if (!projectRoot) return;
+    const targetFile = streamingDiffPreview?.files?.[0]?.path || proposal?.files?.[0]?.path;
+    if (!targetFile) return;
+    const key = `${proposal?.id || 'stream'}:${targetFile}`;
+    if (autoOpenedProposalKeyRef.current === key) return;
+    autoOpenedProposalKeyRef.current = key;
+    void handleOpenFileAtLine(targetFile);
+  }, [handleOpenFileAtLine, projectRoot, proposal?.files, proposal?.id, streamingDiffPreview?.files]);
+
+  useEffect(() => {
+    if (!projectRoot) return;
+    const currentState = proposal?.state || null;
+    const currentPaths = proposal?.files?.map((f) => f.path).filter(Boolean) || [];
+    const prevState = prevProposalStateRef.current;
+    const prevPaths = prevProposalPathsRef.current;
+
+    const transitionedToAppliedOrUndone =
+      (prevState !== currentState && (currentState === 'completed' || currentState === 'undone'))
+      || (prevState === 'completed' && !currentState);
+
+    if (transitionedToAppliedOrUndone) {
+      const pathsToRefresh = currentPaths.length > 0 ? currentPaths : prevPaths;
+      for (const filePath of pathsToRefresh) {
+        void fileViewer.refreshFile(filePath);
+      }
+      if (pathsToRefresh.length > 0) {
+        workspaceLayout.setIsCollapsed(false);
+        workspaceLayout.setActiveTab('viewer');
+      }
+    }
+
+    prevProposalStateRef.current = currentState;
+    if (currentPaths.length > 0) {
+      prevProposalPathsRef.current = currentPaths;
+    }
+  }, [fileViewer, projectRoot, proposal?.files, proposal?.state, workspaceLayout]);
 
   useEffect(() => {
     setIndexedFileHints([]);
@@ -1103,55 +1294,159 @@ export function CodingAgentWorkspace({
     }
   }, [projectRoot, appliedPatchLog?.length, refreshDiskCheckpoints, refreshSwarmWorktrees]);
 
+  const attachedProjectRoot = projectRoot && (!projectStatus || projectStatus === 'PROJECT_ATTACHED')
+    ? projectRoot
+    : null;
+
   useEffect(() => {
     if (typeof window === 'undefined' || !runtimeConfig?.services?.http?.baseUrl) return undefined;
+    const cached = attachedProjectRoot ? getGlobalProjectCacheEntry(attachedProjectRoot) : undefined;
+    if (cached && Array.isArray(cached.workflows)) {
+      setSlashWorkflows(cached.workflows as SlashWorkflowOption[]);
+      if (isGlobalProjectCacheFresh(cached)) {
+        return undefined;
+      }
+    }
     let cancelled = false;
     const baseUrl = runtimeConfig.services.http.baseUrl;
-    const rootParam = projectRoot ? `?projectRoot=${encodeURIComponent(projectRoot)}` : '';
-    void codingFetch(`${baseUrl}/api/coding/workflows${rootParam}`)
-      .then((res) => (res.ok ? res.json() : null))
+    const rootParam = attachedProjectRoot ? `?projectRoot=${encodeURIComponent(attachedProjectRoot)}` : '';
+    void runProjectMetaSingleFlight(attachedProjectRoot || null, 'workflows', async () => {
+      const res = await codingFetch(`${baseUrl}/api/coding/workflows${rootParam}`);
+      return res.ok ? res.json() : null;
+    })
       .then((data: { workflows?: SlashWorkflowOption[] } | null) => {
         if (!cancelled && Array.isArray(data?.workflows)) {
           setSlashWorkflows(data.workflows);
+          if (attachedProjectRoot) {
+            updateGlobalProjectCacheEntry(attachedProjectRoot, { workflows: data.workflows });
+          }
         }
       })
       .catch(() => undefined);
     return () => { cancelled = true; };
-  }, [projectRoot]);
+  }, [attachedProjectRoot]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !runtimeConfig?.services?.http?.baseUrl) return undefined;
+    const handlePromptSent = (event: Event) => {
+      const detail = (event as CustomEvent<{ projectRoot?: string | null }>).detail;
+      const promptProjectKey = normalizeProjectRoot(detail?.projectRoot || '') || '__unassigned__';
+      const activeProjectKey = normalizeProjectRoot(attachedProjectRoot || '') || '__unassigned__';
+      if (promptProjectKey === activeProjectKey) {
+        forcedContextBudgetProjectKeyRef.current = activeProjectKey;
+        setContextBudgetRequestSeq((previous) => previous + 1);
+      }
+    };
+    window.addEventListener('coding:prompt-sent', handlePromptSent);
+    return () => window.removeEventListener('coding:prompt-sent', handlePromptSent);
+  }, [attachedProjectRoot]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || !runtimeConfig?.services?.http?.baseUrl) return undefined;
     let cancelled = false;
-    const timer = window.setTimeout(() => {
-      void codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/context-budget`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          projectRoot: projectRoot || undefined,
-          messages: messages.map(({ role, content }) => ({ role, content })),
-          activeFiles: fileViewer.openTabs.map((t) => t.path),
+    const projectKey = normalizeProjectRoot(attachedProjectRoot || '') || '__unassigned__';
+    const projectSwitched = contextBudgetProjectKeyRef.current !== projectKey;
+    contextBudgetProjectKeyRef.current = projectKey;
+    const forcedByPrompt = forcedContextBudgetProjectKeyRef.current === projectKey;
+    if (forcedByPrompt) forcedContextBudgetProjectKeyRef.current = null;
+    const payloadMessages = messages.map(({ role, content }) => ({ role, content }));
+    const payloadActiveFiles = fileViewer.openTabs.map((t) => t.path);
+    const budgetSignature = attachedProjectRoot
+      ? JSON.stringify({
+          projectRoot: attachedProjectRoot,
+          messages: payloadMessages,
+          activeFiles: payloadActiveFiles,
           prompt: input,
-        }),
+        })
+      : null;
+    const cached = attachedProjectRoot ? getGlobalProjectCacheEntry(attachedProjectRoot) : undefined;
+    const cachedBudget = cached?.contextBudget;
+    if (
+      cachedBudget
+      && typeof cachedBudget.estimatedTokens === 'number'
+      && Number.isFinite(cachedBudget.estimatedTokens)
+      && (projectSwitched || cached.contextBudgetSignature === budgetSignature)
+    ) {
+      const validMaxTokens =
+        typeof cachedBudget.maxTokens === 'number' && Number.isFinite(cachedBudget.maxTokens) && cachedBudget.maxTokens > 0
+          ? cachedBudget.maxTokens
+          : null;
+      const validUsagePercent =
+        validMaxTokens !== null && typeof cachedBudget.usagePercent === 'number' && Number.isFinite(cachedBudget.usagePercent)
+          ? cachedBudget.usagePercent
+          : null;
+      setContextBudget({
+        estimatedTokens: cachedBudget.estimatedTokens,
+        maxTokens: validMaxTokens,
+        usagePercent: validUsagePercent,
+        matchedRuleCount: typeof cachedBudget.matchedRuleCount === 'number' ? cachedBudget.matchedRuleCount : 0,
+        matchedRules: Array.isArray(cachedBudget.matchedRules) ? cachedBudget.matchedRules : [],
+      });
+      if (!forcedByPrompt && isGlobalProjectCacheFresh(cached) && cached.contextBudgetSignature === budgetSignature) {
+        contextBudgetFetchedAtRef.current.set(projectKey, Date.now());
+        return undefined;
+      }
+    }
+    const lastFetchedAt = contextBudgetFetchedAtRef.current.get(projectKey) || 0;
+    if (!projectSwitched && !forcedByPrompt && Date.now() - lastFetchedAt < 15_000) {
+      return undefined;
+    }
+    contextBudgetFetchedAtRef.current.set(projectKey, Date.now());
+    const budgetEndpointKey =
+      payloadMessages.length === 0 && payloadActiveFiles.length === 0 && !input
+        ? 'context-budget::empty'
+        : `context-budget::${budgetSignature || ''}`;
+    const timer = window.setTimeout(() => {
+      void runProjectMetaSingleFlight(attachedProjectRoot || null, budgetEndpointKey, async () => {
+        const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/context-budget`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            projectRoot: attachedProjectRoot || undefined,
+            messages: payloadMessages,
+            activeFiles: payloadActiveFiles,
+            prompt: input,
+          }),
+        });
+        return res.ok ? res.json() : null;
       })
-        .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
-          if (!cancelled && data && typeof data.estimatedTokens === 'number') {
+          if (cancelled) return;
+          if (data && typeof data.estimatedTokens === 'number' && Number.isFinite(data.estimatedTokens)) {
+            if (attachedProjectRoot) {
+              updateGlobalProjectCacheEntry(attachedProjectRoot, {
+                contextBudget: data,
+                contextBudgetSignature: budgetSignature,
+              });
+            }
+            const validMaxTokens =
+              typeof data.maxTokens === 'number' && Number.isFinite(data.maxTokens) && data.maxTokens > 0
+                ? data.maxTokens
+                : null;
+            const validUsagePercent =
+              validMaxTokens !== null && typeof data.usagePercent === 'number' && Number.isFinite(data.usagePercent)
+                ? data.usagePercent
+                : null;
             setContextBudget({
               estimatedTokens: data.estimatedTokens,
-              maxTokens: data.maxTokens || 128000,
-              usagePercent: data.usagePercent || 0,
-              matchedRuleCount: data.matchedRuleCount || 0,
+              maxTokens: validMaxTokens,
+              usagePercent: validUsagePercent,
+              matchedRuleCount: typeof data.matchedRuleCount === 'number' ? data.matchedRuleCount : 0,
               matchedRules: Array.isArray(data.matchedRules) ? data.matchedRules : [],
             });
+          } else {
+            setContextBudget(null);
           }
         })
-        .catch(() => undefined);
+        .catch(() => {
+          if (!cancelled) setContextBudget(null);
+        });
     }, 250);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [projectRoot, messages, input, fileViewer.openTabs]);
+  }, [attachedProjectRoot, messages, input, fileViewer.openTabs, contextBudgetRequestSeq]);
 
   const activeSlashMatch = useMemo(() => {
     if (slashDismissed || mentionDismissed === false && input.includes('@')) {
@@ -1166,7 +1461,23 @@ export function CodingAgentWorkspace({
 
   const slashCandidates = useMemo(() => {
     if (!activeSlashMatch) return [];
-    return slashWorkflows.filter((wf) => wf.command.toLowerCase().startsWith(activeSlashMatch)).slice(0, 8);
+    const builtInCommands: SlashWorkflowOption[] = [
+      { command: '/plan', title: 'Implementation Plan', description: 'Generate a structured Implementation Plan artifact before editing', template: '__ACTION_PLAN__' },
+      { command: '/explain', title: 'Explain code or project', description: 'Summarize how the target file or project works', template: 'Explain how this project or the referenced file works:' },
+      { command: '/fix', title: 'Fix bug or issue', description: 'Inspect, repair, and verify a bug', template: 'Inspect and fix the following issue:' },
+      { command: '/test', title: 'Run or write tests', description: 'Run project tests or add test coverage', template: 'Run the existing tests and report or fix any failures:' },
+      { command: '/review', title: 'Review changes', description: 'Perform a read-only code review for bugs and edge cases', template: 'Review the codebase or recent changes for bugs, security issues, and edge cases:' },
+      { command: '/commit', title: 'Prepare commit summary', description: 'Summarize current git status and diff for a commit', template: '@git Summarize the current changes and suggest a concise commit message.' },
+    ];
+    const merged: SlashWorkflowOption[] = [];
+    const seen = new Set<string>();
+    for (const wf of [...builtInCommands, ...slashWorkflows]) {
+      const key = wf.command.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(wf);
+    }
+    return merged.filter((wf) => wf.command.toLowerCase().startsWith(activeSlashMatch)).slice(0, 8);
   }, [activeSlashMatch, slashWorkflows]);
 
   const slashMenuOpen = Boolean(activeSlashMatch && slashCandidates.length > 0);
@@ -1176,6 +1487,13 @@ export function CodingAgentWorkspace({
     if (wf.template === '__ACTION_COMPACT__') {
       onInputChange('');
       onCompactConversation?.();
+      return;
+    }
+    if (wf.template === '__ACTION_PLAN__') {
+      onInputChange('/plan ');
+      window.requestAnimationFrame(() => {
+        chatInputRef.current?.focus();
+      });
       return;
     }
     onInputChange(`${wf.template} `);
@@ -1263,6 +1581,23 @@ export function CodingAgentWorkspace({
     const queryLow = activeMentionMatch.query.toLowerCase();
     const seen = new Set<string>();
     const results: CodingMentionCandidate[] = [];
+    const specialMentions: Array<{ label: string; detail: string; insertText: string }> = [
+      { label: 'codebase', detail: 'Inject top-K codebase symbol & file map', insertText: 'codebase' },
+      { label: 'terminal', detail: 'Attach recent terminal output (last 80 lines)', insertText: 'terminal' },
+      { label: 'git', detail: 'Attach git status & diff', insertText: 'git' },
+    ];
+    for (const special of specialMentions) {
+      if (!queryLow || special.label.includes(queryLow)) {
+        seen.add(`s:${special.label}`);
+        results.push({
+          id: `special:${special.label}`,
+          kind: 'symbol',
+          label: special.label,
+          detail: special.detail,
+          insertText: special.insertText,
+        });
+      }
+    }
     const pushFile = (rawPath: string, sourceDetail?: string) => {
       const clean = String(rawPath || '').replace(/\\/g, '/').replace(/^\.\//, '');
       if (!clean || seen.has(`f:${clean}`)) return;
@@ -1358,11 +1693,274 @@ export function CodingAgentWorkspace({
       }
     });
   }, [input, onInputChange]);
+  const [artifactsByConversation, setArtifactsByConversation] = useState<Record<string, CodingArtifact[]>>({});
+  const [activeArtifactId, setActiveArtifactId] = useState<string | null>(null);
+  const [reviewComments, setReviewComments] = useState<InlineReviewComment[]>([]);
+  const [reviewCommentsOpen, setReviewCommentsOpen] = useState<boolean>(false);
+  const lastCapturedPlanMsgRef = useRef<string>('');
+  const lastCapturedWalkthroughIdRef = useRef<string>('');
+  const capturedBrowserVerifsRef = useRef<Set<string>>(new Set());
+
+  const conversationArtifacts = useMemo(
+    () => artifactsByConversation[activeConversationId] || [],
+    [activeConversationId, artifactsByConversation],
+  );
+
+  const handleAddReviewComment = useCallback((item: Omit<InlineReviewComment, 'id'>) => {
+    setReviewComments((prev) => [
+      ...prev,
+      { ...item, id: `comment-${Date.now()}-${Math.random().toString(36).slice(2, 7)}` },
+    ]);
+  }, []);
+
+  const handleAddImageFiles = useCallback(async (files: File[]) => {
+    const allowedTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
+    const maxCount = 3;
+    const maxBytes = 4 * 1024 * 1024;
+    setAttachmentError(null);
+
+    const imageFiles = files.filter((f) => allowedTypes.has(f.type));
+    if (imageFiles.length === 0) {
+      setAttachmentError('Only PNG, JPEG, or WebP images are supported.');
+      return;
+    }
+    const availableSlots = maxCount - composerAttachments.length;
+    if (availableSlots <= 0) {
+      setAttachmentError(`Maximum ${maxCount} images per message.`);
+      return;
+    }
+    const selected = imageFiles.slice(0, availableSlots);
+    if (imageFiles.length > availableSlots) {
+      setAttachmentError(`Maximum ${maxCount} images per message (extra files skipped).`);
+    }
+
+    const readAsDataUrl = (file: File) =>
+      new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
+        reader.readAsDataURL(file);
+      });
+
+    const compressIfNeeded = async (file: File, dataUrl: string): Promise<{ mimeType: 'image/png' | 'image/jpeg' | 'image/webp'; dataBase64: string; sizeBytes: number }> => {
+      const commaIdx = dataUrl.indexOf(',');
+      const rawB64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+      if (file.size <= maxBytes) {
+        return {
+          mimeType: file.type as 'image/png' | 'image/jpeg' | 'image/webp',
+          dataBase64: rawB64,
+          sizeBytes: file.size,
+        };
+      }
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error(`Failed to decode ${file.name}`));
+        el.src = dataUrl;
+      });
+      const scale = Math.min(1, 1600 / Math.max(img.width || 1, img.height || 1));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round((img.width || 1) * scale));
+      canvas.height = Math.max(1, Math.round((img.height || 1) * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas 2D context unavailable.');
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const outDataUrl = canvas.toDataURL('image/jpeg', 0.85);
+      const outB64 = outDataUrl.slice(outDataUrl.indexOf(',') + 1);
+      const estBytes = Math.floor((outB64.length * 3) / 4);
+      if (estBytes > maxBytes) {
+        throw new Error(`${file.name} exceeds 4 MB limit even after compression.`);
+      }
+      return { mimeType: 'image/jpeg', dataBase64: outB64, sizeBytes: estBytes };
+    };
+
+    const nextItems: CodingImageAttachment[] = [];
+    for (const file of selected) {
+      try {
+        const dataUrl = await readAsDataUrl(file);
+        const processed = await compressIfNeeded(file, dataUrl);
+        nextItems.push({
+          id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          name: file.name || 'screenshot.png',
+          mimeType: processed.mimeType,
+          dataBase64: processed.dataBase64,
+          sizeBytes: processed.sizeBytes,
+        });
+      } catch (err) {
+        setAttachmentError(err instanceof Error ? err.message : String(err));
+      }
+    }
+    if (nextItems.length > 0) {
+      setComposerAttachments((prev) => [...prev, ...nextItems].slice(0, maxCount));
+    }
+  }, [composerAttachments.length]);
+
+  const handleSendWithComments = useCallback(() => {
+    if (!input.trim() && composerAttachments.length === 0) return;
+    const outgoingAttachments = composerAttachments.length > 0 ? [...composerAttachments] : undefined;
+    if (outgoingAttachments) {
+      setComposerAttachments([]);
+      setAttachmentError(null);
+    }
+    if (reviewComments.length > 0) {
+      const notes = reviewComments
+        .map((c) => `- [${c.targetLabel}${c.lineNumber ? `:${c.lineNumber}` : ''}] ${c.comment}`)
+        .join('\n');
+      onInputChange(`[REVIEW COMMENTS]\n${notes}\n\n${input.trim()}`);
+      setReviewComments([]);
+      setReviewCommentsOpen(false);
+      window.requestAnimationFrame(() => onSendMessage(outgoingAttachments));
+      return;
+    }
+    onSendMessage(outgoingAttachments);
+  }, [composerAttachments, input, onInputChange, onSendMessage, reviewComments]);
+
+  const handleProceedPlan = useCallback((artifact: CodingArtifact) => {
+    const commentBlock = reviewComments.length > 0
+      ? `[REVIEW COMMENTS]\n${reviewComments.map((c) => `- [${c.targetLabel}${c.lineNumber ? `:${c.lineNumber}` : ''}] ${c.comment}`).join('\n')}\n\n`
+      : '';
+    onInputChange(`${commentBlock}Proceed with implementing the approved plan (${artifact.title}).`);
+    if (reviewComments.length > 0) {
+      setReviewComments([]);
+      setReviewCommentsOpen(false);
+    }
+    window.requestAnimationFrame(() => onSendMessage());
+  }, [onInputChange, onSendMessage, reviewComments]);
+
+  useEffect(() => {
+    if (!activeConversationId || messages.length < 2 || streaming) return;
+    const lastIdx = messages.length - 1;
+    const lastAssistant = messages[lastIdx];
+    const prevUser = messages[lastIdx - 1];
+    if (
+      lastAssistant?.role === 'assistant'
+      && lastAssistant.content.trim()
+      && prevUser?.role === 'user'
+      && /^\/plan\b/i.test(prevUser.content.trim())
+    ) {
+      const sig = `${activeConversationId}:${lastIdx}:${lastAssistant.content.length}`;
+      if (lastCapturedPlanMsgRef.current === sig) return;
+      lastCapturedPlanMsgRef.current = sig;
+      const newArtifact: CodingArtifact = {
+        id: `plan-${Date.now()}`,
+        kind: 'implementation_plan',
+        title: 'Implementation Plan',
+        content: lastAssistant.content,
+        createdAt: new Date().toISOString(),
+        conversationId: activeConversationId,
+      };
+      setArtifactsByConversation((prev) => ({
+        ...prev,
+        [activeConversationId]: [...(prev[activeConversationId] || []), newArtifact],
+      }));
+      setActiveArtifactId(newArtifact.id);
+      workspaceLayout.setIsCollapsed(false);
+      workspaceLayout.setActiveTab('artifacts');
+    }
+  }, [activeConversationId, messages, streaming, workspaceLayout]);
+
+  useEffect(() => {
+    if (!activeConversationId || proposal?.state !== 'completed') return;
+    const wtKey = `${activeConversationId}:${proposal.id || proposal.files.map((f) => f.path).join(',')}`;
+    if (lastCapturedWalkthroughIdRef.current === wtKey) return;
+    lastCapturedWalkthroughIdRef.current = wtKey;
+    const fileLines = proposal.files.map((f) => `- \`${f.path}\` (${f.operation})`).join('\n');
+    const checksLines = proposal.verification?.status
+      ? `- Verification status: **${proposal.verification.status}**`
+      : '- Verification completed.';
+    const walkthrough: CodingArtifact = {
+      id: `walkthrough-${Date.now()}`,
+      kind: 'walkthrough',
+      title: 'Walkthrough',
+      content: `# Walkthrough\n\n## Changes Applied\n${fileLines}\n\n## Verification\n${checksLines}\n`,
+      createdAt: new Date().toISOString(),
+      conversationId: activeConversationId,
+    };
+    setArtifactsByConversation((prev) => ({
+      ...prev,
+      [activeConversationId]: [...(prev[activeConversationId] || []), walkthrough],
+    }));
+    setActiveArtifactId(walkthrough.id);
+  }, [activeConversationId, proposal]);
+
+  useEffect(() => {
+    if (!activeConversationId || !activity || activity.length === 0) return;
+    for (const item of activity) {
+      if (!('event' in item)) continue;
+      if (item.action.tool !== 'verify_in_browser' || item.status === 'STARTED') continue;
+      const key = `${activeConversationId}:${item.timestamp || item.action.target}:${item.status}`;
+      if (capturedBrowserVerifsRef.current.has(key)) continue;
+      capturedBrowserVerifsRef.current.add(key);
+      const res = (item.result || {}) as {
+        consoleErrorCount?: number;
+        httpErrorCount?: number;
+        title?: string;
+        finalUrl?: string;
+        screenshotPath?: string;
+        summary?: string;
+      };
+      const targetUrl = res.finalUrl || item.action.target || 'http://localhost';
+      const cErr = Number(res.consoleErrorCount ?? 0);
+      const hErr = Number(res.httpErrorCount ?? 0);
+      const artifact: CodingArtifact = {
+        id: `browser-verify-${Date.now()}`,
+        kind: 'walkthrough',
+        title: `Browser Verification (${cErr === 0 && hErr === 0 ? 'PASS' : 'ERRORS'})`,
+        content: [
+          '# Browser Verification',
+          '',
+          `- **URL:** ${targetUrl}`,
+          ...(res.title ? [`- **Title:** ${res.title}`] : []),
+          `- **Console Errors:** ${cErr}`,
+          `- **HTTP >= 400 Errors:** ${hErr}`,
+          ...(res.screenshotPath ? [`- **Screenshot Artifact:** \`${res.screenshotPath}\``] : []),
+          ...(res.summary ? ['', res.summary] : []),
+        ].join('\n'),
+        createdAt: new Date().toISOString(),
+        conversationId: activeConversationId,
+      };
+      setArtifactsByConversation((prev) => ({
+        ...prev,
+        [activeConversationId]: [...(prev[activeConversationId] || []), artifact],
+      }));
+      setActiveArtifactId(artifact.id);
+    }
+  }, [activeConversationId, activity]);
+
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
         toggleCollapse();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'm') {
+        e.preventDefault();
+        workspaceLayout.setIsCollapsed(false);
+        workspaceLayout.toggleExpand();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Tab') {
+        e.preventDefault();
+        const tabOrder: Array<'home' | 'review' | 'artifacts' | 'viewer' | 'explorer' | 'terminal'> = [
+          'home', 'review', 'artifacts', 'viewer', 'explorer', 'terminal',
+        ];
+        const idx = tabOrder.indexOf(workspaceLayout.activeTab as typeof tabOrder[number]);
+        const nextIdx = idx < 0 ? 0 : (e.shiftKey ? (idx - 1 + tabOrder.length) % tabOrder.length : (idx + 1) % tabOrder.length);
+        workspaceLayout.setIsCollapsed(false);
+        workspaceLayout.setActiveTab(tabOrder[nextIdx]);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'w' && !workspaceLayout.isCollapsed && workspaceLayout.activeTab === 'viewer' && fileViewer.activeFilePath) {
+        e.preventDefault();
+        fileViewer.closeTab(fileViewer.activeFilePath);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setQuickSwitcherQuery('');
+        setQuickSwitcherIndex(0);
+        setQuickSwitcherOpen((prev) => !prev);
       }
     };
     const handleToggleEvent = () => {
@@ -1379,17 +1977,304 @@ export function CodingAgentWorkspace({
       window.removeEventListener('coding:toggle-dock', handleToggleEvent);
       window.removeEventListener('coding:toggle-project-bar', handleToggleProject);
     };
-  }, [toggleCollapse]);
+  }, [fileViewer, toggleCollapse, workspaceLayout]);
+  const awaitingProposalApproval = Boolean(
+    proposal && (proposal.state === 'awaiting_approval' || proposal.lifecycleState === 'WAITING_FOR_APPROVAL'),
+  );
   const proposalNeedsDecision = Boolean(proposal && ['awaiting_approval', 'approved', 'applying', 'verifying'].includes(proposal.state || ''));
   const [showAllMessages, setShowAllMessages] = useState(false);
+  const [dismissedError, setDismissedError] = useState('');
+  const [dismissedStatus, setDismissedStatus] = useState('');
+  const [dismissedDesktopNotice, setDismissedDesktopNotice] = useState(false);
+  const [openProjectMenuRoot, setOpenProjectMenuRoot] = useState<string | null>(null);
+  const [copiedProjectName, setCopiedProjectName] = useState(false);
+  const [confirmRemoveProject, setConfirmRemoveProject] = useState(false);
+  const projectMenuRef = useRef<HTMLDivElement | null>(null);
+  const [conversationSearch, setConversationSearch] = useState('');
+  const [projectFilterOpen, setProjectFilterOpen] = useState(false);
+  const [projectFilterQuery, setProjectFilterQuery] = useState('');
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
+  const [expandedTaskIds, setExpandedTaskIds] = useState<Record<string, boolean>>({});
+  const [showAllTasksByProject, setShowAllTasksByProject] = useState<Record<string, boolean>>({});
+  const [renamingTaskId, setRenamingTaskId] = useState<string | null>(null);
+  const [renameTaskDraft, setRenameTaskDraft] = useState<string>('');
+  const [pendingScrollMessageIndex, setPendingScrollMessageIndex] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (pendingScrollMessageIndex === null) return;
+    const el = document.querySelector(`[data-message-index="${pendingScrollMessageIndex}"]`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setPendingScrollMessageIndex(null);
+    }
+  }, [messages.length, pendingScrollMessageIndex]);
+  const [copiedProjectPath, setCopiedProjectPath] = useState(false);
+  const [draggedProjectRoot, setDraggedProjectRoot] = useState<string | null>(null);
+  const [dropIndicator, setDropIndicator] = useState<{ root: string; position: 'above' | 'below' } | null>(null);
+  const armedDragRootRef = useRef<string | null>(null);
+  const isDraggingRef = useRef(false);
+  const [addProjectModalOpen, setAddProjectModalOpen] = useState(false);
+  const [addProjectPathInput, setAddProjectPathInput] = useState('');
+  const [addProjectModalError, setAddProjectModalError] = useState('');
+  const [headerSwitcherOpen, setHeaderSwitcherOpen] = useState(false);
+  const headerSwitcherRef = useRef<HTMLDivElement | null>(null);
+  const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
+  const [quickSwitcherQuery, setQuickSwitcherQuery] = useState('');
+  const [quickSwitcherIndex, setQuickSwitcherIndex] = useState(0);
+  const quickSwitcherInputRef = useRef<HTMLInputElement | null>(null);
+  const addProjectInputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    if (!headerSwitcherOpen) return undefined;
+    const handleOutside = (event: MouseEvent) => {
+      if (headerSwitcherRef.current && !headerSwitcherRef.current.contains(event.target as Node)) {
+        setHeaderSwitcherOpen(false);
+      }
+    };
+    const handleEsc = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setHeaderSwitcherOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [headerSwitcherOpen]);
+  useEffect(() => {
+    if (!openProjectMenuRoot) {
+      setConfirmRemoveProject(false);
+      return undefined;
+    }
+    const handlePointerDown = (event: MouseEvent) => {
+      if (projectMenuRef.current && !projectMenuRef.current.contains(event.target as Node)) {
+        setOpenProjectMenuRoot(null);
+      }
+    };
+    const handleMenuKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpenProjectMenuRoot(null);
+        return;
+      }
+      if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && projectMenuRef.current) {
+        const items = Array.from(
+          projectMenuRef.current.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+        );
+        if (items.length === 0) return;
+        event.preventDefault();
+        const activeIndex = items.indexOf(document.activeElement as HTMLButtonElement);
+        const nextIndex = event.key === 'ArrowDown'
+          ? (activeIndex + 1) % items.length
+          : (activeIndex <= 0 ? items.length - 1 : activeIndex - 1);
+        items[nextIndex]?.focus();
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleMenuKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleMenuKeyDown);
+    };
+  }, [openProjectMenuRoot]);
+  const effectiveProjects = useMemo<SavedCodingProject[]>(() => {
+    const list: SavedCodingProject[] = [];
+    const seen = new Set<string>();
+    for (const item of savedProjects) {
+      const key = normalizeProjectRoot(item.root);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      list.push(item);
+    }
+    if (projectRoot && !seen.has(normalizeProjectRoot(projectRoot))) {
+      const now = new Date().toISOString();
+      list.unshift({
+        root: projectRoot,
+        name: extractProjectName(projectRoot),
+        addedAt: now,
+        lastUsedAt: now,
+      });
+    }
+    return list;
+  }, [projectRoot, savedProjects]);
+  useEffect(() => {
+    const handleProjectRemoving = (event: Event) => {
+      const detail = (event as CustomEvent<{ projectRoot?: string }>).detail;
+      if (!detail?.projectRoot) return;
+      const key = normalizeProjectRoot(detail.projectRoot);
+      evictProjectFileTreeCache(detail.projectRoot);
+      contextBudgetFetchedAtRef.current.delete(key);
+      if (forcedContextBudgetProjectKeyRef.current === key) forcedContextBudgetProjectKeyRef.current = null;
+      setContextBudget(null);
+    };
+    window.addEventListener('coding:project-removing', handleProjectRemoving);
+    return () => window.removeEventListener('coding:project-removing', handleProjectRemoving);
+  }, []);
+  useEffect(() => {
+    if (!projectRoot) return;
+    const projectKey = normalizeProjectRoot(projectRoot);
+    setExpandedProjects((previous) => (previous[projectKey] === true ? previous : { ...previous, [projectKey]: true }));
+    window.requestAnimationFrame(() => {
+      const row = Array.from(document.querySelectorAll<HTMLElement>('[data-project-root]'))
+        .find((element) => normalizeProjectRoot(element.dataset.projectRoot || '') === projectKey);
+      row?.scrollIntoView({ block: 'nearest' });
+    });
+  }, [effectiveProjects, projectRoot, activeConversationId]);
+  useEffect(() => {
+    const prewarmRoots = effectiveProjects
+      .filter((project) => (
+        isTrustedDesktop
+        || devBrowserAccess
+        || Boolean(authorizedBrowserRoots?.some((r) => sameProjectRoot(r, project.root)))
+      ))
+      .map((project) => project.root);
+    if (prewarmRoots.length === 0) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void prewarmWorkspaceFileTrees(prewarmRoots, controller.signal);
+    }, 150);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [effectiveProjects, isTrustedDesktop, devBrowserAccess, authorizedBrowserRoots]);
+  const quickSwitcherProjects = useMemo(() => {
+    const q = quickSwitcherQuery.trim().toLowerCase();
+    if (!q) return effectiveProjects;
+    return effectiveProjects.filter(
+      (project) => project.name.toLowerCase().includes(q) || project.root.toLowerCase().includes(q),
+    );
+  }, [effectiveProjects, quickSwitcherQuery]);
+  useEffect(() => {
+    if (quickSwitcherOpen) {
+      window.requestAnimationFrame(() => quickSwitcherInputRef.current?.focus());
+    }
+  }, [quickSwitcherOpen]);
+  useEffect(() => {
+    if (addProjectModalOpen) {
+      window.requestAnimationFrame(() => addProjectInputRef.current?.focus());
+    }
+  }, [addProjectModalOpen]);
+  const handleTriggerAddProject = () => {
+    if (busy || streaming) return;
+    if (isTrustedDesktop) {
+      onSelectProject();
+      return;
+    }
+    setAddProjectModalError('');
+    setAddProjectPathInput('');
+    setAddProjectModalOpen(true);
+  };
+  const handleSubmitAddProjectModal = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const trimmed = addProjectPathInput.trim().replace(/^["']|["']$/g, '').trim();
+    if (!trimmed) {
+      setAddProjectModalError('Enter a local project folder path.');
+      return;
+    }
+    setAddProjectModalError('');
+    const result = onAddProject
+      ? await onAddProject(trimmed)
+      : (onAttachProjectByPath ? (onAttachProjectByPath(trimmed), true) : false);
+    const ok = typeof result === 'object' && result !== null ? result.ok : result !== false;
+    const addError = typeof result === 'object' && result !== null ? result.error : undefined;
+    if (ok) {
+      setAddProjectModalOpen(false);
+      setAddProjectPathInput('');
+    } else {
+      setAddProjectModalError(addError || 'Could not attach this folder path. Verify it exists on disk.');
+    }
+  };
+  const formatRelativeTime = (iso: string) => {
+    const ms = Date.now() - new Date(iso).getTime();
+    if (!Number.isFinite(ms) || ms < 60_000) return 'now';
+    const mins = Math.floor(ms / 60_000);
+    if (mins < 60) return `${mins}m`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return `${hours}h`;
+    const days = Math.floor(hours / 24);
+    if (days < 30) return `${days}d`;
+    const months = Math.floor(days / 30);
+    return `${months}mo`;
+  };
+  const formatMessageTime = (iso?: string) => {
+    const effectiveIso = iso || activeConversationUpdatedAt;
+    if (!effectiveIso) return 'just now';
+    const ms = nowTick - new Date(effectiveIso).getTime();
+    if (!Number.isFinite(ms) || ms < 60_000) return 'just now';
+    const mins = Math.floor(ms / 60_000);
+    if (mins < 60) return `${mins}m ago`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return `${hours}h ago`;
+    const days = Math.floor(hours / 24);
+    return `${days}d ago`;
+  };
+  useEffect(() => {
+    setDismissedError('');
+  }, [errorMessage]);
+  useEffect(() => {
+    setDismissedStatus('');
+    if (!statusMessage) {
+      return undefined;
+    }
+    const timer = window.setTimeout(() => setDismissedStatus(statusMessage), 3500);
+    return () => window.clearTimeout(timer);
+  }, [statusMessage]);
   const [copyError, setCopyError] = useState('');
-  const [projectPathInput, setProjectPathInput] = useState('');
+  const [feedbackAckIndex, setFeedbackAckIndex] = useState<number | null>(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowTick(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const activeConversationUpdatedAt = useMemo(
+    () => conversations.find((c) => c.id === activeConversationId)?.updatedAt,
+    [activeConversationId, conversations],
+  );
   const lastConversationId = useRef(activeConversationId);
   const olderConversationStates = conversations
     .filter((conversation) => conversation.id !== activeConversationId && conversation.messages.length > 0)
     .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
   const visibleMessages = showAllMessages || messages.length <= 10 ? messages : messages.slice(-10);
   const hiddenMessageCount = messages.length - visibleMessages.length;
+  const hasMatchingAssistantForPermission = Boolean(
+    pendingPermissionPrompt
+    && visibleMessages.some((m) => m.role === 'assistant' && m.requestId === pendingPermissionPrompt.requestId),
+  );
+  const renderPermissionApprovalCard = () => {
+    if (!pendingPermissionPrompt || !onRespondPermissionPrompt) return null;
+    return (
+      <div role="region" aria-label="Sandbox permission approval" className="mt-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-slate-200">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="font-semibold text-amber-200">Command approval required</p>
+          <span className="rounded border border-emerald-500/40 bg-emerald-950/50 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+            {pendingPermissionPrompt.sandboxMode || 'APPCONTAINER_JOB_CONTAINED'}
+          </span>
+        </div>
+        <p className="mt-1.5 rounded bg-slate-950/70 px-2 py-1 font-mono text-[11px] text-slate-100 break-all">
+          {pendingPermissionPrompt.command}
+        </p>
+        <p className="mt-1 text-[11px] text-slate-400">
+          Policy: {pendingPermissionPrompt.tier || 'REQUIRES_APPROVAL'} ({pendingPermissionPrompt.reason}) · hostFallback: ZERO
+        </p>
+        <div className="mt-2.5 flex flex-wrap gap-2">
+          <button type="button" onClick={() => onRespondPermissionPrompt('allow_once')} className="rounded-md bg-sky-500 px-2.5 py-1 text-[11px] font-medium text-slate-950 hover:bg-sky-400 cursor-pointer">Approve</button>
+          <button
+            type="button"
+            onClick={() => onRespondPermissionPrompt('allow_workspace')}
+            title={pendingPermissionPrompt.commandPrefix ? `Persist "${pendingPermissionPrompt.commandPrefix}" for this workspace` : 'Allow always for this workspace'}
+            className="rounded-md border border-emerald-400/50 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25 cursor-pointer"
+          >
+            Allow for Workspace{pendingPermissionPrompt.commandPrefix ? ` (${pendingPermissionPrompt.commandPrefix})` : ''}
+          </button>
+          <button type="button" onClick={() => onRespondPermissionPrompt('deny')} className="rounded-md border border-rose-500/50 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25 cursor-pointer">Deny</button>
+        </div>
+      </div>
+    );
+  };
   useEffect(() => {
     if (lastConversationId.current === activeConversationId) return;
     lastConversationId.current = activeConversationId;
@@ -1410,304 +2295,907 @@ export function CodingAgentWorkspace({
     <>
       <CodingWorkspaceLayout
         isLeftSidebarOpen={showProjectBar}
-        isDockExpanded={workspaceLayout.isExpanded}
+        onCloseLeftSidebar={() => setShowProjectBar(false)}
+        isDockExpanded={workspaceLayout.isExpanded && !workspaceLayout.isCollapsed}
         leftSidebarArea={
-          <div className="flex flex-col space-y-3 text-xs">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-800/80">
-              <div className="flex items-center gap-2">
-                <span className="text-sm">📁</span>
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-sky-300">Projects & Workspace</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowProjectBar(false)}
-                title="Hide Project Sidebar"
-                aria-label="Hide Project Sidebar"
-                className="rounded-lg border border-slate-700 bg-slate-800 p-1 text-slate-400 hover:text-slate-200 transition-colors"
-              >
-                <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <rect width="18" height="18" x="3" y="3" rx="2" />
-                  <path d="M9 3v18" />
-                </svg>
-              </button>
-            </div>
-
-            {/* Antigravity + New Conversation button */}
-            <button
-              type="button"
-              onClick={onClearMessages}
-              disabled={busy || streaming || proposalNeedsDecision}
-              title={proposalNeedsDecision ? 'Finish the pending proposal before starting a new conversation.' : 'Start new conversation'}
-              className="w-full flex items-center justify-center gap-2 rounded-xl border border-slate-700/80 bg-slate-800/80 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700/80 hover:border-sky-500/50 hover:text-sky-200 transition-colors disabled:opacity-40 shadow-sm"
-            >
-              <span className="text-sm font-semibold">+</span>
-              <span>New Conversation</span>
-            </button>
-
-            {/* Active Project Details Card */}
-            <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-2.5 space-y-2">
-              <div className="flex items-center justify-between gap-1">
-                <span className="font-semibold text-xs text-slate-200 truncate" title={projectRoot || 'No project selected'}>
-                  {projectRoot ? projectRoot.split(/[\\/]/).filter(Boolean).pop() || projectRoot : 'No Project Selected'}
-                </span>
-                {projectStatus && projectStatus !== 'NO_PROJECT' && (
-                  <span className={`rounded px-1.5 py-0.5 text-[9px] font-mono font-semibold uppercase tracking-wider ${
-                    projectStatus === 'PROJECT_ATTACHED'
-                      ? 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                      : 'border border-amber-500/40 bg-amber-500/10 text-amber-300'
-                  }`}>
-                    {projectStatus}
-                  </span>
-                )}
-              </div>
-              <p className="truncate text-[11px] text-slate-400">
-                {projectRoot || (!canSelectProject ? 'Open the trusted desktop app to select and authorize a project.' : projectStatus === 'SELECTING_PROJECT' ? 'Selecting folder…' : projectStatus === 'ATTACHING_PROJECT' ? 'Attaching project…' : isTrustedDesktop ? 'Mention the project folder in chat for automatic discovery, or select it under Advanced.' : 'Click Select project folder or enter folder path under Advanced.')}
-              </p>
-              {projectRoot && <p className="text-[10px] text-sky-400">Scope: {path || '.'}</p>}
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                {canSelectProject && (
-                  <button
-                    type="button"
-                    onClick={onSelectProject}
-                    disabled={busy || streaming}
-                    className="flex-1 flex items-center justify-center gap-1.5 rounded-lg border border-sky-500/50 bg-sky-500/10 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 hover:border-sky-400 disabled:opacity-40 transition-colors"
-                  >
-                    <span>📂</span>
-                    <span>{projectStatus === 'SELECTING_PROJECT' ? 'Selecting folder…' : 'Select project folder'}</span>
-                  </button>
-                )}
-                <details className="relative">
-            <summary className="cursor-pointer list-none rounded-md border border-slate-600 px-3 py-2 text-xs text-slate-300 hover:border-sky-400">
-              Advanced
-            </summary>
-          <div className="absolute right-0 z-20 mt-2 max-h-[70vh] w-[min(92vw,34rem)] overflow-y-auto rounded-xl border border-slate-700 bg-slate-900 p-4 shadow-2xl">
-            <div className="flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Project tools</p>
-                <p className="truncate text-xs text-slate-300">{projectRoot || 'No project selected'}</p>
-              </div>
-              <div className="flex shrink-0 gap-2">
-                {projectRoot && <button onClick={onClearProject} disabled={busy || streaming} className="rounded-md border border-slate-600 px-2 py-1.5 text-[11px] text-slate-300 disabled:opacity-40">Clear</button>}
-              </div>
-            </div>
-            {(isTrustedDesktop || isBrowserDevelopment) && (
-              <div className="mt-3 flex gap-2">
-                <input
-                  aria-label="Project folder path"
-                  value={projectPathInput}
-                  onChange={(event) => setProjectPathInput(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter' && projectPathInput.trim()) {
-                      onAttachProjectByPath?.(projectPathInput.trim());
-                    }
-                  }}
-                  placeholder="Or paste the full project folder path"
-                  className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-200 outline-none focus:border-sky-400"
-                />
-                <button
-                  type="button"
-                  aria-label="Attach project path"
-                  onClick={() => onAttachProjectByPath?.(projectPathInput.trim())}
-                  disabled={!projectPathInput.trim() || busy || streaming || !onAttachProjectByPath}
-                  className="rounded-md border border-sky-500/50 px-2 py-1.5 text-[11px] text-sky-300 disabled:opacity-40"
-                >
-                  {projectStatus === 'ATTACHING_PROJECT' ? 'Attaching…' : 'Attach path'}
-                </button>
-              </div>
-            )}
-            {isBrowserDevelopment && projectRoot && (
-              <div className="mt-3 rounded-md border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-xs text-emerald-200">
-                Workspace attached: <span className="font-mono">{projectRoot}</span>
-              </div>
-            )}
-            {isBrowserDevelopment && !projectRoot && (
-              <div className="mt-3 rounded-md border border-sky-500/30 bg-sky-500/10 p-2.5 text-xs text-sky-200">
-                <p>Select a project folder with the picker, or paste the folder path above to attach your workspace.</p>
-                <button
-                  type="button"
-                  onClick={onSelectProject}
-                  disabled={busy || streaming}
-                  className="mt-2 rounded-md border border-sky-500/50 bg-sky-500/20 px-2.5 py-1 text-[11px] font-medium text-sky-100 hover:bg-sky-500/30 disabled:opacity-40"
-                >
-                  Select project folder
-                </button>
-              </div>
-            )}
-            {projectCandidates.length > 0 && (
-              <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3">
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">Matching projects found</p>
-                <p className="mt-1 text-xs text-amber-200/80">Click a project folder to attach it to the Coding Agent:</p>
-                <div className="mt-2 space-y-1">
-                  {projectCandidates.map((cand) => (
-                    <button
-                      key={cand}
-                      onClick={() => onSelectCandidate?.(cand)}
-                      disabled={busy || streaming}
-                      className="block w-full truncate rounded-md bg-slate-950 px-2 py-1.5 text-left text-xs text-sky-300 hover:bg-slate-800 disabled:opacity-40"
-                    >
-                      📁 {cand}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-            {projectRoot && <div className="mt-3 space-y-3">
-              <div className="flex gap-2">
-                <input value={path} onChange={(event) => onProjectPathChange(event.target.value)} placeholder="Optional relative scope (.)" className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-200 outline-none focus:border-sky-400" />
-                <button onClick={onListDirectory} disabled={busy || streaming} className="rounded-md border border-slate-600 px-2 py-1.5 text-[11px] text-slate-300 disabled:opacity-40">List</button>
-                <button onClick={() => onReadFile()} disabled={busy || streaming} className="rounded-md border border-slate-600 px-2 py-1.5 text-[11px] text-slate-300 disabled:opacity-40">Read file</button>
-              </div>
-              {directory.length > 0 && <div className="max-h-32 overflow-y-auto rounded-md border border-slate-700 bg-slate-950 p-2">{directory.map((entry) => <button key={`${entry.type}-${entry.name}`} onClick={() => { const nextPath = path === '.' ? entry.name : `${path.replace(/[\\/]+$/, '')}/${entry.name}`; if (entry.type === 'directory') onProjectPathChange(nextPath); else onReadFile(nextPath); }} className="block w-full truncate px-1 py-1 text-left text-[11px] text-slate-300 hover:text-sky-300">{entry.type === 'directory' ? '📁' : '📄'} {entry.name}</button>)}</div>}
-              {filePath && <pre className="max-h-40 overflow-auto rounded-md border border-slate-700 bg-slate-950 p-2 text-[11px] leading-relaxed text-slate-300">{fileContent}</pre>}
-              <div className="flex gap-2">
-                <input value={searchQuery} onChange={(event) => onSearchQueryChange(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); onSearch(); } }} placeholder="Manual filename/code search" className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-200 outline-none focus:border-sky-400" />
-                <button onClick={onSearch} disabled={busy || streaming || !searchQuery.trim()} className="rounded-md border border-sky-500/50 px-2 py-1.5 text-[11px] text-sky-300 disabled:opacity-40">Search</button>
-              </div>
-              {searchResults.length > 0 && <div className="max-h-32 overflow-y-auto rounded-md border border-slate-700 bg-slate-950 p-2">{searchResults.map((result, index) => <button key={`${result.path}-${result.line}-${index}`} onClick={() => onReadFile(result.path)} className="block w-full truncate px-1 py-1 text-left text-[11px] text-slate-300 hover:text-sky-300">{result.path}{result.line > 0 ? `:${result.line}` : ''} · {result.text}</button>)}</div>}
-            </div>}
-            <CodingExecutionSettingsControl
-              settings={executionSettings}
-              brokerStatus={brokerStatus}
-              disabled={busy || streaming}
-              onChange={onExecutionSettingsChange}
-              onSynchronize={onSynchronizeBroker}
-            />
-            <div className="mt-4 border-t border-slate-700 pt-3">
+          <div className="flex h-full min-h-0 flex-col text-xs">
+            {/* Sticky Panel Header & Primary CTA */}
+            <div className="shrink-0 space-y-2.5 border-b border-slate-800/80 px-3 py-2.5">
               <div className="flex items-center justify-between gap-2">
-                <div><p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Coding preferences</p><p className="mt-1 text-[11px] text-slate-400">Only explicit recurring style corrections are remembered.</p></div>
-                {codingPreferences.length > 0 && <button onClick={onResetCodingPreferences} className="text-[11px] text-rose-300 hover:text-rose-200">Reset all</button>}
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="text-sm" aria-hidden="true">📁</span>
+                  <h3 className="truncate text-xs font-semibold uppercase tracking-wider text-sky-300">Projects &amp; Workspace</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowProjectBar(false)}
+                  title="Hide Project Sidebar"
+                  aria-label="Hide Project Sidebar"
+                  className="shrink-0 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface-elevated)] p-1.5 text-slate-300 transition-colors hover:border-sky-400 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                >
+                  <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <rect width="18" height="18" x="3" y="3" rx="2" />
+                    <path d="M9 3v18" />
+                  </svg>
+                </button>
               </div>
-              {codingPreferences.length === 0 ? <p className="mt-2 text-xs text-slate-500">No saved preferences.</p> : <div className="mt-2 space-y-1">{codingPreferences.map((preference) => <label key={preference.id} className="flex items-start gap-2 text-xs text-slate-300"><input type="checkbox" checked={preference.enabled} onChange={() => onToggleCodingPreference(preference.id)} className="mt-0.5" /><span><span className="mr-2 text-[10px] uppercase text-sky-300">{preference.category}</span>{preference.text}</span></label>)}</div>}
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="sidebar-inbox-button"
+                  onClick={() => setInboxOpen((prev) => !prev)}
+                  className={`flex items-center justify-between gap-2 rounded-[var(--radius-md)] border px-2.5 py-2 text-xs font-semibold transition-colors ${
+                    inboxOpen
+                      ? 'border-sky-400/60 bg-sky-500/20 text-sky-100'
+                      : 'border-slate-700/80 bg-slate-900/70 text-slate-200 hover:border-sky-500/40 hover:bg-slate-800'
+                  }`}
+                >
+                  <span>Inbox</span>
+                  {inboxUnreadCount > 0 && (
+                    <span
+                      data-testid="sidebar-inbox-badge"
+                      className="rounded-full bg-amber-500 px-1.5 py-0.2 text-[10px] font-bold text-slate-950"
+                    >
+                      {inboxUnreadCount}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInboxOpen(false);
+                    onClearMessages();
+                  }}
+                  disabled={busy || streaming || proposalNeedsDecision}
+                  aria-label="New Conversation"
+                  title={proposalNeedsDecision ? 'Finish the pending proposal before starting a new conversation.' : 'Start new conversation'}
+                  className="flex flex-1 items-center justify-center gap-2 rounded-[var(--radius-md)] bg-sky-500 px-3 py-2 text-xs font-semibold text-slate-950 shadow-[var(--shadow-sm)] transition-colors hover:bg-sky-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <span className="text-sm font-bold">+</span>
+                  <span>New conversation</span>
+                </button>
+              </div>
             </div>
-            <ProjectMemoryScratchpadSection projectRoot={projectRoot} />
-            {projectRoot && (
-              <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/60 p-2.5 text-[11px] text-slate-300">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-sky-300">External MCP (.mcp.json)</span>
-                  <span className="font-mono text-[10px] text-slate-400">
-                    {externalMcpSummary?.configPath
-                      ? `${externalMcpSummary.serverCount} server(s) · ${externalMcpSummary.toolCount} tools`
-                      : 'No .mcp.json configured'}
+
+            {/* Projects Header & Scrollable Multi-Project List */}
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              <div className="shrink-0 space-y-2 border-b border-slate-800/60 px-3 py-2">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--color-muted)]">
+                    Projects ({effectiveProjects.length})
                   </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      aria-label="Quick switch project (Ctrl+Shift+K)"
+                      title="Quick switch project (Ctrl+Shift+K)"
+                      onClick={() => {
+                        setQuickSwitcherQuery('');
+                        setQuickSwitcherIndex(0);
+                        setQuickSwitcherOpen(true);
+                      }}
+                      className="rounded-[var(--radius-sm)] p-1 text-[var(--color-muted)] transition-colors hover:bg-slate-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                    >
+                      <Search className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Filter projects and conversations"
+                      aria-pressed={projectFilterOpen}
+                      title="Filter projects and conversations"
+                      onClick={() => {
+                        setProjectFilterOpen((open) => !open);
+                        if (projectFilterOpen) setProjectFilterQuery('');
+                      }}
+                      className={`rounded-[var(--radius-sm)] p-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                        projectFilterOpen
+                          ? 'bg-sky-500/15 text-sky-300'
+                          : 'text-[var(--color-muted)] hover:bg-slate-800 hover:text-white'
+                      }`}
+                    >
+                      <ListFilter className="h-3.5 w-3.5" />
+                    </button>
+                    {canSelectProject && (
+                      <button
+                        type="button"
+                        aria-label="Add project folder"
+                        title="Add Project (Shift+Click to browse folder)"
+                        onClick={(e) => {
+                          if (e.shiftKey) {
+                            onSelectProject();
+                          } else {
+                            handleTriggerAddProject();
+                          }
+                        }}
+                        disabled={busy || streaming}
+                        className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 transition-colors hover:border-sky-400 hover:bg-sky-500/20 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                      >
+                        <FolderPlus className="h-3 w-3" />
+                        <span>+ Add Project</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
+
+                {projectFilterOpen && (
+                  <input
+                    type="text"
+                    aria-label="Filter projects and conversations"
+                    value={projectFilterQuery}
+                    onChange={(event) => setProjectFilterQuery(event.target.value)}
+                    placeholder="Filter projects or chats..."
+                    className="w-full rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-1.5 text-[11px] text-[var(--color-text)] placeholder-slate-500 outline-none focus:border-sky-400"
+                  />
+                )}
               </div>
-            )}
-          </div>
-          </details>
+
+              {/* Scrollable Multi-Project Tree */}
+              <div
+                data-testid="multi-project-scroll-list"
+                className="min-h-0 flex-1 overflow-y-auto px-2 py-2 space-y-1.5"
+              >
+              {effectiveProjects.length === 0 ? (
+                <div className="space-y-2 rounded-[var(--radius-md)] border border-dashed border-[var(--color-border)] bg-[var(--color-bg)]/40 p-3 text-center">
+                  <p className="text-[11px] text-[var(--color-muted)]">
+                    {!canSelectProject
+                      ? 'Open the trusted desktop app to select a project folder.'
+                      : projectStatus === 'SELECTING_PROJECT'
+                        ? 'Selecting folder…'
+                        : projectStatus === 'ATTACHING_PROJECT'
+                          ? 'Attaching project…'
+                          : 'No projects added yet.'}
+                  </p>
+                  {canSelectProject && (
+                    <button
+                      type="button"
+                      onClick={handleTriggerAddProject}
+                      disabled={busy || streaming}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-sky-400 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-40 cursor-pointer"
+                    >
+                      <FolderPlus className="h-3.5 w-3.5" />
+                      <span>{projectStatus === 'SELECTING_PROJECT' ? 'Selecting…' : '+ Add Project'}</span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-1.5" role="list" aria-label="Workspace projects">
+                  {effectiveProjects
+                    .filter((project) => {
+                      const q = projectFilterQuery.trim().toLowerCase();
+                      if (!q) return true;
+                      if (project.name.toLowerCase().includes(q) || project.root.toLowerCase().includes(q)) return true;
+                      return conversations.some(
+                        (c) => sameProjectRoot(c.projectRoot, project.root)
+                          && c.messages.some((m) => m.content.toLowerCase().includes(q)),
+                      );
+                    })
+                    .map((project) => {
+                      const projectKey = normalizeProjectRoot(project.root);
+                      const fullIndex = effectiveProjects.findIndex((item) => normalizeProjectRoot(item.root) === projectKey);
+                      const isFirst = fullIndex <= 0;
+                      const isLast = fullIndex < 0 || fullIndex >= effectiveProjects.length - 1;
+                      const isDraggingThis = draggedProjectRoot === projectKey;
+                      const dropLineAbove = dropIndicator?.root === projectKey && dropIndicator.position === 'above';
+                      const dropLineBelow = dropIndicator?.root === projectKey && dropIndicator.position === 'below';
+                      const isActiveProject = sameProjectRoot(project.root, projectRoot);
+                      const isAttachingThis = Boolean(attachingProjectRoot && sameProjectRoot(attachingProjectRoot, project.root));
+                      const isAuthorizedForBrowser = isTrustedDesktop
+                        || devBrowserAccess
+                        || Boolean(authorizedBrowserRoots?.some((r) => sameProjectRoot(r, project.root)));
+                      const canEnableSavedProject = isAuthorizedForBrowser || devBrowserAccess;
+                      const runStatus = projectRunStates[projectKey];
+                      const isProjectRunning = Boolean(runStatus?.streaming || runStatus?.busy || (isActiveProject && (busy || streaming)));
+                      const isProjectNeedsApproval = Boolean(runStatus?.needsApproval || (isActiveProject && Boolean(pendingPermissionPrompt)));
+                      const isProjectAttached = Boolean(
+                        runStatus?.attached
+                        || isActiveProject
+                        || attachedProjects.some((r) => sameProjectRoot(r, project.root)),
+                      );
+                      const canClickRow = canEnableSavedProject;
+                      const isExpanded = Boolean(projectFilterQuery.trim()) || (expandedProjects[projectKey] ?? isActiveProject);
+                      const isMenuOpen = openProjectMenuRoot === projectKey;
+                      const handleSelectProjectRow = () => {
+                        if (!canClickRow || isDraggingRef.current) return;
+                        setExpandedProjects((prev) => ({ ...prev, [projectKey]: true }));
+                        onSwitchProject?.(project.root);
+                      };
+                      const projectConversations = conversations
+                        .filter((c) => sameProjectRoot(c.projectRoot, project.root) && c.messages.length > 0)
+                        .filter((c) => {
+                          const q = projectFilterQuery.trim().toLowerCase();
+                          if (!q || project.name.toLowerCase().includes(q)) return true;
+                          return c.messages.some((m) => m.content.toLowerCase().includes(q));
+                        })
+                        .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+
+                      return (
+                        <div
+                          key={projectKey}
+                          role="listitem"
+                          data-project-root={project.root}
+                          data-active-project={isActiveProject ? 'true' : 'false'}
+                          draggable={true}
+                          onMouseUp={() => {
+                            if (!isDraggingRef.current && armedDragRootRef.current === projectKey) {
+                              armedDragRootRef.current = null;
+                            }
+                          }}
+                          onDragStart={(event) => {
+                            if (busy || streaming || projectFilterQuery.trim() || armedDragRootRef.current !== projectKey) {
+                              event.preventDefault();
+                              armedDragRootRef.current = null;
+                              return;
+                            }
+                            isDraggingRef.current = true;
+                            armedDragRootRef.current = null;
+                            setDraggedProjectRoot(projectKey);
+                            event.dataTransfer.effectAllowed = 'move';
+                            event.dataTransfer.setData('text/plain', projectKey);
+                          }}
+                          onDragOver={(event) => {
+                            if (!draggedProjectRoot || draggedProjectRoot === projectKey || projectFilterQuery.trim()) return;
+                            event.preventDefault();
+                            event.dataTransfer.dropEffect = 'move';
+                            const rect = event.currentTarget.getBoundingClientRect();
+                            const position = event.clientY < rect.top + rect.height / 2 ? 'above' : 'below';
+                            setDropIndicator((current) => (
+                              current?.root === projectKey && current.position === position
+                                ? current
+                                : { root: projectKey, position }
+                            ));
+                          }}
+                          onDragLeave={(event) => {
+                            if (!event.currentTarget.contains(event.relatedTarget as Node)) {
+                              setDropIndicator((current) => (current?.root === projectKey ? null : current));
+                            }
+                          }}
+                          onDrop={(event) => {
+                            event.preventDefault();
+                            const sourceKey = draggedProjectRoot || event.dataTransfer.getData('text/plain');
+                            const sourceIndex = effectiveProjects.findIndex((item) => normalizeProjectRoot(item.root) === sourceKey);
+                            const targetBaseIndex = effectiveProjects.findIndex((item) => normalizeProjectRoot(item.root) === projectKey);
+                            const position = dropIndicator?.root === projectKey ? dropIndicator.position : 'below';
+                            armedDragRootRef.current = null;
+                            setDraggedProjectRoot(null);
+                            setDropIndicator(null);
+                            if (sourceIndex < 0 || targetBaseIndex < 0 || sourceIndex === targetBaseIndex) return;
+                            let targetIndex = position === 'above' ? targetBaseIndex : targetBaseIndex + 1;
+                            if (sourceIndex < targetIndex) targetIndex -= 1;
+                            if (targetIndex !== sourceIndex) {
+                              onReorderProjects?.(sourceIndex, targetIndex);
+                            }
+                          }}
+                          onDragEnd={() => {
+                            armedDragRootRef.current = null;
+                            setDraggedProjectRoot(null);
+                            setDropIndicator(null);
+                            window.setTimeout(() => {
+                              isDraggingRef.current = false;
+                            }, 0);
+                          }}
+                          className={`rounded-[var(--radius-md)] border border-l-2 transition-colors ${
+                            dropLineAbove ? 'border-t-2 border-t-sky-400 ' : ''
+                          }${
+                            dropLineBelow ? 'border-b-2 border-b-sky-400 ' : ''
+                          }${
+                            isDraggingThis ? 'opacity-50 ' : ''
+                          }${
+                            isActiveProject
+                              ? 'border-sky-500/45 border-l-sky-400 bg-sky-500/10 shadow-sm'
+                              : 'border-transparent border-l-transparent bg-transparent hover:border-slate-700/70 hover:bg-slate-800/45'
+                          }`}
+                        >
+                          {/* Project Header Row */}
+                          <div
+                            onClick={handleSelectProjectRow}
+                            title={
+                              canEnableSavedProject
+                                ? `${project.root} (click to switch project)`
+                                : 'Not authorized by the desktop app. Open it in the desktop app.'
+                            }
+                            className={`group flex items-center gap-0.5 rounded-[var(--radius-md)] px-1 py-1.5 transition-colors ${
+                              canClickRow ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'
+                            }`}
+                          >
+                            <span
+                              data-testid={`project-drag-handle-${project.name}`}
+                              title="Drag to reorder project"
+                              aria-label={`Drag handle for ${project.name}`}
+                              onMouseDown={() => {
+                                if (busy || streaming || projectFilterQuery.trim()) {
+                                  armedDragRootRef.current = null;
+                                  return;
+                                }
+                                armedDragRootRef.current = projectKey;
+                              }}
+                              onMouseUp={() => {
+                                if (!isDraggingRef.current) armedDragRootRef.current = null;
+                              }}
+                              onClick={(e) => e.stopPropagation()}
+                              className="shrink-0 cursor-grab active:cursor-grabbing rounded p-0.5 text-slate-500 opacity-40 transition-opacity group-hover:opacity-100 hover:text-slate-200"
+                            >
+                              <GripVertical className="h-3 w-3" />
+                            </span>
+                            <button
+                              type="button"
+                              aria-label={isExpanded ? `Collapse ${project.name}` : `Expand ${project.name}`}
+                              aria-expanded={isExpanded}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setExpandedProjects((prev) => ({ ...prev, [projectKey]: !isExpanded }));
+                              }}
+                              className="shrink-0 rounded p-0.5 text-[var(--color-muted)] hover:bg-slate-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 cursor-pointer"
+                            >
+                              {isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!canEnableSavedProject}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleSelectProjectRow();
+                              }}
+                              title={
+                                canEnableSavedProject
+                                  ? project.root
+                                  : 'Not authorized by the desktop app. Open it in the desktop app.'
+                              }
+                              className="flex min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                            >
+                              <Folder className={`h-3.5 w-3.5 shrink-0 ${isActiveProject ? 'text-sky-400' : 'text-[var(--color-muted)] group-hover:text-sky-300'}`} />
+                              <span className={`min-w-0 truncate text-xs font-medium ${isActiveProject ? 'text-white font-semibold' : 'text-slate-300 group-hover:text-white'}`}>
+                                {project.name}
+                              </span>
+                              {isProjectAttached && !isActiveProject && !isProjectRunning && !isProjectNeedsApproval && (
+                                <span
+                                  title="Attached and ready in background"
+                                  aria-label={`${project.name} attached`}
+                                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400/80"
+                                />
+                              )}
+                            </button>
+
+                            <div className="flex shrink-0 items-center gap-0.5">
+                              {isAttachingThis ? (
+                                <span
+                                  role="status"
+                                  aria-label={`Attaching ${project.name}`}
+                                  className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-sky-300"
+                                >
+                                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                  <span>Attaching</span>
+                                </span>
+                              ) : (
+                                <>
+                                  {isProjectNeedsApproval && (
+                                    <span
+                                      role="status"
+                                      title="Command or proposal awaiting approval"
+                                      className="inline-flex items-center gap-1 rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-amber-300"
+                                    >
+                                      <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
+                                      <span>Needs Approval</span>
+                                    </span>
+                                  )}
+                                  {isProjectRunning && (
+                                    <span
+                                      role="status"
+                                      title="AI task running"
+                                      className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-300"
+                                    >
+                                      <Loader2 className="h-2.5 w-2.5 animate-spin text-emerald-400" />
+                                      <span>Running</span>
+                                    </span>
+                                  )}
+                                  {isActiveProject && !isProjectRunning && !isProjectNeedsApproval && (
+                                    <span
+                                      title={brokerStatus === 'ready' ? 'Viewing & synchronized with trusted broker' : 'Currently viewing workspace'}
+                                      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] font-semibold ${
+                                        brokerStatus === 'ready'
+                                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                                          : 'border-sky-500/40 bg-sky-500/10 text-sky-300'
+                                      }`}
+                                    >
+                                      <span className={`h-1.5 w-1.5 rounded-full ${brokerStatus === 'ready' ? 'bg-emerald-400' : 'bg-sky-400'}`} />
+                                      <span>Viewing</span>
+                                    </span>
+                                  )}
+                                </>
+                              )}
+                              {!projectFilterQuery.trim() && effectiveProjects.length > 1 && (
+                                <div className="flex items-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                                  <button
+                                    type="button"
+                                    aria-label={`Move ${project.name} up`}
+                                    title={`Move ${project.name} up`}
+                                    disabled={isFirst}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onMoveProject?.(project.root, 'up');
+                                    }}
+                                    className="rounded p-0.5 text-[var(--color-muted)] hover:bg-slate-800 hover:text-white disabled:opacity-25 cursor-pointer"
+                                  >
+                                    <ArrowUp className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={`Move ${project.name} down`}
+                                    title={`Move ${project.name} down`}
+                                    disabled={isLast}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onMoveProject?.(project.root, 'down');
+                                    }}
+                                    className="rounded p-0.5 text-[var(--color-muted)] hover:bg-slate-800 hover:text-white disabled:opacity-25 cursor-pointer"
+                                  >
+                                    <ArrowDown className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              )}
+                              <button
+                                type="button"
+                                aria-label={`Remove ${project.name}`}
+                                title={`Remove ${project.name} from workspace`}
+                                disabled={isProjectRunning}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (onRemoveSavedProject) {
+                                    onRemoveSavedProject(project.root);
+                                  } else if (isActiveProject) {
+                                    onClearProject();
+                                  }
+                                }}
+                                className="rounded p-0.5 text-[var(--color-muted)] opacity-0 transition-opacity hover:bg-rose-500/20 hover:text-rose-300 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 disabled:opacity-25 cursor-pointer"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`New conversation in ${project.name}`}
+                                title={
+                                  canEnableSavedProject
+                                    ? `New conversation in ${project.name}`
+                                    : 'Not authorized by the desktop app. Open it in the desktop app.'
+                                }
+                                disabled={!canEnableSavedProject || isProjectRunning || (isActiveProject && proposalNeedsDecision)}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (!canEnableSavedProject) return;
+                                  setExpandedProjects((prev) => ({ ...prev, [projectKey]: true }));
+                                  onStartNewConversationInProject?.(project.root);
+                                }}
+                                className="rounded p-0.5 text-[var(--color-muted)] opacity-70 transition-opacity hover:bg-slate-800 hover:text-white group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-30 cursor-pointer"
+                              >
+                                <Plus className="h-3 w-3" />
+                              </button>
+                              <div
+                                ref={isMenuOpen ? projectMenuRef : undefined}
+                                onClick={(e) => e.stopPropagation()}
+                                className="relative"
+                              >
+                                <button
+                                  type="button"
+                                  aria-label={`Project actions for ${project.name}`}
+                                  aria-haspopup="menu"
+                                  aria-expanded={isMenuOpen}
+                                  title="Project actions"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setConfirmRemoveProject(false);
+                                    setOpenProjectMenuRoot((current) => (current === projectKey ? null : projectKey));
+                                  }}
+                                  className="flex h-6 w-6 items-center justify-center rounded-[var(--radius-sm)] text-[var(--color-muted)] transition-colors hover:bg-slate-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 cursor-pointer"
+                                >
+                                  <MoreVertical className="h-3.5 w-3.5" />
+                                </button>
+                                {isMenuOpen && (
+                                  <div
+                                    role="menu"
+                                    aria-label={`Project actions for ${project.name}`}
+                                    className="absolute right-0 top-full z-30 mt-1 w-52 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-elevated)] p-1 shadow-[var(--shadow-md)]"
+                                  >
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      onClick={() => {
+                                        if (!navigator.clipboard?.writeText) {
+                                          setCopyError('Copy failed. Clipboard access is unavailable.');
+                                          window.setTimeout(() => setCopyError(''), 2200);
+                                          return;
+                                        }
+                                        void navigator.clipboard.writeText(project.name).then(() => {
+                                          setCopiedProjectName(true);
+                                          window.setTimeout(() => setCopiedProjectName(false), 1500);
+                                        }).catch(() => {
+                                          setCopyError('Copy failed. Clipboard access was denied by the browser.');
+                                          window.setTimeout(() => setCopyError(''), 2200);
+                                        });
+                                      }}
+                                      className="flex w-full items-center justify-between rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[11px] text-slate-200 transition-colors hover:bg-slate-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                                    >
+                                      <span>{copiedProjectName ? '✓ Copied' : 'Copy Project Name'}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      onClick={() => {
+                                        if (!navigator.clipboard?.writeText) {
+                                          setCopyError('Copy failed. Clipboard access is unavailable.');
+                                          window.setTimeout(() => setCopyError(''), 2200);
+                                          return;
+                                        }
+                                        void navigator.clipboard.writeText(project.root).then(() => {
+                                          setCopiedProjectPath(true);
+                                          window.setTimeout(() => setCopiedProjectPath(false), 1500);
+                                        }).catch(() => {
+                                          setCopyError('Copy failed. Clipboard access was denied by the browser.');
+                                          window.setTimeout(() => setCopyError(''), 2200);
+                                        });
+                                      }}
+                                      className="flex w-full items-center justify-between rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[11px] text-slate-200 transition-colors hover:bg-slate-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                                    >
+                                      <span>{copiedProjectPath ? '✓ Copied path' : 'Copy Project Path'}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      disabled={!project.root}
+                                      title={
+                                        !project.root
+                                          ? 'Project path unavailable'
+                                          : 'Reveal project folder in File Explorer'
+                                      }
+                                      onClick={() => {
+                                        if (!project.root) return;
+                                        void openProjectInExplorer(
+                                          project.root,
+                                          project.root,
+                                          isTrustedDesktop && isActiveProject,
+                                        ).then((result) => {
+                                          if (!result?.shown) {
+                                            setCopyError(result?.error || 'Could not open project folder in File Explorer.');
+                                            window.setTimeout(() => setCopyError(''), 2500);
+                                          }
+                                        }).catch(() => {
+                                          setCopyError('Could not open project folder in File Explorer.');
+                                          window.setTimeout(() => setCopyError(''), 2500);
+                                        });
+                                        setOpenProjectMenuRoot(null);
+                                      }}
+                                      className="flex w-full items-center justify-between rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[11px] text-slate-200 transition-colors hover:bg-slate-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                                    >
+                                      <span>Show in File Explorer</span>
+                                    </button>
+                                    <div className="my-1 border-t border-[var(--color-border)]/70" />
+                                    {!confirmRemoveProject ? (
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        disabled={busy || streaming}
+                                        title="Files on disk are not deleted"
+                                        onClick={() => setConfirmRemoveProject(true)}
+                                        className="flex w-full items-center justify-between rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[11px] text-rose-300 transition-colors hover:bg-rose-500/15 hover:text-rose-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 disabled:cursor-not-allowed disabled:opacity-40"
+                                      >
+                                        <span>Remove from workspace</span>
+                                      </button>
+                                    ) : (
+                                      <div className="space-y-1.5 rounded-[var(--radius-sm)] border border-rose-500/30 bg-rose-500/10 p-2">
+                                        <p className="text-[10px] leading-snug text-rose-200">
+                                          Remove from workspace? Files on disk are not deleted.
+                                        </p>
+                                        <div className="flex items-center justify-end gap-1.5">
+                                          <button
+                                            type="button"
+                                            onClick={() => setConfirmRemoveProject(false)}
+                                            className="rounded px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                                          >
+                                            Cancel
+                                          </button>
+                                          <button
+                                            type="button"
+                                            role="menuitem"
+                                            onClick={() => {
+                                              if (onRemoveSavedProject) {
+                                                onRemoveSavedProject(project.root);
+                                              } else if (isActiveProject) {
+                                                onClearProject();
+                                              }
+                                              setConfirmRemoveProject(false);
+                                              setOpenProjectMenuRoot(null);
+                                            }}
+                                            className="rounded bg-rose-500/80 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-rose-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-300"
+                                          >
+                                            Remove
+                                          </button>
+                                        </div>
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Conversations inside this Project */}
+                          {isExpanded && (
+                            <div className="space-y-0.5 pb-1.5 pl-5 pr-1.5">
+                              {isActiveProject && path && path !== '.' && (
+                                <p className="px-2 pb-1 text-[10px] text-sky-400">Scope: {path}</p>
+                              )}
+                              {projectConversations.length === 0 ? (
+                                <p className="px-2 py-1 text-[11px] text-[var(--color-muted)]">
+                                  No conversations yet
+                                </p>
+                              ) : (() => {
+                                const showAll = Boolean(showAllTasksByProject[projectKey]);
+                                const visibleTasks = showAll ? projectConversations : projectConversations.slice(0, 3);
+                                const hiddenCount = Math.max(0, projectConversations.length - visibleTasks.length);
+                                return (
+                                  <>
+                                    {visibleTasks.map((conversation) => {
+                                      const firstUserMessage = conversation.messages.find((message) => message.role === 'user')?.content || 'New Coding Task';
+                                      const taskTitle = conversation.title?.trim() || formatAntigravityTaskTitle(firstUserMessage);
+                                      const isCurrent = conversation.id === activeConversationId;
+                                      const isTaskExpanded = expandedTaskIds[conversation.id] ?? isCurrent;
+                                      const isRenaming = renamingTaskId === conversation.id;
+                                      const turnItems: Array<{ msgIndex: number; label: string; additions: number; deletions: number; hasChanges: boolean }> = [];
+                                      for (let mIdx = 0; mIdx < conversation.messages.length; mIdx += 1) {
+                                        const msg = conversation.messages[mIdx];
+                                        if (msg.role !== 'user') continue;
+                                        const nextAssistant = conversation.messages[mIdx + 1]?.role === 'assistant'
+                                          ? conversation.messages[mIdx + 1]
+                                          : null;
+                                        const cf = nextAssistant?.changedFiles || [];
+                                        const additions = cf.reduce((sum, f) => sum + (f.additions || 0), 0);
+                                        const deletions = cf.reduce((sum, f) => sum + (f.deletions || 0), 0);
+                                        turnItems.push({
+                                          msgIndex: mIdx,
+                                          label: formatAntigravityTaskTitle(msg.content),
+                                          additions,
+                                          deletions,
+                                          hasChanges: cf.length > 0,
+                                        });
+                                      }
+                                      return (
+                                        <div key={conversation.id} className="space-y-0.5">
+                                          <div
+                                            className={`group/conv flex items-center gap-1 rounded-[var(--radius-sm)] px-1.5 py-1 transition-colors ${
+                                              isCurrent
+                                                ? 'border border-[var(--color-border)] bg-[var(--color-surface-elevated)] text-white'
+                                                : 'text-slate-300 hover:bg-slate-800/60 hover:text-white'
+                                            }`}
+                                          >
+                                            <button
+                                              type="button"
+                                              aria-label={isTaskExpanded ? 'Collapse task turns' : 'Expand task turns'}
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                setExpandedTaskIds((prev) => ({ ...prev, [conversation.id]: !isTaskExpanded }));
+                                              }}
+                                              className="shrink-0 rounded p-0.5 text-[var(--color-muted)] hover:text-slate-200"
+                                            >
+                                              {isTaskExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                                            </button>
+                                            {isRenaming ? (
+                                              <input
+                                                type="text"
+                                                value={renameTaskDraft}
+                                                autoFocus
+                                                onChange={(e) => setRenameTaskDraft(e.target.value)}
+                                                onBlur={() => {
+                                                  if (renameTaskDraft.trim()) {
+                                                    onRenameConversation?.(conversation.id, renameTaskDraft);
+                                                  }
+                                                  setRenamingTaskId(null);
+                                                }}
+                                                onKeyDown={(e) => {
+                                                  if (e.key === 'Enter') {
+                                                    e.preventDefault();
+                                                    if (renameTaskDraft.trim()) {
+                                                      onRenameConversation?.(conversation.id, renameTaskDraft);
+                                                    }
+                                                    setRenamingTaskId(null);
+                                                  } else if (e.key === 'Escape') {
+                                                    e.preventDefault();
+                                                    setRenamingTaskId(null);
+                                                  }
+                                                }}
+                                                className="min-w-0 flex-1 rounded border border-sky-400/60 bg-slate-950 px-1.5 py-0.5 text-[11px] text-white outline-none"
+                                              />
+                                            ) : (
+                                              <button
+                                                type="button"
+                                                onClick={() => {
+                                                  if (!isAuthorizedForBrowser) return;
+                                                  setShowAllMessages(false);
+                                                  onRestoreConversation(conversation);
+                                                }}
+                                                onDoubleClick={(e) => {
+                                                  e.stopPropagation();
+                                                  setRenamingTaskId(conversation.id);
+                                                  setRenameTaskDraft(taskTitle);
+                                                }}
+                                                disabled={!canEnableSavedProject || busy || streaming}
+                                                title={
+                                                  canEnableSavedProject
+                                                    ? `${taskTitle} — ${firstUserMessage}`
+                                                    : 'Not authorized by the desktop app. Open it in the desktop app.'
+                                                }
+                                                className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
+                                              >
+                                                <span className="block truncate text-[11px] font-medium">
+                                                  {taskTitle}
+                                                </span>
+                                              </button>
+                                            )}
+                                            <span className="shrink-0 text-[10px] tabular-nums text-[var(--color-muted)]">
+                                              {formatRelativeTime(conversation.updatedAt)}
+                                            </span>
+                                            {!isRenaming && onRenameConversation && (
+                                              <button
+                                                type="button"
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  setRenamingTaskId(conversation.id);
+                                                  setRenameTaskDraft(taskTitle);
+                                                }}
+                                                aria-label="Rename task"
+                                                title="Rename task"
+                                                className="shrink-0 rounded p-0.5 text-slate-400 opacity-0 transition-opacity hover:bg-slate-700/60 hover:text-white group-hover/conv:opacity-100 focus-visible:opacity-100"
+                                              >
+                                                <Pencil className="h-2.5 w-2.5" />
+                                              </button>
+                                            )}
+                                            <button
+                                              type="button"
+                                              onClick={() => onRequestDeleteConversation(conversation.id)}
+                                              disabled={busy || streaming}
+                                              aria-label="Delete Coding conversation"
+                                              title="Delete conversation"
+                                              className="shrink-0 rounded p-0.5 text-rose-300/80 opacity-0 transition-opacity hover:bg-rose-500/15 hover:text-rose-200 group-hover/conv:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 disabled:opacity-30"
+                                            >
+                                              <Trash2 className="h-3 w-3" />
+                                            </button>
+                                          </div>
+                                          {isTaskExpanded && turnItems.length > 0 && (
+                                            <div className="ml-3 space-y-0.5 border-l border-slate-800 pl-2">
+                                              {turnItems.map((turn) => (
+                                                <button
+                                                  key={`${conversation.id}:turn:${turn.msgIndex}`}
+                                                  type="button"
+                                                  onClick={() => {
+                                                    if (!isAuthorizedForBrowser) return;
+                                                    if (!isCurrent) {
+                                                      onRestoreConversation(conversation);
+                                                    }
+                                                    setPendingScrollMessageIndex(turn.msgIndex);
+                                                  }}
+                                                  disabled={!canEnableSavedProject || busy || streaming}
+                                                  className="flex w-full items-center justify-between gap-1.5 rounded px-1.5 py-0.5 text-left text-[10px] text-slate-400 hover:bg-slate-800/50 hover:text-slate-200 disabled:opacity-40"
+                                                >
+                                                  <span className="flex min-w-0 items-center gap-1.5">
+                                                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${turn.hasChanges ? 'bg-emerald-400' : 'bg-slate-600'}`} />
+                                                    <span className="truncate">{turn.label}</span>
+                                                  </span>
+                                                  {turn.hasChanges && (
+                                                    <span className="shrink-0 font-mono text-[9px]">
+                                                      <span className="text-emerald-400">+{turn.additions}</span>{' '}
+                                                      <span className="text-rose-400">-{turn.deletions}</span>
+                                                    </span>
+                                                  )}
+                                                </button>
+                                              ))}
+                                            </div>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                    {projectConversations.length > 3 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setShowAllTasksByProject((prev) => ({ ...prev, [projectKey]: !showAll }))}
+                                        className="px-2 py-0.5 text-[10px] font-medium text-sky-400 hover:text-sky-300"
+                                      >
+                                        {showAll ? 'Show less' : `Show ${hiddenCount} more...`}
+                                      </button>
+                                    )}
+                                  </>
+                                );
+                              })()}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
+
+              {!canSelectProject && !dismissedDesktopNotice && (
+                <div role="status" className="mb-2 flex items-center justify-between gap-2 rounded-[var(--radius-md)] border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                  <span className="min-w-0 break-words">
+                    Project selection and Coding Agent access require the trusted desktop app. Open it to select a folder; browser folder picks cannot be attached.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setDismissedDesktopNotice(true)}
+                    aria-label="Dismiss desktop app notice"
+                    title="Dismiss"
+                    className="shrink-0 rounded px-1.5 py-0.5 text-amber-200/80 hover:bg-amber-500/20 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
+
+              {/* Unassigned / Legacy Conversations (without a projectRoot) */}
+              {olderConversationStates.filter((c) => !c.projectRoot).length > 0 && (
+                <details className="rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-bg)]/50">
+                  <summary className="cursor-pointer list-none px-3 py-2 text-xs font-medium text-slate-200 hover:text-sky-200">
+                    Other conversations <span className="text-[var(--color-muted)]">({olderConversationStates.filter((c) => !c.projectRoot).length})</span>
+                  </summary>
+                  <div className="max-h-56 space-y-1 overflow-y-auto border-t border-[var(--color-border)] p-2">
+                    {olderConversationStates.filter((c) => !c.projectRoot).length > 5 && (
+                      <input
+                        aria-label="Filter older conversations"
+                        value={conversationSearch}
+                        onChange={(event) => setConversationSearch(event.target.value)}
+                        placeholder="Search conversations..."
+                        className="mb-1.5 w-full rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-1 text-[11px] text-[var(--color-text)] outline-none focus:border-sky-400"
+                      />
+                    )}
+                    {olderConversationStates
+                      .filter((c) => !c.projectRoot)
+                      .filter((conversation) => {
+                        if (!conversationSearch.trim()) return true;
+                        const q = conversationSearch.trim().toLowerCase();
+                        return conversation.messages.some((m) => m.content.toLowerCase().includes(q));
+                      })
+                      .map((conversation) => {
+                        const firstUserMessage = conversation.messages.find((message) => message.role === 'user')?.content || 'Empty conversation';
+                        const isCurrent = conversation.id === activeConversationId;
+                        return (
+                          <div key={conversation.id} className={`group flex items-center gap-2 rounded-[var(--radius-sm)] px-2 py-1.5 ${isCurrent ? 'bg-sky-500/15 border border-sky-500/30' : 'hover:bg-slate-800/70'}`}>
+                            <button
+                              type="button"
+                              onClick={() => { setShowAllMessages(false); onRestoreConversation(conversation); }}
+                              disabled={busy || streaming}
+                              className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-40"
+                              title={firstUserMessage}
+                            >
+                              <span className="block truncate text-xs font-medium text-slate-200">{conversation.title?.trim() || formatAntigravityTaskTitle(firstUserMessage)}</span>
+                              <span className="mt-0.5 block text-[10px] text-[var(--color-muted)]">{formatRelativeTime(conversation.updatedAt)} · {conversation.messages.length} messages</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onRequestDeleteConversation(conversation.id)}
+                              disabled={busy || streaming}
+                              className="shrink-0 rounded px-2 py-1 text-[11px] text-rose-300 opacity-80 hover:bg-rose-500/10 hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 disabled:opacity-40"
+                              aria-label="Delete Coding conversation"
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        );
+                      })}
+                  </div>
+                </details>
+              )}
               </div>
             </div>
-
-            {/* Broker status banner */}
-            {brokerStatus && (
-              <div className="rounded-lg border border-sky-900/40 bg-sky-950/20 px-2.5 py-1.5 text-[11px] text-sky-300">
-                The attached workspace is synchronized with the trusted broker.
-              </div>
-            )}
-
-            <section aria-label="Live acceptance readiness" className="mb-3 rounded-lg border border-slate-700 bg-slate-950/40 px-3 py-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className="text-xs font-semibold text-slate-200">Live acceptance readiness</p>
-          <button
-            type="button"
-            onClick={onRefreshAcceptancePreflight}
-            disabled={acceptancePreflightBusy || !onRefreshAcceptancePreflight}
-            className="rounded border border-slate-600 px-2 py-1 text-[11px] text-slate-300 hover:border-sky-400 disabled:opacity-50"
-          >
-            {acceptancePreflightBusy ? 'Checking…' : 'Check prerequisites'}
-          </button>
-        </div>
-        {!acceptancePreflight && <p className="mt-1 text-[11px] text-slate-400">Read-only check; it does not run project commands or change files.</p>}
-        {acceptancePreflight && (
-          <>
-            <p role="status" className={`mt-1 text-[11px] ${acceptancePreflight.canRunProjectCommands ? 'text-emerald-300' : 'text-amber-200'}`}>
-              {acceptancePreflight.canRunProjectCommands
-                ? 'Windows supervisor process isolation is VERIFIED and ALLOWED (NT AUTHORITY\\SYSTEM).'
-                : 'Project command execution remains blocked by the shared execution gate; this preflight is informational only.'}
-            </p>
-            <p className="mt-1 text-[10px] text-slate-400">
-              Project identity: {acceptancePreflight.projectIdentity} · Read-only source inspection: {acceptancePreflight.canInspectProject ? 'available' : 'unavailable'}
-            </p>
-            {acceptancePreflight.blockers.length > 0 && (
-              <ul className="mt-1 list-disc space-y-1 pl-5 text-[11px] text-amber-100">
-                {acceptancePreflight.blockers.map((blocker) => <li key={blocker.code}>{blocker.message}</li>)}
-              </ul>
-            )}
-            <p className="mt-1 text-[10px] text-slate-500">
-              Provider: {acceptancePreflight.providerConfigured ? 'configured' : 'missing/unavailable'} · Project: {acceptancePreflight.projectStatus} · Sandbox: {acceptancePreflight.canRunProjectCommands ? 'VERIFIED (win32, ALLOWED)' : `blocked by the shared execution gate (${acceptancePreflight.sandbox.platform})`}
-            </p>
-            {acceptancePreflight.sandbox.capabilityStates && (
-              <p className="mt-1 break-words text-[10px] text-slate-500">
-                Reported isolation capabilities ({acceptancePreflight.canRunProjectCommands ? 'live supervisor' : 'descriptive, not verification'}): {Object.entries(acceptancePreflight.sandbox.capabilityStates)
-                  .map(([capability, state]) => `${capability}: ${state}`).join(' · ')}
-              </p>
-            )}
-          </>
-        )}
-      </section>
-
-            {errorMessage && (
-        <p role="alert" className="mb-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
-          {errorMessage !== '[object Object]' ? errorMessage : 'An unexpected error occurred while processing the project request.'}
-        </p>
-      )}
-
-            {statusMessage && <p role="status" className="mb-3 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">{statusMessage}</p>}
-
-            {!canSelectProject && (
-        <p role="status" className="mb-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-          Project selection and Coding Agent access require the trusted desktop app. Open it to select a folder; browser folder picks cannot be attached.
-        </p>
-      )}
-
-            {olderConversationStates.length > 0 && (
-        <details className="mb-3 rounded-lg border border-slate-700 bg-slate-950/50">
-          <summary className="cursor-pointer list-none px-3 py-2 text-xs font-medium text-slate-300 hover:text-sky-200">
-            Older Coding conversations <span className="text-slate-500">({olderConversationStates.length})</span>
-          </summary>
-          <div className="max-h-56 space-y-1 overflow-y-auto border-t border-slate-700 p-2">
-            {olderConversationStates.map((conversation) => {
-              const firstUserMessage = conversation.messages.find((message) => message.role === 'user')?.content || 'Empty conversation';
-              return (
-                <div key={conversation.id} className="flex items-center gap-2 rounded-md px-2 py-1.5 hover:bg-slate-800/70">
-                  <button
-                    type="button"
-                    onClick={() => { setShowAllMessages(false); onRestoreConversation(conversation); }}
-                    disabled={busy || streaming}
-                    className="min-w-0 flex-1 text-left disabled:opacity-40"
-                    title={firstUserMessage}
-                  >
-                    <span className="block truncate text-xs text-slate-200">{firstUserMessage.replace(/\s+/g, ' ')}</span>
-                    <span className="mt-0.5 block text-[10px] text-slate-500">{new Date(conversation.updatedAt).toLocaleString()} · {conversation.messages.length} messages</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onRequestDeleteConversation(conversation.id)}
-                    disabled={busy || streaming}
-                    className="shrink-0 rounded px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-500/10 disabled:opacity-40"
-                    aria-label="Delete Coding conversation"
-                  >
-                    Delete
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </details>
-      )}
           </div>
         }
         chatArea={
-          <div className="flex flex-col flex-1 min-h-0 h-full overflow-hidden p-2 sm:p-3">
+          <div className="flex flex-col flex-1 min-h-0 h-full overflow-hidden p-0 bg-[#0c0e14]">
             {/* Slim Antigravity Header Bar */}
-            <header className="mb-2 flex items-center justify-between gap-3 border-b border-slate-800 bg-[#0f1117] px-3 py-1.5 rounded-xl border border-slate-800/80 select-none shrink-0">
-              <div className="flex items-center gap-2 min-w-0">
+            <header className="relative z-20 flex items-center justify-between gap-2 border-b border-slate-800/80 bg-[#0f1117] px-3 py-2 select-none shrink-0">
+              <div className="flex flex-1 items-center gap-2 min-w-0">
                 <button
                   type="button"
                   onClick={() => setShowProjectBar((prev) => !prev)}
                   title={showProjectBar ? 'Hide Project Sidebar' : 'Show Project Sidebar'}
                   aria-label="Toggle Project Sidebar"
                   aria-expanded={showProjectBar}
-                  className={`flex items-center justify-center rounded-lg border p-1.5 transition-colors ${
+                  className={`shrink-0 flex items-center justify-center rounded-lg border p-1.5 transition-colors cursor-pointer ${
                     showProjectBar
                       ? 'border-sky-500/50 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
                       : 'border-slate-700 bg-slate-800 text-slate-400 hover:border-slate-600 hover:text-slate-200'
@@ -1718,13 +3206,149 @@ export function CodingAgentWorkspace({
                     <path d="M9 3v18" />
                   </svg>
                 </button>
-                <span className="text-sm">📁</span>
-                <span className="font-semibold text-xs text-slate-200 truncate max-w-[220px] sm:max-w-[360px]" title={projectRoot || 'No project selected'}>
-                  {projectRoot ? projectRoot.split(/[\\/]/).filter(Boolean).pop() || projectRoot : 'No Project Attached'}
-                  {messages.length > 0 && <span className="text-slate-400 font-normal"> / {messages[0]?.content.slice(0, 24) || 'Conversation'}</span>}
-                </span>
+                <div ref={headerSwitcherRef} className="relative flex min-w-0 items-center">
+                  <button
+                    type="button"
+                    data-testid="header-project-switcher"
+                    aria-haspopup="listbox"
+                    aria-expanded={headerSwitcherOpen}
+                    title={projectRoot ? `${projectRoot} — Click to switch project (Ctrl+Shift+K)` : 'Switch project (Ctrl+Shift+K)'}
+                    onClick={() => setHeaderSwitcherOpen((open) => !open)}
+                    className={`flex min-w-0 max-w-[240px] items-center gap-1.5 rounded-md border px-2 py-1 text-xs font-semibold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                      headerSwitcherOpen
+                        ? 'border-sky-400 bg-slate-800 text-white'
+                        : 'border-slate-700/80 bg-slate-800/60 text-slate-100 hover:border-sky-500/60 hover:bg-slate-800'
+                    }`}
+                  >
+                    {attachingProjectRoot ? (
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
+                    ) : (
+                      <span className="text-xs shrink-0" aria-hidden="true">📁</span>
+                    )}
+                    <span className="truncate">
+                      {projectRoot ? projectRoot.split(/[\\/]/).filter(Boolean).pop() || projectRoot : 'No Project Attached'}
+                    </span>
+                    <ChevronDown className={`h-3 w-3 shrink-0 text-slate-400 transition-transform ${headerSwitcherOpen ? 'rotate-180 text-sky-300' : ''}`} />
+                  </button>
+                  {headerSwitcherOpen && (
+                    <div
+                      role="listbox"
+                      aria-label="Switch workspace project"
+                      className="absolute left-0 top-full z-40 mt-1.5 w-72 rounded-xl border border-slate-700 bg-[#10131c] p-1.5 shadow-2xl"
+                    >
+                      <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                        <span>Switch Project ({effectiveProjects.length})</span>
+                        <span className="font-mono text-[9px] text-slate-500">Ctrl+Shift+K</span>
+                      </div>
+                      <div className="max-h-60 overflow-y-auto space-y-0.5 py-0.5">
+                        {effectiveProjects.length === 0 ? (
+                          <p className="px-2.5 py-3 text-center text-[11px] text-slate-500">
+                            No saved projects yet.
+                          </p>
+                        ) : (
+                          effectiveProjects.map((project) => {
+                            const key = normalizeProjectRoot(project.root);
+                            const isActive = sameProjectRoot(project.root, projectRoot);
+                            const isAttaching = Boolean(attachingProjectRoot && sameProjectRoot(attachingProjectRoot, project.root));
+                            const isAuthorized = isTrustedDesktop
+                              || devBrowserAccess
+                              || Boolean(authorizedBrowserRoots?.some((r) => sameProjectRoot(r, project.root)));
+                            const rowRun = projectRunStates[key];
+                            const rowRunning = Boolean(rowRun?.streaming || rowRun?.busy || (isActive && (busy || streaming)));
+                            const rowNeedsApproval = Boolean(rowRun?.needsApproval || (isActive && Boolean(pendingPermissionPrompt)));
+                            return (
+                              <button
+                                key={key}
+                                type="button"
+                                role="option"
+                                aria-selected={isActive}
+                                disabled={!isAuthorized || isAttaching}
+                                onClick={() => {
+                                  if (!isAuthorized || isAttaching) return;
+                                  setHeaderSwitcherOpen(false);
+                                  setExpandedProjects((prev) => ({ ...prev, [key]: true }));
+                                  onSwitchProject?.(project.root);
+                                }}
+                                title={isAuthorized ? project.root : 'Not authorized by the desktop app'}
+                                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45 ${
+                                  isActive
+                                    ? 'border border-sky-500/40 bg-sky-500/15 text-white'
+                                    : 'border border-transparent text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                                }`}
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5">
+                                    {isAttaching ? (
+                                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
+                                    ) : (
+                                      <Folder className={`h-3.5 w-3.5 shrink-0 ${isActive ? 'text-sky-400' : 'text-slate-400'}`} />
+                                    )}
+                                    <span className="truncate font-medium">{project.name}</span>
+                                  </div>
+                                  <p className="mt-0.5 truncate font-mono text-[10px] text-slate-500">{project.root}</p>
+                                </div>
+                                <div className="flex shrink-0 items-center gap-1">
+                                  {rowNeedsApproval && (
+                                    <span className="rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-amber-300">
+                                      Needs Approval
+                                    </span>
+                                  )}
+                                  {rowRunning && (
+                                    <span className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-300">
+                                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                      <span>Running</span>
+                                    </span>
+                                  )}
+                                  {isActive && (
+                                    <span className="rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 text-[9px] font-semibold text-sky-300">
+                                      Viewing
+                                    </span>
+                                  )}
+                                </div>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                      <div className="mt-1 flex items-center justify-between gap-1 border-t border-slate-800 pt-1">
+                        {canSelectProject && (
+                          <button
+                            type="button"
+                            disabled={busy || streaming}
+                            onClick={() => {
+                              setHeaderSwitcherOpen(false);
+                              handleTriggerAddProject();
+                            }}
+                            className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-sky-300 hover:bg-sky-500/15 hover:text-white disabled:opacity-40 cursor-pointer"
+                          >
+                            <FolderPlus className="h-3 w-3" />
+                            <span>Add Project</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setHeaderSwitcherOpen(false);
+                            setQuickSwitcherQuery('');
+                            setQuickSwitcherIndex(0);
+                            setQuickSwitcherOpen(true);
+                          }}
+                          className="ml-auto flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-white cursor-pointer"
+                        >
+                          <Search className="h-3 w-3" />
+                          <span>Search…</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+                {messages.length > 0 && (
+                  <span className="truncate text-xs text-slate-400 font-normal min-w-0" title={messages[0]?.content}>
+                    / {messages[0]?.content.slice(0, 24) || 'Conversation'}
+                  </span>
+                )}
                 {projectStatus && projectStatus !== 'NO_PROJECT' && (
-                  <span className={`rounded px-1.5 py-0.5 text-[9px] font-mono font-semibold uppercase tracking-wider ${
+                  <span className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-mono font-semibold uppercase tracking-wider ${
                     projectStatus === 'PROJECT_ATTACHED'
                       ? 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
                       : 'border border-amber-500/40 bg-amber-500/10 text-amber-300'
@@ -1732,10 +3356,73 @@ export function CodingAgentWorkspace({
                     {projectStatus}
                   </span>
                 )}
-                {projectRoot && <span className="hidden sm:inline text-[11px] text-slate-500">· Scope: {path || '.'}</span>}
+                {projectRoot && path && path !== '.' && <span className="hidden xl:inline shrink-0 text-[11px] text-slate-500">· Scope: {path}</span>}
+                {worktreePath && worktreeBranch && (
+                  <span
+                    data-testid="active-worktree-badge"
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-200"
+                  >
+                    <span className="font-mono">Worktree · {worktreeBranch}</span>
+                    {onMergeWorktree && (
+                      <button
+                        type="button"
+                        data-testid="merge-worktree-button"
+                        disabled={busy || streaming}
+                        onClick={() => {
+                          setMergeError(null);
+                          setMergeModalOpen(true);
+                        }}
+                        className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
+                      >
+                        Merge to Main
+                      </button>
+                    )}
+                    {onRemoveWorktree && (
+                      <button
+                        type="button"
+                        disabled={busy || streaming}
+                        onClick={onRemoveWorktree}
+                        className="rounded border border-violet-400/40 bg-violet-950/60 px-1.5 py-0.5 text-[9px] font-semibold text-violet-100 hover:border-rose-400/60 hover:text-rose-200 disabled:opacity-40"
+                      >
+                        Remove Worktree
+                      </button>
+                    )}
+                  </span>
+                )}
               </div>
 
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="flex shrink-0 items-center gap-1">
+                {messages.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      aria-label="New Coding conversation"
+                      onClick={onClearMessages}
+                      disabled={busy || streaming || proposalNeedsDecision}
+                      title={proposalNeedsDecision ? 'Finish the pending proposal before starting a new conversation.' : 'Start a new Coding conversation'}
+                      className="whitespace-nowrap rounded border border-slate-700/80 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-sky-500/60 hover:text-sky-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-40"
+                    >
+                      New
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { void copyMessages(messages, 'coding-all'); }}
+                      title="Copy full conversation as Markdown"
+                      className="whitespace-nowrap rounded border border-slate-700/80 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-sky-500/60 hover:text-sky-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                    >
+                      {copiedItem === 'coding-all' ? 'Copied' : 'Copy'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onRequestDeleteConversation(activeConversationId)}
+                      disabled={busy || streaming || proposalNeedsDecision}
+                      className="whitespace-nowrap rounded border border-rose-500/40 px-1.5 py-0.5 text-[10px] text-rose-300 hover:border-rose-400/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 disabled:opacity-40"
+                      title={proposalNeedsDecision ? 'Finish the pending proposal before deleting this conversation.' : 'Delete this conversation'}
+                    >
+                      Delete
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={toggleCollapse}
@@ -1755,21 +3442,63 @@ export function CodingAgentWorkspace({
               </div>
             </header>
 
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <p className="text-[11px] text-slate-500">{messages.length ? `${messages.length} messages in this conversation` : 'New conversation'}</p>
-          {contextBudget && (
-            <span
+            {inboxOpen ? (
+              <CodingAgentInbox
+                tasks={inboxTasks}
+                onSelectTask={(task, opts) => {
+                  onFocusInboxTask?.(task);
+                  setInboxOpen(false);
+                  if (opts?.openReview) {
+                    workspaceLayout.setIsCollapsed(false);
+                    workspaceLayout.setActiveTab('review');
+                  }
+                }}
+                onStopTask={(runKey) => {
+                  onCancelRunByProjectKey?.(runKey);
+                }}
+                onClose={() => setInboxOpen(false)}
+              />
+            ) : (
+              <>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/60 bg-[#0d1017] px-3 py-1.5 shrink-0">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          {messages.length > 0 && <p className="text-[11px] text-[var(--color-muted)]">{messages.length} messages</p>}
+          {contextBudget && contextBudget.maxTokens !== null && contextBudget.usagePercent !== null ? (
+            <div
               title={contextBudget.matchedRules.map((r) => `${r.source} (${r.matchReason})`).join(', ') || 'Estimated coding context window usage'}
-              className={`rounded-full border px-2 py-0.5 text-[10px] font-mono ${
-                contextBudget.usagePercent >= 70
-                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
-                  : 'border-slate-700 bg-slate-900/70 text-slate-400'
-              }`}
+              className="flex items-center gap-1.5 rounded-full border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-0.5 text-[10px] font-mono text-[var(--color-muted)]"
             >
-              {contextBudget.estimatedTokens.toLocaleString()} / {Math.round(contextBudget.maxTokens / 1000)}k ({contextBudget.usagePercent}%)
-              {contextBudget.matchedRuleCount > 0 ? ` · ${contextBudget.matchedRuleCount} rules` : ''}
-            </span>
+              <span className="h-1.5 w-10 overflow-hidden rounded-full bg-slate-800">
+                <span
+                  className={`block h-full ${contextBudget.usagePercent >= 70 ? 'bg-amber-400' : 'bg-sky-400'}`}
+                  style={{ width: `${Math.min(100, Math.max(4, contextBudget.usagePercent))}%` }}
+                />
+              </span>
+              <span>
+                {contextBudget.estimatedTokens.toLocaleString()} / {Math.round(contextBudget.maxTokens / 1000)}k ({contextBudget.usagePercent}%)
+                {contextBudget.matchedRuleCount > 0 ? ` · ${contextBudget.matchedRuleCount} rules` : ''}
+              </span>
+            </div>
+          ) : (
+            <div
+              title="Context budget limit unavailable"
+              className="flex items-center gap-1.5 rounded-full border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-0.5 text-[10px] font-mono text-[var(--color-muted)]"
+            >
+              <span>
+                {contextBudget ? `${contextBudget.estimatedTokens.toLocaleString()} / —` : 'Tokens: —'}
+                {contextBudget && contextBudget.matchedRuleCount > 0 ? ` · ${contextBudget.matchedRuleCount} rules` : ''}
+              </span>
+            </div>
+          )}
+          {!projectRoot && canSelectProject && (
+            <button
+              type="button"
+              onClick={onSelectProject}
+              disabled={busy || streaming}
+              className="rounded-[var(--radius-sm)] border border-sky-500/50 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-200 hover:bg-sky-500/20 disabled:opacity-40"
+            >
+              Select a project folder
+            </button>
           )}
           {messages.length > 4 && onCompactConversation && (
             <button
@@ -1777,7 +3506,7 @@ export function CodingAgentWorkspace({
               onClick={onCompactConversation}
               disabled={busy || streaming}
               title="Compact older messages to save context tokens (/compact)"
-              className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-300 hover:border-sky-500/50 hover:text-sky-200 disabled:opacity-40"
+              className="rounded-[var(--radius-sm)] border border-[var(--color-border)] px-2 py-0.5 text-[10px] text-slate-300 hover:border-sky-500/50 hover:text-sky-200 disabled:opacity-40"
             >
               Compact
             </button>
@@ -1788,7 +3517,7 @@ export function CodingAgentWorkspace({
               onClick={() => void handleSaveCheckpoint()}
               disabled={busy || streaming}
               title="Save a workspace & conversation checkpoint before making changes"
-              className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-300 hover:border-emerald-500/50 hover:text-emerald-200 disabled:opacity-40"
+              className="rounded-[var(--radius-sm)] border border-[var(--color-border)] px-2 py-0.5 text-[10px] text-slate-300 hover:border-emerald-500/50 hover:text-emerald-200 disabled:opacity-40"
             >
               Save checkpoint
             </button>
@@ -1797,31 +3526,42 @@ export function CodingAgentWorkspace({
             <span role="status" className="text-[10px] text-emerald-300">{checkpointNotice}</span>
           )}
         </div>
-        {messages.length > 0 && (
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => { void copyMessages(messages, 'coding-all'); }}
-              className="rounded-md border border-slate-700 px-2.5 py-1.5 text-[11px] text-slate-300 hover:border-sky-500/60 hover:text-sky-200"
-            >
-              {copiedItem === 'coding-all' ? 'Copied Markdown' : 'Copy conversation'}
-            </button>
-            <button
-              type="button"
-              onClick={() => onRequestDeleteConversation(activeConversationId)}
-              disabled={busy || streaming || proposalNeedsDecision}
-              className="rounded-md border border-rose-500/30 px-2.5 py-1.5 text-[11px] text-rose-300 hover:border-rose-400/60 disabled:opacity-40"
-              title={proposalNeedsDecision ? 'Finish the pending proposal before deleting this conversation.' : 'Delete this conversation'}
-            >
-              Delete conversation
-            </button>
-          </div>
-        )}
       </div>
-      {copyError && <p role="status" className="mb-2 text-[11px] text-rose-300">{copyError}</p>}
+      {copyError && <p role="status" className="mx-3 mt-2 text-[11px] text-rose-300">{copyError}</p>}
+      {errorMessage && errorMessage !== dismissedError && (
+        <div role="alert" className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-[var(--radius-md)] border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200 shrink-0">
+          <span className="min-w-0 break-words">
+            {errorMessage !== '[object Object]' ? errorMessage : 'An unexpected error occurred while processing the project request.'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setDismissedError(errorMessage)}
+            aria-label="Dismiss error banner"
+            title="Dismiss"
+            className="shrink-0 rounded px-1.5 py-0.5 text-rose-200/80 hover:bg-rose-500/20 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+      {statusMessage && statusMessage !== dismissedStatus && (
+        <div role="status" className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-[var(--radius-md)] border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-xs text-sky-200 shrink-0">
+          <span className="min-w-0 break-words">{statusMessage}</span>
+          <button
+            type="button"
+            onClick={() => setDismissedStatus(statusMessage)}
+            aria-label="Dismiss status banner"
+            title="Dismiss"
+            className="shrink-0 rounded px-1.5 py-0.5 text-sky-200/80 hover:bg-sky-500/20 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
-      <div className="flex-1 space-y-7 overflow-y-auto px-1 py-2 sm:px-3">
-        {messages.length === 0 && <p className="rounded-lg border border-dashed border-slate-700 p-6 text-center text-sm text-slate-500">Describe a coding task and name its project. I’ll locate the project and inspect relevant files automatically; folder browsing remains optional under Advanced.</p>}
+      <div className="flex-1 overflow-y-auto px-4 py-4">
+        <div className="mx-auto w-full max-w-3xl space-y-6">
+        {messages.length === 0 && <p className="rounded-[var(--radius-md)] border border-dashed border-[var(--color-border)] p-5 text-center text-sm text-[var(--color-muted)]">Describe a coding task and name its project.</p>}
         {hiddenMessageCount > 0 && (
           <button type="button" onClick={() => setShowAllMessages(true)} className="mx-auto block rounded-md border border-slate-700 px-3 py-1.5 text-xs text-sky-300 hover:border-sky-500/50">
             Show {hiddenMessageCount} older messages
@@ -1830,49 +3570,218 @@ export function CodingAgentWorkspace({
         {visibleMessages.map((message) => {
           const messageIndex = messages.indexOf(message);
           const copyKey = `coding-message-${messageIndex}`;
-          return <article key={message.requestId || `${message.role}-${messageIndex}`} className={message.role === 'user' ? 'ml-auto max-w-[88%] rounded-2xl border border-slate-700 bg-slate-800/80 px-4 py-3 sm:max-w-[78%]' : 'mr-auto w-full max-w-4xl py-1'}>
-          <div className={`mb-2 flex items-center gap-2 ${message.role === 'user' ? 'justify-end' : ''}`}>
-            {message.role === 'assistant' && <span aria-hidden="true" className="grid h-6 w-6 place-items-center rounded-full border border-sky-400/30 bg-sky-400/10 text-[10px] font-bold text-sky-200">AI</span>}
-            <p className={`text-xs font-semibold ${message.role === 'user' ? 'text-slate-400' : 'text-sky-200'}`}>{message.role === 'user' ? 'You' : 'Coding Agent'}</p>
-            {message.content && <button type="button" onClick={() => { void copyMessages([message], copyKey); }} className="rounded px-1.5 py-0.5 text-[10px] text-slate-500 hover:text-sky-200" aria-label={`Copy ${message.role} message`}>{copiedItem === copyKey ? 'Copied' : 'Copy Markdown'}</button>}
-          </div>
-          {message.content ? <CodingMarkdown content={message.content} /> : message.streaming && <p className="text-sm leading-relaxed text-slate-300">I’m understanding the request and inspecting the relevant files…</p>}
-          {message.role === 'assistant' && clarificationAction && clarificationAction.requestId === message.requestId && (
-            <ClarificationActionCard
-              prompt={clarificationAction.prompt}
-              targets={clarificationAction.targets}
-              busy={busy || streaming}
-              onChoose={onChooseWorkspaceResolution}
-            />
-          )}
-          {message.role === 'assistant' && messageIndex === messages.length - 1 && (activity.length > 0 || busy || streaming) && (
-            <CodingActivityTimeline
-              activity={activity}
-              busy={busy}
-              streaming={streaming}
-              content={message.content}
-            />
-          )}
-        </article>;
+          const isThinkingAvatar = message.role === 'assistant'
+            && messageIndex === messages.length - 1
+            && Boolean(streaming);
+          if (message.role === 'user') {
+            return (
+              <div
+                key={message.requestId || `${message.role}-${messageIndex}`}
+                data-message-index={messageIndex}
+                className="group ml-auto flex max-w-[82%] flex-col items-end gap-1"
+              >
+                <article className="w-fit max-w-full rounded-lg border border-slate-700/70 bg-[#1a1f2b] px-3.5 py-1.5 text-sm text-slate-100">
+                  {message.attachments && message.attachments.length > 0 && (
+                    <div className="mb-1.5 flex flex-wrap gap-1.5">
+                      {message.attachments.map((att) => {
+                        const dataUri = `data:${att.mimeType};base64,${att.dataBase64}`;
+                        return (
+                          <button
+                            key={att.id}
+                            type="button"
+                            onClick={() => setPreviewImageSrc(dataUri)}
+                            title={att.name}
+                            className="overflow-hidden rounded border border-slate-600/80 bg-slate-900 hover:border-sky-400"
+                          >
+                            <img src={dataUri} alt={att.name} className="h-12 w-12 object-cover" />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {message.content ? <CodingMarkdown content={message.content} /> : null}
+                </article>
+                {message.content && (
+                  <div className="flex items-center gap-1 pr-1 text-slate-500">
+                    <button
+                      type="button"
+                      onClick={() => { void copyMessages([message], copyKey); }}
+                      title={copiedItem === copyKey ? 'Copied' : 'Copy prompt'}
+                      aria-label="Copy user message"
+                      className="rounded p-1 transition-colors hover:bg-slate-800/80 hover:text-sky-200 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-400"
+                    >
+                      {copiedItem === copyKey ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                    </button>
+                    {onUndoToMessage && (
+                      <button
+                        type="button"
+                        onClick={() => onUndoToMessage(messageIndex, message.content)}
+                        disabled={busy || streaming || proposalNeedsDecision}
+                        title={proposalNeedsDecision ? 'Finish the pending proposal before undoing.' : 'Undo back to this prompt'}
+                        aria-label="Undo to this message"
+                        className="rounded p-1 transition-colors hover:bg-slate-800/80 hover:text-amber-300 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <Undo2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          }
+          return (
+            <article key={message.requestId || `${message.role}-${messageIndex}`} data-message-index={messageIndex} className="group w-full py-1 space-y-2">
+              {isThinkingAvatar && (
+                <div className="flex items-center gap-2">
+                  <span className="relative inline-flex h-5 w-5 shrink-0 items-center justify-center">
+                    <span aria-hidden="true" className="grid h-5 w-5 place-items-center rounded-full border border-sky-400/30 bg-sky-400/10 text-[9px] font-bold text-sky-200">AI</span>
+                    <span aria-hidden="true" className="agent-thinking-ring" />
+                    <span role="status" aria-live="polite" className="sr-only">Coding Agent is working</span>
+                  </span>
+                  <p className="text-xs font-medium text-slate-400">Thinking…</p>
+                </div>
+              )}
+              {messageIndex === messages.length - 1 && (activity.length > 0 || busy || streaming) && (
+                <CodingActivityTimeline
+                  activity={activity}
+                  busy={busy}
+                  streaming={streaming}
+                  content={message.content}
+                  onOpenFileAtLine={handleOpenFileAtLine}
+                />
+              )}
+              {message.content ? <CodingMarkdown content={message.content} /> : null}
+              {message.changedFiles && message.changedFiles.length > 0 && (
+                <div
+                  data-testid="changed-files-summary"
+                  className="rounded-lg border border-slate-800/90 bg-slate-950/70 px-3 py-2 text-[11px]"
+                >
+                  <p className="mb-1.5 font-semibold uppercase tracking-wider text-slate-400">
+                    Files Changed ({message.changedFiles.length})
+                  </p>
+                  <ul className="space-y-1">
+                    {message.changedFiles.map((file) => (
+                      <li key={file.path} className="flex items-center justify-between gap-2 font-mono text-slate-200">
+                        <span className="truncate">{file.path}</span>
+                        <span className="shrink-0 tabular-nums">
+                          <span className="text-emerald-400">+{file.additions}</span>
+                          {' / '}
+                          <span className="text-rose-400">-{file.deletions}</span>
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {message.content && (
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex items-center gap-1.5 text-slate-500">
+                    <button
+                      type="button"
+                      onClick={() => { void copyMessages([message], copyKey); }}
+                      title={copiedItem === copyKey ? 'Copied' : 'Copy response'}
+                      aria-label="Copy assistant message"
+                      className="rounded p-1 transition-colors hover:bg-slate-800/80 hover:text-slate-200 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-400"
+                    >
+                      {copiedItem === copyKey ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = message.feedback === 'up' ? null : 'up';
+                        onRateMessage?.(messageIndex, 'up');
+                        setFeedbackAckIndex(next ? messageIndex : null);
+                      }}
+                      title="Good response"
+                      aria-label="Thumbs up"
+                      aria-pressed={message.feedback === 'up'}
+                      className={`rounded-full p-1 transition-colors hover:bg-slate-800/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-400 ${
+                        message.feedback === 'up'
+                          ? 'border border-sky-400/70 bg-sky-500/15 text-slate-100'
+                          : 'border border-transparent text-slate-500 hover:text-slate-200'
+                      }`}
+                    >
+                      <ThumbsUp className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = message.feedback === 'down' ? null : 'down';
+                        onRateMessage?.(messageIndex, 'down');
+                        setFeedbackAckIndex(next ? messageIndex : null);
+                      }}
+                      title="Bad response"
+                      aria-label="Thumbs down"
+                      aria-pressed={message.feedback === 'down'}
+                      className={`rounded-full p-1 transition-colors hover:bg-slate-800/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-400 ${
+                        message.feedback === 'down'
+                          ? 'border border-rose-400/70 bg-rose-500/15 text-slate-100'
+                          : 'border border-transparent text-slate-500 hover:text-slate-200'
+                      }`}
+                    >
+                      <ThumbsDown className="h-3.5 w-3.5" />
+                    </button>
+                    <span
+                      className="ml-0.5 text-[11px] text-slate-500 select-none"
+                      title={
+                        (message.createdAt || activeConversationUpdatedAt)
+                          ? new Date(message.createdAt || activeConversationUpdatedAt || '').toLocaleString()
+                          : undefined
+                      }
+                    >
+                      {formatMessageTime(message.createdAt)}
+                    </span>
+                  </div>
+                  {feedbackAckIndex === messageIndex && message.feedback && (
+                    <div
+                      role="status"
+                      className="rounded border border-slate-800/80 bg-[#141720] px-2.5 py-1.5 text-[11px] text-slate-300"
+                    >
+                      Thanks for your feedback!
+                    </div>
+                  )}
+                </div>
+              )}
+              {clarificationAction && clarificationAction.requestId === message.requestId && (
+                <ClarificationActionCard
+                  prompt={clarificationAction.prompt}
+                  targets={clarificationAction.targets}
+                  busy={busy || streaming}
+                  onChoose={onChooseWorkspaceResolution}
+                />
+              )}
+              {pendingPermissionPrompt && pendingPermissionPrompt.requestId === message.requestId && renderPermissionApprovalCard()}
+            </article>
+          );
         })}
         {visibleMessages.length > 0 && visibleMessages[visibleMessages.length - 1].role !== 'assistant' && (activity.length > 0 || busy || streaming) && (
-          <article className="mr-auto w-full max-w-4xl py-1">
-            <div className="mb-2 flex items-center gap-2">
-              <span aria-hidden="true" className="grid h-6 w-6 place-items-center rounded-full border border-sky-400/30 bg-sky-400/10 text-[10px] font-bold text-sky-200">AI</span>
-              <p className="text-xs font-semibold text-sky-200">Coding Agent</p>
+          <article className="w-full py-1 space-y-2">
+            <div className="flex items-center gap-2">
+              <span aria-hidden="true" className="grid h-5 w-5 place-items-center rounded-full border border-sky-400/30 bg-sky-400/10 text-[9px] font-bold text-sky-200">AI</span>
+              <p className="text-xs font-semibold text-slate-300">Coding Agent</p>
             </div>
             <CodingActivityTimeline
               activity={activity}
               busy={busy}
               streaming={streaming}
+              onOpenFileAtLine={handleOpenFileAtLine}
             />
           </article>
         )}
+        {pendingPermissionPrompt && !hasMatchingAssistantForPermission && renderPermissionApprovalCard()}
         {showAllMessages && messages.length > 10 && (
           <button type="button" onClick={() => setShowAllMessages(false)} className="mx-auto block rounded-md border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:text-sky-200">
             Collapse older messages
           </button>
         )}
+      {teamworkState && (
+        <TeamworkProgressPanel
+          teamworkState={teamworkState}
+          onApprove={(runId, integrityMode) => onApproveTeamwork?.(runId, integrityMode)}
+          onCancel={(runId) => onCancelTeamwork?.(runId)}
+          onDismiss={() => onDismissTeamwork?.()}
+        />
+      )}
       {proposal && <article className="rounded-xl border border-sky-500/20 bg-slate-950/60 p-4">
         <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-500">Coding Agent</p>
         <p className="mb-3 text-sm leading-relaxed text-slate-100">Here is the proposed change for review. Nothing is written until you approve it.</p>
@@ -1894,6 +3803,7 @@ export function CodingAgentWorkspace({
           onApply={onApplyProposal}
           onReject={onRejectProposal}
           onUndo={onUndoProposal}
+          onOpenInViewer={(fp) => { void handleOpenFileAtLine(fp); }}
           trace={proposal.debugTrace}
         />
         {proposal.state === 'awaiting_approval' && proposal.attemptNumber === 1 && <label className="mb-3 flex cursor-pointer items-start gap-2 rounded-md border border-sky-500/30 bg-sky-500/5 p-2 text-[11px] text-sky-100">
@@ -1955,9 +3865,11 @@ export function CodingAgentWorkspace({
         </div>}
         </section>
       </article>}
+        </div>
       </div>
 
-      {providerRecovery?.state === 'WAITING_FOR_PROVIDER' && <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/40 bg-amber-500/5 p-3">
+      {providerRecovery?.state === 'WAITING_FOR_PROVIDER' && <div className="mx-auto mt-3 w-full max-w-3xl px-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/40 bg-amber-500/5 p-3">
         <p className="text-xs text-amber-100">This task is incomplete; its objective and confirmed evidence are saved. Resolve the provider prerequisite shown above before resuming.</p>
         {onResumeProviderTask && <button
           type="button"
@@ -1967,8 +3879,272 @@ export function CodingAgentWorkspace({
         >
           Resume after provider is available
         </button>}
+        </div>
       </div>}
-      <div className="relative mt-4 flex items-end gap-2 rounded-2xl border border-slate-700 bg-slate-950/80 p-2 shadow-lg">
+      {(() => {
+        const lastChangedMsg = [...messages].reverse().find((m) => m.role === 'assistant' && m.changedFiles && m.changedFiles.length > 0);
+        const proposalFiles = proposal && proposal.state !== 'cancelled' && proposal.files?.length > 0 ? proposal.files : [];
+        const reviewFiles = proposalFiles.length > 0
+          ? proposalFiles.map((file) => {
+              let additions = 0;
+              let deletions = 0;
+              for (const line of file.lines) {
+                if (line.startsWith('+') && !line.startsWith('+++')) additions += 1;
+                else if (line.startsWith('-') && !line.startsWith('---')) deletions += 1;
+              }
+              return { path: file.path, additions, deletions };
+            })
+          : (lastChangedMsg?.changedFiles || []);
+        const showStickyReview = reviewFiles.length > 0 && (
+          awaitingProposalApproval
+          || proposal?.state === 'completed'
+        );
+        if (!showStickyReview) return null;
+        const totalAdded = reviewFiles.reduce((sum, f) => sum + f.additions, 0);
+        const totalDeleted = reviewFiles.reduce((sum, f) => sum + f.deletions, 0);
+        const firstPath = reviewFiles[0]?.path;
+        return (
+          <div
+            data-testid="sticky-review-bar"
+            className="mx-auto mb-1 flex w-full max-w-3xl flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-1.5 text-xs shadow-lg"
+          >
+            <div className="flex items-center gap-2 font-mono text-[11px]">
+              <span className="font-sans font-medium text-slate-200">
+                {reviewFiles.length} {reviewFiles.length === 1 ? 'file' : 'files'} changed
+              </span>
+              <span className="text-emerald-400">+{totalAdded}</span>
+              <span className="text-rose-400">-{totalDeleted}</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {firstPath && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    workspaceLayout.setIsCollapsed(false);
+                    workspaceLayout.setActiveTab('review');
+                  }}
+                  className="rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-sky-400/60 hover:text-sky-200"
+                >
+                  Review
+                </button>
+              )}
+              {awaitingProposalApproval && (
+                <>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={onApproveProposal}
+                    className="rounded border border-emerald-500/50 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-40"
+                  >
+                    Apply Changes
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={onRejectProposal}
+                    className="rounded border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+                  >
+                    Reject
+                  </button>
+                </>
+              )}
+              {!awaitingProposalApproval && proposal?.state === 'completed' && onUndoProposal && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={onUndoProposal}
+                  className="rounded border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
+                >
+                  Undo / Revert
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+      {reviewComments.length > 0 && (
+        <div className="relative mx-auto mb-1 flex w-full max-w-3xl items-center gap-2 px-1">
+          <button
+            type="button"
+            data-testid="review-comments-chip"
+            onClick={() => setReviewCommentsOpen((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25"
+          >
+            <span>💬 {reviewComments.length} {reviewComments.length === 1 ? 'Comment' : 'Comments'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setReviewComments([]);
+              setReviewCommentsOpen(false);
+            }}
+            aria-label="Clear review comments"
+            className="text-[10px] text-slate-400 hover:text-slate-200"
+          >
+            Clear
+          </button>
+          {reviewCommentsOpen && (
+            <div className="absolute bottom-full left-0 z-30 mb-1.5 w-full max-w-md rounded-xl border border-slate-700 bg-slate-900/95 p-2 shadow-2xl backdrop-blur">
+              <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Anchored Review Comments (attached on next Send / Proceed)
+              </p>
+              <div className="max-h-40 space-y-1 overflow-y-auto">
+                {reviewComments.map((c) => (
+                  <div key={c.id} className="flex items-start justify-between gap-2 rounded bg-slate-950 px-2 py-1 text-[11px]">
+                    <div className="min-w-0 flex-1">
+                      <span className="font-mono text-[10px] text-sky-300">
+                        {c.targetLabel}{c.lineNumber ? `:${c.lineNumber}` : ''}
+                      </span>
+                      <p className="text-slate-200">{c.comment}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setReviewComments((prev) => prev.filter((item) => item.id !== c.id))}
+                      className="text-xs text-slate-500 hover:text-rose-300"
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+      <div className="px-4 pb-3 pt-2 shrink-0">
+      {attachmentError && (
+        <div
+          data-testid="composer-attachment-error"
+          className="mx-auto mb-1 flex w-full max-w-3xl items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-950/30 px-3 py-1 text-[11px] text-rose-200"
+        >
+          <span>{attachmentError}</span>
+          <button type="button" onClick={() => setAttachmentError(null)} className="text-rose-300 hover:text-white">✕</button>
+        </div>
+      )}
+      {composerAttachments.length > 0 && (
+        <div
+          data-testid="composer-image-strip"
+          className="mx-auto mb-1 flex w-full max-w-3xl flex-wrap items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5"
+        >
+          {composerAttachments.map((att) => {
+            const dataUri = `data:${att.mimeType};base64,${att.dataBase64}`;
+            return (
+              <div
+                key={att.id}
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-950/80 p-1 pr-1.5"
+              >
+                <img src={dataUri} alt={att.name} className="h-9 w-9 rounded object-cover" />
+                <span className="max-w-[110px] truncate text-[10px] font-mono text-slate-300" title={att.name}>
+                  {att.name}
+                </span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${att.name}`}
+                  onClick={() => setComposerAttachments((prev) => prev.filter((item) => item.id !== att.id))}
+                  className="rounded px-1 text-[11px] text-slate-400 hover:bg-rose-500/20 hover:text-rose-200"
+                >
+                  ✕
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {previewImageSrc && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setPreviewImageSrc(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-6"
+        >
+          <img
+            src={previewImageSrc}
+            alt="Attached screenshot preview"
+            className="max-h-[85vh] max-w-[90vw] rounded-lg border border-slate-700 shadow-2xl"
+          />
+        </div>
+      )}
+      {mergeModalOpen && worktreeBranch && onMergeWorktree && (
+        <div
+          data-testid="worktree-merge-modal"
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-700 bg-[#111622] p-4 text-slate-100 shadow-2xl space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold">Merge Worktree to Main</h3>
+              <button
+                type="button"
+                disabled={mergeBusy}
+                onClick={() => setMergeModalOpen(false)}
+                className="text-xs text-slate-400 hover:text-white"
+              >
+                ✕
+              </button>
+            </div>
+            <p className="text-xs text-slate-300">
+              Merge branch <code className="font-mono text-violet-300">{worktreeBranch}</code> into the main repository working tree.
+            </p>
+            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={mergeRemoveAfter}
+                onChange={(e) => setMergeRemoveAfter(e.target.checked)}
+                disabled={mergeBusy}
+                className="rounded border-slate-600 bg-slate-900"
+              />
+              <span>Remove worktree after merge</span>
+            </label>
+            {mergeError && (
+              <div className="rounded border border-rose-500/40 bg-rose-950/30 px-2.5 py-1.5 text-[11px] text-rose-200">
+                {mergeError}
+              </div>
+            )}
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={mergeBusy}
+                onClick={() => setMergeModalOpen(false)}
+                className="rounded border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={mergeBusy}
+                onClick={async () => {
+                  setMergeBusy(true);
+                  setMergeError(null);
+                  const res = await onMergeWorktree({ squash: true, removeAfterMerge: mergeRemoveAfter });
+                  setMergeBusy(false);
+                  if (res.ok) setMergeModalOpen(false);
+                  else setMergeError(res.error || 'Squash merge failed.');
+                }}
+                className="rounded border border-sky-500/40 bg-sky-500/20 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/30 disabled:opacity-40"
+              >
+                Squash &amp; Merge
+              </button>
+              <button
+                type="button"
+                disabled={mergeBusy}
+                onClick={async () => {
+                  setMergeBusy(true);
+                  setMergeError(null);
+                  const res = await onMergeWorktree({ squash: false, removeAfterMerge: mergeRemoveAfter });
+                  setMergeBusy(false);
+                  if (res.ok) setMergeModalOpen(false);
+                  else setMergeError(res.error || 'Merge failed.');
+                }}
+                className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+              >
+                {mergeBusy ? 'Merging…' : 'Merge'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      <div className="relative mx-auto flex w-full max-w-3xl items-end gap-2 rounded-lg border border-slate-700/80 bg-[#111520] p-2">
         {slashMenuOpen && !mentionMenuOpen && (
           <div
             role="listbox"
@@ -2046,6 +4222,17 @@ export function CodingAgentWorkspace({
         <textarea
           ref={chatInputRef}
           value={input}
+          onPaste={(event) => {
+            const items = Array.from(event.clipboardData?.items || []);
+            const pastedImages = items
+              .filter((item) => item.kind === 'file' && /^image\/(?:png|jpeg|webp)$/i.test(item.type))
+              .map((item) => item.getAsFile())
+              .filter((file): file is File => Boolean(file));
+            if (pastedImages.length > 0) {
+              event.preventDefault();
+              void handleAddImageFiles(pastedImages);
+            }
+          }}
           onChange={(event) => {
             setMentionDismissed(false);
             setSlashDismissed(false);
@@ -2109,23 +4296,82 @@ export function CodingAgentWorkspace({
             }
             if (event.key === 'Enter' && !event.shiftKey) {
               event.preventDefault();
-              onSendMessage();
+              handleSendWithComments();
             }
           }}
+          aria-label="Coding Agent message input"
           placeholder="Ask anything, @ to mention, / for actions"
           rows={2}
-          className="min-w-0 flex-1 resize-y bg-transparent px-2 py-2 text-sm text-slate-100 outline-none placeholder:text-slate-500"
+          className="min-w-0 flex-1 resize-y bg-transparent px-2 py-2 text-sm text-[var(--color-text)] outline-none placeholder:text-slate-500 focus-visible:ring-1 focus-visible:ring-sky-400/50"
         />
-        {streaming
-          ? <button onClick={onCancelRequest} className="rounded-xl border border-rose-400/50 px-4 py-2.5 text-sm font-semibold text-rose-200 hover:bg-rose-500/10">Stop</button>
+        <input
+          ref={imageFileInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp"
+          multiple
+          className="hidden"
+          onChange={(event) => {
+            const files = Array.from(event.target.files || []);
+            if (files.length > 0) {
+              void handleAddImageFiles(files);
+            }
+            event.currentTarget.value = '';
+          }}
+        />
+        <button
+          type="button"
+          data-testid="composer-attach-image"
+          aria-label="Attach image"
+          title="Attach screenshot (PNG, JPEG, WebP · max 3 images, 4 MB each)"
+          disabled={busy || streaming || composerAttachments.length >= 3}
+          onClick={() => imageFileInputRef.current?.click()}
+          className="rounded-md p-2 text-slate-400 transition-colors hover:bg-slate-800 hover:text-sky-300 disabled:opacity-40"
+        >
+          <Paperclip className="h-4 w-4" />
+        </button>
+        {onSetExecutionMode && (
+          <div
+            data-testid="execution-mode-toggle"
+            className="inline-flex shrink-0 items-center rounded-md border border-slate-700/80 bg-slate-900/90 p-0.5 text-[10px]"
+          >
+            <button
+              type="button"
+              disabled={busy || streaming || Boolean(worktreePath)}
+              onClick={() => onSetExecutionMode('local')}
+              className={`rounded px-2 py-1 font-medium transition-colors ${
+                executionMode === 'local'
+                  ? 'bg-slate-800 text-sky-300'
+                  : 'text-slate-400 hover:text-slate-200'
+              } disabled:opacity-50`}
+            >
+              Local
+            </button>
+            <button
+              type="button"
+              disabled={!isGitRepo || busy || streaming || Boolean(worktreePath)}
+              title={isGitRepo ? 'Run this conversation in an isolated Git worktree' : 'Requires a Git repository'}
+              onClick={() => onSetExecutionMode('worktree')}
+              className={`rounded px-2 py-1 font-medium transition-colors ${
+                executionMode === 'worktree'
+                  ? 'bg-violet-600/30 text-violet-200 border border-violet-500/40'
+                  : 'text-slate-400 hover:text-slate-200'
+              } disabled:cursor-not-allowed disabled:opacity-40`}
+            >
+              Worktree
+            </button>
+          </div>
+        )}
+        {streaming && !awaitingProposalApproval
+          ? <button type="button" aria-label="Stop Coding Agent" onClick={onCancelRequest} className="rounded-[var(--radius-lg)] border border-rose-400/50 px-4 py-2.5 text-sm font-semibold text-rose-200 hover:bg-rose-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400">Stop</button>
           : <>
               {workflowCanResume && onContinueWorkflow && isTrustedDesktop && (
                 <button
                   type="button"
                   onClick={onContinueWorkflow}
                   disabled={busy || proposalNeedsDecision}
+                  aria-label="Continue investigation"
                   title="Continue the bounded investigation with its saved search and inspection state"
-                  className="rounded-xl border border-amber-400/60 bg-amber-500/10 px-3 py-2.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/20 disabled:opacity-40"
+                  className="rounded-[var(--radius-lg)] border border-amber-400/60 bg-amber-500/10 px-3 py-2.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-40"
                 >
                   Continue investigation
                 </button>
@@ -2135,16 +4381,19 @@ export function CodingAgentWorkspace({
                   type="button"
                   onClick={() => { if (input.trim()) void onExecuteWorkflow(input.trim()); }}
                   disabled={!input.trim() || busy || proposalNeedsDecision}
+                  aria-label="Auto Workflow"
                   title={proposalNeedsDecision ? 'Approve, apply, or reject the pending proposal first.' : 'Execute end-to-end autonomous investigation and repair workflow'}
-                  className="rounded-xl border border-sky-400/60 bg-sky-500/10 px-3 py-2.5 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-40"
+                  className="rounded-[var(--radius-lg)] border border-sky-400/60 bg-sky-500/10 px-3 py-2.5 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-40"
                 >
                   Auto Workflow
                 </button>
               )}
-              <button onClick={onSendMessage} disabled={!input.trim() || busy || proposalNeedsDecision} title={proposalNeedsDecision ? 'Approve, apply, or reject the pending proposal first.' : undefined} className="rounded-xl bg-sky-400 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-sky-300 disabled:opacity-40">{busy ? 'Working…' : 'Send'}</button>
+              <button type="button" aria-label="Send Coding Agent message" onClick={handleSendWithComments} disabled={(!input.trim() && composerAttachments.length === 0) || (busy && !awaitingProposalApproval) || proposalNeedsDecision} title={proposalNeedsDecision ? 'Approve, apply, or reject the pending proposal first.' : (!input.trim() && composerAttachments.length === 0) ? 'Type a request first' : 'Send'} className="rounded-[var(--radius-lg)] bg-sky-400 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-sky-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300 disabled:opacity-40">{busy && !awaitingProposalApproval ? 'Working…' : 'Send'}</button>
             </>}
       </div>
-      {messages.length > 0 && <button onClick={onClearMessages} disabled={busy || streaming || proposalNeedsDecision} title={proposalNeedsDecision ? 'Finish the pending proposal before starting a new conversation.' : undefined} className="mt-2 self-start text-xs text-slate-400 hover:text-slate-200 disabled:opacity-40">New Coding conversation</button>}
+      </div>
+              </>
+            )}
           </div>
         }
         dockArea={
@@ -2178,10 +4427,12 @@ export function CodingAgentWorkspace({
                   viewerProps={{
                     openTabs: fileViewer.openTabs,
                     activeTab: fileViewer.activeTab,
+                    worktreePath,
                     onSelectTab: fileViewer.selectTab,
                     onCloseTab: fileViewer.closeTab,
                     onCloseAllTabs: fileViewer.closeAllTabs,
                     onRetry: fileViewer.retryActiveFile,
+                    onFileSaved: fileViewer.markTabSaved,
                   }}
                 />
               ) : (
@@ -2195,6 +4446,7 @@ export function CodingAgentWorkspace({
                 openTabs={fileViewer.openTabs}
                 activeTab={fileViewer.activeTab}
                 projectRoot={projectRoot}
+                worktreePath={worktreePath}
                 targetLine={viewerTargetLine}
                 onSelectTab={fileViewer.selectTab}
                 onCloseTab={fileViewer.closeTab}
@@ -2203,14 +4455,31 @@ export function CodingAgentWorkspace({
                 onBackToTools={() => workspaceLayout.setActiveTab('home')}
                 onRequestFileEdit={handleRequestFileEdit}
                 onOpenFileAtLine={handleOpenFileAtLine}
+                onFileSaved={fileViewer.markTabSaved}
                 onSubmitInlineDiffProposal={onSubmitInlineDiffProposal
                   ? async (fp, diff, summary) => {
                       await onSubmitInlineDiffProposal(fp, diff, summary);
                       workspaceLayout.setActiveTab('review');
                     }
                   : undefined}
-                diffFiles={streamingDiffPreview?.files || proposal?.files}
+                diffFiles={
+                  (streamingDiffPreview && !proposal) || awaitingProposalApproval
+                    ? (streamingDiffPreview?.files || proposal?.files)
+                    : undefined
+                }
                 isStreamingDiff={Boolean(streamingDiffPreview && !proposal)}
+                proposalState={proposal?.state || null}
+                proposalBusy={busy}
+                canUndoProposal={proposal?.state === 'completed'}
+                onApproveProposal={onApproveProposal}
+                onUndoProposal={onUndoProposal}
+                onAcceptHunk={onAcceptHunk
+                  ? async (fp, idx) => {
+                      await onAcceptHunk(fp, idx);
+                      void fileViewer.refreshFile(fp);
+                    }
+                  : undefined}
+                onRejectHunk={onRejectHunk}
               />
             }
             terminalContent={
@@ -2224,13 +4493,20 @@ export function CodingAgentWorkspace({
                       }`}
                     >
                       <WorkspaceTerminalPanel
-                        key={`${projectRoot}-${session.id}`}
+                        key={session.id}
                         activity={activity}
                         projectRoot={projectRoot}
                         projectStatus={projectStatus}
                         brokerStatus={brokerStatus}
                         onSynchronizeBroker={onSynchronizeBroker}
                         onPreviewReady={setPreviewUrl}
+                        onFixWithAi={(promptText) => {
+                          onInputChange(promptText);
+                          if (workspaceLayout.isExpanded) {
+                            workspaceLayout.setIsExpanded(false);
+                          }
+                          requestAnimationFrame(() => chatInputRef.current?.focus());
+                        }}
                       />
                     </div>
                   ))}
@@ -2266,7 +4542,7 @@ export function CodingAgentWorkspace({
             historyContent={
               <div className="space-y-3">
                 {interruptedTask && projectRoot && interruptedTask.projectRoot === projectRoot && (
-                  <section className="rounded-xl border border-amber-500/40 bg-amber-950/25 p-3 space-y-2">
+                  <section className="border-b border-amber-500/30 pb-3 space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <h4 className="text-xs font-semibold text-amber-300">Interrupted Background Task</h4>
                       <button
@@ -2295,7 +4571,7 @@ export function CodingAgentWorkspace({
                   </section>
                 )}
                 {externalMcpSummary && (
-                  <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 space-y-1.5">
+                  <section className="border-b border-slate-800/80 pb-3 space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <h4 className="text-xs font-semibold text-cyan-300">External MCP Servers</h4>
                       <span className="text-[10px] text-slate-400">
@@ -2308,7 +4584,7 @@ export function CodingAgentWorkspace({
                   </section>
                 )}
                 {projectRoot && typeof window.electronAPI?.listDeveloperWorktrees === 'function' && (
-                  <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 space-y-2">
+                  <section className="border-b border-slate-800/80 pb-3 space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <h4 className="text-xs font-semibold text-violet-300">
                         Swarm Worktrees ({swarmWorktrees.length})
@@ -2413,7 +4689,7 @@ export function CodingAgentWorkspace({
                   </section>
                 )}
                 {diskCheckpoints.length > 0 && (
-                  <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 space-y-2">
+                  <section className="border-b border-slate-800/80 pb-3 space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <h4 className="text-xs font-semibold text-emerald-300">
                         Conversation Snapshots ({diskCheckpoints.length})
@@ -2448,7 +4724,7 @@ export function CodingAgentWorkspace({
                   </section>
                 )}
                 {appliedPatchLog && appliedPatchLog.length > 0 && (
-                  <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 space-y-2">
+                  <section className="border-b border-slate-800/80 pb-3 space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <h4 className="text-xs font-semibold text-sky-300">
                         Workspace Checkpoints ({appliedPatchLog.length})
@@ -2496,6 +4772,14 @@ export function CodingAgentWorkspace({
                   projectRoot={projectRoot}
                   activeTaskId={proposal?.id}
                 />
+                <CodingExecutionSettingsControl
+                  settings={executionSettings}
+                  brokerStatus={brokerStatus}
+                  projectRoot={projectRoot}
+                  disabled={busy || streaming}
+                  onChange={onExecutionSettingsChange}
+                  onSynchronize={onSynchronizeBroker}
+                />
               </div>
             }
             previewContent={
@@ -2507,15 +4791,260 @@ export function CodingAgentWorkspace({
             reviewContent={
               <WorkspaceReviewDiffPanel
                 projectRoot={projectRoot}
+                worktreePath={worktreePath}
+                isGitRepo={isGitRepo}
                 proposal={proposal}
                 streamingDiffPreview={streamingDiffPreview}
                 onApplySelectedHunks={onApplySelectedHunks}
                 applyBusy={busy}
+                onAddComment={handleAddReviewComment}
               />
             }
+            artifactsContent={
+              <WorkspaceArtifactsPanel
+                artifacts={conversationArtifacts}
+                activeArtifactId={activeArtifactId}
+                onSelectArtifact={setActiveArtifactId}
+                comments={reviewComments}
+                onAddComment={handleAddReviewComment}
+                onProceedPlan={handleProceedPlan}
+                busy={busy || streaming}
+              />
+            }
+            memoryCount={memoryCount}
+            memoryContent={
+              <WorkspaceMemoryPanel
+                projectRoot={worktreePath || projectRoot}
+                onEntriesCountChange={setMemoryCount}
+              />
+            }
+            artifactCount={conversationArtifacts.length}
+            modifiedFiles={(proposal?.files || []).map((f) => {
+              let additions = 0;
+              let deletions = 0;
+              for (const line of f.lines) {
+                if (line.startsWith('+') && !line.startsWith('+++')) additions += 1;
+                else if (line.startsWith('-') && !line.startsWith('---')) deletions += 1;
+              }
+              return { path: f.path, additions, deletions };
+            })}
+            reviewSummary={
+              proposal?.files?.length
+                ? {
+                    filesCount: proposal.files.length,
+                    totalAdditions: proposal.files.reduce(
+                      (sum, f) => sum + f.lines.filter((l) => l.startsWith('+') && !l.startsWith('+++')).length,
+                      0,
+                    ),
+                    totalDeletions: proposal.files.reduce(
+                      (sum, f) => sum + f.lines.filter((l) => l.startsWith('-') && !l.startsWith('---')).length,
+                      0,
+                    ),
+                  }
+                : null
+            }
+            onOpenModifiedFile={(fp) => {
+              void handleOpenFileAtLine(fp);
+            }}
           />
         }
       />
+      {addProjectModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Add project folder path"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[1px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !busy) setAddProjectModalOpen(false);
+          }}
+        >
+          <form
+            onSubmit={(e) => void handleSubmitAddProjectModal(e)}
+            className="w-full max-w-md rounded-xl border border-slate-700 bg-[#10131c] p-4 text-xs text-slate-200 shadow-2xl space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-sm font-semibold text-sky-300">Add Workspace Project</h4>
+              <button
+                type="button"
+                aria-label="Close add project dialog"
+                onClick={() => setAddProjectModalOpen(false)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-400">
+              Enter a local project directory path to add it to your workspace list without replacing existing projects.
+            </p>
+            <input
+              ref={addProjectInputRef}
+              type="text"
+              aria-label="Project directory path"
+              value={addProjectPathInput}
+              onChange={(e) => setAddProjectPathInput(e.target.value)}
+              placeholder="C:\Users\Admin\Downloads\MyProject"
+              className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-sky-400"
+            />
+            {addProjectModalError && (
+              <p role="alert" className="text-[11px] text-rose-400">{addProjectModalError}</p>
+            )}
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setAddProjectModalOpen(false);
+                  onSelectProject();
+                }}
+                className="rounded-md border border-slate-700 bg-slate-800/70 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:border-sky-400 hover:text-white cursor-pointer"
+              >
+                Browse Folder…
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAddProjectModalOpen(false)}
+                  className="rounded-md px-2.5 py-1.5 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy || streaming}
+                  className="rounded-md bg-sky-500 px-3 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-40 cursor-pointer"
+                >
+                  {busy ? 'Attaching…' : 'Add Project'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+      {quickSwitcherOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Quick project switcher"
+          className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 pt-20 p-4 backdrop-blur-[1px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setQuickSwitcherOpen(false);
+          }}
+        >
+          <div className="w-full max-w-lg rounded-xl border border-slate-700 bg-[#10131c] shadow-2xl overflow-hidden">
+            <div className="flex items-center gap-2 border-b border-slate-800 px-3 py-2.5">
+              <Search className="h-4 w-4 text-sky-400 shrink-0" />
+              <input
+                ref={quickSwitcherInputRef}
+                type="text"
+                aria-label="Search workspace projects"
+                value={quickSwitcherQuery}
+                onChange={(e) => {
+                  setQuickSwitcherQuery(e.target.value);
+                  setQuickSwitcherIndex(0);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setQuickSwitcherOpen(false);
+                  } else if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setQuickSwitcherIndex((idx) => (
+                      quickSwitcherProjects.length ? (idx + 1) % quickSwitcherProjects.length : 0
+                    ));
+                  } else if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setQuickSwitcherIndex((idx) => (
+                      quickSwitcherProjects.length ? (idx - 1 + quickSwitcherProjects.length) % quickSwitcherProjects.length : 0
+                    ));
+                  } else if (e.key === 'Enter') {
+                    e.preventDefault();
+                    const chosen = quickSwitcherProjects[quickSwitcherIndex] || quickSwitcherProjects[0];
+                    if (chosen) {
+                      setQuickSwitcherOpen(false);
+                      setExpandedProjects((prev) => ({ ...prev, [normalizeProjectRoot(chosen.root)]: true }));
+                      onSwitchProject?.(chosen.root);
+                    }
+                  }
+                }}
+                placeholder="Switch project by name or path... (Ctrl+Shift+K)"
+                className="flex-1 bg-transparent text-xs text-slate-100 placeholder-slate-500 outline-none"
+              />
+              <button
+                type="button"
+                aria-label="Close quick switcher"
+                onClick={() => setQuickSwitcherOpen(false)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="max-h-72 overflow-y-auto p-1.5 space-y-1">
+              {quickSwitcherProjects.length === 0 ? (
+                <p className="px-3 py-4 text-center text-xs text-slate-500">
+                  No matching projects found.
+                </p>
+              ) : (
+                quickSwitcherProjects.map((project, idx) => {
+                  const key = normalizeProjectRoot(project.root);
+                  const isActive = sameProjectRoot(project.root, projectRoot);
+                  const isAttaching = Boolean(attachingProjectRoot && sameProjectRoot(attachingProjectRoot, project.root));
+                  const isSelected = idx === quickSwitcherIndex;
+                  const isAuthorized = isTrustedDesktop
+                    || devBrowserAccess
+                    || Boolean(authorizedBrowserRoots?.some((r) => sameProjectRoot(r, project.root)));
+                  const rowRun = projectRunStates[key];
+                  const rowRunning = Boolean(rowRun?.streaming || rowRun?.busy || (isActive && (busy || streaming)));
+                  const rowNeedsApproval = Boolean(rowRun?.needsApproval || (isActive && Boolean(pendingPermissionPrompt)));
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      disabled={!isAuthorized || isAttaching}
+                      onClick={() => {
+                        if (!isAuthorized || isAttaching) return;
+                        setQuickSwitcherOpen(false);
+                        setExpandedProjects((prev) => ({ ...prev, [key]: true }));
+                        onSwitchProject?.(project.root);
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs transition-colors ${
+                        isSelected
+                          ? 'bg-sky-500/20 text-white'
+                          : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
+                      } disabled:opacity-40 cursor-pointer`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 font-medium truncate">
+                          <Folder className={`h-3.5 w-3.5 shrink-0 ${isActive ? 'text-sky-400' : 'text-slate-400'}`} />
+                          <span className="truncate">{project.name}</span>
+                        </div>
+                        <p className="truncate font-mono text-[10px] text-slate-500 mt-0.5">{project.root}</p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {rowNeedsApproval && (
+                          <span className="rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                            Needs Approval
+                          </span>
+                        )}
+                        {rowRunning && (
+                          <span className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                            <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                            <span>Running</span>
+                          </span>
+                        )}
+                        {isActive && (
+                          <span className="rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
+                            Viewing
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 }

@@ -1,5 +1,44 @@
 @import "tailwindcss";
 
+:root {
+  --color-bg: #020617;
+  --color-surface: #0f172a;
+  --color-surface-elevated: #1e293b;
+  --color-border: rgba(51, 65, 85, 0.85);
+  --color-border-strong: rgba(100, 116, 139, 0.9);
+  --color-text: #f1f5f9;
+  --color-muted: #94a3b8;
+  --color-accent: #10b981;
+  --color-accent-text: #020617;
+  --color-danger: #f43f5e;
+  --color-success: #34d399;
+
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: 1rem;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --transition-fast: 150ms cubic-bezier(0.4, 0, 0.2, 1);
+
+  --overlay-surface: rgba(2, 6, 23, 0.72);
+  --overlay-border: rgba(148, 163, 184, 0.24);
+  --overlay-code-bg: rgba(2, 6, 23, 0.8);
+}
+
+html {
+  font-size: calc(16px * var(--app-font-scale, 1));
+}
+
 html,
 body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
@@ -63,9 +102,7 @@ body {
 }
 
 .app-shell {
-  --app-font-scale: 1;
-  zoom: var(--app-font-scale);
-  min-height: calc(100vh / var(--app-font-scale));
+  min-height: 100dvh;
 }
 
 .app-error-state,
@@ -123,10 +160,20 @@ body.overlay-body {
   padding: 12px;
   color: #fff;
   font-weight: 600;
-  background: transparent;
+  background: linear-gradient(160deg, rgba(2, 6, 23, 0.96), rgba(15, 23, 42, 0.94));
+  border: 1px solid var(--overlay-border);
+  border-radius: var(--radius-lg);
   font-family: Inter, ui-sans-serif, system-ui, sans-serif;
   text-shadow: 0 2px 5px rgba(0, 0, 0, 0.95), 0 0 2px rgba(0, 0, 0, 0.95);
+  overflow-x: hidden;
   -webkit-app-region: drag;
+}
+
+.overlay-controls button:focus-visible,
+.overlay-mini-button:focus-visible,
+.overlay-tab:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
 }
 
 .overlay-dragbar {
@@ -171,12 +218,14 @@ body.overlay-body {
 
 .overlay-answer {
   max-height: calc(100vh - 52px);
+  max-width: 72ch;
   overflow: auto;
+  scroll-behavior: smooth;
   padding: 10px 14px 16px;
   font-size: 18px;
-  line-height: 1.6;
-  color: rgba(255, 255, 255, 0.96);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+  line-height: 1.65;
+  color: rgba(255, 255, 255, 0.98);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
   scrollbar-width: thin;
   -webkit-app-region: no-drag;
 }
@@ -202,9 +251,10 @@ body.overlay-body {
 .overlay-answer pre {
   overflow-x: auto;
   padding: 12px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--overlay-border);
   color: #d1fae5;
-  background: rgba(0, 0, 0, 0.55);
+  background: var(--overlay-code-bg);
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
   font-size: 0.8em;
   text-shadow: none;
@@ -887,4 +937,26 @@ body.overlay-body {
   display: none !important;
   width: 0 !important;
   height: 0 !important;
+}
+
+@keyframes agent-thinking-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.agent-thinking-ring {
+  position: absolute;
+  inset: -3px;
+  border-radius: 9999px;
+  border: 2px dotted var(--color-accent);
+  pointer-events: none;
+  animation: agent-thinking-spin 1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-thinking-ring {
+    animation: none;
+    opacity: 0.8;
+  }
 }

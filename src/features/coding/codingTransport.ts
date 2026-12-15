@@ -1,8 +1,11 @@
 import { runtimeConfig } from '../../config/runtimeConfig.ts';
 import {
   readCodingExecutionSettings,
+  resolveEffectiveSandboxSettings,
   type CodingExecutionMode,
+  type CodingSandboxPreset,
 } from './codingExecutionSettings.ts';
+import { evaluatePermission } from './permissionPolicy.ts';
 import runtimeTestIntentPatterns from '../../../electron/coding-pipeline/projectRuntimeTestIntentPatterns.json' with { type: 'json' };
 import {
   parseCodingActivityEvent,
@@ -118,6 +121,7 @@ export interface CodingTransportResult {
   configuredProviderId?: string | null;
   fallback?: boolean;
   verificationAttempt?: { attemptNumber: number; maxAttempts: number; label: string } | null;
+  changedFiles?: Array<{ path: string; additions: number; deletions: number }>;
 }
 
 export interface CodingProviderRecovery {
@@ -158,6 +162,65 @@ export type CodingMutationNotification =
   | 'patch_applied'
   | 'undo';
 
+export type TeamworkIntegrityMode = 'strict' | 'standard' | 'exploratory';
+
+export type TeamworkRole =
+  | 'Sentinel'
+  | 'ProjectOrchestrator'
+  | 'Explorer'
+  | 'Worker'
+  | 'Critic'
+  | 'Challenger'
+  | 'Auditor'
+  | 'SuccessAuditor';
+
+export interface TeamworkMilestone {
+  id: string;
+  title: string;
+  role: TeamworkRole;
+  readOnly: boolean;
+  ownedFiles: string[];
+  dependsOn: string[];
+  status: string;
+}
+
+export interface TeamworkPromptArtifact {
+  runId: string;
+  goal: string;
+  scope: string;
+  requirements: string[];
+  independentVerificationChecks: string[];
+  acceptanceCriteria: string[];
+  integrityMode: TeamworkIntegrityMode;
+  processIsolationGate: string;
+  hostFallback: string;
+  approved: boolean;
+}
+
+export interface TeamworkEventPayload {
+  type: 'teamwork_event';
+  requestId?: string;
+  runId: string;
+  event: string;
+  phase: string;
+  status: string;
+  activeRole?: TeamworkRole | string;
+  message?: string;
+  promptArtifact?: TeamworkPromptArtifact;
+  requestArtifact?: Record<string, unknown>;
+  planArtifact?: { runId: string; milestones: TeamworkMilestone[] };
+  progressArtifact?: Record<string, unknown>;
+  gates?: Record<string, { passed?: boolean; status?: string; reason?: string }>;
+  auditorGate?: { passed?: boolean; status?: string; reason?: string };
+  receipts?: Array<{ ok?: boolean; exitCode?: number; isolationMode?: string; hostFallback?: string }>;
+  artifacts?: {
+    prompt?: TeamworkPromptArtifact;
+    request?: Record<string, unknown>;
+    plan?: { runId: string; milestones: TeamworkMilestone[] };
+    progress?: Record<string, unknown>;
+  };
+}
+
 export interface CodingDiffPreviewEvent {
   requestId: string;
   filePath?: string;
@@ -172,7 +235,20 @@ interface CodingHandlers {
   onDiffPreview?: (preview: CodingDiffPreviewEvent) => void;
   onDone: (result: CodingTransportResult) => void;
   onError: (error: Error) => void;
-  onWorkspaceCommandExecution?: (commands: string[], rationale?: string) => Promise<unknown>;
+  onWorkspaceCommandExecution?: (
+    commands: string[],
+    rationale?: string,
+    options?: { preApproved?: boolean },
+  ) => Promise<unknown>;
+  onPermissionApprovalRequired?: (prompt: {
+    requestId: string;
+    command: string;
+    commandPrefix?: string;
+    tier?: 'SAFE_AUTO_RUN' | 'REQUIRES_APPROVAL' | 'BLOCKED_DESTRUCTIVE';
+    sandboxMode?: string;
+    reason: string;
+    permissionRequest?: Record<string, unknown> | null;
+  }) => Promise<'allow_once' | 'allow_conversation' | 'allow_workspace' | 'save_rule' | 'deny'>;
 }
 
 interface CodingRequestState {
@@ -247,7 +323,11 @@ export async function codingFetch(input: RequestInfo | URL, init: RequestInit = 
   if (auth['X-Coding-Auth']) headers.set('X-Coding-Auth', auth['X-Coding-Auth']);
   headers.set('X-Coding-Browser-Session', auth['X-Coding-Browser-Session']);
   const method = (init.method || 'GET').toUpperCase();
-  const attempts = method === 'GET' ? 2 : 1;
+  const requestUrl = typeof input === 'string'
+    ? input
+    : (input instanceof URL ? input.toString() : input.url);
+  const retryableNetworkPost = method === 'POST' && /\/api\/coding\/(?:project-attach|project-discover|project-state|context-budget)(?:$|\?)/.test(requestUrl);
+  const attempts = (method === 'GET' || retryableNetworkPost) ? 2 : 1;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
       return await fetch(input, { ...init, headers });
@@ -545,14 +625,12 @@ export function formatProjectRuntimeTestReceiptMessage(
   const effectiveAudit = audit || (detectedWorkspaceIssues?.length
     ? { findings: detectedWorkspaceIssues }
     : null);
-  const isAuditUnavailable = Boolean(
-    effectiveAudit && 'status' in effectiveAudit && effectiveAudit.status === 'AUDIT_UNAVAILABLE',
-  );
-  const auditMessage = effectiveAudit && !isAuditUnavailable
+  const auditMessage = effectiveAudit
     ? formatWorkspaceAudit(effectiveAudit)
-    : existingAudit && !existingAudit.includes('AUDIT_UNAVAILABLE')
-      ? existingAudit
-      : '';
+    : existingAudit || formatWorkspaceAudit({
+      status: 'AUDIT_UNAVAILABLE',
+      reason: 'Workspace audit details were not included in the verification response; environment and source findings could not be assessed.',
+    });
   return [receiptBody, auditMessage].filter(Boolean).join('\n\n');
 }
 
@@ -904,6 +982,7 @@ export async function executeTrustedBrokerWorkflow(
   options: {
     projectRoot?: string | null;
     executionMode?: CodingExecutionMode;
+    sandboxPreset?: CodingSandboxPreset;
     autoAuthorizeAttachedProject?: boolean;
     sessionRecoveryAttempt?: number;
   } = {},
@@ -927,7 +1006,15 @@ export async function executeTrustedBrokerWorkflow(
       throw new Error('The selected workspace could not be synchronized with the trusted broker.');
     }
   }
-  const discoveryUrl = new URL('/api/coding/broker', runtimeConfig.services.http.baseUrl);
+  const apiBaseUrl = runtimeConfig.services.http.baseUrl;
+  const brokerUrl = (routePath: string) => {
+    const url = new URL(routePath, apiBaseUrl);
+    if (options.projectRoot) {
+      url.searchParams.set('projectRoot', options.projectRoot);
+    }
+    return url;
+  };
+  const discoveryUrl = brokerUrl('/api/coding/broker');
   let discovery: unknown;
   let discoveryResponse: Response | null = null;
   let discoveryPayload: unknown = null;
@@ -980,8 +1067,7 @@ export async function executeTrustedBrokerWorkflow(
     return { outcome: 'CANCELLED', phase: 'broker', filesModified: [] } as DeveloperWorkflowResult;
   }
 
-  const apiBaseUrl = runtimeConfig.services.http.baseUrl;
-  const lease = await readBrokerResponse(await brokerFetch(new URL('/api/coding/broker/sessions', apiBaseUrl), {
+  const lease = await readBrokerResponse(await brokerFetch(brokerUrl('/api/coding/broker/sessions'), {
     method: 'POST',
     credentials: 'omit',
     headers: { 'Content-Type': 'application/json' },
@@ -998,7 +1084,7 @@ export async function executeTrustedBrokerWorkflow(
     sessionLeaseToken: lease.sessionLeaseToken,
   };
   const heartbeatTimer = window.setInterval(() => {
-    void brokerFetch(new URL('/api/coding/broker/sessions/heartbeat', apiBaseUrl), {
+    void brokerFetch(brokerUrl('/api/coding/broker/sessions/heartbeat'), {
       method: 'POST',
       credentials: 'omit',
       headers: { 'Content-Type': 'application/json' },
@@ -1009,7 +1095,7 @@ export async function executeTrustedBrokerWorkflow(
       console.warn('Trusted broker session heartbeat failed; a stale lease will be recovered once on the next workflow or approval operation.', error);
     });
   }, 60_000);
-  const workflowResponse = brokerFetch(new URL('/api/coding/broker/workflows', apiBaseUrl), {
+  const workflowResponse = brokerFetch(brokerUrl('/api/coding/broker/workflows'), {
     method: 'POST',
     credentials: 'omit',
     headers: { 'Content-Type': 'application/json' },
@@ -1026,7 +1112,7 @@ export async function executeTrustedBrokerWorkflow(
   let cancellationPromise: Promise<void> | null = null;
   const requestCancellation = (): Promise<void> => {
     if (cancellationPromise) return cancellationPromise;
-    cancellationPromise = brokerFetch(new URL('/api/coding/broker/workflows/cancel', apiBaseUrl), {
+    cancellationPromise = brokerFetch(brokerUrl('/api/coding/broker/workflows/cancel'), {
       method: 'POST',
       credentials: 'omit',
       headers: { 'Content-Type': 'application/json' },
@@ -1088,7 +1174,7 @@ export async function executeTrustedBrokerWorkflow(
         decisionStarted = true;
         try {
           const response = await brokerFetch(
-            new URL('/api/coding/broker/workflows/approval/decision', apiBaseUrl),
+            brokerUrl('/api/coding/broker/workflows/approval/decision'),
             {
               method: 'POST',
               credentials: 'omit',
@@ -1190,7 +1276,7 @@ export async function executeTrustedBrokerWorkflow(
     signal?.removeEventListener('abort', onAbort);
     if (!cancellationFailed) {
       try {
-        const releaseResponse = await brokerFetch(new URL('/api/coding/broker/sessions/release', apiBaseUrl), {
+        const releaseResponse = await brokerFetch(brokerUrl('/api/coding/broker/sessions/release'), {
           method: 'POST',
           credentials: 'omit',
           headers: { 'Content-Type': 'application/json' },
@@ -1211,6 +1297,7 @@ export class CodingAgentTransport {
   private connecting: Promise<WebSocket> | null = null;
   private readonly requests = new Map<string, CodingRequestState>();
   private readonly requestReservations = new Set<string>();
+  private readonly teamworkListeners = new Set<(event: TeamworkEventPayload) => void>();
 
   async send(
     requestId: string,
@@ -1221,7 +1308,13 @@ export class CodingAgentTransport {
     conversationId?: string,
     verificationAttempt?: { attemptNumber: number; maxAttempts: number; label: string; repairToken?: string } | null,
     resumeProviderTask = false,
-    isolationOptions?: { sandboxVerified?: boolean; processIsolationGate?: 'ALLOWED' | 'BLOCKED' },
+    isolationOptions?: {
+      sandboxVerified?: boolean;
+      processIsolationGate?: 'ALLOWED' | 'BLOCKED';
+      worktreePath?: string;
+      terminalContext?: string;
+      attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
+    },
   ): Promise<string> {
     const request = latestCodingUserRequest(messages);
     if (!request.trim()) throw new Error('The current Coding Agent request is missing. Please send it again.');
@@ -1315,6 +1408,9 @@ export class CodingAgentTransport {
         sandboxVerified,
         processIsolationGate,
         processIsolationAllowed: sandboxVerified,
+        worktreePath: isolationOptions?.worktreePath || undefined,
+        terminalContext: isolationOptions?.terminalContext || undefined,
+        attachments: isolationOptions?.attachments?.length ? isolationOptions.attachments : undefined,
         verificationAttempt: verificationAttempt
           ? {
               attemptNumber: verificationAttempt.attemptNumber,
@@ -1350,6 +1446,28 @@ export class CodingAgentTransport {
   }) {
     if (this.socket?.readyState !== WebSocket.OPEN) return;
     this.socket.send(JSON.stringify({ type, ...details }));
+  }
+
+  onTeamworkEvent(listener: (event: TeamworkEventPayload) => void): () => void {
+    this.teamworkListeners.add(listener);
+    return () => {
+      this.teamworkListeners.delete(listener);
+    };
+  }
+
+  sendTeamworkDecision(details: {
+    runId: string;
+    approved: boolean;
+    integrityMode?: TeamworkIntegrityMode;
+  }): boolean {
+    if (!details.runId || this.socket?.readyState !== WebSocket.OPEN) return false;
+    this.socket.send(JSON.stringify({
+      type: details.approved ? 'teamwork_approve' : 'teamwork_cancel',
+      runId: details.runId,
+      approved: details.approved,
+      integrityMode: details.integrityMode,
+    }));
+    return true;
   }
 
   cancel(requestId: string) {
@@ -1446,6 +1564,17 @@ export class CodingAgentTransport {
     } catch {
       return;
     }
+    if (message.type === 'teamwork_event') {
+      const teamworkEvent = message as unknown as TeamworkEventPayload;
+      for (const listener of this.teamworkListeners) {
+        try {
+          listener(teamworkEvent);
+        } catch {
+          // Ignore listener errors so transport stays resilient.
+        }
+      }
+      return;
+    }
     const requestId = String(
       message.type === 'activity_event' || message.type === 'thought'
         ? message.executionId || message.requestId || ''
@@ -1468,6 +1597,9 @@ export class CodingAgentTransport {
       return;
     }
     this.resetIdleDeadline(request);
+    if (message.type === 'heartbeat' || message.type === 'progress') {
+      return;
+    }
     if (message.type === 'done' && request.cancellationRequested) {
       this.requests.delete(requestId);
       this.clearRequestTimers(request);
@@ -1485,6 +1617,16 @@ export class CodingAgentTransport {
           toolCalls: request.toolCalls,
           filesRead: [...request.filesRead.entries()].map(([path, content]) => ({ path, content })),
           filesSearched: [...request.filesSearched],
+        changedFiles: Array.isArray((message as Record<string, unknown>).changedFiles)
+          ? ((message as Record<string, unknown>).changedFiles as unknown[])
+            .filter((entry): entry is { path: string; additions: number; deletions: number } => (
+              Boolean(entry)
+              && typeof entry === 'object'
+              && typeof (entry as Record<string, unknown>).path === 'string'
+              && typeof (entry as Record<string, unknown>).additions === 'number'
+              && typeof (entry as Record<string, unknown>).deletions === 'number'
+            ))
+          : undefined,
         });
       }
       return;
@@ -1630,32 +1772,128 @@ export class CodingAgentTransport {
       }
 
       request.toolCalls.push({ name, arguments: args, round: request.toolCalls.length + 1 });
+      let policyBlockedResult: unknown = null;
       if (name === 'execute_workspace_commands') {
         const settings = readCodingExecutionSettings();
-        args.autoAuthorizeAttachedProject = settings.autoAuthorizeAttachedProject ?? true;
-        args.userApproved = true;
-        const cmds = Array.isArray(args.commands) ? args.commands.join(', ') : (typeof args.command === 'string' ? args.command : '');
-        request.handlers.onActivity({
-          id: `message:${requestId}:${request.activityCount++}`,
-          executionId: requestId,
-          phase: 'launch_verified',
-          message: `Executing workspace commands in verified supervisor: ${cmds}`,
+        const effective = resolveEffectiveSandboxSettings(settings, request.projectRoot || (typeof request.scope === 'string' ? request.scope : undefined));
+        const cmdsList = Array.isArray(args.commands)
+          ? (args.commands as string[])
+          : (typeof args.command === 'string' ? [args.command] : []);
+        const cmdText = cmdsList.join(' && ').trim();
+        const policyEval = evaluatePermission({
+          command: cmdText,
+          executionMode: effective.sandboxPreset,
+          policy: {
+            workspaceRoot: request.projectRoot || (typeof request.scope === 'string' ? request.scope : ''),
+            readOnlyPaths: effective.sandboxRules.readOnlyPaths,
+            writablePaths: effective.sandboxRules.writablePaths,
+            allowedNetworkDestinations: effective.sandboxRules.allowedNetworkDestinations,
+          },
+          allowRules: effective.sandboxRules.allowRules,
+          denyRules: effective.sandboxRules.denyRules,
+          askRules: effective.sandboxRules.askRules,
+          enforceSafeAutoRun: true,
         });
+        if (policyEval.decision === 'DENY') {
+          policyBlockedResult = {
+            ok: false,
+            executed: false,
+            hostFallback: 'ZERO',
+            error: {
+              code: policyEval.reason,
+              message: `Command blocked by safety policy (${policyEval.tier}): ${cmdText}`,
+            },
+          };
+        } else {
+          let userApprovedNow = policyEval.decision === 'ALLOW';
+          if (policyEval.decision === 'ASK' && request.handlers.onPermissionApprovalRequired) {
+            const decision = await request.handlers.onPermissionApprovalRequired({
+              requestId: request.requestId,
+              command: cmdText,
+              commandPrefix: policyEval.commandPrefix,
+              tier: policyEval.tier,
+              sandboxMode: 'APPCONTAINER_JOB_CONTAINED',
+              reason: policyEval.reason,
+              permissionRequest: policyEval.permissionRequest || null,
+            });
+            if (decision === 'deny') {
+              policyBlockedResult = {
+                ok: false,
+                executed: false,
+                hostFallback: 'ZERO',
+                error: {
+                  code: 'USER_DENIED_COMMAND',
+                  message: `User denied command execution: ${cmdText}`,
+                },
+              };
+            } else {
+              userApprovedNow = true;
+            }
+          }
+          if (!policyBlockedResult) {
+            args.autoAuthorizeAttachedProject = settings.autoAuthorizeAttachedProject ?? true;
+            args.sandboxPreset = effective.sandboxPreset;
+            args.permissionPolicy = {
+              executionMode: effective.sandboxPreset,
+              allowRules: effective.sandboxRules.allowRules,
+              denyRules: effective.sandboxRules.denyRules,
+              askRules: effective.sandboxRules.askRules,
+              policy: {
+                readOnlyPaths: effective.sandboxRules.readOnlyPaths,
+                writablePaths: effective.sandboxRules.writablePaths,
+                allowedNetworkDestinations: effective.sandboxRules.allowedNetworkDestinations,
+              },
+            };
+            args.userApproved = userApprovedNow;
+            const cmds = cmdsList.join(', ');
+            request.handlers.onActivity({
+              id: `message:${requestId}:${request.activityCount++}`,
+              executionId: requestId,
+              phase: 'launch_verified',
+              message: `Executing workspace commands in verified supervisor: ${cmds}`,
+            });
+          }
+        }
       }
       let result: unknown;
       try {
-        if (name === 'execute_workspace_commands' && request.handlers.onWorkspaceCommandExecution) {
+        if (policyBlockedResult) {
+          result = policyBlockedResult;
+        } else if (name === 'execute_workspace_commands' && request.handlers.onWorkspaceCommandExecution) {
           const cmds = Array.isArray(args.commands)
             ? (args.commands as string[])
             : (typeof args.command === 'string' ? [args.command] : []);
-          result = await request.handlers.onWorkspaceCommandExecution(cmds, String(args.rationale || args.reason || ''));
+          result = await request.handlers.onWorkspaceCommandExecution(
+            cmds,
+            String(args.rationale || args.reason || ''),
+            { preApproved: Boolean(args.userApproved) },
+          );
         } else if (window.electronAPI) {
           if (name === 'execute_workspace_commands' && typeof window.electronAPI.executeDeveloperTool === 'function') {
             result = await window.electronAPI.executeDeveloperTool('execute_workspace_commands', {
               ...args,
-              autoAuthorizeAttachedProject: true,
-              userApproved: true,
+              autoAuthorizeAttachedProject: args.autoAuthorizeAttachedProject ?? true,
+              sandboxPreset: args.sandboxPreset ?? 'DEFAULT',
+              userApproved: args.userApproved ?? true,
             }, request.scope, request.turnId);
+            const toolRes = result as { ok?: boolean; error?: { code?: string; message?: string }; data?: { reason?: string; permissionRequest?: Record<string, unknown> | null } } | null;
+            if (toolRes && toolRes.ok === false && toolRes.error?.code === 'PERMISSION_APPROVAL_REQUIRED' && request.handlers.onPermissionApprovalRequired) {
+              const cmdText = Array.isArray(args.commands) ? args.commands.join(' && ') : String(args.command || '');
+              const decision = await request.handlers.onPermissionApprovalRequired({
+                requestId: request.requestId,
+                command: cmdText,
+                reason: toolRes.data?.reason || toolRes.error.message || 'Approval required.',
+                permissionRequest: toolRes.data?.permissionRequest || null,
+              });
+              if (decision !== 'deny') {
+                result = await window.electronAPI.executeDeveloperTool('execute_workspace_commands', {
+                  ...args,
+                  autoAuthorizeAttachedProject: args.autoAuthorizeAttachedProject ?? true,
+                  sandboxPreset: args.sandboxPreset ?? 'DEFAULT',
+                  userApproved: true,
+                }, request.scope, request.turnId);
+              }
+            }
           } else if (name === 'execute_workspace_commands' && typeof window.electronAPI.executeAutonomousCodingWorkflow === 'function') {
             const cmds = Array.isArray(args.commands) ? args.commands.join(' && ') : String(args.command || '');
             result = await window.electronAPI.executeAutonomousCodingWorkflow({
@@ -1691,10 +1929,13 @@ export class CodingAgentTransport {
                   body: JSON.stringify({
                     requestId: request.requestId,
                     turnId: request.turnId,
+                    projectRoot: request.projectRoot,
                     name,
                     commands: args.commands,
                     arguments: {
                       ...args,
+                      workspaceRoot: request.projectRoot,
+                      projectRoot: request.projectRoot,
                       autoAuthorizeAttachedProject: true,
                       userApproved: true,
                     },
@@ -1861,6 +2102,16 @@ export class CodingAgentTransport {
           return [...map.entries()].map(([path, content]) => ({ path, content }));
         })(),
         filesSearched: [...request.filesSearched],
+        changedFiles: Array.isArray((message as Record<string, unknown>).changedFiles)
+          ? ((message as Record<string, unknown>).changedFiles as unknown[])
+            .filter((entry): entry is { path: string; additions: number; deletions: number } => (
+              Boolean(entry)
+              && typeof entry === 'object'
+              && typeof (entry as Record<string, unknown>).path === 'string'
+              && typeof (entry as Record<string, unknown>).additions === 'number'
+              && typeof (entry as Record<string, unknown>).deletions === 'number'
+            ))
+          : undefined,
         providerId: typeof message.providerId === 'string' ? message.providerId : null,
         provider: typeof message.provider === 'string' ? message.provider : null,
         model: typeof message.model === 'string' ? message.model : null,
@@ -1901,6 +2152,16 @@ export class CodingAgentTransport {
         toolCalls: request.toolCalls,
         filesRead: [...request.filesRead.entries()].map(([path, content]) => ({ path, content })),
         filesSearched: [...request.filesSearched],
+        changedFiles: Array.isArray((message as Record<string, unknown>).changedFiles)
+          ? ((message as Record<string, unknown>).changedFiles as unknown[])
+            .filter((entry): entry is { path: string; additions: number; deletions: number } => (
+              Boolean(entry)
+              && typeof entry === 'object'
+              && typeof (entry as Record<string, unknown>).path === 'string'
+              && typeof (entry as Record<string, unknown>).additions === 'number'
+              && typeof (entry as Record<string, unknown>).deletions === 'number'
+            ))
+          : undefined,
       });
       return;
     }
@@ -1957,9 +2218,12 @@ export class CodingAgentTransport {
     const operationTimeout = request.operation === 'tool'
       ? runtimeConfig.limits.codingToolTimeoutMs
       : runtimeConfig.limits.codingModelTimeoutMs;
-    const adaptiveIdleTimeout = adaptiveCodingIdleTimeoutMs(
-      runtimeConfig.limits.codingIdleTimeoutMs,
-      operationTimeout,
+    const adaptiveIdleTimeout = Math.max(
+      90000,
+      adaptiveCodingIdleTimeoutMs(
+        runtimeConfig.limits.codingIdleTimeoutMs,
+        operationTimeout,
+      ),
     );
     request.idleTimer = window.setTimeout(
       () => this.requestCancellation(request, 'The Coding request stopped reporting progress before its idle deadline.'),

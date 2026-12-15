@@ -27,6 +27,16 @@ import {
 } from './ai/interviewContext';
 import { truncateContextText } from './context/contextResolver';
 import {
+  normalizeSandboxProjectKey,
+  readCodingExecutionSettings,
+  writeCodingExecutionSettings,
+  type CodingExecutionSettings,
+  type CodingSandboxPreset,
+  type CodingSandboxRules,
+} from './features/coding/codingExecutionSettings';
+import { readCodingConversationStates, readSavedCodingProjects } from './features/coding/codingSessionStore';
+import { McpServersSettingsTab } from './features/coding/McpServersSettingsTab';
+import {
   allowsCustomModel,
   getDefaultModel,
   getModelsForProvider,
@@ -282,6 +292,7 @@ function App() {
     }
   });
   const [profilePreviewOpen, setProfilePreviewOpen] = useState(false);
+  const [assistantContextOpen, setAssistantContextOpen] = useState(false);
   const [profileDialogOpen, setProfileDialogOpen] = useState(false);
   const [profileNameDraft, setProfileNameDraft] = useState('');
   const [profileTraining, setProfileTraining] = useState(false);
@@ -291,7 +302,92 @@ function App() {
   const [backgroundSearch, setBackgroundSearch] = useState('');
   const [backgroundOptionsOpen, setBackgroundOptionsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'providers' | 'permissions'>('providers');
+  const [settingsTab, setSettingsTab] = useState<'providers' | 'permissions' | 'mcp'>('providers');
+  const [codingSandboxSettings, setCodingSandboxSettings] = useState<CodingExecutionSettings>(() => readCodingExecutionSettings());
+  const [selectedSandboxProjectKey, setSelectedSandboxProjectKey] = useState<string>('');
+  const [brokerProjectRoots, setBrokerProjectRoots] = useState<string[]>([]);
+  useEffect(() => {
+    if (!settingsOpen || settingsTab !== 'permissions') return;
+    let active = true;
+    void fetch(`${runtimeConfig.services.http.baseUrl}/api/coding/project-state`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data || !Array.isArray(data.registeredProjects)) return;
+        setBrokerProjectRoots(data.registeredProjects.filter((p: unknown): p is string => typeof p === 'string' && p.trim().length > 0));
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [settingsOpen, settingsTab]);
+  const savedCodingProjects = useMemo(() => {
+    if (!settingsOpen) return [];
+    const byKey = new Map<string, { root: string; name: string }>();
+    const addRoot = (rawRoot: string | null | undefined, name?: string) => {
+      const clean = String(rawRoot || '').trim();
+      const key = normalizeSandboxProjectKey(clean);
+      if (!clean || !key || byKey.has(key)) return;
+      const fallbackName = clean.replace(/[/\\]+$/, '').split(/[/\\]/).filter(Boolean).pop() || clean;
+      byKey.set(key, { root: clean, name: name || fallbackName });
+    };
+    for (const p of readSavedCodingProjects()) {
+      addRoot(p.root, p.name);
+    }
+    for (const conv of readCodingConversationStates()) {
+      addRoot(conv.projectRoot);
+    }
+    try {
+      addRoot(localStorage.getItem('ai_help_agent_coding_project_root'));
+    } catch {
+      // ignore storage errors
+    }
+    for (const root of brokerProjectRoots) {
+      addRoot(root);
+    }
+    return Array.from(byKey.values());
+  }, [brokerProjectRoots, settingsOpen]);
+  const activeSandboxOverride = selectedSandboxProjectKey
+    ? codingSandboxSettings.projectOverrides?.[selectedSandboxProjectKey]
+    : undefined;
+  const activeSandboxRules: CodingSandboxRules = selectedSandboxProjectKey
+    ? {
+        allowRules: activeSandboxOverride?.sandboxRules?.allowRules || [],
+        denyRules: activeSandboxOverride?.sandboxRules?.denyRules || [],
+        askRules: activeSandboxOverride?.sandboxRules?.askRules || [],
+        readOnlyPaths: activeSandboxOverride?.sandboxRules?.readOnlyPaths || [],
+        writablePaths: activeSandboxOverride?.sandboxRules?.writablePaths || [],
+        allowedNetworkDestinations: activeSandboxOverride?.sandboxRules?.allowedNetworkDestinations || [],
+      }
+    : codingSandboxSettings.sandboxRules;
+  const updateCodingSandboxSettings = (next: Partial<CodingExecutionSettings>) => {
+    const updated = { ...readCodingExecutionSettings(), ...next };
+    writeCodingExecutionSettings(updated);
+    setCodingSandboxSettings(updated);
+  };
+  const updateCodingSandboxRules = (field: keyof CodingSandboxRules, rawValue: string) => {
+    const parsed = Array.from(new Set(rawValue.split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean)));
+    const current = readCodingExecutionSettings();
+    if (!selectedSandboxProjectKey) {
+      updateCodingSandboxSettings({
+        sandboxRules: {
+          ...current.sandboxRules,
+          [field]: parsed,
+        },
+      });
+      return;
+    }
+    const prevOverride = current.projectOverrides?.[selectedSandboxProjectKey] || {};
+    updateCodingSandboxSettings({
+      projectOverrides: {
+        ...current.projectOverrides,
+        [selectedSandboxProjectKey]: {
+          ...prevOverride,
+          sandboxRules: {
+            ...(prevOverride.sandboxRules || {}),
+            [field]: parsed,
+          },
+        },
+      },
+    });
+  };
   const [providerId, setProviderId] = useState<ProviderId | null>(null);
   const [providerKey, setProviderKey] = useState('');
   const [providerModel, setProviderModel] = useState('');
@@ -1045,6 +1141,7 @@ function App() {
       (signal) => loadConfiguredProviders(signal),
       { signal: controller.signal, delaysMs: runtimeConfig.providerHydration.retryDelaysMs },
     ).catch((err: unknown) => {
+      if (controller.signal.aborted) return;
       setError(`Could not load providers: ${(err as Error).message}`);
       throw err;
     }).finally(() => {
@@ -1537,10 +1634,11 @@ function App() {
 
   useEffect(() => {
     writeAppState('ui-font-scale', String(fontScale));
+    document.documentElement.style.setProperty('--app-font-scale', String(fontScale));
   }, [fontScale]);
 
   return (
-    <div className="app-shell min-h-screen bg-gradient-to-br from-slate-950 via-slate-900 to-slate-800 text-slate-100" style={{ '--app-font-scale': fontScale } as CSSProperties}>
+    <div className={`app-shell flex flex-col ${appMode === 'developer' ? 'h-dvh overflow-hidden' : 'min-h-screen'} bg-gradient-to-br from-slate-950 via-slate-900 to-slate-800 text-slate-100`} style={{ '--app-font-scale': fontScale } as CSSProperties}>
       <AppHeader>
           <div className="flex min-w-0 flex-[1_1_12rem] items-center gap-2">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-400"><Bot className="h-5 w-5 text-slate-950" /></div>
@@ -1554,50 +1652,6 @@ function App() {
               onAppModeChange={setAppMode}
               onAssistantModeChange={setMode}
             />
-            {appMode === 'developer' && (
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => window.dispatchEvent(new CustomEvent('coding:toggle-project-bar'))}
-                  title="Toggle Project Panel (Left Sidebar)"
-                  aria-label="Toggle Project Panel"
-                  className="flex items-center justify-center rounded-lg border border-slate-700 bg-slate-800 p-2 text-slate-300 hover:border-sky-400 hover:text-sky-300 transition-colors"
-                >
-                  <svg
-                    className="w-4 h-4"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <rect width="18" height="18" x="3" y="3" rx="2" />
-                    <path d="M9 3v18" />
-                  </svg>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => window.dispatchEvent(new CustomEvent('coding:toggle-dock'))}
-                  title="Toggle Workspace Dock (Ctrl+B)"
-                  aria-label="Toggle Workspace Dock"
-                  className="flex items-center justify-center rounded-lg border border-slate-700 bg-slate-800 p-2 text-slate-300 hover:border-sky-400 hover:text-sky-300 transition-colors"
-                >
-                  <svg
-                    className="w-4 h-4"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <rect width="18" height="18" x="3" y="3" rx="2" />
-                    <path d="M15 3v18" />
-                  </svg>
-                </button>
-              </div>
-            )}
             <OverlayButton visible={appMode === 'assistant' || appMode === 'meeting'} onClick={() => {
               if (window.electronAPI) {
                 void window.electronAPI.toggleOverlay();
@@ -2011,9 +2065,10 @@ function App() {
               </div>
               <button type="button" onClick={() => { if (!providerSaving && !agentSaving) setSettingsOpen(false); }} disabled={providerSaving || agentSaving} aria-label="Close configuration" className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"><X className="h-4 w-4" /></button>
             </div>
-            <div className="mb-5 grid grid-cols-2 gap-1 rounded-lg border border-slate-700 bg-slate-800 p-1">
+            <div className="mb-5 grid grid-cols-3 gap-1 rounded-lg border border-slate-700 bg-slate-800 p-1">
               <button type="button" onClick={() => setSettingsTab('providers')} className={`rounded-md px-3 py-2 text-xs font-medium ${settingsTab === 'providers' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}>AI Providers</button>
               <button type="button" onClick={() => setSettingsTab('permissions')} className={`rounded-md px-3 py-2 text-xs font-medium ${settingsTab === 'permissions' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}>Permissions</button>
+              <button type="button" data-testid="settings-tab-mcp" onClick={() => setSettingsTab('mcp')} className={`rounded-md px-3 py-2 text-xs font-medium ${settingsTab === 'mcp' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}>MCP Servers</button>
             </div>
             {settingsTab === 'providers' && (
               <>
@@ -2106,10 +2161,124 @@ function App() {
                 <input value={agentUrl} onChange={(event) => setAgentUrl(event.target.value)} placeholder="https://example.com" className="mt-3 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-400" />
                 <p className="mt-3 text-[11px] leading-relaxed text-slate-500">For Teams calls or messages, the agent can prepare a draft and open Teams, but it will not call or send without your confirmation.</p>
                 <div className="mt-4 border-t border-slate-800 pt-3">
+                  <p className="text-sm font-medium text-slate-200">Coding Sandbox Permissions</p>
+                  <p className="mb-3 mt-1 text-[11px] text-slate-500">Controls command/path evaluation inside the Coding Agent sandbox (`hostFallback: ZERO`).</p>
+                  <label className="mb-2 block text-xs text-slate-300">
+                    <span className="mb-1 block">Permission scope</span>
+                    <select
+                      aria-label="Coding sandbox permission scope"
+                      value={selectedSandboxProjectKey}
+                      onChange={(event) => setSelectedSandboxProjectKey(event.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-400"
+                    >
+                      <option value="">Global (all projects)</option>
+                      {savedCodingProjects.map((project) => {
+                        const key = normalizeSandboxProjectKey(project.root);
+                        return <option key={key} value={key}>{project.name} ({project.root})</option>;
+                      })}
+                    </select>
+                  </label>
+                  <label className="mb-3 block text-xs text-slate-300">
+                    <span className="mb-1 block">Sandbox permission preset</span>
+                    <select
+                      aria-label="Coding sandbox permission preset"
+                      value={selectedSandboxProjectKey ? (activeSandboxOverride?.sandboxPreset || 'INHERIT') : codingSandboxSettings.sandboxPreset}
+                      onChange={(event) => {
+                        const val = event.target.value;
+                        if (selectedSandboxProjectKey) {
+                          const current = readCodingExecutionSettings();
+                          const prevOverride = current.projectOverrides?.[selectedSandboxProjectKey] || {};
+                          const nextPreset: CodingSandboxPreset | undefined = val === 'AUTO' || val === 'REQUEST_REVIEW' || val === 'DEFAULT' ? val : undefined;
+                          updateCodingSandboxSettings({
+                            projectOverrides: {
+                              ...current.projectOverrides,
+                              [selectedSandboxProjectKey]: { ...prevOverride, sandboxPreset: nextPreset },
+                            },
+                          });
+                          return;
+                        }
+                        const preset: CodingSandboxPreset = val === 'AUTO' || val === 'REQUEST_REVIEW' ? val : 'DEFAULT';
+                        updateCodingSandboxSettings({ sandboxPreset: preset });
+                      }}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-400"
+                    >
+                      {selectedSandboxProjectKey && <option value="INHERIT">Inherit Global ({codingSandboxSettings.sandboxPreset})</option>}
+                      <option value="DEFAULT">Default (Sandboxed; ask outside)</option>
+                      <option value="AUTO">Auto (Sandboxed; auto-evaluate)</option>
+                      <option value="REQUEST_REVIEW">Request Review (Always ask)</option>
+                    </select>
+                  </label>
+                  <div key={selectedSandboxProjectKey || 'global'} className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <label className="block text-[11px] text-slate-300">
+                      <span className="mb-1 block">Allow command rules</span>
+                      <input
+                        aria-label="Sandbox allow command rules"
+                        defaultValue={activeSandboxRules.allowRules.join(', ')}
+                        onBlur={(event) => updateCodingSandboxRules('allowRules', event.target.value)}
+                        placeholder="npm test, git status"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-400"
+                      />
+                    </label>
+                    <label className="block text-[11px] text-slate-300">
+                      <span className="mb-1 block">Deny command rules</span>
+                      <input
+                        aria-label="Sandbox deny command rules"
+                        defaultValue={activeSandboxRules.denyRules.join(', ')}
+                        onBlur={(event) => updateCodingSandboxRules('denyRules', event.target.value)}
+                        placeholder="rm -rf, sudo"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-400"
+                      />
+                    </label>
+                    <label className="block text-[11px] text-slate-300">
+                      <span className="mb-1 block">Ask command rules</span>
+                      <input
+                        aria-label="Sandbox ask command rules"
+                        defaultValue={activeSandboxRules.askRules.join(', ')}
+                        onBlur={(event) => updateCodingSandboxRules('askRules', event.target.value)}
+                        placeholder="git push, npm publish"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-400"
+                      />
+                    </label>
+                    <label className="block text-[11px] text-slate-300">
+                      <span className="mb-1 block">Allowed network domains</span>
+                      <input
+                        aria-label="Sandbox allowed network domains"
+                        defaultValue={activeSandboxRules.allowedNetworkDestinations.join(', ')}
+                        onBlur={(event) => updateCodingSandboxRules('allowedNetworkDestinations', event.target.value)}
+                        placeholder="registry.npmjs.org"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-400"
+                      />
+                    </label>
+                    <label className="block text-[11px] text-slate-300">
+                      <span className="mb-1 block">Read-only paths</span>
+                      <input
+                        aria-label="Sandbox read-only paths"
+                        defaultValue={activeSandboxRules.readOnlyPaths.join(', ')}
+                        onBlur={(event) => updateCodingSandboxRules('readOnlyPaths', event.target.value)}
+                        placeholder="C:\shared\docs"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-400"
+                      />
+                    </label>
+                    <label className="block text-[11px] text-slate-300">
+                      <span className="mb-1 block">Writable paths</span>
+                      <input
+                        aria-label="Sandbox writable paths"
+                        defaultValue={activeSandboxRules.writablePaths.join(', ')}
+                        onBlur={(event) => updateCodingSandboxRules('writablePaths', event.target.value)}
+                        placeholder="C:\temp\build-out"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-400"
+                      />
+                    </label>
+                  </div>
+                </div>
+                <div className="mt-4 border-t border-slate-800 pt-3">
                   <div className="mb-2 flex items-center justify-between"><p className="text-xs font-medium text-slate-300">Recent agent activity</p><button type="button" onClick={() => void loadAgentActivity()} className="text-[11px] text-emerald-300 hover:text-emerald-200">Refresh</button></div>
                   {agentActivity.length === 0 ? <p className="text-[11px] text-slate-500">No actions requested in this server session.</p> : <div className="max-h-28 space-y-1 overflow-y-auto">{agentActivity.slice(0, 10).map((item) => <p key={item.id} className="rounded bg-slate-800 px-2 py-1 text-[11px] text-slate-400">{item.target} · {item.action} · {new Date(item.createdAt).toLocaleTimeString()}</p>)}</div>}
                 </div>
               </div>
+            )}
+            {settingsTab === 'mcp' && (
+              <McpServersSettingsTab />
             )}
           </div>
         </div>
@@ -2119,7 +2288,7 @@ function App() {
         appMode === 'assistant'
           ? 'hidden'
           : appMode === 'developer'
-          ? 'flex flex-1 w-full h-[calc(100dvh-57px)] flex-col px-2 sm:px-4 py-2'
+          ? 'flex flex-1 min-h-0 w-full flex-col overflow-hidden p-0'
           : 'mx-auto flex min-h-[calc(100dvh-57px)] w-full max-w-3xl flex-col px-4 py-6'
       }`}>
         <GeneralAgentPage
@@ -2167,122 +2336,160 @@ function App() {
             className="hidden"
           />
 
-          <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-700 bg-slate-800/60 px-3 py-2">
-            <div className="min-w-0 flex-1">
-              <p className="text-[11px] uppercase tracking-wide text-slate-500">Context mode</p>
-              <p className="text-sm font-medium text-slate-200">{mode === 'direct' ? 'Direct mode: selected session context is included when relevant' : 'LangChain mode: profile and session docs are included'}</p>
-            </div>
-            {mode === 'direct' && (sessionDocuments.length > 0 || !!activeProfile || !!domain || background.length > 0) && (
-              <div className="rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[10px] font-medium text-emerald-200">
-                Context ready
-              </div>
-            )}
-          </div>
-
-          <div className="rounded-xl border border-slate-700 bg-slate-800/60 p-3">
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <p className="text-[11px] uppercase tracking-wide text-slate-500">Trained profile</p>
-              <div className="flex items-center gap-2">
-                {activeProfile && (
-                  <button
-                    onClick={() => setProfilePreviewOpen((current) => !current)}
-                    className="text-[11px] text-emerald-300 hover:text-emerald-200"
-                  >
-                    {profilePreviewOpen ? 'Hide preview' : 'Preview'}
-                  </button>
-                )}
-                {activeProfile && (
-                  <button
-                    onClick={() => deleteProfile(activeProfile.id)}
-                    className="text-[11px] text-rose-300 hover:text-rose-200"
-                  >
-                    Delete
-                  </button>
-                )}
-              </div>
-            </div>
-            <div className="flex items-center gap-2">
-              <select
-                value={activeProfileId ?? 'none'}
-                onChange={(event) => setActiveProfileId(event.target.value === 'none' ? null : event.target.value)}
-                className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-200 outline-none focus:border-emerald-400"
-              >
-                <option value="none">No profile selected</option>
-                {trainedProfiles.map((profile) => (
-                  <option key={profile.id} value={profile.id}>{profile.name}</option>
-                ))}
-              </select>
-              <button
-                onClick={trainProfile}
-                disabled={pdfLoading || sessionDocuments.length === 0}
-                className="rounded-lg bg-emerald-500 px-3 py-2 text-xs font-medium text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
-              >
-                Train
-              </button>
-            </div>
-            {activeProfile && profilePreviewOpen && (
-              <div className="mt-3 rounded-lg border border-slate-700 bg-slate-900/80 p-3 text-[11px] leading-relaxed text-slate-300">
-                <p className="mb-1 font-medium text-emerald-300">{activeProfile.name}</p>
-                <p>{activeProfile.summary}</p>
-              </div>
-            )}
-          </div>
-
-          {pdfName ? (
-            <div className="flex items-center gap-3 rounded-xl border border-slate-700 bg-slate-800/60 px-4 py-3">
-              <div className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg bg-emerald-500/20">
-                <CheckCircle2 className="h-5 w-5 text-emerald-400" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-medium text-slate-200">{pdfName}</p>
-                <p className="text-xs text-slate-400">
-                  {pdfText.length.toLocaleString()} characters extracted — included in LangChain context
-                </p>
-              </div>
-              <button
-                onClick={removePdf}
-                className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-slate-700 hover:text-slate-200"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          ) : (
-            <button
-              onClick={() => fileInputRef.current?.click()}
-              disabled={pdfLoading}
-              className="flex w-full items-center justify-center gap-2.5 rounded-xl border border-dashed border-slate-600 bg-slate-800/40 px-4 py-3 text-sm text-slate-400 transition-all hover:border-emerald-500/50 hover:bg-slate-800/70 hover:text-slate-200 disabled:opacity-50"
-            >
-              {pdfLoading ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  Extracting text from PDF...
-                </>
-              ) : (
-                <>
-                  <FileText className="h-4 w-4" />
-                  Upload PDF for context (optional)
-                </>
-              )}
-            </button>
-          )}
-
-          {sessionDocuments.length > 1 && (
-            <div className="flex flex-wrap gap-2">
-              {sessionDocuments.map((doc) => (
-                <span key={doc.id} className="rounded-full border border-slate-700 bg-slate-800 px-2 py-1 text-[10px] text-slate-300">
-                  {doc.name}
+          <div className="rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)]/80 px-3 py-2 shadow-[var(--shadow-sm)]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <span className="rounded-full border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-[var(--color-muted)]">
+                  {mode === 'direct' ? 'Direct mode' : 'LangChain mode'}
                 </span>
-              ))}
+                {activeProfile && (
+                  <span className="truncate text-xs text-emerald-300">Profile: {activeProfile.name}</span>
+                )}
+                {pdfName && (
+                  <span className="truncate text-xs text-slate-300">PDF: {pdfName}</span>
+                )}
+                {mode === 'direct' && (sessionDocuments.length > 0 || !!activeProfile || !!domain || background.length > 0) && (
+                  <span className="rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-200">
+                    Context ready
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setAssistantContextOpen((open) => !open)}
+                aria-expanded={assistantContextOpen}
+                aria-label="Toggle Context and Profile controls"
+                className="rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-2.5 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:border-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/80"
+              >
+                {assistantContextOpen ? 'Hide Context & Profile' : 'Context & Profile'}
+              </button>
             </div>
-          )}
-          {sessionDocuments.length > 0 && (
-            <button
-              onClick={requestClearSessionContext}
-              className="text-xs text-slate-400 hover:text-slate-200"
-            >
-              Clear session documents
-            </button>
-          )}
+
+            {assistantContextOpen && (
+              <div className="mt-3 grid grid-cols-1 gap-3 border-t border-[var(--color-border)] pt-3 sm:grid-cols-2">
+                <div className="rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-3">
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <p className="text-[11px] uppercase tracking-wide text-[var(--color-muted)]">Trained profile</p>
+                    <div className="flex items-center gap-2">
+                      {activeProfile && (
+                        <button
+                          type="button"
+                          onClick={() => setProfilePreviewOpen((current) => !current)}
+                          className="text-[11px] text-emerald-300 hover:text-emerald-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/80"
+                        >
+                          {profilePreviewOpen ? 'Hide preview' : 'Preview'}
+                        </button>
+                      )}
+                      {activeProfile && (
+                        <button
+                          type="button"
+                          onClick={() => deleteProfile(activeProfile.id)}
+                          className="text-[11px] text-rose-300 hover:text-rose-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/80"
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      aria-label="Trained profile"
+                      value={activeProfileId ?? 'none'}
+                      onChange={(event) => setActiveProfileId(event.target.value === 'none' ? null : event.target.value)}
+                      className="min-w-0 flex-1 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-1.5 text-sm text-[var(--color-text)] outline-none focus-visible:border-emerald-400 focus-visible:ring-2 focus-visible:ring-emerald-400/50"
+                    >
+                      <option value="none">No profile selected</option>
+                      {trainedProfiles.map((profile) => (
+                        <option key={profile.id} value={profile.id}>{profile.name}</option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={trainProfile}
+                      disabled={pdfLoading || sessionDocuments.length === 0}
+                      title={pdfLoading ? 'Wait for PDF extraction to finish' : sessionDocuments.length === 0 ? 'Upload at least one readable PDF first to train a profile' : 'Create a trained profile from uploaded PDFs'}
+                      className="rounded-[var(--radius-md)] bg-emerald-500 px-3 py-1.5 text-xs font-medium text-slate-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      Train
+                    </button>
+                  </div>
+                  {sessionDocuments.length === 0 && !pdfLoading && (
+                    <p className="mt-1.5 text-[11px] text-[var(--color-muted)]">Upload a readable PDF first to enable Train.</p>
+                  )}
+                  {activeProfile && profilePreviewOpen && (
+                    <div className="mt-2 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface)] p-2.5 text-[11px] leading-relaxed text-slate-300">
+                      <p className="mb-1 font-medium text-emerald-300">{activeProfile.name}</p>
+                      <p>{activeProfile.summary}</p>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-col justify-between gap-2 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-3">
+                  <p className="text-[11px] uppercase tracking-wide text-[var(--color-muted)]">PDF &amp; Session Context</p>
+                  {pdfName ? (
+                    <div className="flex items-center gap-2.5 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2">
+                      <div className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg bg-emerald-500/20">
+                        <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-xs font-medium text-slate-200">{pdfName}</p>
+                        <p className="text-[11px] text-slate-400">{pdfText.length.toLocaleString()} chars extracted</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={removePdf}
+                        aria-label="Remove PDF"
+                        className="rounded p-1 text-slate-400 transition-colors hover:bg-slate-700 hover:text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/80"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      disabled={pdfLoading}
+                      className="flex w-full items-center justify-center gap-2 rounded-[var(--radius-sm)] border border-dashed border-[var(--color-border-strong)] bg-[var(--color-surface)]/50 px-3 py-2 text-xs text-slate-300 transition-colors hover:border-emerald-400 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/80 disabled:opacity-50"
+                    >
+                      {pdfLoading ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          Extracting text from PDF...
+                        </>
+                      ) : (
+                        <>
+                          <FileText className="h-4 w-4" />
+                          Upload PDF for context (optional)
+                        </>
+                      )}
+                    </button>
+                  )}
+
+                  {sessionDocuments.length > 1 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {sessionDocuments.map((doc) => (
+                        <span key={doc.id} className="rounded-full border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-0.5 text-[10px] text-slate-300">
+                          {doc.name}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--color-muted)]">
+                    <span>{mode === 'direct' ? 'Direct: selected context when relevant' : 'LangChain: profile & docs included'}</span>
+                    {sessionDocuments.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={requestClearSessionContext}
+                        className="text-rose-300 hover:text-rose-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/80"
+                      >
+                        Clear session documents
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
 
       </div>}

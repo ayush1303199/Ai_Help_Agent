@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AlertCircle } from 'lucide-react';
+import { AlertCircle, X } from 'lucide-react';
 import { AnswerSessionView } from '../../ui/AnswerSessionView';
 import type { MeetingAudioMode } from '../../app/appTypes';
 import type { MeetingHistoryRetentionDays } from '../../history/historyService';
@@ -218,6 +218,8 @@ export function MeetingAssistantWorkspace({
   const [editingTranscript, setEditingTranscript] = useState(false);
   const [editedTranscript, setEditedTranscript] = useState(liveTranscript);
   const [reviewedTranscript, setReviewedTranscript] = useState('');
+  const [dismissedError, setDismissedError] = useState('');
+  const [setupSettingsOpen, setSetupSettingsOpen] = useState(false);
   const activeReview = pendingTranscriptReviews[0] || null;
   useEffect(() => {
     setEditedTranscript(liveTranscript);
@@ -226,6 +228,27 @@ export function MeetingAssistantWorkspace({
   useEffect(() => {
     setReviewedTranscript(activeReview?.text || '');
   }, [activeReview?.id, activeReview?.text]);
+  useEffect(() => {
+    if (!error) setDismissedError('');
+  }, [error]);
+  const showError = Boolean(error && error !== dismissedError);
+  const errorBanner = showError ? (
+    <div role="alert" aria-live="assertive" className="mb-3 flex items-center justify-between gap-2 rounded-[var(--radius-md)] border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+      <div className="flex min-w-0 items-center gap-2">
+        <AlertCircle className="h-4 w-4 shrink-0 text-rose-300" />
+        <span className="min-w-0 break-words">{error}</span>
+      </div>
+      <button
+        type="button"
+        onClick={() => setDismissedError(error)}
+        aria-label="Dismiss error banner"
+        title="Dismiss"
+        className="shrink-0 rounded p-1 text-rose-200/80 transition-colors hover:bg-rose-500/20 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+      >
+        <X className="h-3.5 w-3.5" />
+      </button>
+    </div>
+  ) : null;
 
   const audioDiagnostic = meetingAudioDiagnostic({
     microphoneUnavailable,
@@ -237,6 +260,7 @@ export function MeetingAssistantWorkspace({
   const questionComposer = (
     <div className="flex gap-2">
       <input
+        aria-label="Ask the meeting assistant"
         value={input}
         onChange={(event) => onInputChange(event.target.value)}
         onKeyDown={(event) => {
@@ -246,13 +270,15 @@ export function MeetingAssistantWorkspace({
           }
         }}
         placeholder="Ask the assistant..."
-        className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2.5 text-sm text-slate-100 outline-none focus:border-emerald-400"
+        className="min-w-0 flex-1 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2.5 text-sm text-[var(--color-text)] outline-none focus:border-emerald-400 focus-visible:ring-2 focus-visible:ring-emerald-400/50"
       />
       <button
         type="button"
         onClick={onSendMessage}
         disabled={!input.trim() || chatStreaming}
-        className="rounded-lg bg-emerald-500 px-4 text-sm font-medium text-slate-950 disabled:opacity-40"
+        aria-label="Send meeting question"
+        title={!input.trim() ? 'Type a question first' : 'Send'}
+        className="shrink-0 rounded-[var(--radius-md)] bg-emerald-500 px-4 text-sm font-medium text-slate-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 disabled:cursor-not-allowed disabled:opacity-40"
       >
         Send
       </button>
@@ -293,30 +319,119 @@ export function MeetingAssistantWorkspace({
   );
   if (!sessionActive) {
     return (
-      <section className="m-auto w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900/80 p-6 shadow-2xl">
+      <section className="m-auto w-full max-w-lg rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)] p-5 shadow-[var(--shadow-md)] sm:p-6">
         <div className="space-y-4">
-          <div className="text-center">
-            <h1 className="text-xl font-semibold text-slate-100">Meeting AI Assistant</h1>
-            <p className="mt-1 text-xs text-slate-400">Set up and test audio, then start listening for questions.</p>
+          {errorBanner}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span className="rounded-full border border-teal-500/40 bg-teal-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-teal-200">
+                Meeting AI Assistant
+              </span>
+              <p className="mt-1.5 text-xs text-[var(--color-muted)]">Set up and test audio, then start listening for questions.</p>
+            </div>
+            <span role="status" aria-live="polite" aria-atomic="true" className="rounded-full border border-[var(--color-border)] bg-[var(--color-bg)]/60 px-2.5 py-1 text-[11px] font-medium text-emerald-300">
+              ● {statusLabel}
+            </span>
           </div>
-          <label className="block text-xs font-medium uppercase tracking-wide text-slate-400">Audio source<select value={meetingAudioMode} onChange={(event) => onAudioModeChange(event.target.value as MeetingAudioMode)} aria-label="Audio source" className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2.5 text-sm text-slate-200"><option value="microphone">Microphone (spoken questions)</option><option value="system">System / Internal Audio (meeting sound)</option><option value="meeting">Microphone + System / Internal Audio</option></select></label>
-          {transcriptionSettings}
-          <div className="rounded-lg border border-slate-700 bg-slate-800/60 p-3 text-sm"><div className="flex justify-between"><span className="text-slate-400">Device</span><span className="max-w-[12rem] truncate text-slate-200">{displayedAudioSourceLabel}</span></div><div className="mt-2 flex justify-between"><span className="text-slate-400">Audio status</span><span className="text-emerald-300">● {displayedAudioStatus}</span></div><div className="mt-2 flex justify-between"><span className="text-slate-400">Microphone</span><span className={`font-semibold ${microphoneStatus === 'connected' ? 'text-emerald-300' : 'text-slate-500'}`}>{microphoneStatus === 'connected' ? 'ON' : 'OFF'}</span></div><div className="mt-2 flex justify-between"><span className="text-slate-400">System audio</span><span className={`font-semibold ${systemAudioStatus === 'connected' || systemAudioStatus === 'testing' ? 'text-emerald-300' : 'text-slate-500'}`}>{systemAudioStatus === 'testing' ? 'TESTING' : systemAudioStatus === 'connected' ? 'ON' : 'OFF'}</span></div><div className="mt-3"><div className="mb-1 flex justify-between text-[11px] text-slate-500"><span>Audio level</span><span>{audioLevel}%</span></div><div className="flex h-2 gap-1">{Array.from({ length: 10 }, (_, index) => <span key={index} className={`flex-1 rounded ${audioLevel >= (index + 1) * 10 ? 'bg-emerald-400' : 'bg-slate-700'}`} />)}</div></div></div>
-          <p className="text-center text-[11px] text-slate-500">Choose microphone, internal system audio, or both. System audio requires the Electron desktop app and a playback source.</p>
-          <div className="flex gap-2"><button type="button" onClick={onTestAudio} className="flex-1 rounded-lg border border-emerald-500/40 px-3 py-2.5 text-sm text-emerald-300 hover:bg-emerald-500/10">{meetingAudioMode === 'microphone' ? 'Test Microphone' : meetingAudioMode === 'system' ? 'Test System Audio' : 'Test Both Sources'}</button><button type="button" onClick={onStartCapture} className="flex-1 rounded-lg bg-emerald-500 px-3 py-2.5 text-sm font-medium text-slate-950 hover:bg-emerald-400">Start Listening</button></div>
-          {statusLabel !== 'Ready' && <p role="status" aria-live="polite" aria-atomic="true" className="text-center text-xs text-emerald-300">{statusLabel}</p>}
-          <ScreenReadingButton chatStreaming={chatStreaming} onReadScreen={onReadScreen} screenReading={screenReading} enabled={screenReadingEnabled} />
-          <div className="rounded-lg border border-slate-700 bg-slate-900/60 p-3">
-            <HistoryRetentionControl
-              value={historyRetentionDays}
-              onChange={onRetentionDaysChange}
-              label="Auto-delete saved history"
-              ariaLabel="Meeting history retention"
-            />
+
+          <label className="block text-xs font-medium uppercase tracking-wide text-[var(--color-muted)]">
+            Audio source
+            <select
+              value={meetingAudioMode}
+              onChange={(event) => onAudioModeChange(event.target.value as MeetingAudioMode)}
+              aria-label="Audio source"
+              className="mt-1.5 w-full rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-bg)] px-3 py-2 text-sm text-[var(--color-text)] outline-none focus-visible:border-emerald-400 focus-visible:ring-2 focus-visible:ring-emerald-400/50"
+            >
+              <option value="microphone">Microphone (spoken questions)</option>
+              <option value="system">System / Internal Audio (meeting sound)</option>
+              <option value="meeting">Microphone + System / Internal Audio</option>
+            </select>
+          </label>
+
+          <div className="rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-bg)]/50 p-3 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[var(--color-muted)]">Device</span>
+              <span className="max-w-[14rem] truncate text-[var(--color-text)]">{displayedAudioSourceLabel}</span>
+            </div>
+            <div className="mt-2 grid grid-cols-3 gap-2 text-[11px]">
+              <div className="rounded border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-1">
+                <span className="text-[var(--color-muted)]">Status: </span>
+                <span className="text-emerald-300">{displayedAudioStatus}</span>
+              </div>
+              <div className="rounded border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-1">
+                <span className="text-[var(--color-muted)]">Mic: </span>
+                <span className={`font-semibold ${microphoneStatus === 'connected' ? 'text-emerald-300' : 'text-[var(--color-muted)]'}`}>{microphoneStatus === 'connected' ? 'ON' : 'OFF'}</span>
+              </div>
+              <div className="rounded border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-1">
+                <span className="text-[var(--color-muted)]">Sys: </span>
+                <span className={`font-semibold ${systemAudioStatus === 'connected' || systemAudioStatus === 'testing' ? 'text-emerald-300' : 'text-[var(--color-muted)]'}`}>{systemAudioStatus === 'testing' ? 'TESTING' : systemAudioStatus === 'connected' ? 'ON' : 'OFF'}</span>
+              </div>
+            </div>
+            <div className="mt-2.5">
+              <div className="mb-1 flex justify-between text-[11px] text-[var(--color-muted)]">
+                <span>Audio level</span>
+                <span>{audioLevel}%</span>
+              </div>
+              <div className="flex h-2 gap-1">
+                {Array.from({ length: 10 }, (_, index) => (
+                  <span key={index} className={`flex-1 rounded ${audioLevel >= (index + 1) * 10 ? 'bg-emerald-400' : 'bg-slate-700'}`} />
+                ))}
+              </div>
+            </div>
           </div>
+
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <button
+              type="button"
+              onClick={onTestAudio}
+              aria-label={meetingAudioMode === 'microphone' ? 'Test Microphone' : meetingAudioMode === 'system' ? 'Test System Audio' : 'Test Both Sources'}
+              className="flex-1 rounded-[var(--radius-md)] border border-emerald-500/40 bg-emerald-500/10 px-3 py-2.5 text-sm font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+            >
+              {meetingAudioMode === 'microphone' ? 'Test Microphone' : meetingAudioMode === 'system' ? 'Test System Audio' : 'Test Both Sources'}
+            </button>
+            <button
+              type="button"
+              onClick={onStartCapture}
+              aria-label="Start Listening"
+              className="flex-1 rounded-[var(--radius-md)] bg-emerald-500 px-3 py-2.5 text-sm font-semibold text-slate-950 shadow-lg shadow-emerald-500/20 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300"
+            >
+              Start Listening
+            </button>
+          </div>
+
+          <p className="text-center text-[11px] text-[var(--color-muted)]">
+            System audio requires the Electron desktop app and an active playback source.
+          </p>
+
+          <div className="rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-bg)]/40 p-3">
+            <button
+              type="button"
+              onClick={() => setSetupSettingsOpen((open) => !open)}
+              aria-expanded={setupSettingsOpen}
+              className="flex w-full items-center justify-between text-xs font-medium text-slate-200 hover:text-emerald-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/80"
+            >
+              <span>Speech, Screen &amp; History Settings</span>
+              <span className="text-[11px] text-[var(--color-muted)]">{setupSettingsOpen ? 'Hide' : 'Show'}</span>
+            </button>
+            {setupSettingsOpen && (
+              <div className="mt-3 space-y-3 border-t border-[var(--color-border)] pt-3">
+                {transcriptionSettings}
+                <ScreenReadingButton chatStreaming={chatStreaming} onReadScreen={onReadScreen} screenReading={screenReading} enabled={screenReadingEnabled} />
+                <div className="rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface)] p-3">
+                  <HistoryRetentionControl
+                    value={historyRetentionDays}
+                    onChange={onRetentionDaysChange}
+                    label="Auto-delete saved history"
+                    ariaLabel="Meeting history retention"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
           {(transcripts.length > 0 || answeredSegments.length > 0) && (
-            <div className="rounded-lg border border-slate-700 bg-slate-900/60 p-3">
-              <button type="button" onClick={onTranscriptToggle} aria-expanded={transcriptOpen} className="text-xs text-emerald-300 hover:text-emerald-200">
+            <div className="rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-bg)]/40 p-3">
+              <button type="button" onClick={onTranscriptToggle} aria-expanded={transcriptOpen} className="text-xs text-emerald-300 hover:text-emerald-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/80">
                 {transcriptOpen ? 'Hide saved Meeting data' : 'Manage saved Meeting data'}
               </button>
               {transcriptOpen && (
@@ -338,34 +453,27 @@ export function MeetingAssistantWorkspace({
           {audioDiagnostic && (
             <div className="space-y-2 text-center">
               <p role="status" className={`text-xs ${audioSignalDetected ? 'text-emerald-300' : 'text-amber-300'}`}>{audioDiagnostic}</p>
-              {!audioSignalDetected && <button type="button" onClick={onOpenAudioSettings} className="text-xs text-emerald-300 underline">Check audio device settings</button>}
+              {!audioSignalDetected && <button type="button" onClick={onOpenAudioSettings} className="text-xs text-emerald-300 underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400">Check audio device settings</button>}
             </div>
           )}
-          {error && <div role="alert" aria-live="assertive" className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs leading-relaxed text-rose-300"><AlertCircle className="mr-2 inline h-4 w-4" />{error}</div>}
         </div>
       </section>
     );
   }
 
   return (
-    <section className="flex flex-1 flex-col">
-      <div className="mb-4">
-        {questionComposer}
-        <button
-          type="button"
-          onClick={onOpenAudioSettings}
-          aria-expanded={meetingMenuOpen}
-          className="mt-2 text-xs text-emerald-300 hover:text-emerald-200"
-        >
-          {meetingMenuOpen ? 'Hide speech recognition settings' : 'Speech recognition settings'}
-        </button>
-      </div>
-      {meetingMenuOpen && <div className="mb-4">{transcriptionSettings}</div>}
-      <div className="mb-3 rounded-xl border border-slate-700/80 bg-slate-900/60 p-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+    <section className="flex min-h-0 flex-1 flex-col">
+      {errorBanner}
+      <div className="mb-3 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)] p-3 shadow-[var(--shadow-sm)]">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
-            <p role="status" aria-live="polite" aria-atomic="true" className={`text-sm font-semibold ${pipelineStatus === 'error' ? 'text-rose-300' : pipelineStatus === 'answer' ? 'text-emerald-300' : 'text-sky-300'}`}>● {statusLabel}</p>
-            <p className="mt-1 text-xs text-slate-400">
+            <div className="flex flex-wrap items-center gap-2">
+              <p role="status" aria-live="polite" aria-atomic="true" className={`text-sm font-semibold ${pipelineStatus === 'error' ? 'text-rose-300' : pipelineStatus === 'answer' ? 'text-emerald-300' : 'text-sky-300'}`}>● {statusLabel}</p>
+              <span className="max-w-[12rem] truncate rounded-full border border-[var(--color-border)] bg-[var(--color-bg)]/60 px-2 py-0.5 text-[10px] text-[var(--color-muted)]">
+                {displayedAudioSourceLabel}
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-[var(--color-muted)]">
               {pipelineStatus === 'listening'
                 ? 'Listening for a question'
                 : pipelineStatus === 'transcribing'
@@ -375,132 +483,155 @@ export function MeetingAssistantWorkspace({
                     : pipelineStatus === 'answer'
                       ? 'Your latest answer is ready'
                       : pipelineStatus === 'error'
-                        ? 'Check the message below and try again'
+                        ? 'Check the message above and try again'
                         : 'Type a question or start listening'}
               {['listening', 'transcribing', 'thinking'].includes(pipelineStatus) && (
                 <span className="ml-2 text-slate-500" aria-live="off">{Math.floor(pipelineElapsedMs / 1000)}s</span>
               )}
             </p>
           </div>
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
             {isRecording || isTranscribing
-              ? <button type="button" onClick={onStopCapture} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300 hover:border-rose-400">Stop Listening</button>
-              : <button type="button" onClick={onStartCapture} className="rounded-lg border border-emerald-500/40 px-3 py-2 text-xs text-emerald-300 hover:border-emerald-400">Start Listening</button>}
+              ? <button type="button" onClick={onStopCapture} aria-label="Stop Listening" className="rounded-[var(--radius-md)] border border-rose-400/60 bg-rose-500/15 px-3 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400">Stop Listening</button>
+              : <button type="button" onClick={onStartCapture} aria-label="Start Listening" className="rounded-[var(--radius-md)] border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400">Start Listening</button>}
             {(isTranscribing || chatStreaming) && (
-              <button type="button" onClick={onCancelRequest} className="rounded-lg border border-amber-500/40 px-3 py-2 text-xs text-amber-300 hover:border-amber-400">
+              <button type="button" onClick={onCancelRequest} className="rounded-[var(--radius-md)] border border-amber-500/40 px-3 py-2 text-xs text-amber-300 hover:border-amber-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400">
                 Cancel {chatStreaming ? 'answer' : 'transcription'}
               </button>
             )}
+            <button
+              type="button"
+              onClick={onOpenAudioSettings}
+              aria-expanded={meetingMenuOpen}
+              className="rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-elevated)] px-2.5 py-2 text-xs text-slate-200 hover:border-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/80"
+            >
+              {meetingMenuOpen ? 'Hide settings' : 'Audio settings'}
+            </button>
           </div>
         </div>
+        {meetingMenuOpen && <div className="mt-3 border-t border-[var(--color-border)] pt-3">{transcriptionSettings}</div>}
         {lastStageTimings.transcriptionMs !== undefined && lastStageTimings.answerMs !== undefined && (
-          <p className="mt-2 border-t border-slate-800 pt-2 text-[11px] text-slate-500">
+          <p className="mt-2 border-t border-[var(--color-border)] pt-2 text-[11px] text-[var(--color-muted)]">
             Last request: transcription {(lastStageTimings.transcriptionMs / 1000).toFixed(1)}s · AI {(lastStageTimings.answerMs / 1000).toFixed(1)}s
           </p>
         )}
         {audioDiagnostic && (
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-amber-500/5 px-3 py-2">
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] bg-amber-500/5 px-3 py-2">
             <p role="status" className={`text-xs ${audioSignalDetected ? 'text-emerald-300' : 'text-amber-300'}`}>{audioDiagnostic}</p>
-            {!audioSignalDetected && <button type="button" onClick={onOpenAudioSettings} className="shrink-0 text-xs text-emerald-300 underline">Check audio device settings</button>}
+            {!audioSignalDetected && <button type="button" onClick={onOpenAudioSettings} className="shrink-0 text-xs text-emerald-300 underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400">Check audio device settings</button>}
           </div>
         )}
       </div>
-      <div className="mb-3 flex items-start justify-between gap-3 rounded-xl border border-slate-700/70 bg-slate-900/40 px-3 py-2.5">
-        <div className="min-w-0 flex-1">
-          <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">Last heard</p>
-          <p className="break-words text-sm leading-relaxed text-slate-300" style={{ display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 2, overflow: 'hidden' }}>{liveTranscript || 'Waiting for speech...'}</p>
-        </div>
-        {liveTranscript && <button type="button" onClick={onSaveTranscript} className="shrink-0 rounded-lg border border-emerald-500/40 px-3 py-2 text-xs text-emerald-300 hover:bg-emerald-500/10">Save transcript</button>}
-      </div>
-      {activeReview && (
-        <div className="mb-4 space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/5 p-3">
-          <p className="text-xs font-medium text-amber-200">
-            Review spoken question{pendingTranscriptReviews.length > 1 ? ` (${pendingTranscriptReviews.length} waiting)` : ''}
-          </p>
-          <textarea
-            value={reviewedTranscript}
-            onChange={(event) => setReviewedTranscript(event.target.value)}
-            aria-label="Review recognized transcript before sending"
-            rows={2}
-            className="w-full resize-y rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100 outline-none focus:border-emerald-400"
-          />
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={() => onSendReviewedTranscript(activeReview.id, reviewedTranscript)}
-              disabled={!reviewedTranscript.trim() || chatStreaming}
-              className="rounded-lg bg-emerald-500 px-3 py-2 text-xs font-medium text-slate-950 disabled:opacity-40"
-            >
-              Send to AI
-            </button>
-            <button
-              type="button"
-              onClick={() => onSkipReviewedTranscript(activeReview.id)}
-              disabled={chatStreaming}
-              className="rounded-lg border border-slate-600 px-3 py-2 text-xs text-slate-300 disabled:opacity-40"
-            >
-              Skip
-            </button>
+
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
+        <AnswerSessionView lastQuestion={lastQuestion} lastAnswer={lastAnswer} isThinking={pipelineStatus === 'thinking'} answeredSegments={answeredSegments} />
+
+        <div className="flex items-start justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface)]/50 px-3 py-2.5">
+          <div className="min-w-0 flex-1">
+            <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)]">Last heard</p>
+            <p className="break-words text-sm leading-relaxed text-slate-300" style={{ display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 2, overflow: 'hidden' }}>{liveTranscript || 'Waiting for speech...'}</p>
           </div>
+          {liveTranscript && <button type="button" onClick={onSaveTranscript} className="shrink-0 rounded-[var(--radius-sm)] border border-emerald-500/40 px-3 py-1.5 text-xs text-emerald-300 hover:bg-emerald-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400">Save transcript</button>}
         </div>
-      )}
-      {liveTranscript && (
-        <div className="mb-4">
-          <button
-            type="button"
-            className="text-xs text-emerald-300 hover:text-emerald-200"
-            onClick={() => setEditingTranscript((editing) => !editing)}
-          >
-            {editingTranscript ? 'Cancel transcript edit' : 'Edit transcript before sending'}
-          </button>
-          {editingTranscript && (
-            <div className="mt-2 space-y-2">
-              <textarea
-                value={editedTranscript}
-                onChange={(event) => setEditedTranscript(event.target.value)}
-                aria-label="Edit recognized transcript"
-                rows={3}
-                className="w-full resize-y rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100 outline-none focus:border-emerald-400"
-              />
+
+        {activeReview && (
+          <div className="space-y-2 rounded-[var(--radius-md)] border border-amber-500/40 bg-amber-500/5 p-3">
+            <p className="text-xs font-medium text-amber-200">
+              Review spoken question{pendingTranscriptReviews.length > 1 ? ` (${pendingTranscriptReviews.length} waiting)` : ''}
+            </p>
+            <textarea
+              value={reviewedTranscript}
+              onChange={(event) => setReviewedTranscript(event.target.value)}
+              aria-label="Review recognized transcript before sending"
+              rows={2}
+              className="w-full resize-y rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-bg)] px-3 py-2 text-sm text-[var(--color-text)] outline-none focus:border-emerald-400 focus-visible:ring-2 focus-visible:ring-emerald-400/50"
+            />
+            <div className="flex gap-2">
               <button
                 type="button"
-                onClick={() => onSendTranscript(editedTranscript)}
-                disabled={!editedTranscript.trim() || chatStreaming}
-                className="rounded-lg border border-emerald-500/40 px-3 py-2 text-xs text-emerald-300 disabled:opacity-40"
+                onClick={() => onSendReviewedTranscript(activeReview.id, reviewedTranscript)}
+                disabled={!reviewedTranscript.trim() || chatStreaming}
+                className="rounded-[var(--radius-sm)] bg-emerald-500 px-3 py-1.5 text-xs font-medium text-slate-950 disabled:opacity-40"
               >
-                Send edited question
+                Send to AI
+              </button>
+              <button
+                type="button"
+                onClick={() => onSkipReviewedTranscript(activeReview.id)}
+                disabled={chatStreaming}
+                className="rounded-[var(--radius-sm)] border border-[var(--color-border)] px-3 py-1.5 text-xs text-slate-300 disabled:opacity-40"
+              >
+                Skip
               </button>
             </div>
-          )}
+          </div>
+        )}
+
+        {liveTranscript && (
+          <div>
+            <button
+              type="button"
+              className="text-xs text-emerald-300 hover:text-emerald-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+              onClick={() => setEditingTranscript((editing) => !editing)}
+            >
+              {editingTranscript ? 'Cancel transcript edit' : 'Edit transcript before sending'}
+            </button>
+            {editingTranscript && (
+              <div className="mt-2 space-y-2">
+                <textarea
+                  value={editedTranscript}
+                  onChange={(event) => setEditedTranscript(event.target.value)}
+                  aria-label="Edit recognized transcript"
+                  rows={3}
+                  className="w-full resize-y rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-bg)] px-3 py-2 text-sm text-[var(--color-text)] outline-none focus:border-emerald-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => onSendTranscript(editedTranscript)}
+                  disabled={!editedTranscript.trim() || chatStreaming}
+                  className="rounded-[var(--radius-sm)] border border-emerald-500/40 px-3 py-1.5 text-xs text-emerald-300 disabled:opacity-40"
+                >
+                  Send edited question
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="flex items-center justify-between">
+          <button type="button" onClick={onTranscriptToggle} className="text-xs text-emerald-300 hover:text-emerald-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400">
+            {transcriptOpen ? 'Hide full transcript' : 'View full transcript'}
+          </button>
         </div>
-      )}
-      <AnswerSessionView lastQuestion={lastQuestion} lastAnswer={lastAnswer} isThinking={pipelineStatus === 'thinking'} answeredSegments={answeredSegments} />
-      <div className="mt-4 flex items-center justify-between"><button type="button" onClick={onTranscriptToggle} className="text-xs text-emerald-300 hover:text-emerald-200">{transcriptOpen ? 'Hide full transcript' : 'View full transcript'}</button></div>
-      {transcriptOpen && (
-        <div className="mt-3 space-y-3 rounded-xl border border-slate-700 bg-slate-900 p-4">
-          <p className="text-sm leading-relaxed text-slate-300">{liveTranscript || 'No transcript captured yet.'}</p>
-          <HistoryRetentionControl
-            value={historyRetentionDays}
-            onChange={onRetentionDaysChange}
-            label="Auto-delete saved history"
-            ariaLabel="Meeting history retention"
-          />
-          {(transcripts.length > 0 || answeredSegments.length > 0) && (
-            <SavedMeetingHistory
-              transcripts={transcripts}
-              filteredTranscripts={filteredTranscripts}
-              transcriptSearch={transcriptSearch}
-              answeredCount={answeredSegments.length}
-              onTranscriptSearchChange={onTranscriptSearchChange}
-              onUseTranscript={onUseTranscript}
-              onDeleteTranscript={onDeleteTranscript}
-              onClearHistory={onClearHistory}
+        {transcriptOpen && (
+          <div className="space-y-3 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
+            <p className="text-sm leading-relaxed text-slate-300">{liveTranscript || 'No transcript captured yet.'}</p>
+            <HistoryRetentionControl
+              value={historyRetentionDays}
+              onChange={onRetentionDaysChange}
+              label="Auto-delete saved history"
+              ariaLabel="Meeting history retention"
             />
-          )}
-        </div>
-      )}
-      <ScreenReadingButton chatStreaming={chatStreaming} onReadScreen={onReadScreen} screenReading={screenReading} enabled={screenReadingEnabled} />
-      {error && <div role="alert" aria-live="assertive" className="mt-4 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-300"><AlertCircle className="mr-2 inline h-4 w-4" />{error}</div>}
+            {(transcripts.length > 0 || answeredSegments.length > 0) && (
+              <SavedMeetingHistory
+                transcripts={transcripts}
+                filteredTranscripts={filteredTranscripts}
+                transcriptSearch={transcriptSearch}
+                answeredCount={answeredSegments.length}
+                onTranscriptSearchChange={onTranscriptSearchChange}
+                onUseTranscript={onUseTranscript}
+                onDeleteTranscript={onDeleteTranscript}
+                onClearHistory={onClearHistory}
+              />
+            )}
+          </div>
+        )}
+        <ScreenReadingButton chatStreaming={chatStreaming} onReadScreen={onReadScreen} screenReading={screenReading} enabled={screenReadingEnabled} />
+      </div>
+
+      <div className="sticky bottom-0 mt-3 shrink-0 border-t border-[var(--color-border)] bg-[var(--color-bg)]/95 pt-3 backdrop-blur">
+        {questionComposer}
+      </div>
     </section>
   );
 }

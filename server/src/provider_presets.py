@@ -18,4 +18,9 @@ PROVIDER_PRESETS: Dict[str, Dict[str, str]] = {
     "mistral": {"label": "Mistral", "model": "mistral-small-latest", "baseURL": "https://api.mistral.ai/v1"},
     "xai": {"label": "xAI", "model": "grok-3-mini", "baseURL": "https://api.x.ai/v1"},
     "perplexity": {"label": "Perplexity", "model": "sonar", "baseURL": "https://api.perplexity.ai"},
+    "nvidia": {
+        "label": "NVIDIA NIM",
+        "model": str(PROVIDER_REGISTRY["nvidia"]["defaultModel"]),
+        "baseURL": str(PROVIDER_REGISTRY["nvidia"]["baseURL"]),
+    },
 }

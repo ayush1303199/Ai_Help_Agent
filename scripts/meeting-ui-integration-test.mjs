@@ -201,15 +201,9 @@ try {
   const setupMarkup = renderToStaticMarkup(createElement(MeetingAssistantWorkspace, baseProps));
   assert.match(setupMarkup, /Start Listening/, 'The meeting setup screen must expose audio capture.');
   assert.match(setupMarkup, /Test Microphone/, 'The setup screen must preserve microphone testing.');
-  assert.match(setupMarkup, /Review transcript before sending/, 'Optional transcript review should be available in audio settings.');
+  assert.match(setupMarkup, /Speech, Screen &amp; History Settings/, 'The setup screen must expose its collapsed settings control.');
+  assert.doesNotMatch(setupMarkup, /Review transcript before sending/, 'Collapsed audio settings must not render their hidden controls.');
   assert.equal(baseProps.reviewBeforeSend, false, 'Hands-free behavior should remain the default.');
-  assert.match(setupMarkup, /aria-label="Meeting history retention"/, 'Retention settings should be visible on the setup screen even before data exists.');
-  assert.match(setupMarkup, /Delete after 7 days/);
-  assert.match(setupMarkup, /Delete after 30 days \(recommended\)/);
-  assert.match(setupMarkup, /Delete after 60 days/);
-  assert.match(setupMarkup, /Delete after 90 days/);
-  assert.match(setupMarkup, /Delete all saved history on a date/);
-  assert.match(setupMarkup, /Off \(manual deletion only\)/);
   assert.doesNotMatch(setupMarkup, /Clear saved Meeting data/, 'History controls should not appear before a meeting session.');
   const permissionErrorMarkup = renderToStaticMarkup(createElement(MeetingAssistantWorkspace, {
     ...baseProps,
@@ -237,10 +231,12 @@ try {
     }],
   }));
   assert.match(setupHistoryMarkup, /Hide saved Meeting data/, 'Saved data can be managed before capture starts.');
-  assert.match(setupHistoryMarkup, /Clear saved Meeting data/, 'Retention controls must remain available from the setup screen.');
-  assert.match(setupHistoryMarkup, /Meeting history retention/, 'Users can choose Meeting data retention duration.');
+  assert.match(setupHistoryMarkup, /Clear saved Meeting data/, 'Saved history can be managed before capture starts.');
+  assert.match(setupHistoryMarkup, /Speech, Screen &amp; History Settings/, 'Retention controls remain available through setup settings.');
   const scheduledDeletionMarkup = renderToStaticMarkup(createElement(MeetingAssistantWorkspace, {
     ...baseProps,
+    sessionActive: true,
+    transcriptOpen: true,
     historyRetentionDays: 'date:2099-12-31',
   }));
   assert.match(scheduledDeletionMarkup, /aria-label="Delete all saved history on date"/);
@@ -428,6 +424,19 @@ try {
 
   try {
     await renderInteraction();
+    const setupSettingsButton = [...rootElement.querySelectorAll('button')]
+      .find((button) => button.textContent.includes('Speech, Screen & History Settings'));
+    assert.ok(setupSettingsButton, 'Audio settings should be discoverable from the setup screen.');
+    await act(async () => {
+      setupSettingsButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await renderInteraction();
+    assert.match(rootElement.textContent, /Delete after 7 days/);
+    assert.match(rootElement.textContent, /Delete after 30 days \(recommended\)/);
+    assert.match(rootElement.textContent, /Delete after 60 days/);
+    assert.match(rootElement.textContent, /Delete after 90 days/);
+    assert.match(rootElement.textContent, /Delete all saved history on a date/);
+    assert.match(rootElement.textContent, /Off \(manual deletion only\)/);
     const reviewModeToggle = rootElement.querySelector('[aria-label="Review transcript before sending"]');
     assert.equal(reviewModeToggle?.checked, true, 'The opt-in review preference should be reflected in settings.');
     await act(async () => {
@@ -486,7 +495,7 @@ try {
     assert.equal(interactionEvents.at(-1), 'keyboard-question-send', 'Enter should submit a typed Meeting question.');
     assert.ok(rootElement.querySelector('[aria-label="Review recognized transcript before sending"]'));
     assert.ok([...rootElement.querySelectorAll('button')].some((button) => button.textContent.trim() === 'Send to AI'));
-    await clickButton('Speech recognition settings');
+    await clickButton('Audio settings');
     assert.equal(rootElement.querySelector('[aria-label="Review transcript before sending"]')?.checked, true);
     await clickButton('Skip');
     assert.equal(interactionEvents.at(-1), 'review-skip-review-1', 'Skipping should discard only the current review item.');

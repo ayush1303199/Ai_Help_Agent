@@ -12966,39 +12966,70 @@ class ScopedRulesManager:
 
     @classmethod
     def load_rules(cls, project_root: str) -> List[Dict[str, Any]]:
-        if not project_root or not os.path.isdir(project_root):
-            return []
-        root_real = os.path.realpath(project_root)
         rules: List[Dict[str, Any]] = []
-        candidates: List[Tuple[str, bool]] = []
-        for single in ("AGENTS.md", ".cursorrules", os.path.join(".ai", "rules.md")):
-            full = os.path.join(root_real, single)
-            if os.path.isfile(full):
-                candidates.append((full, True))
-        rules_dir = os.path.join(root_real, ".ai", "rules")
-        if os.path.isdir(rules_dir):
-            for entry in sorted(os.listdir(rules_dir))[:30]:
-                if entry.lower().endswith(".md"):
-                    full = os.path.join(rules_dir, entry)
-                    if os.path.isfile(full):
-                        candidates.append((full, False))
-        for full_path, default_always in candidates:
+        root_real = os.path.realpath(project_root) if (project_root and os.path.isdir(project_root)) else ""
+        # Workspace candidates: (full_path, base_dir, default_always, label_prefix)
+        candidates: List[Tuple[str, str, bool, str]] = []
+        if root_real:
+            for single in ("AGENTS.md", "GEMINI.md", ".cursorrules", os.path.join(".ai", "rules.md"), os.path.join(".github", "copilot-instructions.md")):
+                full = os.path.join(root_real, single)
+                if os.path.isfile(full):
+                    candidates.append((full, root_real, True, ""))
+            for sub_dir in (os.path.join(".agents", "rules"), os.path.join(".ai", "rules")):
+                rules_dir = os.path.join(root_real, sub_dir)
+                if os.path.isdir(rules_dir):
+                    for entry in sorted(os.listdir(rules_dir))[:30]:
+                        if entry.lower().endswith(".md"):
+                            full = os.path.join(rules_dir, entry)
+                            if os.path.isfile(full):
+                                candidates.append((full, root_real, False, ""))
+        # Global user rules (~/.gemini/AGENTS.md and ~/.gemini/config/rules/*.md)
+        gemini_home = os.path.realpath(os.path.join(os.path.expanduser("~"), ".gemini"))
+        if os.path.isdir(gemini_home):
+            global_agents = os.path.join(gemini_home, "AGENTS.md")
+            if os.path.isfile(global_agents):
+                candidates.append((global_agents, gemini_home, True, "~/.gemini/"))
+            global_rules_dir = os.path.join(gemini_home, "config", "rules")
+            if os.path.isdir(global_rules_dir):
+                for entry in sorted(os.listdir(global_rules_dir))[:20]:
+                    if entry.lower().endswith(".md"):
+                        full = os.path.join(global_rules_dir, entry)
+                        if os.path.isfile(full):
+                            candidates.append((full, gemini_home, False, "~/.gemini/"))
+
+        for full_path, base_dir, default_always, prefix in candidates:
             try:
                 real_file = os.path.realpath(full_path)
-                if os.path.commonpath([root_real, real_file]) != root_real:
+                if os.path.commonpath([base_dir, real_file]) != base_dir:
                     continue
                 with open(real_file, "r", encoding="utf-8", errors="replace") as fh:
                     raw = fh.read(16384)
                 meta, body = cls._parse_frontmatter(raw)
                 if not body:
                     continue
-                rel = os.path.relpath(real_file, root_real).replace("\\", "/")
-                globs = meta.get("globs") if isinstance(meta.get("globs"), list) else []
-                always_apply = bool(meta.get("alwaysApply", default_always and not globs))
+                rel = prefix + os.path.relpath(real_file, base_dir).replace("\\", "/")
+                raw_globs = meta.get("globs") if isinstance(meta.get("globs"), list) else (
+                    [meta.get("glob")] if isinstance(meta.get("glob"), str) and str(meta.get("glob")).strip() else []
+                )
+                globs = [str(g).strip() for g in raw_globs if str(g).strip()]
+                raw_trigger = str(meta.get("trigger") or "").strip().lower()
+                if raw_trigger and raw_trigger not in ("always_on", "model_decision", "glob", "manual"):
+                    continue
+                if raw_trigger == "manual":
+                    continue
+                always_apply = bool(
+                    raw_trigger == "always_on"
+                    or meta.get("alwaysApply", default_always and not globs and raw_trigger not in ("model_decision", "glob"))
+                )
+                if not always_apply and not globs and raw_trigger != "model_decision":
+                    # Ignore rules in .agents/rules/ that have neither always_on, glob, nor model_decision trigger
+                    if not default_always and ".agents/rules/" in rel:
+                        continue
                 rules.append({
                     "id": rel,
                     "source": rel,
                     "description": str(meta.get("description") or os.path.basename(rel)),
+                    "trigger": raw_trigger or ("always_on" if always_apply else "glob"),
                     "globs": globs,
                     "alwaysApply": always_apply,
                     "content": body[:3000],
@@ -13025,6 +13056,11 @@ class ScopedRulesManager:
             if rule.get("alwaysApply"):
                 matched.append({**rule, "matchReason": "alwaysApply"})
                 continue
+            if rule.get("trigger") == "model_decision":
+                desc_tokens = [w for w in re.findall(r"[a-z0-9_]{4,}", str(rule.get("description") or "").lower())]
+                if any(tok in low_prompt for tok in desc_tokens[:8]):
+                    matched.append({**rule, "matchReason": "model_decision"})
+                    continue
             matched_file = None
             for fp in norm_files:
                 for pat in globs:
@@ -13046,10 +13082,87 @@ class ScopedRulesManager:
         return matched
 
 
+class AgentSkillsManager:
+    """Progressive-disclosure loader for `.agents/skills/*/SKILL.md` and global `~/.gemini/config/skills/*/SKILL.md`."""
+
+    @classmethod
+    def discover_skills(cls, project_root: str = "") -> List[Dict[str, str]]:
+        skills: List[Dict[str, str]] = []
+        seen_names = set()
+        roots: List[Tuple[str, str]] = []
+        if project_root and os.path.isdir(project_root):
+            root_real = os.path.realpath(project_root)
+            for rel_dir in (os.path.join(".agents", "skills"), os.path.join(".agent", "skills")):
+                cand = os.path.join(root_real, rel_dir)
+                if os.path.isdir(cand):
+                    roots.append((cand, root_real))
+        gemini_skills = os.path.realpath(os.path.join(os.path.expanduser("~"), ".gemini", "config", "skills"))
+        if os.path.isdir(gemini_skills):
+            roots.append((gemini_skills, gemini_skills))
+
+        for skills_dir, base_dir in roots:
+            try:
+                for entry in sorted(os.listdir(skills_dir))[:30]:
+                    skill_file = os.path.join(skills_dir, entry, "SKILL.md")
+                    if not os.path.isfile(skill_file):
+                        continue
+                    real_file = os.path.realpath(skill_file)
+                    if os.path.commonpath([base_dir, real_file]) != base_dir:
+                        continue
+                    with open(real_file, "r", encoding="utf-8", errors="replace") as fh:
+                        raw = fh.read(16384)
+                    meta, body = ScopedRulesManager._parse_frontmatter(raw)
+                    if meta.get("disabled") is True or str(meta.get("disabled") or "").lower() == "true":
+                        continue
+                    name = str(meta.get("name") or entry).strip()
+                    if not name or name.lower() in seen_names or not body:
+                        continue
+                    seen_names.add(name.lower())
+                    desc = str(meta.get("description") or f"Workspace skill {name}").strip()[:240]
+                    skills.append({
+                        "name": name,
+                        "description": desc,
+                        "source": os.path.relpath(real_file, base_dir).replace("\\", "/") if base_dir != gemini_skills else f"~/.gemini/config/skills/{entry}/SKILL.md",
+                        "path": real_file,
+                    })
+                    if len(skills) >= 25:
+                        return skills
+            except Exception:
+                continue
+        return skills
+
+    @classmethod
+    def load_skill(cls, project_root: str, skill_name: str) -> Optional[Dict[str, str]]:
+        target = str(skill_name or "").strip().lower()
+        if not target:
+            return None
+        for item in cls.discover_skills(project_root):
+            if item["name"].lower() == target:
+                try:
+                    with open(item["path"], "r", encoding="utf-8", errors="replace") as fh:
+                        raw = fh.read(32768)
+                    _, body = ScopedRulesManager._parse_frontmatter(raw)
+                    return {
+                        "name": item["name"],
+                        "description": item["description"],
+                        "source": item["source"],
+                        "content": body[:8000],
+                    }
+                except Exception:
+                    return None
+        return None
+
+
 class SlashWorkflowManager:
     """Discovers built-in slash actions and workspace `.ai/workflows/*.md` templates."""
 
     BUILTIN_WORKFLOWS: Tuple[Dict[str, str], ...] = (
+        {
+            "command": "/plan",
+            "title": "Implementation Plan",
+            "description": "Generate a structured Implementation Plan artifact before editing files.",
+            "template": "__ACTION_PLAN__",
+        },
         {
             "command": "/review",
             "title": "Code Review",
@@ -13121,6 +13234,20 @@ class SlashWorkflowManager:
                     })
                 except Exception:
                     continue
+        existing_cmds = {item["command"].lower() for item in items}
+        for skill in AgentSkillsManager.discover_skills(project_root):
+            slug = skill["name"].strip().lower().replace(" ", "-")
+            cmd = f"/{slug}"
+            if cmd in existing_cmds:
+                continue
+            existing_cmds.add(cmd)
+            items.append({
+                "command": cmd,
+                "title": skill["name"],
+                "description": skill["description"],
+                "template": f"Use the `{skill['name']}` skill (`load_skill('{skill['name']}')`) to handle this request: ",
+                "source": f"skill:{skill['source']}",
+            })
         return items
 
 

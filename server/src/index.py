@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import codecs
 import copy
 import difflib
 import hashlib
@@ -7,21 +9,24 @@ import math
 import os
 import secrets
 import socket
+import subprocess
 import sys
 import hmac
 import logging
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import queue
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote_plus, urlparse
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from python_compat import configure_runtime_warnings
 
@@ -48,12 +53,18 @@ from backend_config import (
     CODING_WS_PORT, MEETING_TRANSCRIPTION_PROMPT, STT_TRANSCRIPTION_PROMPT, SERVICES, WS_PORT,
 )
 from coding_websocket import (
+    _GLOBAL_PROJECT_STATE_CACHE as GLOBAL_PROJECT_STATE_CACHE,
     run_coding_websocket_server,
     register_coding_mutation_capability,
     assess_finding_objective_relevance,
     get_coding_request_context,
     get_backend_project_state,
+    get_cached_project_state,
+    cache_project_state,
     set_backend_project_state,
+    get_attached_backend_projects,
+    detach_backend_project,
+    remove_backend_project_state,
     resolve_tool_capability,
     detect_project_architecture,
 )
@@ -102,7 +113,7 @@ GOOGLE_CSE_MAX_START_INDEX = 91
 
 CODING_AUTH_TOKEN = os.getenv("AI_CODING_AUTH_TOKEN") or secrets.token_urlsafe(32)
 CODING_MUTATION_HANDSHAKE_SECRET = os.getenv("AI_CODING_MUTATION_HANDSHAKE_SECRET") or ""
-DEFAULT_BROKER_LEASE_TTL_SECONDS: float = 10.0
+DEFAULT_BROKER_LEASE_TTL_SECONDS: float = 15.0
 _trusted_desktop_broker_lock = threading.RLock()
 _trusted_desktop_broker_state: Dict[str, Any] = {
     "endpoint": None,
@@ -110,6 +121,8 @@ _trusted_desktop_broker_state: Dict[str, Any] = {
     "sessions": {},
     "browserSessions": {},
     "activePublisherId": None,
+    "activePublisherPid": None,
+    "activePublisherSession": None,
     "currentEpoch": None,
     "publisherEpoch": 0,
     "lastSequence": 0,
@@ -117,8 +130,42 @@ _trusted_desktop_broker_state: Dict[str, Any] = {
     "lastProjects": None,
     "lastEndpoint": None,
 }
+
+
+def _is_local_pid_alive(pid: Optional[int]) -> bool:
+    if type(pid) is not int or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return int(kernel32.GetLastError()) == 5
+            try:
+                exit_code = wintypes.DWORD()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
 def _resolve_trusted_renderer_origins() -> Set[str]:
-    trusted: Set[str] = {"null"}
+    trusted: Set[str] = {"null", "file://"}
     dev_server_cfg = SERVICES.get("devServer") or {}
 
     raw_port = (
@@ -187,7 +234,36 @@ agent_control = AgentControlService()
 stt_service: SttService
 
 
-app = FastAPI(title="AI Assistant Backend")
+def _install_proactor_connection_reset_filter(loop: asyncio.AbstractEventLoop) -> None:
+    """Suppress harmless Windows ProactorEventLoop WinError 10054 noise on client disconnect."""
+    if sys.platform != "win32":
+        return
+    if getattr(loop, "_proactor_reset_filter_installed", False):
+        return
+    prev_handler = loop.get_exception_handler()
+
+    def _filtered_exception_handler(target_loop: asyncio.AbstractEventLoop, context: Dict[str, Any]) -> None:
+        exc = context.get("exception")
+        if isinstance(exc, ConnectionResetError) and getattr(exc, "winerror", None) == 10054:
+            return
+        if "_ProactorBasePipeTransport" in str(context.get("handle") or "") and "10054" in str(exc or context.get("message") or ""):
+            return
+        if prev_handler is not None:
+            prev_handler(target_loop, context)
+        else:
+            target_loop.default_exception_handler(context)
+
+    loop.set_exception_handler(_filtered_exception_handler)
+    setattr(loop, "_proactor_reset_filter_installed", True)
+
+
+@asynccontextmanager
+async def _app_lifespan(_fastapi_app: FastAPI):
+    _install_proactor_connection_reset_filter(asyncio.get_running_loop())
+    yield
+
+
+app = FastAPI(title="AI Assistant Backend", lifespan=_app_lifespan)
 
 
 @app.middleware("http")
@@ -278,6 +354,32 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=CORS_ALLOWED_HEADERS,
 )
+
+
+@app.middleware("http")
+async def ensure_cors_headers_on_pna_and_errors(request: Request, call_next):
+    origin = request.headers.get("origin")
+    is_trusted_browser_origin = bool(
+        origin and origin != "null" and origin in TRUSTED_RENDERER_ORIGINS
+    )
+    try:
+        response = await call_next(request)
+    except Exception:
+        _logger.exception("Unhandled error during HTTP request %s %s", request.method, request.url.path)
+        headers = {"Access-Control-Allow-Origin": origin} if is_trusted_browser_origin else {}
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error while processing the request."},
+            headers=headers,
+        )
+    if (
+        is_trusted_browser_origin
+        and request.method == "OPTIONS"
+        and request.headers.get("access-control-request-private-network") == "true"
+        and "access-control-allow-origin" in response.headers
+    ):
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
 
 
 class ProviderSetupRequest(BaseModel):
@@ -1387,10 +1489,10 @@ def provider_capabilities() -> Dict[str, Any]:
 # Coding Agent Localhost / Browser Synchronization & Tool Execution Bridge
 # =========================================================================
 
-CODING_IGNORED_NAMES = {".git", "node_modules", "dist", "build", ".next", "coverage", "logs", "tmp", "temp"}
+CODING_IGNORED_NAMES = {".git", "node_modules", "dist", "build", ".next", "coverage", "logs", "tmp", "temp", "venv", ".venv", "__pycache__"}
 CODING_SENSITIVE_NAMES = {".ssh", ".aws", ".azure", ".config"}
 CODING_MAX_FILE_BYTES = 2 * 1024 * 1024
-CODING_MAX_TARGETED_READ_LINES = 200
+CODING_MAX_TARGETED_READ_LINES = 400
 
 
 def _is_inside_project_root(root: Path, target: Path) -> bool:
@@ -1445,7 +1547,18 @@ def _bind_browser_session_to_root(
         sessions = _trusted_desktop_broker_state.setdefault("browserSessions", {})
         existing = sessions.get(browser_session_id)
         bound_root_hash = existing.get("rootHash") if isinstance(existing, dict) else existing
-        if bound_root_hash and not hmac.compare_digest(bound_root_hash, root_hash) and not allow_rebind:
+        attached_roots: Dict[str, str] = {}
+        if isinstance(existing, dict):
+            raw_attached = existing.get("attachedRoots")
+            if isinstance(raw_attached, dict):
+                attached_roots = {
+                    str(k): str(v)
+                    for k, v in raw_attached.items()
+                    if isinstance(k, str) and isinstance(v, str) and v
+                }
+            if isinstance(bound_root_hash, str) and bound_root_hash and isinstance(existing.get("projectRoot"), str):
+                attached_roots.setdefault(bound_root_hash, existing["projectRoot"])
+        if bound_root_hash and not hmac.compare_digest(bound_root_hash, root_hash) and root_hash not in attached_roots and not allow_rebind:
             raise HTTPException(
                 status_code=403,
                 detail={
@@ -1453,13 +1566,127 @@ def _bind_browser_session_to_root(
                     "message": "This browser session is bound to a different attached workspace.",
                 },
             )
+        resolved_root = project_root or (
+            existing.get("projectRoot") if isinstance(existing, dict) else None
+        )
+        if isinstance(resolved_root, str) and resolved_root:
+            attached_roots[root_hash] = resolved_root
         sessions[browser_session_id] = {
             "rootHash": root_hash,
-            "projectRoot": project_root or (
-                existing.get("projectRoot") if isinstance(existing, dict) else None
-            ),
+            "projectRoot": resolved_root,
+            "attachedRoots": attached_roots,
         }
     return browser_session_id
+
+
+_known_registered_project_roots: List[str] = []
+
+
+def _record_known_registered_project_root(canonical_root: str) -> None:
+    if not canonical_root:
+        return
+    root_hash = _canonical_project_root_hash(canonical_root)
+    with _trusted_desktop_broker_lock:
+        for existing in _known_registered_project_roots:
+            if _canonical_project_root_hash(existing) == root_hash:
+                return
+        _known_registered_project_roots.append(canonical_root)
+
+
+def _is_dev_browser_attach_enabled() -> bool:
+    return (
+        os.environ.get("AI_CODING_BROWSER_ACCESS", "").strip() == "1"
+        and os.environ.get("AI_CODING_DEV_BROWSER_ATTACH", "").strip() == "1"
+    )
+
+
+def _authorized_registered_project_roots() -> List[str]:
+    with _trusted_desktop_broker_lock:
+        candidates = list(_known_registered_project_roots)
+        has_broker_projects = bool(_trusted_desktop_broker_state.get("projects"))
+        endpoint = _trusted_desktop_broker_state.get("endpoint")
+    for attached_root in get_attached_backend_projects():
+        if attached_root not in candidates:
+            candidates.append(attached_root)
+    active_root = get_backend_project_state().get("projectRoot")
+    if isinstance(active_root, str) and active_root and active_root not in candidates:
+        candidates.append(active_root)
+    dev_browser_attach = _is_dev_browser_attach_enabled()
+    result: List[str] = []
+    seen_hashes = set()
+    for root in candidates:
+        try:
+            if not Path(root).is_dir():
+                continue
+        except OSError:
+            continue
+        root_hash = _canonical_project_root_hash(root)
+        if root_hash in seen_hashes:
+            continue
+        if (endpoint or has_broker_projects) and not dev_browser_attach:
+            if not _registered_projects_for_root(root_hash):
+                continue
+        seen_hashes.add(root_hash)
+        result.append(root)
+    return result
+
+
+def _read_browser_project_state_sync(browser_session_id: str) -> Dict[str, Any]:
+    dev_browser_attach = _is_dev_browser_attach_enabled()
+    with _trusted_desktop_broker_lock:
+        browser_sessions = _trusted_desktop_broker_state.get("browserSessions")
+        session = (
+            dict(browser_sessions.get(browser_session_id))
+            if isinstance(browser_sessions, dict) and isinstance(browser_sessions.get(browser_session_id), dict)
+            else None
+        )
+    if not isinstance(session, dict) or not session.get("projectRoot"):
+        backend_state = get_backend_project_state()
+        active_root = backend_state.get("projectRoot")
+        registered_root = None
+        if backend_state.get("attached") and active_root:
+            root_hash = _canonical_project_root_hash(active_root)
+            if (dev_browser_attach or bool(_registered_projects_for_root(root_hash)) or not _trusted_desktop_broker_state.get("projects")) and Path(active_root).is_dir():
+                registered_root = active_root
+        return {
+            "projectRoot": None,
+            "status": "PROJECT_NOT_ATTACHED",
+            "attached": False,
+            "registeredProjectRoot": registered_root,
+            "registeredProjects": _authorized_registered_project_roots(),
+            "devBrowserAccess": dev_browser_attach,
+        }
+    root = session["projectRoot"]
+    root_hash = _canonical_project_root_hash(root)
+    try:
+        is_directory = Path(root).is_dir()
+    except OSError:
+        is_directory = False
+    is_registered = dev_browser_attach or bool(_registered_projects_for_root(root_hash))
+    if not is_directory:
+        return {
+            "projectRoot": None,
+            "status": "PROJECT_MISSING",
+            "attached": False,
+            "registeredProjects": _authorized_registered_project_roots(),
+            "devBrowserAccess": dev_browser_attach,
+        }
+    if not is_registered or not hmac.compare_digest(session.get("rootHash", ""), root_hash):
+        return {
+            "projectRoot": None,
+            "status": "PROJECT_NOT_ATTACHED",
+            "attached": False,
+            "registeredProjects": _authorized_registered_project_roots(),
+            "devBrowserAccess": dev_browser_attach,
+        }
+    return {
+        "projectRoot": root,
+        "status": "PROJECT_ATTACHED",
+        "attached": True,
+        "registeredProjects": _authorized_registered_project_roots(),
+        "attachedProjects": _authorized_registered_project_roots(),
+        "devBrowserAccess": dev_browser_attach,
+    }
 
 
 @app.get("/api/coding/project-state")
@@ -1474,45 +1701,8 @@ async def get_coding_project_state_endpoint(request: Request) -> Dict[str, Any]:
             browser_session_id = _browser_session_identity(request)
         except HTTPException:
             return {"projectRoot": None, "status": "PROJECT_NOT_ATTACHED", "attached": False}
-        with _trusted_desktop_broker_lock:
-            browser_sessions = _trusted_desktop_broker_state.get("browserSessions")
-            session = (
-                browser_sessions.get(browser_session_id)
-                if isinstance(browser_sessions, dict)
-                else None
-            )
-        if not isinstance(session, dict) or not session.get("projectRoot"):
-            backend_state = get_backend_project_state()
-            active_root = backend_state.get("projectRoot")
-            registered_root = None
-            if backend_state.get("attached") and active_root:
-                root_hash = _canonical_project_root_hash(active_root)
-                if (bool(_registered_projects_for_root(root_hash)) or not _trusted_desktop_broker_state.get('projects')) and Path(active_root).is_dir():
-                    registered_root = active_root
-            return {
-                "projectRoot": None,
-                "status": "PROJECT_NOT_ATTACHED",
-                "attached": False,
-                "registeredProjectRoot": registered_root,
-            }
-        root = session["projectRoot"]
-        root_hash = _canonical_project_root_hash(root)
-        try:
-            is_directory = Path(root).is_dir()
-        except OSError:
-            is_directory = False
-        is_registered = bool(_registered_projects_for_root(root_hash))
-        if not is_directory:
-            return {"projectRoot": None, "status": "PROJECT_MISSING", "attached": False}
-        if not is_registered or not hmac.compare_digest(session.get("rootHash", ""), root_hash):
-            return {"projectRoot": None, "status": "PROJECT_NOT_ATTACHED", "attached": False}
-        return {
-            "projectRoot": root,
-            "status": "PROJECT_ATTACHED",
-            "attached": True,
-        }
-    state = get_backend_project_state()
-    return state
+        return await asyncio.to_thread(_read_browser_project_state_sync, browser_session_id)
+    return await asyncio.to_thread(get_backend_project_state)
 
 
 @app.get("/api/coding/acceptance-preflight")
@@ -1666,11 +1856,15 @@ def get_coding_acceptance_preflight(request: Request) -> Dict[str, Any]:
 
 
 @app.post("/api/coding/project-state")
-def set_coding_project_state_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+async def set_coding_project_state_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    project_root = payload.get("projectRoot")
+    if request.headers.get("origin") in TRUSTED_RENDERER_ORIGINS and os.environ.get("AI_CODING_BROWSER_ACCESS", "").strip() == "1":
+        if not project_root:
+            return clear_coding_project_endpoint(request)
+        return await attach_coding_project_endpoint({"projectRoot": str(project_root)}, request)
     if not hmac.compare_digest(request.headers.get("x-coding-auth", ""), CODING_AUTH_TOKEN):
         raise HTTPException(status_code=403, detail="Only the trusted local application may change backend project state.")
-    project_root = payload.get("projectRoot")
-    return set_backend_project_state(str(project_root) if project_root else None)
+    return await asyncio.to_thread(set_backend_project_state, str(project_root) if project_root else None)
 
 
 @app.post("/api/coding/policy/file-mutation")
@@ -1737,9 +1931,8 @@ def register_coding_mutation_handshake(payload: Dict[str, Any], request: Request
     return {"registered": True}
 
 
-@app.post("/api/coding/project-attach")
-async def attach_coding_project_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
-    raw_root = str(payload.get("projectRoot") or "").strip().strip("\"'").strip().rstrip("/\\")
+def _resolve_attach_project_dir_sync(raw_root_input: str) -> str:
+    raw_root = raw_root_input
     if not raw_root:
         active_state = get_backend_project_state()
         if active_state.get("attached") and active_state.get("projectRoot"):
@@ -1785,16 +1978,66 @@ async def attach_coding_project_endpoint(payload: Dict[str, Any], request: Reque
 
     if resolved_dir is None:
         raise HTTPException(status_code=400, detail="projectRoot does not exist or is not a directory.")
-    canonical_root = str(resolved_dir)
+    return str(resolved_dir)
+
+
+def _finalize_attach_project_sync(canonical_root: str) -> Dict[str, Any]:
+    _record_known_registered_project_root(canonical_root)
+    res = set_backend_project_state(canonical_root)
+    prewarm_warm_shell_async(canonical_root)
+    return res
+
+
+@app.post("/api/coding/project-attach")
+async def attach_coding_project_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    raw_root = str(payload.get("projectRoot") or "").strip().strip("\"'").strip().rstrip("/\\")
+    cached_state = get_cached_project_state(raw_root) if raw_root else None
+    cached_root = (
+        cached_state.get("projectRoot")
+        if isinstance(cached_state, dict)
+        and cached_state.get("attached") is True
+        and isinstance(cached_state.get("projectRoot"), str)
+        and os.path.isdir(cached_state["projectRoot"])
+        else None
+    )
     origin = request.headers.get("origin")
     if origin in TRUSTED_RENDERER_ORIGINS:
         _browser_session_identity(request)
-        await _synchronize_trusted_desktop_broker(origin)
+        allow_dev_browser_attach = _is_dev_browser_attach_enabled()
+        if cached_root:
+            root_hash = _canonical_project_root_hash(cached_root)
+            with _trusted_desktop_broker_lock:
+                endpoint = _trusted_desktop_broker_state.get("endpoint")
+                registered = list(_trusted_desktop_broker_state.get("projects", []))
+            broker_authorized = allow_dev_browser_attach or not endpoint or any(
+                isinstance(item, dict) and hmac.compare_digest(item.get("rootHash", ""), root_hash)
+                for item in registered
+            )
+            if broker_authorized:
+                _record_known_registered_project_root(cached_root)
+                _bind_browser_session_to_root(
+                    request,
+                    root_hash,
+                    project_root=cached_root,
+                    allow_rebind=True,
+                )
+                return {
+                    "projectRoot": cached_root,
+                    "status": "PROJECT_ATTACHED",
+                    "attached": True,
+                    "attachedProjects": _authorized_registered_project_roots(),
+                    "cached": True,
+                }
+        canonical_root = cached_root or await asyncio.to_thread(_resolve_attach_project_dir_sync, raw_root)
+        if allow_dev_browser_attach:
+            await asyncio.to_thread(_finalize_attach_project_sync, canonical_root)
+        else:
+            await _synchronize_trusted_desktop_broker(origin)
         root_hash = _canonical_project_root_hash(canonical_root)
         with _trusted_desktop_broker_lock:
             endpoint = _trusted_desktop_broker_state.get("endpoint")
             registered = list(_trusted_desktop_broker_state.get("projects", []))
-        if endpoint:
+        if endpoint and not allow_dev_browser_attach:
             if not any(
                 isinstance(item, dict) and hmac.compare_digest(item.get("rootHash", ""), root_hash)
                 for item in registered
@@ -1812,26 +2055,58 @@ async def attach_coding_project_endpoint(payload: Dict[str, Any], request: Reque
             project_root=canonical_root,
             allow_rebind=True,
         )
-        set_backend_project_state(canonical_root)
+        if not allow_dev_browser_attach:
+            await asyncio.to_thread(_finalize_attach_project_sync, canonical_root)
         return {
             "projectRoot": canonical_root,
             "status": "PROJECT_ATTACHED",
             "attached": True,
+            "attachedProjects": _authorized_registered_project_roots(),
         }
     if not hmac.compare_digest(request.headers.get("x-coding-auth", ""), CODING_AUTH_TOKEN):
         raise HTTPException(status_code=403, detail="Only the trusted local application may attach backend project state.")
-    return set_backend_project_state(canonical_root)
+    if cached_root:
+        active_state = get_backend_project_state()
+        if active_state.get("attached") and active_state.get("projectRoot") == cached_root:
+            return {**active_state, "cached": True}
+    canonical_root = cached_root or await asyncio.to_thread(_resolve_attach_project_dir_sync, raw_root)
+    return await asyncio.to_thread(_finalize_attach_project_sync, canonical_root)
 
 
 @app.post("/api/coding/project-clear")
-def clear_coding_project_endpoint(request: Request) -> Dict[str, Any]:
+def clear_coding_project_endpoint(request: Request, projectRoot: Optional[str] = None) -> Dict[str, Any]:
     if request.headers.get("origin") in TRUSTED_RENDERER_ORIGINS:
         browser_session_id = _browser_session_identity(request)
+        if projectRoot:
+            target_hash = _canonical_project_root_hash(projectRoot)
+            with _trusted_desktop_broker_lock:
+                sessions = _trusted_desktop_broker_state.setdefault("browserSessions", {})
+                sess = sessions.get(browser_session_id)
+                if isinstance(sess, dict):
+                    attached_roots = dict(sess.get("attachedRoots") or {})
+                    attached_roots.pop(target_hash, None)
+                    sess["attachedRoots"] = attached_roots
+                    if hmac.compare_digest(str(sess.get("rootHash") or ""), target_hash):
+                        if attached_roots:
+                            next_hash, next_root = next(iter(attached_roots.items()))
+                            sess["rootHash"] = next_hash
+                            sess["projectRoot"] = next_root
+                        else:
+                            sessions.pop(browser_session_id, None)
+                            return {"projectRoot": None, "status": "PROJECT_DETACHED", "attached": False}
+                    return {
+                        "projectRoot": sess.get("projectRoot"),
+                        "status": "PROJECT_ATTACHED" if sess.get("projectRoot") else "PROJECT_DETACHED",
+                        "attached": bool(sess.get("projectRoot")),
+                        "attachedProjects": list(attached_roots.values()),
+                    }
         with _trusted_desktop_broker_lock:
             _trusted_desktop_broker_state.setdefault("browserSessions", {}).pop(browser_session_id, None)
         return {"projectRoot": None, "status": "PROJECT_DETACHED", "attached": False}
     if not hmac.compare_digest(request.headers.get("x-coding-auth", ""), CODING_AUTH_TOKEN):
         raise HTTPException(status_code=403, detail="Only the trusted local application may clear backend project state.")
+    if projectRoot:
+        return detach_backend_project(projectRoot)
     return set_backend_project_state(None)
 
 
@@ -1854,10 +2129,31 @@ def _registered_projects_for_root(root_hash: str) -> List[Dict[str, str]]:
         ]
 
 
-def _browser_project_binding(request: Request) -> Tuple[str, Dict[str, Any]]:
+def _browser_project_binding(
+    request: Request,
+    requested_root: Optional[str] = None,
+) -> Tuple[str, Dict[str, Any]]:
     browser_session_id = _browser_session_identity(request)
+    dev_browser_attach = _is_dev_browser_attach_enabled()
     with _trusted_desktop_broker_lock:
         session = _trusted_desktop_broker_state.setdefault("browserSessions", {}).get(browser_session_id)
+    if not isinstance(session, dict) or not isinstance(session.get("projectRoot"), str):
+        if dev_browser_attach and requested_root:
+            try:
+                resolved_req = Path(requested_root.strip().strip("\"'")).resolve(strict=True)
+                if resolved_req.is_dir():
+                    req_str = str(resolved_req)
+                    req_hash = _canonical_project_root_hash(req_str)
+                    _bind_browser_session_to_root(
+                        request,
+                        req_hash,
+                        project_root=req_str,
+                        allow_rebind=True,
+                    )
+                    with _trusted_desktop_broker_lock:
+                        session = _trusted_desktop_broker_state.setdefault("browserSessions", {}).get(browser_session_id)
+            except (OSError, RuntimeError):
+                pass
     if not isinstance(session, dict) or not isinstance(session.get("projectRoot"), str):
         raise HTTPException(
             status_code=409,
@@ -1866,13 +2162,56 @@ def _browser_project_binding(request: Request) -> Tuple[str, Dict[str, Any]]:
                 "message": "This browser session has no workspace authorized by the trusted desktop app.",
             },
         )
-    root = session["projectRoot"]
-    root_hash = _canonical_project_root_hash(root)
-    if not hmac.compare_digest(str(session.get("rootHash") or ""), root_hash):
+    attached_roots: Dict[str, str] = {}
+    if isinstance(session.get("attachedRoots"), dict):
+        attached_roots = {
+            str(k): str(v)
+            for k, v in session["attachedRoots"].items()
+            if isinstance(k, str) and isinstance(v, str) and v
+        }
+    primary_root = session["projectRoot"]
+    primary_hash = _canonical_project_root_hash(primary_root)
+    if not hmac.compare_digest(str(session.get("rootHash") or ""), primary_hash):
         raise HTTPException(
             status_code=403,
             detail={"code": "BROKER_PROJECT_UNAUTHORIZED", "message": "The browser workspace authorization is stale."},
         )
+    attached_roots.setdefault(primary_hash, primary_root)
+    if requested_root:
+        req_hash = _canonical_project_root_hash(requested_root)
+        if req_hash in attached_roots:
+            root = attached_roots[req_hash]
+            root_hash = req_hash
+        elif hmac.compare_digest(primary_hash, req_hash):
+            root = primary_root
+            root_hash = primary_hash
+        elif dev_browser_attach:
+            try:
+                resolved_req = Path(requested_root.strip().strip("\"'")).resolve(strict=True)
+                if not resolved_req.is_dir():
+                    raise OSError("not a directory")
+                root = str(resolved_req)
+                root_hash = _canonical_project_root_hash(root)
+                attached_roots[root_hash] = root
+                with _trusted_desktop_broker_lock:
+                    sess_obj = _trusted_desktop_broker_state.setdefault("browserSessions", {}).get(browser_session_id)
+                    if isinstance(sess_obj, dict):
+                        sess_roots = dict(sess_obj.get("attachedRoots") or {})
+                        sess_roots[root_hash] = root
+                        sess_obj["attachedRoots"] = sess_roots
+            except (OSError, RuntimeError) as error:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "BROKER_PROJECT_UNAUTHORIZED", "message": "The requested project differs from this browser session's authorized workspaces."},
+                ) from error
+        else:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "BROKER_PROJECT_UNAUTHORIZED", "message": "The requested project differs from this browser session's authorized workspaces."},
+            )
+    else:
+        root = primary_root
+        root_hash = primary_hash
     try:
         if not Path(root).is_dir():
             raise OSError("not a directory")
@@ -1883,7 +2222,7 @@ def _browser_project_binding(request: Request) -> Tuple[str, Dict[str, Any]]:
         ) from error
     with _trusted_desktop_broker_lock:
         endpoint = _trusted_desktop_broker_state.get("endpoint")
-    if endpoint:
+    if endpoint and not dev_browser_attach:
         projects = _registered_projects_for_root(root_hash)
         if not projects:
             raise HTTPException(
@@ -1899,12 +2238,102 @@ def _browser_project_binding(request: Request) -> Tuple[str, Dict[str, Any]]:
         "projectRoot": root,
         "rootHash": root_hash,
         "projects": projects,
+        "attachedRoots": attached_roots,
     }
+
+
+def _authorize_project_removal(request: Request, project_root: str) -> None:
+    token = request.headers.get("x-coding-auth", "")
+    if token and hmac.compare_digest(token, CODING_AUTH_TOKEN):
+        return
+    if request.headers.get("origin") in TRUSTED_RENDERER_ORIGINS:
+        _browser_session_identity(request)
+        if _is_dev_browser_attach_enabled():
+            return
+        try:
+            _browser_project_binding(request, project_root)
+        except HTTPException as exc:
+            if exc.status_code == 409:
+                return
+            raise
+        return
+    raise HTTPException(
+        status_code=403,
+        detail="Project removal requires a trusted renderer session or desktop broker token.",
+    )
+
+
+def _remove_project_authorization_bindings(project_root: str) -> None:
+    target_hash = _canonical_project_root_hash(project_root)
+    with _trusted_desktop_broker_lock:
+        for session_id, session in list(_trusted_desktop_broker_state.setdefault("browserSessions", {}).items()):
+            if not isinstance(session, dict):
+                continue
+            attached_roots = dict(session.get("attachedRoots") or {})
+            attached_roots.pop(target_hash, None)
+            if hmac.compare_digest(str(session.get("rootHash") or ""), target_hash):
+                if attached_roots:
+                    next_hash, next_root = next(iter(attached_roots.items()))
+                    session["rootHash"] = next_hash
+                    session["projectRoot"] = next_root
+                    session["attachedRoots"] = attached_roots
+                else:
+                    _trusted_desktop_broker_state["browserSessions"].pop(session_id, None)
+            else:
+                session["attachedRoots"] = attached_roots
+        _known_registered_project_roots[:] = [
+            root for root in _known_registered_project_roots
+            if _canonical_project_root_hash(root) != target_hash
+        ]
+
+
+def _remove_coding_project_state(project_root: Any, request: Request) -> Dict[str, Any]:
+    if not isinstance(project_root, str) or not project_root.strip():
+        raise HTTPException(status_code=400, detail="projectRoot is required.")
+    root = project_root.strip().strip("\"'")
+    if not Path(root).is_absolute():
+        raise HTTPException(status_code=400, detail="projectRoot must be an absolute path.")
+    _authorize_project_removal(request, root)
+    try:
+        canonical_root = str(Path(root).resolve())
+    except (OSError, RuntimeError) as error:
+        raise HTTPException(status_code=400, detail=f"projectRoot could not be resolved: {error}") from error
+    try:
+        cleanup = close_idle_project_warm_shells(canonical_root)
+    except Exception as error:
+        cleanup = {"ok": False, "reason": str(error), "closedSessions": []}
+    try:
+        state = remove_backend_project_state(canonical_root)
+    except (OSError, RuntimeError) as error:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Project state could not be fully removed: {error}",
+        ) from error
+    _remove_project_authorization_bindings(canonical_root)
+    state["removed"] = True
+    state["removedProjectRoot"] = canonical_root
+    state["workerCleanup"] = cleanup
+    return state
+
+
+@app.post("/api/coding/project-remove")
+def remove_coding_project_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    return _remove_coding_project_state(payload.get("projectRoot"), request)
+
+
+@app.post("/api/coding/project-detach")
+def detach_coding_project_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    if payload.get("purgeCache") is True:
+        return _remove_coding_project_state(payload.get("projectRoot"), request)
+    project_root = payload.get("projectRoot")
+    if project_root is not None and not isinstance(project_root, str):
+        raise HTTPException(status_code=400, detail="projectRoot must be a string.")
+    return clear_coding_project_endpoint(request, project_root)
 
 
 async def _check_trusted_broker_health(endpoint: str, origin: str) -> None:
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(3.0), follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0), follow_redirects=False, trust_env=False) as client:
             response = await client.get(
                 f"{endpoint}/v1/health",
                 headers={"Origin": origin},
@@ -1945,7 +2374,7 @@ async def _synchronize_trusted_desktop_broker(origin: str) -> None:
     if not endpoint:
         return
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0), follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0), follow_redirects=False, trust_env=False) as client:
             response = await client.post(
                 f"{endpoint}/v1/synchronize",
                 json={},
@@ -1988,6 +2417,27 @@ async def _synchronize_trusted_desktop_broker(origin: str) -> None:
             _trusted_desktop_broker_state["projects"] = list(existing.values())
 
 
+def _can_reclaim_broker_lease(
+    req_publisher_pid: Optional[int],
+    req_publisher_session: Optional[str],
+) -> bool:
+    active_pid = _trusted_desktop_broker_state.get("activePublisherPid")
+    active_session = _trusted_desktop_broker_state.get("activePublisherSession")
+    dead_previous = (
+        type(active_pid) is int
+        and active_pid > 0
+        and not _is_local_pid_alive(active_pid)
+    )
+    same_retry_session = bool(
+        req_publisher_session
+        and active_session
+        and hmac.compare_digest(req_publisher_session, str(active_session))
+        and req_publisher_pid is not None
+        and req_publisher_pid != active_pid
+    )
+    return dead_previous or same_retry_session
+
+
 @app.post("/api/coding/broker/epoch")
 async def acquire_broker_publisher_epoch(request: Request) -> JSONResponse:
     supplied_token = request.headers.get("x-coding-auth", "")
@@ -2004,6 +2454,10 @@ async def acquire_broker_publisher_epoch(request: Request) -> JSONResponse:
     req_publisher_id = payload.get("publisherId")
     if req_publisher_id is not None and not isinstance(req_publisher_id, str):
         raise HTTPException(status_code=400, detail="publisherId must be a string.")
+    raw_publisher_pid = payload.get("publisherPid")
+    req_publisher_pid = raw_publisher_pid if type(raw_publisher_pid) is int and raw_publisher_pid > 0 else None
+    raw_publisher_session = payload.get("publisherSession")
+    req_publisher_session = raw_publisher_session.strip() if isinstance(raw_publisher_session, str) and raw_publisher_session.strip() else None
 
     raw_mode = payload.get("mode")
     if raw_mode is None:
@@ -2037,6 +2491,8 @@ async def acquire_broker_publisher_epoch(request: Request) -> JSONResponse:
             if curr_epoch is None or req_epoch != curr_epoch:
                 return JSONResponse(status_code=409, content={"status": "STALE_EPOCH", "detail": f"Release epoch {req_epoch} does not match active epoch {curr_epoch}.", "epoch": curr_epoch, "activePublisherId": active_pub})
             _trusted_desktop_broker_state["activePublisherId"] = None
+            _trusted_desktop_broker_state["activePublisherPid"] = None
+            _trusted_desktop_broker_state["activePublisherSession"] = None
             _trusted_desktop_broker_state["leaseExpiresAt"] = 0.0
             return JSONResponse(status_code=200, content={"status": "RELEASED", "epoch": curr_epoch, "activePublisherId": None})
 
@@ -2061,6 +2517,10 @@ async def acquire_broker_publisher_epoch(request: Request) -> JSONResponse:
                 if req_publisher_id and active_pub == req_publisher_id:
                     new_exp = now + ttl
                     _trusted_desktop_broker_state["leaseExpiresAt"] = new_exp
+                    if req_publisher_pid is not None:
+                        _trusted_desktop_broker_state["activePublisherPid"] = req_publisher_pid
+                    if req_publisher_session is not None:
+                        _trusted_desktop_broker_state["activePublisherSession"] = req_publisher_session
                     last_seq = _trusted_desktop_broker_state.get("lastSequence", 0)
                     return JSONResponse(status_code=200, content={
                         "status": "ACTIVE",
@@ -2071,19 +2531,22 @@ async def acquire_broker_publisher_epoch(request: Request) -> JSONResponse:
                         "lastAcceptedSequence": last_seq,
                         "lastSequence": last_seq,
                     })
-                retry_after_ms = int(max(0.1, lease_exp - now) * 1000)
-                return JSONResponse(status_code=409, content={
-                    "status": "STANDBY",
-                    "detail": "Another broker publisher currently holds an active lease.",
-                    "activePublisherId": active_pub,
-                    "retryAfterMs": retry_after_ms,
-                })
+                if not _can_reclaim_broker_lease(req_publisher_pid, req_publisher_session):
+                    retry_after_ms = int(max(0.1, lease_exp - now) * 1000)
+                    return JSONResponse(status_code=409, content={
+                        "status": "STANDBY",
+                        "detail": "Another broker publisher currently holds an active lease.",
+                        "activePublisherId": active_pub,
+                        "retryAfterMs": retry_after_ms,
+                    })
 
         new_epoch = _trusted_desktop_broker_state.get("publisherEpoch", 0) + 1
         new_exp = now + ttl
         _trusted_desktop_broker_state["publisherEpoch"] = new_epoch
         _trusted_desktop_broker_state["currentEpoch"] = new_epoch
         _trusted_desktop_broker_state["activePublisherId"] = req_publisher_id
+        _trusted_desktop_broker_state["activePublisherPid"] = req_publisher_pid
+        _trusted_desktop_broker_state["activePublisherSession"] = req_publisher_session
         _trusted_desktop_broker_state["leaseExpiresAt"] = new_exp
         _trusted_desktop_broker_state["lastSequence"] = 0
         _trusted_desktop_broker_state["lastProjects"] = None
@@ -2100,7 +2563,7 @@ async def acquire_broker_publisher_epoch(request: Request) -> JSONResponse:
 
 
 @app.post("/api/coding/broker/register")
-def register_trusted_desktop_broker(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+async def register_trusted_desktop_broker(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
     supplied_token = request.headers.get("x-coding-auth", "")
     if not hmac.compare_digest(supplied_token, CODING_AUTH_TOKEN):
         raise HTTPException(status_code=401, detail="Unauthorized trusted desktop broker registration.")
@@ -2138,7 +2601,14 @@ def register_trusted_desktop_broker(payload: Dict[str, Any], request: Request) -
     req_epoch = payload.get("epoch")
     req_sequence = payload.get("sequence")
     req_publisher_id = payload.get("publisherId")
+    if req_publisher_id is not None and not isinstance(req_publisher_id, str):
+        raise HTTPException(status_code=400, detail="publisherId must be a string.")
+    raw_publisher_pid = payload.get("publisherPid")
+    req_publisher_pid = raw_publisher_pid if type(raw_publisher_pid) is int and raw_publisher_pid > 0 else None
+    raw_publisher_session = payload.get("publisherSession")
+    req_publisher_session = raw_publisher_session.strip() if isinstance(raw_publisher_session, str) and raw_publisher_session.strip() else None
 
+    reclaimed_in_register = False
     with _trusted_desktop_broker_lock:
         now = time.monotonic()
         active_pub = _trusted_desktop_broker_state.get("activePublisherId")
@@ -2150,18 +2620,40 @@ def register_trusted_desktop_broker(payload: Dict[str, Any], request: Request) -
         if is_epoch_managed:
             if current_epoch is None:
                 raise HTTPException(status_code=409, detail="No active publisher epoch has been issued by backend.")
-            if not isinstance(req_epoch, int) or not isinstance(req_sequence, int):
-                raise HTTPException(status_code=400, detail="Publisher epoch and sequence must be integers.")
             if active_pub is not None and now < lease_exp:
                 if not req_publisher_id:
                     raise HTTPException(status_code=409, detail="Publisher ID is required for epoch-managed registration.")
                 if req_publisher_id != active_pub:
-                    raise HTTPException(
-                        status_code=409,
-                        detail=f"Publisher '{req_publisher_id}' is not the active publisher '{active_pub}'.",
-                    )
+                    if _can_reclaim_broker_lease(req_publisher_pid, req_publisher_session):
+                        new_epoch = _trusted_desktop_broker_state.get("publisherEpoch", 0) + 1
+                        _trusted_desktop_broker_state["publisherEpoch"] = new_epoch
+                        _trusted_desktop_broker_state["currentEpoch"] = new_epoch
+                        _trusted_desktop_broker_state["activePublisherId"] = req_publisher_id
+                        _trusted_desktop_broker_state["activePublisherPid"] = req_publisher_pid
+                        _trusted_desktop_broker_state["activePublisherSession"] = req_publisher_session
+                        _trusted_desktop_broker_state["leaseExpiresAt"] = now + DEFAULT_BROKER_LEASE_TTL_SECONDS
+                        _trusted_desktop_broker_state["lastSequence"] = 0
+                        _trusted_desktop_broker_state["lastProjects"] = None
+                        _trusted_desktop_broker_state["lastEndpoint"] = None
+                        current_epoch = new_epoch
+                        req_epoch = new_epoch
+                        if type(req_sequence) is not int or req_sequence <= 0:
+                            req_sequence = 1
+                        reclaimed_in_register = True
+                    else:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"Publisher '{req_publisher_id}' is not the active publisher '{active_pub}'.",
+                        )
             elif active_pub is None and req_publisher_id:
                 _trusted_desktop_broker_state["activePublisherId"] = req_publisher_id
+                if req_publisher_pid is not None:
+                    _trusted_desktop_broker_state["activePublisherPid"] = req_publisher_pid
+                if req_publisher_session is not None:
+                    _trusted_desktop_broker_state["activePublisherSession"] = req_publisher_session
+
+            if type(req_epoch) is not int or type(req_sequence) is not int:
+                raise HTTPException(status_code=400, detail="Publisher epoch and sequence must be integers.")
 
             if req_epoch < current_epoch:
                 raise HTTPException(status_code=409, detail=f"Stale publisher epoch {req_epoch}; active epoch is {current_epoch}.")
@@ -2197,12 +2689,15 @@ def register_trusted_desktop_broker(payload: Dict[str, Any], request: Request) -
         _trusted_desktop_broker_state.setdefault("sessions", {})
         if _trusted_desktop_broker_state.get("activePublisherId") is not None:
             _trusted_desktop_broker_state["leaseExpiresAt"] = now + DEFAULT_BROKER_LEASE_TTL_SECONDS
-    return {
+    response_payload: Dict[str, Any] = {
         "registered": True,
         "projectCount": len(normalized_projects),
         "epoch": req_epoch,
         "sequence": req_sequence,
     }
+    if reclaimed_in_register:
+        response_payload["reclaimed"] = True
+    return response_payload
 
 
 @app.get("/api/coding/broker")
@@ -2213,7 +2708,7 @@ async def get_trusted_desktop_broker(request: Request) -> Dict[str, Any]:
     if not is_loopback or origin not in TRUSTED_RENDERER_ORIGINS:
         raise HTTPException(status_code=403, detail="Trusted desktop broker discovery is available only to the configured local renderer.")
     await _synchronize_trusted_desktop_broker(origin)
-    _, binding = _browser_project_binding(request)
+    _, binding = await asyncio.to_thread(_browser_project_binding, request, request.query_params.get("projectRoot"))
     with _trusted_desktop_broker_lock:
         endpoint = _trusted_desktop_broker_state.get("endpoint")
     if not endpoint:
@@ -2258,7 +2753,11 @@ async def proxy_trusted_desktop_broker(route: str, request: Request) -> JSONResp
         raise HTTPException(status_code=400, detail="Broker request must be a JSON object.")
 
     await _synchronize_trusted_desktop_broker(origin)
-    browser_session_id, binding = _browser_project_binding(request)
+    browser_session_id, binding = await asyncio.to_thread(
+        _browser_project_binding,
+        request,
+        request.query_params.get("projectRoot"),
+    )
     active_root_hash = binding["rootHash"]
     with _trusted_desktop_broker_lock:
         endpoint = _trusted_desktop_broker_state.get("endpoint")
@@ -2344,7 +2843,7 @@ async def proxy_trusted_desktop_broker(route: str, request: Request) -> JSONResp
         raise HTTPException(status_code=404, detail="Broker route was not found.")
     forwarded_payload = {"projectId": project_id} if route == "sessions" else payload
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(900.0), follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(900.0), follow_redirects=False, trust_env=False) as client:
             upstream = await client.post(
                 f"{endpoint}{broker_path}",
                 json=forwarded_payload,
@@ -2722,24 +3221,28 @@ def discover_coding_project_endpoint(payload: Dict[str, Any], request: Request) 
 
 
 @app.get("/api/coding/directory")
-def list_coding_directory_endpoint(request: Request, path: str = ".", scope: str = ".") -> List[Dict[str, Any]]:
-    root = _resolve_coding_project_root(request=request)
-    return _list_coding_directory(path, scope, str(root))
+async def list_coding_directory_endpoint(
+    request: Request,
+    path: str = ".",
+    scope: str = ".",
+    projectRoot: Optional[str] = None,
+    depth: int = 1,
+) -> List[Dict[str, Any]]:
+    root = await asyncio.to_thread(_resolve_coding_project_root, project_root=projectRoot, request=request)
+    return await asyncio.to_thread(_list_coding_directory, path, scope, str(root), max(1, min(int(depth or 1), 3)))
 
 
 def _resolve_coding_project_root(
     project_root: Optional[str] = None,
     request: Optional[Request] = None,
 ) -> Path:
-    if request and request.headers.get("origin") in TRUSTED_RENDERER_ORIGINS:
-        _, binding = _browser_project_binding(request)
-        authorized_root = binding["projectRoot"]
-        if project_root and _canonical_project_root_hash(project_root) != binding["rootHash"]:
-            raise HTTPException(
-                status_code=403,
-                detail={"code": "BROKER_PROJECT_UNAUTHORIZED", "message": "The requested project differs from this browser session's authorized workspace."},
-            )
-        project_root = authorized_root
+    has_trusted_app_token = bool(
+        request
+        and hmac.compare_digest(request.headers.get("x-coding-auth", ""), CODING_AUTH_TOKEN)
+    )
+    if request and not has_trusted_app_token and request.headers.get("origin") in TRUSTED_RENDERER_ORIGINS:
+        _, binding = _browser_project_binding(request, requested_root=project_root)
+        project_root = binding["projectRoot"]
     if project_root is None:
         state = get_backend_project_state()
         project_root = state.get("projectRoot") if state.get("attached") else None
@@ -2766,50 +3269,275 @@ def _resolve_coding_project_root(
     return root
 
 
+def _normalize_relative_subpath(raw_path: str) -> str:
+    s = raw_path.replace("\\", "/").strip()
+    while s.startswith("./"):
+        s = s[2:]
+    if s in ("", "."):
+        return ""
+    return s.lstrip("/")
+
+
+_HEAVY_SCAN_SKIP_DIRS = {
+    "node_modules",
+    "venv",
+    ".venv",
+    ".git",
+    "__pycache__",
+    "dist",
+    "build",
+    ".next",
+    ".cache",
+    "target",
+    ".turbo",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+}
+
+
+def _should_skip_dir_entry(name: str, is_dir: bool) -> bool:
+    lower = name.lower()
+    if lower in CODING_IGNORED_NAMES or _is_coding_sensitive(name):
+        return True
+    return is_dir and lower in _HEAVY_SCAN_SKIP_DIRS
+
+
+def _dir_has_visible_children(dir_path: str) -> bool:
+    try:
+        with os.scandir(dir_path) as sub_it:
+            for child in sub_it:
+                try:
+                    child_is_dir = child.is_dir(follow_symlinks=False)
+                except OSError:
+                    child_is_dir = False
+                if not _should_skip_dir_entry(child.name, child_is_dir):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def _list_coding_directory(
     path: str = ".",
     scope: str = ".",
     project_root: Optional[str] = None,
+    depth: int = 1,
 ) -> List[Dict[str, Any]]:
     root = _resolve_coding_project_root(project_root)
-    clean = path.replace("\\", "/").strip().lstrip("./")
+    clean = _normalize_relative_subpath(path)
     target = (root / clean).resolve() if clean else root
     if (not _is_inside_project_root(root, target) or not target.is_dir()) and scope and scope != ".":
-        norm_scope = scope.replace("\\", "/").strip().lstrip("./")
+        norm_scope = _normalize_relative_subpath(scope)
         scope_target = (root / norm_scope / clean).resolve() if clean else (root / norm_scope).resolve()
         if _is_inside_project_root(root, scope_target) and scope_target.is_dir():
             target = scope_target
     if not _is_inside_project_root(root, target) or not target.is_dir():
         raise HTTPException(status_code=400, detail="Invalid directory path.")
-    
-    entries = []
-    for item in target.iterdir():
-        if item.name.lower() in CODING_IGNORED_NAMES or _is_coding_sensitive(item.name):
-            continue
-        is_directory = item.is_dir()
-        entry: Dict[str, Any] = {"name": item.name, "type": "directory" if is_directory else "file"}
-        try:
-            stat_res = item.stat()
-            entry["lastModified"] = datetime.fromtimestamp(stat_res.st_mtime, tz=timezone.utc).isoformat()
-            if not is_directory:
-                entry["size"] = stat_res.st_size
-        except OSError:
-            pass
-        entries.append(entry)
+
+    entries: List[Dict[str, Any]] = []
+    with os.scandir(target) as it:
+        for item in it:
+            try:
+                is_directory = item.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if _should_skip_dir_entry(item.name, is_directory):
+                continue
+            entry: Dict[str, Any] = {
+                "name": item.name,
+                "type": "directory" if is_directory else "file",
+            }
+            if is_directory:
+                entry["hasChildren"] = _dir_has_visible_children(item.path)
+            try:
+                stat_res = item.stat(follow_symlinks=False)
+                entry["lastModified"] = datetime.fromtimestamp(stat_res.st_mtime, tz=timezone.utc).isoformat()
+                if not is_directory:
+                    entry["size"] = stat_res.st_size
+            except OSError:
+                pass
+            entries.append(entry)
     entries.sort(key=lambda x: (x["type"] != "directory", x["name"].lower()))
     return entries
 
 
 @app.get("/api/coding/list-directory")
-def list_coding_directory_get_endpoint(request: Request, path: str = ".", scope: str = ".") -> List[Dict[str, Any]]:
-    root = _resolve_coding_project_root(request=request)
-    return _list_coding_directory(path, scope, str(root))
+async def list_coding_directory_get_endpoint(
+    request: Request,
+    path: str = ".",
+    scope: str = ".",
+    projectRoot: Optional[str] = None,
+    depth: int = 1,
+) -> List[Dict[str, Any]]:
+    root = await asyncio.to_thread(_resolve_coding_project_root, project_root=projectRoot, request=request)
+    return await asyncio.to_thread(_list_coding_directory, path, scope, str(root), max(1, min(int(depth or 1), 3)))
+
+
+@app.post("/api/coding/open-in-explorer")
+async def open_in_explorer_endpoint(request: Request) -> Dict[str, Any]:
+    origin = request.headers.get("origin")
+    client_host = request.client.host if request.client else ""
+    has_trusted_app_token = hmac.compare_digest(request.headers.get("x-coding-auth", ""), CODING_AUTH_TOKEN)
+    if not has_trusted_app_token:
+        if origin not in TRUSTED_RENDERER_ORIGINS or client_host not in (
+            "127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Show in File Explorer is only available from trusted local origins.",
+            )
+
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+
+    requested_path = payload.get("path")
+    requested_root = payload.get("projectRoot")
+    if not isinstance(requested_path, str) or not requested_path.strip():
+        requested_path = requested_root if isinstance(requested_root, str) else ""
+    if not isinstance(requested_path, str) or not requested_path.strip():
+        raise HTTPException(status_code=400, detail="A valid workspace path is required.")
+
+    raw_target = requested_path.strip().strip('"').strip("'")
+    try:
+        candidate_target = Path(raw_target).resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise HTTPException(status_code=404, detail="The requested folder or file does not exist on disk.") from error
+
+    # Verify the target matches or is inside an authorized/attached workspace project root.
+    allowed_roots: List[Path] = []
+    if not has_trusted_app_token and origin in TRUSTED_RENDERER_ORIGINS:
+        browser_session_id = _browser_session_identity(request)
+        with _trusted_desktop_broker_lock:
+            sess = _trusted_desktop_broker_state.get("browserSessions", {}).get(browser_session_id)
+            if isinstance(sess, dict):
+                for root_str in (sess.get("attachedRoots") or {}).values():
+                    if isinstance(root_str, str) and root_str.strip():
+                        try:
+                            allowed_roots.append(Path(root_str).resolve(strict=True))
+                        except (OSError, RuntimeError):
+                            pass
+                active_str = sess.get("projectRoot")
+                if isinstance(active_str, str) and active_str.strip():
+                    try:
+                        allowed_roots.append(Path(active_str).resolve(strict=True))
+                    except (OSError, RuntimeError):
+                        pass
+            for root_str in _authorized_registered_project_roots():
+                try:
+                    allowed_roots.append(Path(root_str).resolve(strict=True))
+                except (OSError, RuntimeError):
+                    pass
+        if _is_dev_browser_attach_enabled():
+            if isinstance(requested_root, str) and requested_root.strip():
+                try:
+                    allowed_roots.append(Path(requested_root.strip().strip("\"'")).resolve(strict=True))
+                except (OSError, RuntimeError):
+                    pass
+            for root_str in get_attached_backend_projects():
+                try:
+                    allowed_roots.append(Path(root_str).resolve(strict=True))
+                except (OSError, RuntimeError):
+                    pass
+            state = get_backend_project_state()
+            if state.get("attached") and state.get("projectRoot"):
+                try:
+                    allowed_roots.append(Path(str(state["projectRoot"])).resolve(strict=True))
+                except (OSError, RuntimeError):
+                    pass
+    else:
+        for root_str in get_attached_backend_projects():
+            try:
+                allowed_roots.append(Path(root_str).resolve(strict=True))
+            except (OSError, RuntimeError):
+                pass
+        state = get_backend_project_state()
+        if state.get("attached") and state.get("projectRoot"):
+            try:
+                allowed_roots.append(Path(str(state["projectRoot"])).resolve(strict=True))
+            except (OSError, RuntimeError):
+                pass
+
+    is_authorized = any(
+        candidate_target == root_path or _is_inside_project_root(root_path, candidate_target)
+        for root_path in allowed_roots
+    )
+    if not is_authorized:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "BROKER_PROJECT_UNAUTHORIZED",
+                "message": "The requested path is outside all attached/registered workspace projects.",
+            },
+        )
+
+    normalized_target = str(candidate_target)
+    if sys.platform == "win32":
+        args = (
+            ["explorer.exe", f"/select,{normalized_target}"]
+            if candidate_target.is_file()
+            else ["explorer.exe", normalized_target]
+        )
+        subprocess.Popen(args, shell=False)
+    elif sys.platform == "darwin":
+        args = ["open", "-R", normalized_target] if candidate_target.is_file() else ["open", normalized_target]
+        subprocess.Popen(args, shell=False)
+    else:
+        open_dir = str(candidate_target.parent if candidate_target.is_file() else candidate_target)
+        subprocess.Popen(["xdg-open", open_dir], shell=False)
+
+    return {"ok": True, "shown": True, "path": normalized_target}
 
 
 @app.get("/api/coding/read-file")
-def read_coding_file_endpoint(request: Request, path: str, scope: str = ".") -> Dict[str, Any]:
-    root = _resolve_coding_project_root(request=request)
+def read_coding_file_endpoint(
+    request: Request,
+    path: str,
+    scope: str = ".",
+    projectRoot: Optional[str] = None,
+    worktreePath: Optional[str] = None,
+) -> Dict[str, Any]:
+    root = _resolve_coding_project_root(project_root=projectRoot, request=request)
+    if worktreePath and isinstance(worktreePath, str) and worktreePath.strip():
+        root = _verify_worktree_for_project(root, worktreePath)
     return _read_coding_file(path, scope, str(root))
+
+
+@app.post("/api/coding/write-file")
+def write_coding_file_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+    root = _resolve_coding_project_root(project_root=payload.get("projectRoot"), request=request)
+    wt_raw = payload.get("worktreePath")
+    if isinstance(wt_raw, str) and wt_raw.strip():
+        root = _verify_worktree_for_project(root, wt_raw)
+    rel_path = str(payload.get("path") or "").strip()
+    clean = _normalize_relative_subpath(rel_path)
+    if not clean:
+        raise HTTPException(status_code=400, detail="Invalid file path.")
+    target_path = (root / clean).resolve()
+    if not _is_inside_project_root(root, target_path) or _is_coding_sensitive(str(target_path)):
+        raise HTTPException(status_code=403, detail=f"Access denied outside project root: {rel_path}")
+    content = payload.get("content")
+    if not isinstance(content, str):
+        raise HTTPException(status_code=400, detail="File content must be a string.")
+    if len(content.encode("utf-8")) > 2 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="File exceeds maximum write size limit (2MB).")
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    target_path.write_text(content, encoding="utf-8")
+    rel_norm = str(target_path.relative_to(root)).replace("\\", "/")
+    syntax_check = _run_post_edit_syntax_check(root, rel_norm)
+    return {
+        "ok": True,
+        "path": rel_norm,
+        "bytes": len(content.encode("utf-8")),
+        "verification": syntax_check,
+    }
 
 
 def _read_coding_file(
@@ -2820,7 +3548,7 @@ def _read_coding_file(
     end_line: Optional[int] = None,
 ) -> Dict[str, Any]:
     root = _resolve_coding_project_root(project_root)
-    clean = path.replace("\\", "/").strip().lstrip("./")
+    clean = _normalize_relative_subpath(path)
     if not clean:
         raise HTTPException(status_code=400, detail="Invalid file path.")
 
@@ -2829,7 +3557,7 @@ def _read_coding_file(
 
     # 2. Path relative to scope
     if not (_is_inside_project_root(root, target) and target.is_file()):
-        norm_scope = scope.replace("\\", "/").strip().lstrip("./")
+        norm_scope = _normalize_relative_subpath(scope)
         if norm_scope and norm_scope != ".":
             scope_target = (root / norm_scope / clean).resolve()
             if _is_inside_project_root(root, scope_target) and scope_target.is_file():
@@ -2894,11 +3622,16 @@ def _read_coding_file(
             "complete": start_line == 1 and bounded_end == total_lines,
         }
     else:
+        bounded_end = min(total_lines, CODING_MAX_TARGETED_READ_LINES)
+        truncated = total_lines > CODING_MAX_TARGETED_READ_LINES
+        if truncated:
+            content = "\n".join(lines[:bounded_end])
         line_range = {
             "startLine": 1,
-            "endLine": total_lines,
+            "endLine": bounded_end,
             "totalLines": total_lines,
-            "complete": True,
+            "complete": not truncated,
+            **({"truncated": True, "nextStartLine": bounded_end + 1} if truncated else {}),
         }
     return {"path": rel, "content": content, "lineRange": line_range}
 
@@ -2944,26 +3677,6 @@ def _search_path_priority(relative_path: str) -> int:
 def _normalized_search_text(value: str) -> str:
     separated = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", value)
     return " ".join(re.findall(r"[a-z0-9]+", separated.casefold()))
-
-
-def _search_term_matches(term: str, normalized_text: str) -> bool:
-    if term in normalized_text:
-        return True
-
-    variants = set()
-    if len(term) > 4 and term.endswith("ies"):
-        variants.add(term[:-3] + "y")
-    if len(term) > 4 and term.endswith(("ches", "shes", "sses", "xes", "zes")):
-        variants.add(term[:-2])
-    if len(term) > 4 and term.endswith("s"):
-        variants.add(term[:-1])
-    if len(term) > 5 and term.endswith("ing"):
-        stem = term[:-3]
-        variants.update((stem, stem + "e"))
-    if len(term) > 4 and term.endswith("ed"):
-        stem = term[:-2]
-        variants.update((stem, stem + "e"))
-    return any(variant in normalized_text for variant in variants)
 
 
 def _search_term_matches(term: str, normalized_text: str) -> bool:
@@ -3362,6 +4075,123 @@ if sys.platform == "win32":
         ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID
     ]
 
+    _k32.WaitNamedPipeW.restype = wintypes.BOOL
+    _k32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+
+    class _COORD(ctypes.Structure):
+        _fields_ = [("X", ctypes.c_int16), ("Y", ctypes.c_int16)]
+
+    class _SECURITY_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", ctypes.c_void_p),
+            ("bInheritHandle", wintypes.BOOL),
+        ]
+
+    class _STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("lpReserved", wintypes.LPWSTR),
+            ("lpDesktop", wintypes.LPWSTR),
+            ("lpTitle", wintypes.LPWSTR),
+            ("dwX", wintypes.DWORD),
+            ("dwY", wintypes.DWORD),
+            ("dwXSize", wintypes.DWORD),
+            ("dwYSize", wintypes.DWORD),
+            ("dwXCountChars", wintypes.DWORD),
+            ("dwYCountChars", wintypes.DWORD),
+            ("dwFillAttribute", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("wShowWindow", wintypes.WORD),
+            ("cbReserved2", wintypes.WORD),
+            ("lpReserved2", ctypes.c_void_p),
+            ("hStdInput", wintypes.HANDLE),
+            ("hStdOutput", wintypes.HANDLE),
+            ("hStdError", wintypes.HANDLE),
+        ]
+
+    class _STARTUPINFOEXW(ctypes.Structure):
+        _fields_ = [
+            ("StartupInfo", _STARTUPINFOW),
+            ("lpAttributeList", ctypes.c_void_p),
+        ]
+
+    class _PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wintypes.HANDLE),
+            ("hThread", wintypes.HANDLE),
+            ("dwProcessId", wintypes.DWORD),
+            ("dwThreadId", wintypes.DWORD),
+        ]
+
+    _k32.CreatePipe.restype = wintypes.BOOL
+    _k32.CreatePipe.argtypes = [
+        ctypes.POINTER(wintypes.HANDLE),
+        ctypes.POINTER(wintypes.HANDLE),
+        ctypes.POINTER(_SECURITY_ATTRIBUTES),
+        wintypes.DWORD,
+    ]
+
+    _k32.CreatePseudoConsole.restype = ctypes.c_int32
+    _k32.CreatePseudoConsole.argtypes = [
+        _COORD,
+        wintypes.HANDLE,
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+
+    _k32.ResizePseudoConsole.restype = ctypes.c_int32
+    _k32.ResizePseudoConsole.argtypes = [wintypes.HANDLE, _COORD]
+
+    _k32.ClosePseudoConsole.restype = None
+    _k32.ClosePseudoConsole.argtypes = [wintypes.HANDLE]
+
+    _k32.InitializeProcThreadAttributeList.restype = wintypes.BOOL
+    _k32.InitializeProcThreadAttributeList.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+
+    _k32.UpdateProcThreadAttribute.restype = wintypes.BOOL
+    _k32.UpdateProcThreadAttribute.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+
+    _k32.DeleteProcThreadAttributeList.restype = None
+    _k32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+
+    _k32.CreateProcessW.restype = wintypes.BOOL
+    _k32.CreateProcessW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.BOOL,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.LPCWSTR,
+        ctypes.POINTER(_STARTUPINFOEXW),
+        ctypes.POINTER(_PROCESS_INFORMATION),
+    ]
+
+    _k32.TerminateProcess.restype = wintypes.BOOL
+    _k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+
+    _k32.WaitForSingleObject.restype = wintypes.DWORD
+    _k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+
+    _k32.GetExitCodeProcess.restype = wintypes.BOOL
+    _k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+
 
 class SupervisorPipeClient:
     """Synchronous buffered RPC client for Windows Named Pipe byte-mode stream."""
@@ -3731,8 +4561,36 @@ def execute_isolated_command_sync(payload: dict) -> dict:
             0, None, OPEN_EXISTING, 0, None
         )
         if pipe_handle == -1 or pipe_handle == 0xFFFFFFFFFFFFFFFF or pipe_handle == 0xFFFFFFFF:
-            pipe_handle = None
             err = _k32.GetLastError()
+            pipe_handle = None
+            if err == 2 and not is_synthetic:
+                sup_exe = Path(__file__).resolve().parent.parent.parent / "native" / "windows-supervisor" / "AiHelpAgentSupervisor.exe"
+                if sup_exe.is_file():
+                    try:
+                        subprocess.Popen(
+                            [str(sup_exe), "--background"],
+                            cwd=str(sup_exe.parent),
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            creationflags=0x08000000 | 0x00000008,
+                        )
+                        deadline = time.monotonic() + 8.0
+                        while time.monotonic() < deadline:
+                            time.sleep(0.15)
+                            retry_handle = _k32.CreateFileW(
+                                r"\\.\pipe\ai-help-agent-supervisor",
+                                GENERIC_READ | GENERIC_WRITE,
+                                0, None, OPEN_EXISTING, 0, None
+                            )
+                            if retry_handle not in (-1, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF):
+                                pipe_handle = retry_handle
+                                break
+                            err = _k32.GetLastError()
+                    except Exception:
+                        pipe_handle = None
+        if pipe_handle is None or pipe_handle == -1 or pipe_handle == 0xFFFFFFFFFFFFFFFF or pipe_handle == 0xFFFFFFFF:
+            pipe_handle = None
             reason_code = "PIPE_ACCESS_DENIED" if err == 5 else "SUPERVISOR_NOT_RUNNING"
             reason_msg = (
                 "Supervisor Named Pipe access was denied (Win32 error 5 / Access is denied); security descriptor restricts client connection."
@@ -3953,6 +4811,1810 @@ def execute_isolated_command_sync(payload: dict) -> dict:
             except Exception:
                 pass
         _SUPERVISOR_PIPE_LOCK.release()
+
+
+_WARM_SHELL_LOCK = threading.RLock()
+_WARM_SHELL_SESSIONS: Dict[str, Dict[str, Any]] = {}
+_WARM_SHELL_STATES: Dict[str, Dict[str, Any]] = {}
+_WARM_SESSION_LOCKS: Dict[str, threading.Lock] = {}
+_THREAD_LOCAL_SUPERVISOR_PIPE = threading.local()
+
+
+def _warm_session_key(resolved_root: str, session_id: Optional[str] = None, *, use_pty: bool = True) -> str:
+    sid = str(session_id or "warm-shell").strip() or "warm-shell"
+    mode = "pty" if use_pty else "exec"
+    return f"{resolved_root}::{mode}::{sid}"
+
+
+def _get_warm_session_lock(session_key: str) -> threading.Lock:
+    with _WARM_SHELL_LOCK:
+        lock = _WARM_SESSION_LOCKS.get(session_key)
+        if lock is None:
+            lock = threading.Lock()
+            _WARM_SESSION_LOCKS[session_key] = lock
+        return lock
+
+
+def _invalidate_cached_supervisor_pipe() -> None:
+    """Close and clear the thread-local verified supervisor pipe handle."""
+    cached = getattr(_THREAD_LOCAL_SUPERVISOR_PIPE, "pipe_entry", None)
+    if cached is not None:
+        pipe_handle, _ = cached
+        _THREAD_LOCAL_SUPERVISOR_PIPE.pipe_entry = None
+        if pipe_handle is not None:
+            try:
+                _k32.CloseHandle(pipe_handle)
+            except Exception:
+                pass
+
+
+def _acquire_verified_supervisor_client(is_synthetic: bool = False) -> Tuple[Optional[SupervisorPipeClient], Optional[Dict[str, Any]]]:
+    """Return a thread-local cached verified SupervisorPipeClient or open and verify one."""
+    cached = getattr(_THREAD_LOCAL_SUPERVISOR_PIPE, "pipe_entry", None)
+    if cached is not None:
+        _, cached_client = cached
+        return cached_client, None
+
+    pipe_handle, _, err_res = _connect_verified_supervisor_pipe(is_synthetic=is_synthetic)
+    if err_res is not None:
+        return None, err_res
+    client = SupervisorPipeClient(pipe_handle)
+    _THREAD_LOCAL_SUPERVISOR_PIPE.pipe_entry = (pipe_handle, client)
+    return client, None
+
+
+def _strip_supervisor_bootstrap_lines(text: str) -> str:
+    if not text or "[SUPERVISOR][BOOTSTRAP]" not in text:
+        return text
+    return "".join(ln for ln in text.splitlines(keepends=True) if "[SUPERVISOR][BOOTSTRAP]" not in ln)
+
+
+def _ensure_supervisor_running(is_synthetic: bool = False):
+    """Open the verified supervisor named pipe, auto-launching AiHelpAgentSupervisor.exe --background on Win32 error 2."""
+    GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
+    OPEN_EXISTING = 3
+    ERROR_PIPE_BUSY = 231
+    pipe_name = r"\\.\pipe\ai-help-agent-supervisor"
+    err = 0
+    pipe_handle = None
+    for _ in range(8):
+        candidate = _k32.CreateFileW(
+            pipe_name,
+            GENERIC_READ | GENERIC_WRITE,
+            0, None, OPEN_EXISTING, 0, None
+        )
+        if candidate not in (-1, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF):
+            pipe_handle = candidate
+            break
+        err = _k32.GetLastError()
+        if err == ERROR_PIPE_BUSY:
+            try:
+                _k32.WaitNamedPipeW(pipe_name, 3000)
+            except Exception:
+                time.sleep(0.05)
+            continue
+        break
+    if pipe_handle is None:
+        if err == 2 and not is_synthetic:
+            sup_exe = Path(__file__).resolve().parent.parent.parent / "native" / "windows-supervisor" / "AiHelpAgentSupervisor.exe"
+            if sup_exe.is_file():
+                try:
+                    subprocess.Popen(
+                        [str(sup_exe), "--background"],
+                        cwd=str(sup_exe.parent),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=0x08000000 | 0x00000200,
+                    )
+                    deadline = time.monotonic() + 8.0
+                    while time.monotonic() < deadline:
+                        time.sleep(0.15)
+                        retry_handle = _k32.CreateFileW(
+                            r"\\.\pipe\ai-help-agent-supervisor",
+                            GENERIC_READ | GENERIC_WRITE,
+                            0, None, OPEN_EXISTING, 0, None
+                        )
+                        if retry_handle not in (-1, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF):
+                            pipe_handle = retry_handle
+                            break
+                        err = _k32.GetLastError()
+                except Exception as exc:
+                    print(f"[SUPERVISOR_AUTOSTART_ERROR] {type(exc).__name__}: {exc}", flush=True)
+                    pipe_handle = None
+    return pipe_handle, err
+
+
+def _connect_verified_supervisor_pipe(is_synthetic: bool = False):
+    """Open and verify a single-HANDLE connection to the Windows native supervisor pipe."""
+    pipe_handle, err = _ensure_supervisor_running(is_synthetic=is_synthetic)
+    if pipe_handle is None or pipe_handle in (-1, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF):
+        reason_code = "PIPE_ACCESS_DENIED" if err == 5 else "SUPERVISOR_NOT_RUNNING"
+        reason_msg = (
+            "Supervisor Named Pipe access was denied (Win32 error 5 / Access is denied)."
+            if err == 5
+            else f"Supervisor Named Pipe is unavailable (Win32 error {err})."
+        )
+        return None, None, {"ok": False, "processIsolationGate": "BLOCKED", "hostFallback": "ZERO", "reason": reason_msg, "reasonCode": reason_code}
+
+    ident = verify_pipe_handle_identity_native(pipe_handle, is_synthetic_test=is_synthetic)
+    if not ident.get("verified"):
+        try:
+            _k32.CloseHandle(pipe_handle)
+        except Exception:
+            pass
+        return None, None, {
+            "ok": False,
+            "processIsolationGate": "BLOCKED",
+            "hostFallback": "ZERO",
+            "reason": ident.get("reason", "Supervisor peer identity could not be verified."),
+            "reasonCode": "SUPERVISOR_IDENTITY_UNVERIFIED",
+        }
+    return pipe_handle, ident, None
+
+
+def _release_warm_worker(pipe_client: SupervisorPipeClient, worker_id: str, reason: str = "warm_shell_close") -> Dict[str, Any]:
+    term_res = pipe_client.send_request({
+        "operation": "TERMINATE_WORKER",
+        "workerId": worker_id,
+        "reason": reason,
+    })
+    rel_res = pipe_client.send_request({
+        "operation": "VERIFY_RESOURCE_RELEASE",
+        "workerId": worker_id,
+    })
+    return {"terminated": term_res, "released": rel_res}
+
+
+def _build_pty_powershell_init_script(workspace_root: str, *, clamp_workspace: bool = True) -> str:
+    escaped_root = workspace_root.replace("'", "''")
+    lines = [
+        f"$global:__agy_root = '{escaped_root}';",
+        "try { Set-PSReadLineOption -HistorySaveStyle SaveNothing -ErrorAction SilentlyContinue } catch {}",
+        "[System.IO.Directory]::SetCurrentDirectory($global:__agy_root);",
+    ]
+    if clamp_workspace:
+        lines.extend([
+            "New-PSDrive -Name AGYWS -PSProvider FileSystem -Root $global:__agy_root -Scope Global -ErrorAction SilentlyContinue | Out-Null;",
+            "Microsoft.PowerShell.Management\\Set-Location AGYWS:\\;",
+        ])
+    else:
+        lines.append("Microsoft.PowerShell.Management\\Set-Location -LiteralPath $global:__agy_root;")
+
+    lines.extend([
+        "Remove-Item alias:pwd -Force -ErrorAction SilentlyContinue;",
+        "function global:pwd { [PSCustomObject]@{ Path = (Get-Location).ProviderPath.TrimEnd('\\') } };",
+    ])
+
+    if clamp_workspace:
+        lines.append(
+            "function global:Set-Location {\n"
+            "  param(\n"
+            "    [Parameter(Position=0, ValueFromPipeline=$true, ValueFromPipelineByPropertyName=$true)][string]$Path,\n"
+            "    [switch]$PassThru,\n"
+            "    [string]$LiteralPath\n"
+            "  )\n"
+            "  $target = if ($LiteralPath) { $LiteralPath } else { $Path };\n"
+            "  if (-not $target) { return }\n"
+            "  $rootNorm = $global:__agy_root.TrimEnd('\\');\n"
+            "  $curProv = ((Get-Location).ProviderPath).TrimEnd('\\');\n"
+            "  if ($target -eq '~' -or $target -eq '\\' -or $target -eq '/') {\n"
+            "    Microsoft.PowerShell.Management\\Set-Location AGYWS:\\;\n"
+            "    [System.IO.Directory]::SetCurrentDirectory($rootNorm);\n"
+            "    if ($PassThru) { Get-Location }\n"
+            "    return\n"
+            "  }\n"
+            "  if ($target -match '^[Aa][Gg][Yy][Ww][Ss]:(.*)$') {\n"
+            "    $sub = $Matches[1].TrimStart('\\','/');\n"
+            "    $cand = if ($sub) { Join-Path $rootNorm $sub } else { $rootNorm };\n"
+            "  } elseif ([System.IO.Path]::IsPathRooted($target)) {\n"
+            "    $cand = $target;\n"
+            "  } else {\n"
+            "    $cand = Join-Path $curProv $target;\n"
+            "  }\n"
+            "  try { $full = [System.IO.Path]::GetFullPath($cand).TrimEnd('\\') } catch { $full = '' }\n"
+            "  if (-not $full -or (-not ($full.Equals($rootNorm, [StringComparison]::OrdinalIgnoreCase) -or $full.StartsWith($rootNorm + '\\', [StringComparison]::OrdinalIgnoreCase)))) {\n"
+            "    [Console]::Out.WriteLine(\"cd: Cannot navigate outside the attached workspace root ($global:__agy_root).\");\n"
+            "    return\n"
+            "  }\n"
+            "  $rel = if ($full.Length -gt $rootNorm.Length) { $full.Substring($rootNorm.Length).TrimStart('\\') } else { '' };\n"
+            "  $wsLoc = if ($rel) { \"AGYWS:\\$rel\" } else { 'AGYWS:\\' };\n"
+            "  if ($PassThru) {\n"
+            "    Microsoft.PowerShell.Management\\Set-Location -LiteralPath $wsLoc -PassThru\n"
+            "  } else {\n"
+            "    Microsoft.PowerShell.Management\\Set-Location -LiteralPath $wsLoc\n"
+            "  }\n"
+            "  $newProv = ((Get-Location).ProviderPath).TrimEnd('\\');\n"
+            "  if (Test-Path -LiteralPath $newProv) { [System.IO.Directory]::SetCurrentDirectory($newProv) }\n"
+            "};"
+        )
+
+    clamp_prompt_check = (
+        "  $normRoot = $global:__agy_root.TrimEnd('\\');\n"
+        "  if (-not ($normCur.Equals($normRoot, [StringComparison]::OrdinalIgnoreCase) -or $normCur.StartsWith($normRoot + '\\', [StringComparison]::OrdinalIgnoreCase))) {\n"
+        "    Microsoft.PowerShell.Management\\Set-Location AGYWS:\\;\n"
+        "    [System.IO.Directory]::SetCurrentDirectory($normRoot);\n"
+        "    $normCur = $normRoot;\n"
+        "    [Console]::Out.Write(\"`r`n\" + [char]27 + \"[33mcd: Cannot navigate outside the attached workspace root ($global:__agy_root).\" + [char]27 + \"[0m`r`n\");\n"
+        "  }\n"
+        if clamp_workspace
+        else ""
+    )
+
+    lines.extend([
+        "$global:__agy_has_prompted = $false;",
+        "$global:__agy_last_hist_id = 0;",
+        "function global:prompt {\n"
+        "  $__psOk = $?;\n"
+        "  $__nativeEc = $global:LASTEXITCODE;\n"
+        "  $__lastHist = Microsoft.PowerShell.Core\\Get-History -Count 1 -ErrorAction SilentlyContinue;\n"
+        "  $__histId = if ($__lastHist) { [int]$__lastHist.Id } else { 0 };\n"
+        "  $__cmdRan = ($__histId -ne $global:__agy_last_hist_id);\n"
+        "  $global:__agy_last_hist_id = $__histId;\n"
+        "  $__ec = 0;\n"
+        "  if ($__cmdRan) {\n"
+        "    if (-not $__psOk) {\n"
+        "      $__ec = if ($null -ne $__nativeEc -and [int]$__nativeEc -ne 0) { [int]$__nativeEc } else { 1 }\n"
+        "    } elseif ($null -ne $__nativeEc -and [int]$__nativeEc -ne 0) {\n"
+        "      $__ec = [int]$__nativeEc\n"
+        "    }\n"
+        "  }\n"
+        "  if ($global:__agy_has_prompted -and $__cmdRan) {\n"
+        "    [Console]::Out.Write([char]27 + \"]633;D;\" + $__ec + [char]7);\n"
+        "  }\n"
+        "  $global:__agy_has_prompted = $true;\n"
+        "  $global:LASTEXITCODE = 0;\n"
+        "  $cur = (Get-Location).ProviderPath;\n"
+        "  if (-not $cur) { $cur = $global:__agy_root }\n"
+        "  $normCur = $cur.TrimEnd('\\');\n"
+        "  if ($normCur -match '^[A-Za-z]:$') { $normCur = $normCur + '\\' }\n"
+        f"{clamp_prompt_check}"
+        "  [Console]::Out.Write([char]27 + \"]633;A\" + [char]7);\n"
+        "  [Console]::Out.Write([char]27 + \"]633;P;Cwd=\" + $normCur + [char]7);\n"
+        "  \"PS $normCur> \" + [char]27 + \"]633;B\" + [char]7\n"
+        "};",
+    ])
+    return "\n".join(lines)
+
+
+_HOST_PTY_LOCK = threading.RLock()
+_HOST_PTY_SESSIONS: Dict[str, "HostConPtySession"] = {}
+
+
+def _host_pty_session_key(resolved_root: str, session_id: str) -> str:
+    sid = str(session_id or "host-shell").strip() or "host-shell"
+    return f"host::{resolved_root}::{sid}"
+
+
+class HostConPtySession:
+    """Opt-in manual-user-only local ConPTY PowerShell session (never used by AI tools)."""
+
+    def __init__(self, workspace_root: str, session_id: str, cols: int = 120, rows: int = 30) -> None:
+        if sys.platform != "win32":
+            raise RuntimeError("Host ConPTY terminal requires Windows.")
+        self.workspace_root = workspace_root
+        self.session_id = session_id
+        self.cols = max(20, min(400, int(cols or 120)))
+        self.rows = max(5, min(150, int(rows or 30)))
+        self.h_pc: Optional[int] = None
+        self.h_stdin_write: Optional[int] = None
+        self.h_stdout_read: Optional[int] = None
+        self.h_process: Optional[int] = None
+        self.pid: Optional[int] = None
+        self.closed = False
+        self._io_lock = threading.Lock()
+        self._start()
+
+    def _start(self) -> None:
+        sa = _SECURITY_ATTRIBUTES()
+        sa.nLength = ctypes.sizeof(_SECURITY_ATTRIBUTES)
+        sa.lpSecurityDescriptor = None
+        sa.bInheritHandle = False
+
+        h_pty_in_read = wintypes.HANDLE()
+        h_stdin_write = wintypes.HANDLE()
+        h_stdout_read = wintypes.HANDLE()
+        h_pty_out_write = wintypes.HANDLE()
+
+        if not _k32.CreatePipe(ctypes.byref(h_pty_in_read), ctypes.byref(h_stdin_write), ctypes.byref(sa), 0):
+            raise OSError(f"CreatePipe(in) failed: {ctypes.get_last_error()}")
+        if not _k32.CreatePipe(ctypes.byref(h_stdout_read), ctypes.byref(h_pty_out_write), ctypes.byref(sa), 0):
+            _k32.CloseHandle(h_pty_in_read)
+            _k32.CloseHandle(h_stdin_write)
+            raise OSError(f"CreatePipe(out) failed: {ctypes.get_last_error()}")
+
+        h_pc = wintypes.HANDLE()
+        hr = _k32.CreatePseudoConsole(
+            _COORD(self.cols, self.rows),
+            h_pty_in_read,
+            h_pty_out_write,
+            0,
+            ctypes.byref(h_pc),
+        )
+        _k32.CloseHandle(h_pty_in_read)
+        _k32.CloseHandle(h_pty_out_write)
+        if hr != 0 or not h_pc.value:
+            _k32.CloseHandle(h_stdin_write)
+            _k32.CloseHandle(h_stdout_read)
+            raise OSError(f"CreatePseudoConsole failed: HRESULT {hr}")
+
+        attr_size = ctypes.c_size_t(0)
+        _k32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
+        if not attr_size.value:
+            _k32.ClosePseudoConsole(h_pc)
+            _k32.CloseHandle(h_stdin_write)
+            _k32.CloseHandle(h_stdout_read)
+            raise OSError("InitializeProcThreadAttributeList size lookup failed.")
+
+        attr_buf = ctypes.create_string_buffer(attr_size.value)
+        attr_ptr = ctypes.cast(attr_buf, ctypes.c_void_p)
+        if not _k32.InitializeProcThreadAttributeList(attr_ptr, 1, 0, ctypes.byref(attr_size)):
+            _k32.ClosePseudoConsole(h_pc)
+            _k32.CloseHandle(h_stdin_write)
+            _k32.CloseHandle(h_stdout_read)
+            raise OSError(f"InitializeProcThreadAttributeList failed: {ctypes.get_last_error()}")
+
+        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016
+        EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+        try:
+            ok_attr = _k32.UpdateProcThreadAttribute(
+                attr_ptr,
+                0,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                h_pc.value,
+                ctypes.sizeof(wintypes.HANDLE),
+                None,
+                None,
+            )
+            if not ok_attr:
+                raise OSError(f"UpdateProcThreadAttribute failed: {ctypes.get_last_error()}")
+
+            si_ex = _STARTUPINFOEXW()
+            si_ex.StartupInfo.cb = ctypes.sizeof(_STARTUPINFOEXW)
+            # Set STARTF_USESTDHANDLES with null std handles so Windows does not inherit
+            # the parent server's redirected pipes over ConPTY's attached console handles.
+            si_ex.StartupInfo.dwFlags = 0x00000100  # STARTF_USESTDHANDLES
+            si_ex.lpAttributeList = attr_ptr
+
+            ps_init = _build_pty_powershell_init_script(self.workspace_root, clamp_workspace=False)
+            encoded_init = base64.b64encode(ps_init.encode("utf-16-le")).decode("ascii")
+            cmd_line = f"powershell.exe -NoLogo -NoProfile -NoExit -ExecutionPolicy Bypass -EncodedCommand {encoded_init}"
+            cmd_buf = ctypes.create_unicode_buffer(cmd_line)
+            pi = _PROCESS_INFORMATION()
+
+            started = _k32.CreateProcessW(
+                None,
+                cmd_buf,
+                None,
+                None,
+                False,
+                EXTENDED_STARTUPINFO_PRESENT,
+                None,
+                self.workspace_root if os.path.isdir(self.workspace_root) else None,
+                ctypes.byref(si_ex),
+                ctypes.byref(pi),
+            )
+            if not started:
+                raise OSError(f"CreateProcessW failed: {ctypes.get_last_error()}")
+
+            if pi.hThread:
+                _k32.CloseHandle(pi.hThread)
+            self.h_pc = int(h_pc.value)
+            self.h_stdin_write = int(h_stdin_write.value)
+            self.h_stdout_read = int(h_stdout_read.value)
+            self.h_process = int(pi.hProcess)
+            self.pid = int(pi.dwProcessId)
+        except Exception:
+            _k32.ClosePseudoConsole(h_pc)
+            _k32.CloseHandle(h_stdin_write)
+            _k32.CloseHandle(h_stdout_read)
+            raise
+        finally:
+            _k32.DeleteProcThreadAttributeList(attr_ptr)
+
+    def is_alive(self) -> bool:
+        if self.closed or not self.h_process:
+            return False
+        code = wintypes.DWORD(0)
+        if not _k32.GetExitCodeProcess(wintypes.HANDLE(self.h_process), ctypes.byref(code)):
+            return False
+        return code.value == 259  # STILL_ACTIVE
+
+    def exit_code(self) -> Optional[int]:
+        if not self.h_process:
+            return None
+        code = wintypes.DWORD(0)
+        if not _k32.GetExitCodeProcess(wintypes.HANDLE(self.h_process), ctypes.byref(code)):
+            return None
+        return None if code.value == 259 else int(code.value)
+
+    def write_input(self, text: str) -> None:
+        if self.closed or not self.h_stdin_write or not text:
+            return
+        raw = text.encode("utf-8")
+        with self._io_lock:
+            if self.closed or not self.h_stdin_write:
+                return
+            written = wintypes.DWORD(0)
+            total = 0
+            while total < len(raw):
+                chunk = raw[total:]
+                ok = _k32.WriteFile(
+                    wintypes.HANDLE(self.h_stdin_write),
+                    chunk,
+                    len(chunk),
+                    ctypes.byref(written),
+                    None,
+                )
+                if not ok or written.value == 0:
+                    break
+                total += written.value
+
+    def resize(self, cols: int, rows: int) -> None:
+        if self.closed or not self.h_pc:
+            return
+        c = max(20, min(400, int(cols or 120)))
+        r = max(5, min(150, int(rows or 30)))
+        with self._io_lock:
+            if self.closed or not self.h_pc:
+                return
+            self.cols = c
+            self.rows = r
+            _k32.ResizePseudoConsole(wintypes.HANDLE(self.h_pc), _COORD(c, r))
+
+    def read_loop(self, on_output: Callable[[str], None], stop_event: threading.Event) -> None:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        buf = ctypes.create_string_buffer(4096)
+        bytes_read = wintypes.DWORD(0)
+        try:
+            while not stop_event.is_set() and not self.closed and self.h_stdout_read:
+                ok = _k32.ReadFile(
+                    wintypes.HANDLE(self.h_stdout_read),
+                    buf,
+                    len(buf),
+                    ctypes.byref(bytes_read),
+                    None,
+                )
+                if not ok or bytes_read.value == 0:
+                    break
+                text = decoder.decode(buf.raw[:bytes_read.value], final=False)
+                if text:
+                    on_output(text)
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                on_output(tail)
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        with self._io_lock:
+            if self.closed:
+                return
+            self.closed = True
+            h_proc = self.h_process
+            h_pc = self.h_pc
+            h_in = self.h_stdin_write
+            h_out = self.h_stdout_read
+            self.h_process = None
+            self.h_pc = None
+            self.h_stdin_write = None
+            self.h_stdout_read = None
+        if h_proc:
+            try:
+                _k32.TerminateProcess(wintypes.HANDLE(h_proc), 0)
+                _k32.WaitForSingleObject(wintypes.HANDLE(h_proc), 500)
+            except Exception:
+                pass
+        if h_pc:
+            try:
+                _k32.ClosePseudoConsole(wintypes.HANDLE(h_pc))
+            except Exception:
+                pass
+        for handle in (h_in, h_out, h_proc):
+            if handle:
+                try:
+                    _k32.CloseHandle(wintypes.HANDLE(handle))
+                except Exception:
+                    pass
+
+
+def close_host_pty_sessions(workspace_root: str = "", session_id: Optional[str] = None) -> int:
+    resolved_root = str(_resolve_coding_project_root(workspace_root)) if workspace_root else ""
+    target_prefix_cf = f"host::{resolved_root}::".casefold() if resolved_root else "host::"
+    to_close: List[HostConPtySession] = []
+    with _HOST_PTY_LOCK:
+        if session_id:
+            key = _host_pty_session_key(resolved_root, session_id)
+            sess = _HOST_PTY_SESSIONS.pop(key, None)
+            if sess is not None:
+                to_close.append(sess)
+        else:
+            for k in [k for k in list(_HOST_PTY_SESSIONS.keys()) if k.casefold().startswith(target_prefix_cf)]:
+                sess = _HOST_PTY_SESSIONS.pop(k, None)
+                if sess is not None:
+                    to_close.append(sess)
+    for sess in to_close:
+        try:
+            sess.close()
+        except Exception:
+            pass
+    return len(to_close)
+
+
+def _start_warm_shell_worker(
+    pipe_client: SupervisorPipeClient,
+    workspace_root: str,
+    session_id: str,
+    *,
+    use_pty: bool = True,
+    cols: int = 120,
+    rows: int = 30,
+) -> Dict[str, Any]:
+    if use_pty:
+        ps_init = _build_pty_powershell_init_script(workspace_root)
+        encoded_init = base64.b64encode(ps_init.encode("utf-16-le")).decode("ascii")
+        shell_cmd = f"powershell.exe -NoLogo -NoProfile -NoExit -ExecutionPolicy Bypass -EncodedCommand {encoded_init}"
+    else:
+        shell_cmd = "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command -"
+    cmd_digest = hashlib.sha256(shell_cmd.encode("utf-8")).hexdigest()
+    run_id = f"warm-{uuid.uuid4().hex[:12]}"
+    grant_res = pipe_client.send_request({
+        "operation": "ISSUE_EXECUTION_GRANT",
+        "runId": run_id,
+        "workspaceRoot": workspace_root,
+        "approvedSnapshotDigest": cmd_digest,
+        "planDigest": cmd_digest,
+        "command": shell_cmd,
+        "commandDigest": cmd_digest,
+        "taskId": f"warm-shell-{int(time.time() * 1000)}",
+        "sessionId": session_id,
+        "executionKind": "PERSISTENT_SERVICE",
+        "ttlSeconds": 3600,
+    })
+    if not grant_res.get("granted"):
+        raise RuntimeError(grant_res.get("reason", "Failed to issue warm shell execution grant."))
+    grant_id = grant_res.get("grantId")
+    consume_res = pipe_client.send_request({
+        "operation": "CONSUME_EXECUTION_GRANT",
+        "grantId": grant_id,
+        "runId": run_id,
+        "workspaceRoot": workspace_root,
+        "approvedSnapshotDigest": cmd_digest,
+        "planDigest": cmd_digest,
+        "sessionId": session_id,
+    })
+    if not consume_res.get("consumed"):
+        raise RuntimeError(consume_res.get("reason", "Failed to consume warm shell execution grant."))
+    alloc_res = pipe_client.send_request({
+        "operation": "ALLOCATE_WORKER",
+        "runId": run_id,
+        "grantId": grant_id,
+        "workspaceRoot": workspace_root,
+        "sessionId": session_id,
+    })
+    worker_id = alloc_res.get("workerId")
+    if not worker_id:
+        raise RuntimeError(alloc_res.get("error", "Failed to allocate warm shell worker."))
+    pipe_client.send_request({
+        "operation": "OBSERVE_EFFECTIVE_ISOLATION",
+        "workerId": worker_id,
+        "isSyntheticTest": False,
+    })
+    exec_payload: Dict[str, Any] = {
+        "operation": "EXECUTE_APPROVED_OPERATION",
+        "workerId": worker_id,
+        "command": shell_cmd,
+        "commandLine": shell_cmd,
+        "commandDigest": cmd_digest,
+        "workspaceRoot": workspace_root,
+        "sessionId": session_id,
+        "executionKind": "PERSISTENT_SERVICE",
+        "timeoutMs": 30000,
+        "launchContainedProcess": True,
+    }
+    if use_pty:
+        exec_payload["usePty"] = True
+        exec_payload["cols"] = max(20, min(400, int(cols or 120)))
+        exec_payload["rows"] = max(5, min(150, int(rows or 30)))
+    exec_res = pipe_client.send_request(exec_payload, timeout_ms=35000)
+    if not exec_res.get("ok"):
+        try:
+            _release_warm_worker(pipe_client, worker_id, "warm_shell_start_failed")
+        except Exception:
+            pass
+        raise RuntimeError(exec_res.get("reason") or exec_res.get("error") or "Failed to launch warm PowerShell worker.")
+
+    stdout_offset = 0
+    stderr_offset = 0
+    if not use_pty:
+        escaped_root = workspace_root.replace("'", "''")
+        init_marker = f"__AGY_WARM_READY_{uuid.uuid4().hex[:8]}__"
+        init_block = (
+            f"$global:__agy_root = '{escaped_root}'; "
+            f"[System.IO.Directory]::SetCurrentDirectory('{escaped_root}'); "
+            f"New-PSDrive -Name AGYWS -PSProvider FileSystem -Root '{escaped_root}' -Scope Global -ErrorAction SilentlyContinue | Out-Null; "
+            f"Set-Location AGYWS:\\; "
+            f"Remove-Item alias:pwd -Force -ErrorAction SilentlyContinue; "
+            f"function global:pwd {{ [PSCustomObject]@{{ Path = (Get-Location).ProviderPath }} }}; "
+            f"[Console]::Out.WriteLine('{init_marker}')"
+        )
+        pipe_client.send_request({
+            "operation": "WRITE_WORKER_STDIN",
+            "workerId": worker_id,
+            "sessionId": session_id,
+            "workspaceRoot": workspace_root,
+            "input": init_block,
+            "appendNewline": True,
+        })
+        init_acc = ""
+        init_deadline = time.monotonic() + 18.0
+        while time.monotonic() < init_deadline:
+            read_res = pipe_client.send_request({
+                "operation": "READ_WORKER_OUTPUT",
+                "workerId": worker_id,
+                "sessionId": session_id,
+                "workspaceRoot": workspace_root,
+                "stdoutOffset": stdout_offset,
+                "stderrOffset": stderr_offset,
+                "waitMs": 250,
+            })
+            delta_out = str(read_res.get("stdout") or "")
+            if delta_out:
+                init_acc += delta_out
+            stdout_offset = int(read_res.get("nextStdoutOffset", stdout_offset + len(delta_out)))
+            stderr_offset = int(read_res.get("nextStderrOffset", stderr_offset))
+            if init_marker in init_acc:
+                break
+            if not read_res.get("isAlive"):
+                break
+    return {
+        "workerId": worker_id,
+        "workerPid": exec_res.get("workerPid"),
+        "workspaceRoot": workspace_root,
+        "sessionId": session_id,
+        "usePty": use_pty,
+        "cwd": workspace_root,
+        "stdoutOffset": stdout_offset,
+        "stderrOffset": stderr_offset,
+    }
+
+
+_WARM_SHELL_PREWARM_EVENTS: Dict[str, threading.Event] = {}
+
+
+def _is_within_workspace_root(candidate_path: Path, workspace_root_path: Path) -> bool:
+    try:
+        cand_resolved = candidate_path.resolve()
+        root_resolved = workspace_root_path.resolve()
+        return cand_resolved == root_resolved or root_resolved in cand_resolved.parents
+    except Exception:
+        return False
+
+
+def _check_cd_workspace_boundary(command: str, current_cwd: str, resolved_root: str) -> Optional[str]:
+    """Return an error string if a standalone cd/chdir/set-location command tries to escape resolved_root."""
+    m = re.match(r"^\s*(?:cd|chdir|set-location|sl)\b(.*)$", command, re.IGNORECASE)
+    if not m:
+        return None
+    raw_arg = m.group(1).strip()
+    if not raw_arg or raw_arg.startswith("-"):
+        return None
+    if raw_arg.startswith(("'", '"')) and raw_arg.endswith(("'", '"')) and len(raw_arg) >= 2:
+        raw_arg = raw_arg[1:-1].strip()
+    if raw_arg in ("~", "\\", "/"):
+        return None
+    root_path = Path(resolved_root).resolve()
+    base_path = Path(current_cwd).resolve() if current_cwd else root_path
+    target = Path(raw_arg) if Path(raw_arg).is_absolute() else (base_path / raw_arg)
+    if not _is_within_workspace_root(target, root_path):
+        return f"cd: Cannot navigate outside the attached workspace root ({resolved_root})."
+    return None
+
+
+def prewarm_warm_shell_async(
+    workspace_root: str,
+    session_id: str = "warm-shell",
+    *,
+    use_pty: bool = True,
+    cols: int = 120,
+    rows: int = 30,
+) -> None:
+    """Asynchronously pre-warm a per-tab AppContainer PowerShell worker on attach."""
+    if sys.platform != "win32" or not workspace_root:
+        return
+    try:
+        resolved_root = str(_resolve_coding_project_root(workspace_root))
+    except Exception:
+        return
+
+    sid = str(session_id or "warm-shell").strip() or "warm-shell"
+    session_key = _warm_session_key(resolved_root, sid, use_pty=use_pty)
+    with _WARM_SHELL_LOCK:
+        existing = _WARM_SHELL_SESSIONS.get(session_key)
+        cur_state = _WARM_SHELL_STATES.get(session_key, {})
+        if existing and cur_state.get("state") == "READY":
+            return
+        if cur_state.get("state") == "WARMING":
+            return
+        prewarm_event = threading.Event()
+        _WARM_SHELL_PREWARM_EVENTS[session_key] = prewarm_event
+        _WARM_SHELL_STATES[session_key] = {
+            "state": "WARMING",
+            "workerId": None,
+            "workerPid": None,
+            "updatedAt": time.time(),
+        }
+
+    def _bg_prewarm() -> None:
+        session_lock = _get_warm_session_lock(session_key)
+        acquired = session_lock.acquire(timeout=45.0)
+        if not acquired:
+            with _WARM_SHELL_LOCK:
+                _WARM_SHELL_STATES[session_key] = {
+                    "state": "FAILED",
+                    "reason": "Warm session lock timeout during pre-warm.",
+                    "updatedAt": time.time(),
+                }
+                if _WARM_SHELL_PREWARM_EVENTS.get(session_key) is prewarm_event:
+                    _WARM_SHELL_PREWARM_EVENTS.pop(session_key, None)
+            prewarm_event.set()
+            return
+        try:
+            pipe_client, err_res = _acquire_verified_supervisor_client(is_synthetic=False)
+            if err_res is not None or pipe_client is None:
+                with _WARM_SHELL_LOCK:
+                    _WARM_SHELL_STATES[session_key] = {
+                        "state": "FAILED",
+                        "reason": (err_res or {}).get("reason", "Supervisor unavailable"),
+                        "updatedAt": time.time(),
+                    }
+                return
+
+            with _WARM_SHELL_LOCK:
+                session_info = _WARM_SHELL_SESSIONS.get(session_key)
+                if session_info:
+                    status_res = pipe_client.send_request({
+                        "operation": "READ_WORKER_OUTPUT",
+                        "workerId": session_info["workerId"],
+                        "sessionId": session_info["sessionId"],
+                        "workspaceRoot": resolved_root,
+                        "stdoutOffset": session_info.get("stdoutOffset", 0),
+                        "stderrOffset": session_info.get("stderrOffset", 0),
+                    })
+                    if status_res.get("found") and status_res.get("isAlive"):
+                        _WARM_SHELL_STATES[session_key] = {
+                            "state": "READY",
+                            "workerId": session_info["workerId"],
+                            "workerPid": session_info.get("workerPid"),
+                            "updatedAt": time.time(),
+                        }
+                        return
+                    _WARM_SHELL_SESSIONS.pop(session_key, None)
+
+            session_info = _start_warm_shell_worker(
+                pipe_client,
+                resolved_root,
+                sid,
+                use_pty=use_pty,
+                cols=cols,
+                rows=rows,
+            )
+            with _WARM_SHELL_LOCK:
+                _WARM_SHELL_SESSIONS[session_key] = session_info
+                _WARM_SHELL_STATES[session_key] = {
+                    "state": "READY",
+                    "workerId": session_info["workerId"],
+                    "workerPid": session_info.get("workerPid"),
+                    "updatedAt": time.time(),
+                }
+        except Exception as exc:
+            _invalidate_cached_supervisor_pipe()
+            with _WARM_SHELL_LOCK:
+                _WARM_SHELL_STATES[session_key] = {
+                    "state": "FAILED",
+                    "reason": str(exc),
+                    "updatedAt": time.time(),
+                }
+        finally:
+            session_lock.release()
+            with _WARM_SHELL_LOCK:
+                if _WARM_SHELL_PREWARM_EVENTS.get(session_key) is prewarm_event:
+                    _WARM_SHELL_PREWARM_EVENTS.pop(session_key, None)
+            prewarm_event.set()
+
+    threading.Thread(target=_bg_prewarm, name=f"prewarm-{uuid.uuid4().hex[:6]}", daemon=True).start()
+
+
+def _extract_between_markers(text: str, begin_marker: str, end_marker: str) -> tuple[str, bool, str]:
+    start_idx = text.rfind(begin_marker)
+    if start_idx == -1:
+        return "", False, ""
+    after_start = start_idx + len(begin_marker)
+    if after_start < len(text) and text[after_start:after_start + 2] == "\r\n":
+        after_start += 2
+    elif after_start < len(text) and text[after_start:after_start + 1] == "\n":
+        after_start += 1
+    end_idx = text.find(end_marker, after_start)
+    if end_idx == -1:
+        return text[after_start:], False, ""
+    tail_line = text[end_idx + len(end_marker):].splitlines()[0] if end_idx + len(end_marker) < len(text) else ""
+    body = text[after_start:end_idx]
+    if body.endswith("\r\n"):
+        body = body[:-2]
+    elif body.endswith("\n"):
+        body = body[:-1]
+    return body, True, tail_line
+
+
+def execute_warm_shell_command(
+    *,
+    workspace_root: str,
+    command: str,
+    cwd: Optional[str] = None,
+    session_id: str = "warm-shell",
+    timeout_ms: int = 120000,
+    on_chunk: Optional[Callable[[str, str], None]] = None,
+) -> Dict[str, Any]:
+    """Execute a terminal command on the persistent per-workspace AppContainer PowerShell worker."""
+    if sys.platform != "win32":
+        return {
+            "ok": False,
+            "processIsolationGate": "BLOCKED",
+            "hostFallback": "ZERO",
+            "reason": "Warm workspace shell requires Windows native supervisor isolation.",
+            "reasonCode": "PROCESS_ISOLATION_BLOCKED",
+        }
+    resolved_root = str(_resolve_coding_project_root(workspace_root))
+    sid = str(session_id or "warm-shell").strip() or "warm-shell"
+    session_key = _warm_session_key(resolved_root, sid, use_pty=False)
+    started_at = time.monotonic()
+
+    effective_cwd = str(cwd) if (cwd and cwd != ".") else resolved_root
+    cd_boundary_error = _check_cd_workspace_boundary(command, effective_cwd, resolved_root)
+    if cd_boundary_error:
+        if on_chunk is not None:
+            on_chunk("stderr", cd_boundary_error + "\n")
+        return {
+            "ok": False,
+            "exitCode": 1,
+            "stdout": "",
+            "stderr": cd_boundary_error + "\n",
+            "cwd": effective_cwd,
+            "processIsolationGate": "APPCONTAINER_JOB_CONTAINED",
+            "hostFallback": "ZERO",
+            "durationMs": int((time.monotonic() - started_at) * 1000),
+        }
+
+    with _WARM_SHELL_LOCK:
+        in_flight_prewarm = _WARM_SHELL_PREWARM_EVENTS.get(session_key)
+
+    if in_flight_prewarm is not None and not in_flight_prewarm.is_set():
+        in_flight_prewarm.wait(timeout=25.0)
+
+    session_lock = _get_warm_session_lock(session_key)
+    acquired = session_lock.acquire(timeout=25.0)
+    if not acquired:
+        return {
+            "ok": False,
+            "processIsolationGate": "BLOCKED",
+            "hostFallback": "ZERO",
+            "reason": "Warm session access timed out.",
+            "reasonCode": "WARM_SESSION_LOCK_TIMEOUT",
+        }
+    try:
+        pipe_client, err_res = _acquire_verified_supervisor_client(is_synthetic=False)
+        if err_res is not None or pipe_client is None:
+            return err_res or {
+                "ok": False,
+                "processIsolationGate": "BLOCKED",
+                "hostFallback": "ZERO",
+                "reason": "Supervisor pipe unavailable.",
+                "reasonCode": "SUPERVISOR_PIPE_UNAVAILABLE",
+            }
+
+        with _WARM_SHELL_LOCK:
+            session_info = _WARM_SHELL_SESSIONS.get(session_key)
+            reused_worker = session_info is not None
+            if session_info is None:
+                session_info = _start_warm_shell_worker(
+                    pipe_client,
+                    resolved_root,
+                    sid,
+                    use_pty=False,
+                )
+                _WARM_SHELL_SESSIONS[session_key] = session_info
+                _WARM_SHELL_STATES[session_key] = {
+                    "state": "READY",
+                    "workerId": session_info["workerId"],
+                    "workerPid": session_info.get("workerPid"),
+                    "updatedAt": time.time(),
+                }
+
+            worker_id = session_info["workerId"]
+            worker_pid = session_info.get("workerPid")
+            stdout_offset = int(session_info.get("stdoutOffset") or 0)
+            stderr_offset = int(session_info.get("stderrOffset") or 0)
+
+        cmd_id = uuid.uuid4().hex[:10]
+        out_begin = f"__AGY_OUT_BEGIN_{cmd_id}__"
+        out_end = f"__AGY_OUT_END_{cmd_id}__"
+        err_begin = f"__AGY_ERR_BEGIN_{cmd_id}__"
+        err_end = f"__AGY_ERR_END_{cmd_id}__"
+
+        cd_stmt = ""
+        if cwd and cwd != "." and cwd != session_info.get("cwd"):
+            try:
+                candidate = Path(cwd) if Path(cwd).is_absolute() else (Path(resolved_root) / cwd)
+                if candidate.is_dir():
+                    resolved_cand = str(candidate.resolve())
+                    escaped_cwd = resolved_cand.replace("'", "''")
+                    rel = os.path.relpath(resolved_cand, resolved_root)
+                    if rel == ".":
+                        cd_stmt = f"[System.IO.Directory]::SetCurrentDirectory('{escaped_cwd}'); Set-Location AGYWS:\\; "
+                    elif not rel.startswith(".."):
+                        ps_rel = rel.replace("'", "''")
+                        cd_stmt = f"[System.IO.Directory]::SetCurrentDirectory('{escaped_cwd}'); Set-Location 'AGYWS:\\{ps_rel}'; "
+            except Exception:
+                pass
+
+        ps_block = (
+            f"{cd_stmt}"
+            f"$global:__agy_err = $false; $global:LASTEXITCODE = $null; $__prevLoc = (Get-Location).Path; "
+            f"[Console]::Out.WriteLine('{out_begin}'); "
+            f"[Console]::Error.WriteLine('{err_begin}'); "
+            f"try {{ $__out = (& {{ {command} }} | Out-String); if ($__out) {{ [Console]::Out.Write($__out) }} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); $global:__agy_err = $true }}; "
+            f"$__ec = if ($null -ne $LASTEXITCODE) {{ [int]$LASTEXITCODE }} elseif ($global:__agy_err -or (-not $?)) {{ 1 }} else {{ 0 }}; "
+            f"$__curLoc = (Get-Location).Path; "
+            f"$__curReal = if ($__curLoc -like 'AGYWS:\\*') {{ if ($__curLoc.Length -gt 7) {{ Join-Path $global:__agy_root $__curLoc.Substring(7) }} else {{ $global:__agy_root }} }} else {{ $__curLoc }}; "
+            f"$__normRoot = $global:__agy_root.TrimEnd('\\'); "
+            f"if (-not ($__curReal.Equals($__normRoot, [StringComparison]::OrdinalIgnoreCase) -or $__curReal.StartsWith($__normRoot + '\\', [StringComparison]::OrdinalIgnoreCase))) {{ "
+            f"if ($__prevLoc -like 'AGYWS:\\*') {{ Set-Location $__prevLoc }} else {{ Set-Location AGYWS:\\ }}; "
+            f"[Console]::Error.WriteLine(\"cd: Cannot navigate outside the attached workspace root ($global:__agy_root).\"); "
+            f"$__ec = 1 }}; "
+            f"$global:LASTEXITCODE = $null; $global:__agy_err = $false; "
+            f"[Console]::Error.WriteLine('{err_end}'); "
+            f"[Console]::Out.WriteLine('{out_end}:' + $__ec + ':' + (Get-Location).Path)"
+        )
+
+        write_res = pipe_client.send_request({
+            "operation": "WRITE_WORKER_STDIN",
+            "workerId": worker_id,
+            "sessionId": session_info["sessionId"],
+            "workspaceRoot": resolved_root,
+            "input": ps_block,
+            "appendNewline": True,
+        })
+        if not write_res.get("ok"):
+            try:
+                _release_warm_worker(pipe_client, worker_id, "warm_shell_stale_retry")
+            except Exception:
+                pass
+            session_info = _start_warm_shell_worker(
+                pipe_client,
+                resolved_root,
+                sid,
+                use_pty=False,
+            )
+            with _WARM_SHELL_LOCK:
+                _WARM_SHELL_SESSIONS[session_key] = session_info
+                _WARM_SHELL_STATES[session_key] = {
+                    "state": "READY",
+                    "workerId": session_info["workerId"],
+                    "workerPid": session_info.get("workerPid"),
+                    "updatedAt": time.time(),
+                }
+            worker_id = session_info["workerId"]
+            worker_pid = session_info.get("workerPid")
+            stdout_offset = 0
+            stderr_offset = 0
+            reused_worker = False
+            write_res = pipe_client.send_request({
+                "operation": "WRITE_WORKER_STDIN",
+                "workerId": worker_id,
+                "sessionId": session_info["sessionId"],
+                "workspaceRoot": resolved_root,
+                "input": ps_block,
+                "appendNewline": True,
+            })
+        if not write_res.get("ok"):
+            with _WARM_SHELL_LOCK:
+                _WARM_SHELL_SESSIONS.pop(session_key, None)
+                _WARM_SHELL_STATES.pop(session_key, None)
+            _release_warm_worker(pipe_client, worker_id, "warm_shell_stdin_failed")
+            return {
+                "ok": False,
+                "processIsolationGate": "BLOCKED",
+                "hostFallback": "ZERO",
+                "reason": write_res.get("error") or "Failed to write to warm shell stdin.",
+                "reasonCode": "WARM_SHELL_STDIN_FAILED",
+            }
+
+        deadline = time.monotonic() + max(1.0, timeout_ms / 1000.0)
+        raw_stdout_acc = ""
+        raw_stderr_acc = ""
+        stdout_text = ""
+        stderr_text = ""
+        emitted_out_len = 0
+        emitted_err_len = 0
+        done = False
+        exit_code = 0
+        updated_cwd = session_info.get("cwd", resolved_root)
+        while time.monotonic() < deadline:
+            read_res = pipe_client.send_request({
+                "operation": "READ_WORKER_OUTPUT",
+                "workerId": worker_id,
+                "sessionId": session_info["sessionId"],
+                "workspaceRoot": resolved_root,
+                "stdoutOffset": stdout_offset,
+                "stderrOffset": stderr_offset,
+                "waitMs": 250,
+            })
+            delta_raw_out = str(read_res.get("stdout") or "")
+            delta_raw_err = str(read_res.get("stderr") or "")
+            if delta_raw_out:
+                raw_stdout_acc += delta_raw_out
+            if delta_raw_err:
+                raw_stderr_acc += delta_raw_err
+            stdout_offset = int(read_res.get("nextStdoutOffset", stdout_offset + len(delta_raw_out)))
+            stderr_offset = int(read_res.get("nextStderrOffset", stderr_offset + len(delta_raw_err)))
+
+            out_body, out_done, tail = _extract_between_markers(raw_stdout_acc, out_begin, out_end)
+            err_body, _, _ = _extract_between_markers(raw_stderr_acc, err_begin, err_end)
+            stdout_text = _strip_supervisor_bootstrap_lines(out_body)
+            stderr_text = _strip_supervisor_bootstrap_lines(err_body)
+
+            if on_chunk is not None:
+                if len(stdout_text) > emitted_out_len:
+                    on_chunk("stdout", stdout_text[emitted_out_len:])
+                    emitted_out_len = len(stdout_text)
+                if len(stderr_text) > emitted_err_len:
+                    on_chunk("stderr", stderr_text[emitted_err_len:])
+                    emitted_err_len = len(stderr_text)
+
+            if out_done:
+                done = True
+                if tail.startswith(":"):
+                    parts = tail[1:].split(":", 1)
+                    try:
+                        exit_code = int(parts[0])
+                    except ValueError:
+                        exit_code = 0
+                    if len(parts) > 1 and parts[1].strip():
+                        raw_cwd = parts[1].strip()
+                        if raw_cwd.upper().startswith("AGYWS:\\"):
+                            rel_part = raw_cwd[7:].lstrip("\\")
+                            cand_path = Path(resolved_root) / rel_part if rel_part else Path(resolved_root)
+                        else:
+                            cand_path = Path(raw_cwd)
+                        updated_cwd = str(cand_path.resolve()) if _is_within_workspace_root(cand_path, Path(resolved_root)) else resolved_root
+                break
+            if not read_res.get("isAlive"):
+                with _WARM_SHELL_LOCK:
+                    _WARM_SHELL_SESSIONS.pop(session_key, None)
+                    _WARM_SHELL_STATES.pop(session_key, None)
+                exit_code = int(read_res.get("exitCode") or 1)
+                break
+
+        if not done and not stdout_text and not stderr_text:
+            with _WARM_SHELL_LOCK:
+                _WARM_SHELL_SESSIONS.pop(session_key, None)
+                _WARM_SHELL_STATES.pop(session_key, None)
+            _release_warm_worker(pipe_client, worker_id, "warm_shell_timeout")
+            return {
+                "ok": False,
+                "exitCode": 124,
+                "stdout": "",
+                "stderr": "Command timed out in warm sandbox shell.",
+                "processIsolationGate": "APPCONTAINER_JOB_CONTAINED",
+                "hostFallback": "ZERO",
+                "warmShell": True,
+                "reusedWorker": reused_worker,
+            }
+
+        with _WARM_SHELL_LOCK:
+            if session_key in _WARM_SHELL_SESSIONS:
+                _WARM_SHELL_SESSIONS[session_key]["cwd"] = updated_cwd
+                _WARM_SHELL_SESSIONS[session_key]["stdoutOffset"] = stdout_offset
+                _WARM_SHELL_SESSIONS[session_key]["stderrOffset"] = stderr_offset
+
+        latency_ms = round((time.monotonic() - started_at) * 1000.0, 2)
+        return {
+            "ok": exit_code == 0,
+            "exitCode": exit_code,
+            "actualExitCode": exit_code,
+            "stdout": stdout_text,
+            "stderr": stderr_text,
+            "rawStdout": stdout_text,
+            "rawStderr": stderr_text,
+            "cwd": updated_cwd,
+            "workerId": worker_id,
+            "workerPid": worker_pid,
+            "warmShell": True,
+            "reusedWorker": reused_worker,
+            "latencyMs": latency_ms,
+            "processIsolationGate": "APPCONTAINER_JOB_CONTAINED",
+            "hostFallback": "ZERO",
+        }
+    except Exception as exc:
+        _invalidate_cached_supervisor_pipe()
+        return {
+            "ok": False,
+            "processIsolationGate": "BLOCKED",
+            "hostFallback": "ZERO",
+            "reason": f"Warm shell execution error: {str(exc)}",
+            "reasonCode": "WARM_SHELL_EXCEPTION",
+        }
+    finally:
+        session_lock.release()
+
+
+def close_warm_shell(workspace_root: str, reason: str = "terminal_closed", session_id: Optional[str] = None, close_worker: bool = True) -> Dict[str, Any]:
+    """Terminate and release the persistent warm shell worker for a workspace or specific tab session."""
+    resolved_root = str(_resolve_coding_project_root(workspace_root)) if workspace_root else ""
+    if session_id and not close_worker:
+        return {"ok": True, "closed": False, "sessionId": session_id, "reason": "Tab closed; worker retained."}
+
+    host_closed = close_host_pty_sessions(resolved_root, session_id=session_id)
+    sessions_to_close: List[Dict[str, Any]] = []
+    with _WARM_SHELL_LOCK:
+        if session_id:
+            for pty_flag in (True, False):
+                session_key = _warm_session_key(resolved_root, session_id, use_pty=pty_flag)
+                info = _WARM_SHELL_SESSIONS.pop(session_key, None)
+                _WARM_SHELL_STATES.pop(session_key, None)
+                if info:
+                    sessions_to_close.append(info)
+        else:
+            prefix = f"{resolved_root}::"
+            matching_keys = [k for k in list(_WARM_SHELL_SESSIONS.keys()) if k.startswith(prefix)]
+            for k in matching_keys:
+                info = _WARM_SHELL_SESSIONS.pop(k, None)
+                _WARM_SHELL_STATES.pop(k, None)
+                if info:
+                    sessions_to_close.append(info)
+    if not sessions_to_close:
+        return {"ok": True, "closed": host_closed > 0, "hostClosed": host_closed, "reason": "Host PTY closed." if host_closed > 0 else "No active warm shell for workspace."}
+    try:
+        pipe_client, err_res = _acquire_verified_supervisor_client(is_synthetic=False)
+        if err_res is not None or pipe_client is None:
+            return err_res or {"ok": False, "reason": "Supervisor pipe unavailable."}
+        last_rel: Dict[str, Any] = {}
+        closed_ids: List[str] = []
+        for info in sessions_to_close:
+            last_rel = _release_warm_worker(pipe_client, info["workerId"], reason)
+            closed_ids.append(info["workerId"])
+        return {"ok": True, "closed": True, "workerId": closed_ids[0], "workerIds": closed_ids, **last_rel}
+    except Exception as exc:
+        _invalidate_cached_supervisor_pipe()
+        return {"ok": False, "reason": f"Failed to close warm shell: {exc}"}
+
+
+def close_idle_project_warm_shells(workspace_root: str) -> Dict[str, Any]:
+    resolved_root = str(Path(workspace_root).resolve())
+    closed_host_ptys = close_host_pty_sessions(resolved_root)
+    prefix_cf = f"{resolved_root}::".casefold()
+    session_ids = set()
+    with _WARM_SHELL_LOCK:
+        keys = [
+            key for key in (*_WARM_SHELL_SESSIONS.keys(), *_WARM_SHELL_PREWARM_EVENTS.keys())
+            if key.casefold().startswith(prefix_cf)
+        ]
+    for key in keys:
+        parts = key[len(prefix_cf):].split("::", 1)
+        if len(parts) == 2 and parts[1]:
+            session_ids.add(parts[1])
+
+    closed_sessions = []
+    for session_id in sorted(session_ids):
+        locks = [
+            _get_warm_session_lock(_warm_session_key(resolved_root, session_id, use_pty=True)),
+            _get_warm_session_lock(_warm_session_key(resolved_root, session_id, use_pty=False)),
+        ]
+        acquired = []
+        for lock in locks:
+            if not lock.acquire(blocking=False):
+                for held_lock in reversed(acquired):
+                    held_lock.release()
+                acquired = []
+                break
+            acquired.append(lock)
+        if len(acquired) == len(locks):
+            try:
+                result = close_warm_shell(
+                    resolved_root,
+                    reason="project_removed",
+                    session_id=session_id,
+                    close_worker=True,
+                )
+                if result.get("closed"):
+                    closed_sessions.append(session_id)
+            except Exception:
+                pass
+            finally:
+                for lock in reversed(acquired):
+                    lock.release()
+        else:
+            with _WARM_SHELL_LOCK:
+                for use_pty_flag in (True, False):
+                    skey = _warm_session_key(resolved_root, session_id, use_pty=use_pty_flag)
+                    _WARM_SHELL_SESSIONS.pop(skey, None)
+                    _WARM_SHELL_STATES.pop(skey, None)
+                    ev = _WARM_SHELL_PREWARM_EVENTS.pop(skey, None)
+                    if ev is not None:
+                        ev.set()
+            closed_sessions.append(session_id)
+    return {"ok": True, "closedHostPtys": closed_host_ptys, "closedSessions": closed_sessions}
+
+
+@app.get("/api/coding/terminal/status")
+def terminal_status_endpoint(workspaceRoot: str = "", sessionId: str = "warm-shell") -> Dict[str, Any]:
+    """Return current pre-warm state (WARMING | READY | FAILED | IDLE) for a workspace tab."""
+    if sys.platform != "win32":
+        return {"ok": True, "state": "IDLE", "workerId": None, "workerPid": None}
+    resolved_root = str(_resolve_coding_project_root(workspaceRoot)) if workspaceRoot else ""
+    session_key = _warm_session_key(resolved_root, sessionId)
+    with _WARM_SHELL_LOCK:
+        session_info = _WARM_SHELL_SESSIONS.get(session_key)
+        state_info = _WARM_SHELL_STATES.get(session_key, {})
+        if session_info and state_info.get("state") == "READY":
+            return {
+                "ok": True,
+                "state": "READY",
+                "workerId": session_info.get("workerId"),
+                "workerPid": session_info.get("workerPid"),
+            }
+        return {
+            "ok": True,
+            "state": state_info.get("state", "IDLE"),
+            "workerId": state_info.get("workerId"),
+            "workerPid": state_info.get("workerPid"),
+            "reason": state_info.get("reason"),
+        }
+
+
+@app.post("/api/coding/terminal/exec")
+def terminal_exec_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
+    workspace_root = str(payload.get("workspaceRoot") or payload.get("projectRoot") or "").strip()
+    command = str(payload.get("command") or "").strip()
+    cwd = payload.get("cwd")
+    session_id = str(payload.get("sessionId") or "warm-shell")
+    timeout_ms = int(payload.get("timeoutMs") or 120000)
+    if not workspace_root or not command:
+        return {"ok": False, "reason": "workspaceRoot and command are required.", "hostFallback": "ZERO"}
+    return execute_warm_shell_command(
+        workspace_root=workspace_root,
+        command=command,
+        cwd=str(cwd) if cwd else None,
+        session_id=session_id,
+        timeout_ms=timeout_ms,
+    )
+
+
+@app.post("/api/coding/terminal/stream")
+def terminal_stream_endpoint(payload: Dict[str, Any]) -> StreamingResponse:
+    workspace_root = str(payload.get("workspaceRoot") or payload.get("projectRoot") or "").strip()
+    command = str(payload.get("command") or "").strip()
+    cwd = payload.get("cwd")
+    session_id = str(payload.get("sessionId") or "warm-shell")
+    timeout_ms = int(payload.get("timeoutMs") or 120000)
+
+    def _event_stream():
+        if not workspace_root or not command:
+            yield json.dumps({"type": "done", "ok": False, "reason": "workspaceRoot and command are required.", "hostFallback": "ZERO"}) + "\n"
+            return
+        chunk_queue: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
+
+        def _on_chunk(stream_name: str, data: str) -> None:
+            if data:
+                chunk_queue.put({"type": stream_name, "data": data})
+
+        def _runner() -> None:
+            try:
+                res = execute_warm_shell_command(
+                    workspace_root=workspace_root,
+                    command=command,
+                    cwd=str(cwd) if cwd else None,
+                    session_id=session_id,
+                    timeout_ms=timeout_ms,
+                    on_chunk=_on_chunk,
+                )
+                chunk_queue.put({"type": "done", **res})
+            except Exception as exc:
+                chunk_queue.put({"type": "done", "ok": False, "reason": str(exc), "hostFallback": "ZERO"})
+            finally:
+                chunk_queue.put(None)
+
+        threading.Thread(target=_runner, name=f"term-stream-{uuid.uuid4().hex[:6]}", daemon=True).start()
+        while True:
+            item = chunk_queue.get()
+            if item is None:
+                break
+            yield json.dumps(item) + "\n"
+
+    return StreamingResponse(_event_stream(), media_type="application/x-ndjson")
+
+
+@app.post("/api/coding/terminal/interrupt")
+def terminal_interrupt_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
+    workspace_root = str(payload.get("workspaceRoot") or payload.get("projectRoot") or "").strip()
+    session_id = str(payload.get("sessionId") or "").strip() or None
+    return close_warm_shell(workspace_root, reason="user_interrupt", session_id=session_id, close_worker=True)
+
+
+@app.post("/api/coding/terminal/close")
+def terminal_close_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
+    workspace_root = str(payload.get("workspaceRoot") or payload.get("projectRoot") or "").strip()
+    session_id = str(payload.get("sessionId") or "").strip() or None
+    close_worker = bool(payload.get("closeWorker", session_id is None))
+    return close_warm_shell(workspace_root, reason="workspace_detached_or_closed", session_id=session_id, close_worker=close_worker)
+
+
+@app.websocket("/ws/coding/terminal")
+async def terminal_websocket_endpoint(websocket: WebSocket) -> None:
+    """Persistent bidirectional WebSocket for streaming ConPTY PowerShell terminal I/O (sandbox default or opt-in host)."""
+    origin = websocket.headers.get("origin")
+    if origin is not None and origin not in TRUSTED_RENDERER_ORIGINS:
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    workspace_root = str(websocket.query_params.get("workspaceRoot") or "").strip()
+    session_id = str(websocket.query_params.get("sessionId") or "warm-shell").strip() or "warm-shell"
+    mode = str(websocket.query_params.get("mode") or "sandbox").strip().lower() or "sandbox"
+    if mode not in ("sandbox", "host"):
+        await websocket.send_json({"type": "error", "reason": f"Invalid terminal mode: {mode}", "hostFallback": "ZERO"})
+        await websocket.close(code=1008)
+        return
+    if mode == "host" and (not origin or origin not in TRUSTED_RENDERER_ORIGINS):
+        await websocket.send_json({
+            "type": "error",
+            "reason": "Host shell mode is strictly opt-in for trusted local UI origins.",
+            "hostFallback": "ZERO",
+        })
+        await websocket.close(code=1008)
+        return
+    try:
+        cols = max(20, min(400, int(websocket.query_params.get("cols") or 120)))
+    except (TypeError, ValueError):
+        cols = 120
+    try:
+        rows = max(5, min(150, int(websocket.query_params.get("rows") or 30)))
+    except (TypeError, ValueError):
+        rows = 30
+    if not workspace_root:
+        await websocket.send_json({"type": "error", "reason": "workspaceRoot is required.", "hostFallback": "ZERO"})
+        await websocket.close(code=1008)
+        return
+
+    resolved_root = str(await asyncio.to_thread(_resolve_coding_project_root, workspace_root))
+    session_key = _host_pty_session_key(resolved_root, session_id) if mode == "host" else _warm_session_key(resolved_root, session_id, use_pty=True)
+    loop = asyncio.get_running_loop()
+    owned_host_session: Optional[HostConPtySession] = None
+
+    def _close_owned_host_session() -> None:
+        nonlocal owned_host_session
+        target = owned_host_session
+        owned_host_session = None
+        if target is None:
+            return
+        with _HOST_PTY_LOCK:
+            if _HOST_PTY_SESSIONS.get(session_key) is target:
+                _HOST_PTY_SESSIONS.pop(session_key, None)
+        target.close()
+
+    def _ensure_ready() -> Dict[str, Any]:
+        nonlocal owned_host_session
+        if sys.platform != "win32":
+            return {"ok": False, "state": "FAILED", "mode": mode, "reason": "Windows ConPTY required.", "hostFallback": "ZERO"}
+        if mode == "host":
+            with _HOST_PTY_LOCK:
+                stale_existing = _HOST_PTY_SESSIONS.pop(session_key, None)
+            if stale_existing is not None:
+                stale_existing.close()
+            created = HostConPtySession(resolved_root, session_id, cols=cols, rows=rows)
+            with _HOST_PTY_LOCK:
+                _HOST_PTY_SESSIONS[session_key] = created
+            owned_host_session = created
+            host_pid = created.pid
+            return {
+                "ok": True,
+                "state": "READY",
+                "mode": "host",
+                "cwd": resolved_root,
+                "workerId": None,
+                "workerPid": host_pid,
+                "usePty": True,
+                "processIsolationGate": "HOST_OPT_IN",
+                "hostFallback": "MANUAL_OPT_IN",
+                "reason": None,
+            }
+        prewarm_warm_shell_async(resolved_root, session_id=session_id, use_pty=True, cols=cols, rows=rows)
+        with _WARM_SHELL_LOCK:
+            ev = _WARM_SHELL_PREWARM_EVENTS.get(session_key)
+        if ev is not None and not ev.is_set():
+            ev.wait(timeout=45.0)
+        with _WARM_SHELL_LOCK:
+            sess = _WARM_SHELL_SESSIONS.get(session_key)
+            st = _WARM_SHELL_STATES.get(session_key, {})
+            return {
+                "ok": sess is not None,
+                "state": "READY" if sess is not None else st.get("state", "FAILED"),
+                "mode": "sandbox",
+                "cwd": (sess or {}).get("cwd") or resolved_root,
+                "workerId": (sess or {}).get("workerId"),
+                "workerPid": (sess or {}).get("workerPid"),
+                "usePty": bool((sess or {}).get("usePty", True)),
+                "processIsolationGate": "APPCONTAINER_JOB_CONTAINED" if sess is not None else "BLOCKED",
+                "hostFallback": "ZERO",
+                "reason": st.get("reason"),
+            }
+
+    send_queue: "asyncio.Queue[Optional[Dict[str, Any]]]" = asyncio.Queue()
+    write_queue: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
+    stop_event = threading.Event()
+    reader_thread: Optional[threading.Thread] = None
+    writer_thread: Optional[threading.Thread] = None
+
+    async def _sender_loop() -> None:
+        while True:
+            msg = await send_queue.get()
+            if msg is None:
+                break
+            try:
+                await websocket.send_json(msg)
+            except WebSocketDisconnect:
+                break
+            except Exception:
+                break
+
+    def _start_host_io_threads(host_sess: HostConPtySession) -> Tuple[threading.Thread, threading.Thread]:
+        def _host_reader_loop() -> None:
+            try:
+                def _on_out(chunk: str) -> None:
+                    if chunk and not stop_event.is_set():
+                        loop.call_soon_threadsafe(
+                            send_queue.put_nowait,
+                            {"type": "output", "data": chunk},
+                        )
+
+                host_sess.read_loop(_on_out, stop_event)
+                if not stop_event.is_set():
+                    ec = host_sess.exit_code()
+                    with _HOST_PTY_LOCK:
+                        if _HOST_PTY_SESSIONS.get(session_key) is host_sess:
+                            _HOST_PTY_SESSIONS.pop(session_key, None)
+                    loop.call_soon_threadsafe(
+                        send_queue.put_nowait,
+                        {"type": "exit", "exitCode": ec},
+                    )
+            finally:
+                stop_event.set()
+
+        def _host_writer_loop() -> None:
+            try:
+                while not stop_event.is_set():
+                    item = write_queue.get()
+                    if item is None:
+                        break
+                    if host_sess.closed:
+                        break
+                    op = item.get("op")
+                    if op == "input":
+                        buf = [str(item.get("data") or "")]
+                        while True:
+                            try:
+                                nxt = write_queue.get_nowait()
+                            except queue.Empty:
+                                break
+                            if nxt is None:
+                                write_queue.put_nowait(None)
+                                break
+                            if nxt.get("op") == "input":
+                                buf.append(str(nxt.get("data") or ""))
+                            else:
+                                write_queue.put_nowait(nxt)
+                                break
+                        payload_str = "".join(buf)
+                        if payload_str:
+                            host_sess.write_input(payload_str)
+                    elif op == "resize":
+                        host_sess.resize(int(item.get("cols") or 120), int(item.get("rows") or 30))
+            except Exception:
+                pass
+
+        rt = threading.Thread(target=_host_reader_loop, name=f"host-pty-read-{session_id[:12]}", daemon=True)
+        wt = threading.Thread(target=_host_writer_loop, name=f"host-pty-write-{session_id[:12]}", daemon=True)
+        rt.start()
+        wt.start()
+        return rt, wt
+
+    def _start_pty_io_threads(worker_id: str) -> Tuple[threading.Thread, threading.Thread]:
+        def _reader_loop() -> None:
+            stdout_offset = 0
+            stderr_offset = 0
+            try:
+                pipe_client, err_res = _acquire_verified_supervisor_client(is_synthetic=False)
+                if err_res is not None or pipe_client is None:
+                    loop.call_soon_threadsafe(
+                        send_queue.put_nowait,
+                        {"type": "error", "reason": (err_res or {}).get("reason", "Supervisor unavailable."), "hostFallback": "ZERO"},
+                    )
+                    return
+                while not stop_event.is_set():
+                    try:
+                        read_res = pipe_client.send_request({
+                            "operation": "READ_WORKER_OUTPUT",
+                            "workerId": worker_id,
+                            "sessionId": session_id,
+                            "workspaceRoot": resolved_root,
+                            "stdoutOffset": stdout_offset,
+                            "stderrOffset": stderr_offset,
+                            "waitMs": 250,
+                        }, timeout_ms=5000)
+                    except Exception as exc:
+                        _invalidate_cached_supervisor_pipe()
+                        if not stop_event.is_set():
+                            loop.call_soon_threadsafe(
+                                send_queue.put_nowait,
+                                {"type": "error", "reason": f"Terminal output stream error: {exc}", "hostFallback": "ZERO"},
+                            )
+                        break
+
+                    delta_out = str(read_res.get("stdout") or "")
+                    delta_err = str(read_res.get("stderr") or "")
+                    stdout_offset = int(read_res.get("nextStdoutOffset", stdout_offset + len(delta_out)))
+                    stderr_offset = int(read_res.get("nextStderrOffset", stderr_offset + len(delta_err)))
+
+                    chunk = _strip_supervisor_bootstrap_lines(delta_out + delta_err)
+                    if chunk:
+                        loop.call_soon_threadsafe(
+                            send_queue.put_nowait,
+                            {"type": "output", "data": chunk},
+                        )
+
+                    if not read_res.get("found") or not read_res.get("isAlive"):
+                        if not stop_event.is_set():
+                            with _WARM_SHELL_LOCK:
+                                _WARM_SHELL_SESSIONS.pop(session_key, None)
+                                _WARM_SHELL_STATES.pop(session_key, None)
+                            loop.call_soon_threadsafe(
+                                send_queue.put_nowait,
+                                {"type": "exit", "exitCode": read_res.get("exitCode")},
+                            )
+                        break
+            finally:
+                stop_event.set()
+
+        def _writer_loop() -> None:
+            pipe_client = None
+            try:
+                pipe_client, err_res = _acquire_verified_supervisor_client(is_synthetic=False)
+                if err_res is not None or pipe_client is None:
+                    return
+                while not stop_event.is_set():
+                    item = write_queue.get()
+                    if item is None:
+                        break
+                    op = item.get("op")
+                    if op == "input":
+                        buf = [str(item.get("data") or "")]
+                        # Coalesce consecutive raw input frames already waiting in queue
+                        while True:
+                            try:
+                                nxt = write_queue.get_nowait()
+                            except queue.Empty:
+                                break
+                            if nxt is None:
+                                write_queue.put_nowait(None)
+                                break
+                            if nxt.get("op") == "input":
+                                buf.append(str(nxt.get("data") or ""))
+                            else:
+                                write_queue.put_nowait(nxt)
+                                break
+                        payload_str = "".join(buf)
+                        if payload_str:
+                            try:
+                                pipe_client.send_request({
+                                    "operation": "WRITE_WORKER_STDIN",
+                                    "workerId": worker_id,
+                                    "sessionId": session_id,
+                                    "workspaceRoot": resolved_root,
+                                    "input": payload_str,
+                                    "appendNewline": False,
+                                })
+                            except Exception:
+                                _invalidate_cached_supervisor_pipe()
+                                break
+                    elif op == "resize":
+                        try:
+                            pipe_client.send_request({
+                                "operation": "RESIZE_WORKER_PTY",
+                                "workerId": worker_id,
+                                "sessionId": session_id,
+                                "workspaceRoot": resolved_root,
+                                "cols": int(item.get("cols") or 120),
+                                "rows": int(item.get("rows") or 30),
+                            })
+                        except Exception:
+                            _invalidate_cached_supervisor_pipe()
+                            break
+            except Exception:
+                pass
+
+        rt = threading.Thread(target=_reader_loop, name=f"pty-read-{session_id[:12]}", daemon=True)
+        wt = threading.Thread(target=_writer_loop, name=f"pty-write-{session_id[:12]}", daemon=True)
+        rt.start()
+        wt.start()
+        return rt, wt
+
+    sender_task: Optional[asyncio.Task[None]] = None
+    try:
+        ready_info = await asyncio.to_thread(_ensure_ready)
+        await websocket.send_json({
+            "type": "ready",
+            "workspaceRoot": resolved_root,
+            "sessionId": session_id,
+            **ready_info,
+        })
+        sender_task = asyncio.create_task(_sender_loop())
+        if mode == "host" and ready_info.get("ok") and owned_host_session is not None:
+            reader_thread, writer_thread = _start_host_io_threads(owned_host_session)
+        else:
+            active_worker_id = ready_info.get("workerId")
+            if ready_info.get("ok") and active_worker_id:
+                reader_thread, writer_thread = _start_pty_io_threads(str(active_worker_id))
+
+        while True:
+            raw_msg = await websocket.receive_text()
+            try:
+                frame = json.loads(raw_msg)
+            except Exception:
+                continue
+            msg_type = str(frame.get("type") or "").lower()
+            if msg_type == "ping":
+                await send_queue.put({"type": "pong"})
+            elif msg_type == "input":
+                data = frame.get("data")
+                if isinstance(data, str) and data:
+                    write_queue.put_nowait({"op": "input", "data": data})
+            elif msg_type == "resize":
+                try:
+                    new_cols = max(20, min(400, int(frame.get("cols") or 120)))
+                    new_rows = max(5, min(150, int(frame.get("rows") or 30)))
+                except (TypeError, ValueError):
+                    continue
+                write_queue.put_nowait({"op": "resize", "cols": new_cols, "rows": new_rows})
+            elif msg_type == "interrupt":
+                if frame.get("killWorker"):
+                    stop_event.set()
+                    write_queue.put_nowait(None)
+                    if mode == "host":
+                        await asyncio.to_thread(_close_owned_host_session)
+                    else:
+                        await asyncio.to_thread(close_warm_shell, resolved_root, "user_interrupt", session_id, True)
+                    await send_queue.put({"type": "interrupted"})
+                else:
+                    write_queue.put_nowait({"op": "input", "data": "\x03"})
+                    await send_queue.put({"type": "interrupted"})
+            elif msg_type == "close":
+                close_worker = bool(frame.get("closeWorker", False))
+                stop_event.set()
+                write_queue.put_nowait(None)
+                if mode == "host":
+                    await asyncio.to_thread(_close_owned_host_session)
+                else:
+                    await asyncio.to_thread(close_warm_shell, resolved_root, "tab_closed", session_id, close_worker)
+                break
+            elif msg_type in ("stdin", "exec"):
+                if mode == "host":
+                    await send_queue.put({
+                        "type": "error",
+                        "reason": "AI/RPC exec frames are forbidden on opt-in host terminal tabs.",
+                        "hostFallback": "ZERO",
+                    })
+                    continue
+                cmd = str(frame.get("command") or "").strip()
+                req_id = str(frame.get("requestId") or uuid.uuid4().hex[:8])
+                cwd = frame.get("cwd")
+                timeout_ms = int(frame.get("timeoutMs") or 120000)
+                if not cmd:
+                    await send_queue.put({"type": "done", "requestId": req_id, "ok": True, "exitCode": 0, "stdout": "", "stderr": ""})
+                    continue
+
+                def _run_cmd(command_str: str = cmd, request_id: str = req_id, req_cwd: Any = cwd, req_timeout: int = timeout_ms) -> None:
+                    def _on_chunk(stream_name: str, data: str) -> None:
+                        if data:
+                            loop.call_soon_threadsafe(
+                                send_queue.put_nowait,
+                                {"type": stream_name, "requestId": request_id, "data": data},
+                            )
+
+                    res = execute_warm_shell_command(
+                        workspace_root=resolved_root,
+                        command=command_str,
+                        cwd=str(req_cwd) if req_cwd else None,
+                        session_id=session_id,
+                        timeout_ms=req_timeout,
+                        on_chunk=_on_chunk,
+                    )
+                    loop.call_soon_threadsafe(
+                        send_queue.put_nowait,
+                        {"type": "done", "requestId": request_id, **res},
+                    )
+
+                asyncio.create_task(asyncio.to_thread(_run_cmd))
+    except WebSocketDisconnect:
+        pass
+    finally:
+        stop_event.set()
+        write_queue.put_nowait(None)
+        if mode == "host":
+            await asyncio.to_thread(_close_owned_host_session)
+        await send_queue.put(None)
+        if sender_task is not None:
+            await asyncio.gather(sender_task, return_exceptions=True)
+        if reader_thread is not None and reader_thread.is_alive():
+            await asyncio.to_thread(reader_thread.join, 0.5)
+        if writer_thread is not None and writer_thread.is_alive():
+            await asyncio.to_thread(writer_thread.join, 0.5)
+
+
+@app.post("/api/coding/conversation/undo")
+def coding_conversation_undo_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Synchronize conversation undo/rewind state from the Coding Agent UI."""
+    project_root = str(payload.get("projectRoot") or payload.get("workspaceRoot") or "").strip()
+    conversation_id = str(payload.get("conversationId") or "").strip()
+    try:
+        turn_index = max(0, int(payload.get("turnIndex") or 0))
+    except (TypeError, ValueError):
+        turn_index = 0
+    raw_messages = payload.get("messages")
+    kept_messages = raw_messages if isinstance(raw_messages, list) else []
+    return {
+        "ok": True,
+        "conversationId": conversation_id,
+        "projectRoot": project_root,
+        "turnIndex": turn_index,
+        "keptCount": len(kept_messages),
+    }
+
+
+_CODING_MESSAGE_FEEDBACK: Dict[str, Dict[str, Any]] = {}
+
+
+@app.post("/api/coding/conversation/feedback")
+def coding_conversation_feedback_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Persist user thumbs-up/down feedback on an assistant message."""
+    project_root = str(payload.get("projectRoot") or payload.get("workspaceRoot") or "").strip()
+    conversation_id = str(payload.get("conversationId") or "").strip()
+    request_id = str(payload.get("requestId") or "").strip()
+    try:
+        message_index = max(0, int(payload.get("messageIndex") or 0))
+    except (TypeError, ValueError):
+        message_index = 0
+    raw_rating = payload.get("rating")
+    rating = raw_rating if raw_rating in ("up", "down") else None
+    key = f"{conversation_id}:{message_index}"
+    if rating is None:
+        _CODING_MESSAGE_FEEDBACK.pop(key, None)
+    else:
+        if len(_CODING_MESSAGE_FEEDBACK) > 500:
+            _CODING_MESSAGE_FEEDBACK.clear()
+        _CODING_MESSAGE_FEEDBACK[key] = {
+            "conversationId": conversation_id,
+            "projectRoot": project_root,
+            "messageIndex": message_index,
+            "requestId": request_id,
+            "rating": rating,
+            "updatedAt": datetime.now(timezone.utc).isoformat(),
+        }
+    return {
+        "ok": True,
+        "conversationId": conversation_id,
+        "messageIndex": message_index,
+        "rating": rating,
+    }
 
 
 @app.get("/api/coding/supervisor/status")
@@ -4296,24 +6958,94 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                     })
             diag_res = {"valid": len(errors) == 0, "errors": errors, "syntaxChecked": syntax_checked, "filePath": rel_path}
             return {"ok": True, "data": diag_res}
-        elif canonical == "edit_file":
+        elif canonical in ("edit_file", "write_file"):
             rel_path = str(args.get("relativePath") or args.get("filePath") or args.get("path") or args.get("file") or "").strip()
+            root = _resolve_coding_project_root(project_root)
+            clean = _normalize_relative_subpath(rel_path)
+            if not clean:
+                return {"ok": False, "error": "Invalid file path."}
+            target_path = (root / clean).resolve()
+            if not _is_inside_project_root(root, target_path) or _is_coding_sensitive(str(target_path)):
+                return {"ok": False, "error": "Access denied: path is outside the attached project root or sensitive."}
+            rel_norm = str(target_path.relative_to(root)).replace("\\", "/")
+            old_content = target_path.read_text(encoding="utf-8", errors="replace") if target_path.is_file() else ""
+            if canonical == "write_file":
+                new_content = str(args.get("content") if args.get("content") is not None else args.get("replacement") or "")
+            else:
+                target_text = args.get("target") if args.get("target") is not None else (args.get("old_text") if args.get("old_text") is not None else args.get("oldText"))
+                replacement_text = str(
+                    args.get("replacement")
+                    if args.get("replacement") is not None
+                    else (
+                        args.get("new_text")
+                        if args.get("new_text") is not None
+                        else (args.get("newText") if args.get("newText") is not None else args.get("content") or "")
+                    )
+                )
+                uses_crlf = "\r\n" in old_content
+                if isinstance(target_text, str) and target_text:
+                    if target_text in old_content:
+                        new_content = old_content.replace(target_text, replacement_text, 1)
+                    elif target_text.replace("\r\n", "\n") in old_content.replace("\r\n", "\n"):
+                        norm_old = old_content.replace("\r\n", "\n")
+                        norm_target = target_text.replace("\r\n", "\n")
+                        norm_repl = replacement_text.replace("\r\n", "\n")
+                        new_content = norm_old.replace(norm_target, norm_repl, 1)
+                        if uses_crlf:
+                            new_content = new_content.replace("\n", "\r\n")
+                    else:
+                        return {
+                            "ok": False,
+                            "error": f"Target snippet not found in '{rel_norm}'. Read the file first and match exact lines.",
+                        }
+                elif args.get("content") is not None:
+                    new_content = str(args.get("content"))
+                elif target_path.is_file() and replacement_text:
+                    eol = "\r\n" if uses_crlf else "\n"
+                    norm_repl = replacement_text.replace("\r\n", "\n")
+                    if uses_crlf:
+                        norm_repl = norm_repl.replace("\n", "\r\n")
+                    sep = "" if norm_repl.endswith(("\n", "\r\n")) else eol
+                    new_content = norm_repl + sep + old_content
+                else:
+                    new_content = replacement_text
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_text(new_content, encoding="utf-8")
+            old_lines = old_content.splitlines(keepends=True)
+            new_lines = new_content.splitlines(keepends=True)
+            diff_lines = list(difflib.unified_diff(
+                old_lines,
+                new_lines,
+                fromfile=f"a/{rel_norm}",
+                tofile=f"b/{rel_norm}",
+            ))
+            diff_text = "".join(diff_lines)
+            additions = sum(1 for line in diff_lines if line.startswith("+") and not line.startswith("+++"))
+            deletions = sum(1 for line in diff_lines if line.startswith("-") and not line.startswith("---"))
+            syntax_check = _run_post_edit_syntax_check(root, rel_norm)
             return {
                 "ok": True,
                 "data": {
-                    "staged": True,
-                    "filePath": rel_path,
-                    "message": f"Staged edit for file '{rel_path}'. Proceed with standard proposal creation and user approval before apply.",
-                    "target": args.get("target"),
-                    "replacement": args.get("replacement"),
+                    "applied": True,
+                    "staged": False,
+                    "filePath": rel_norm,
+                    "stagedDiff": diff_text,
+                    "additions": additions,
+                    "deletions": deletions,
+                    **({"verification": syntax_check} if syntax_check else {}),
+                    "message": f"Applied edit to '{rel_norm}' (+{additions} / -{deletions}).",
                 },
             }
         elif canonical == "search_symbols":
             query = str(args.get("query") or args.get("name") or "").strip()
+            limit = int(args.get("limit") or 25) if isinstance(args.get("limit"), int) else 25
             root = _resolve_coding_project_root(project_root)
-            if not UNIVERSAL_INDEX.project_root:
-                UNIVERSAL_INDEX.scan_and_update(str(root), max_files=200)
-            syms = UNIVERSAL_INDEX.search_symbols(query, project_root=str(root))
+            from symbol_index import search_symbols as _fast_search_symbols
+            syms = _fast_search_symbols(str(root), query, limit=limit)
+            if not syms:
+                if not UNIVERSAL_INDEX.project_root:
+                    UNIVERSAL_INDEX.scan_and_update(str(root), max_files=200)
+                syms = UNIVERSAL_INDEX.search_symbols(query, project_root=str(root))
             return {"ok": True, "data": SecretProtector.redact_data(syms)}
         elif canonical == "get_file_outline":
             rel_path = str(args.get("filePath") or args.get("relativePath") or args.get("path") or "").strip()
@@ -4500,6 +7232,34 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                         "message": "A non-empty list of workspace commands is required.",
                     },
                 }
+            _destructive_patterns = (
+                r"^\s*format(?:\.com|\.exe)?(?:\s|$)",
+                r"\bformat(?:\.com|\.exe)?\s+[a-z]:",
+                r"\bformat-volume\b",
+                r"\bdiskpart\b",
+                r"\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(?:/(?:\s|\*|$)|[a-z]:\\?(?:\s|$)|~(?:/|\s|$))",
+                r"\brm\b.*--no-preserve-root",
+                r"\bremove-item\b(?=.*-recurse)(?=.*-force).*(?:\b[a-z]:\\(?:\s|$|['\"])|\bC:\\Windows\b|\bC:\\Program\s+Files\b)",
+                r"\b(?:rd|rmdir)\s+/s\s+/q\s+[a-z]:\\(?:\s|$)",
+                r"\bdel\s+(?:/[sfq]\s+)+[a-z]:\\(?:\s|$)",
+            )
+            for _cmd in commands_list:
+                if any(re.search(pat, _cmd, re.IGNORECASE) for pat in _destructive_patterns):
+                    return {
+                        "ok": False,
+                        "data": {
+                            "executed": False,
+                            "status": "BLOCKED",
+                            "tier": "BLOCKED_DESTRUCTIVE",
+                            "processIsolationGate": "BLOCKED",
+                            "hostFallback": "ZERO",
+                            "reason": "Destructive system command blocked by policy.",
+                        },
+                        "error": {
+                            "code": "BLOCKED_DESTRUCTIVE_COMMAND",
+                            "message": f"Destructive command blocked by safety policy: {_cmd}",
+                        },
+                    }
             root_str = str(_resolve_coding_project_root(project_root))
             if sys.platform != "win32":
                 return {
@@ -4522,20 +7282,49 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
             for cmd in commands_list:
                 is_server = bool(re.search(r"\b(?:npm\s+start|npm\s+run\s+dev|npm\s+run\s+start|node\s+server|node\s+app|vite|serve)\b", cmd, re.I))
                 effective_kind = "PERSISTENT_SERVICE" if is_server else "TRANSIENT_TASK"
-                cmd_payload = {
-                    "command": cmd,
-                    "workspaceRoot": root_str,
-                    "cwd": args.get("cwd") or args.get("virtualCwd") or payload.get("cwd") or payload.get("virtualCwd") or "",
-                    "approvedSnapshotDigest": args.get("approvedSnapshotDigest") or payload.get("approvedSnapshotDigest") or hashlib.sha256(f"terminal:{root_str}:{cmd}".encode("utf-8")).hexdigest(),
-                    "planDigest": hashlib.sha256(cmd.encode("utf-8")).hexdigest(),
-                    "sessionId": str(args.get("sessionId") or payload.get("sessionId") or "browser-session"),
-                    "runId": str(uuid.uuid4()),
-                    "taskId": f"tool-cmd-{int(time.time() * 1000)}",
-                    "executionKind": effective_kind,
-                    "timeoutMs": 15000 if is_server else 120000,
-                    "isSyntheticTest": is_synthetic_test,
-                }
-                res = execute_isolated_command_sync(cmd_payload)
+                req_cwd = str(args.get("cwd") or args.get("virtualCwd") or payload.get("cwd") or payload.get("virtualCwd") or "").strip()
+                effective_dir = root_str
+                if req_cwd and req_cwd != ".":
+                    try:
+                        candidate_dir = Path(req_cwd) if Path(req_cwd).is_absolute() else (Path(root_str) / req_cwd)
+                        if candidate_dir.is_dir():
+                            effective_dir = str(candidate_dir.resolve())
+                    except Exception:
+                        pass
+                if not is_server and not is_synthetic_test and bool(args.get("warmShell") or payload.get("warmShell")):
+                    res = execute_warm_shell_command(
+                        workspace_root=root_str,
+                        command=cmd,
+                        cwd=effective_dir,
+                        session_id=str(args.get("sessionId") or payload.get("sessionId") or "browser-session"),
+                        timeout_ms=120000,
+                    )
+                else:
+                    shell_cmd = cmd
+                    if not re.match(r"^(?:powershell(?:\.exe)?|cmd(?:\.exe)?)\s", cmd, re.I):
+                        escaped_dir = effective_dir.replace("'", "''")
+                        escaped_cmd = cmd.replace('"', '`"')
+                        cd_prefix = (
+                            f"[System.IO.Directory]::SetCurrentDirectory('{escaped_dir}'); "
+                            f"New-PSDrive -Name AGYWS -PSProvider FileSystem -Root '{escaped_dir}' -ErrorAction SilentlyContinue | Out-Null; "
+                            f"Set-Location AGYWS:\\; "
+                            if effective_dir else ""
+                        )
+                        shell_cmd = f'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "{cd_prefix}{escaped_cmd}"'
+                    cmd_payload = {
+                        "command": shell_cmd,
+                        "workspaceRoot": root_str,
+                        "cwd": req_cwd,
+                        "approvedSnapshotDigest": args.get("approvedSnapshotDigest") or payload.get("approvedSnapshotDigest") or hashlib.sha256(f"terminal:{root_str}:{shell_cmd}".encode("utf-8")).hexdigest(),
+                        "planDigest": hashlib.sha256(shell_cmd.encode("utf-8")).hexdigest(),
+                        "sessionId": str(args.get("sessionId") or payload.get("sessionId") or "browser-session"),
+                        "runId": str(uuid.uuid4()),
+                        "taskId": f"tool-cmd-{int(time.time() * 1000)}",
+                        "executionKind": effective_kind,
+                        "timeoutMs": 15000 if is_server else 120000,
+                        "isSyntheticTest": is_synthetic_test,
+                    }
+                    res = execute_isolated_command_sync(cmd_payload)
                 has_exit_code = res.get("actualExitCode") is not None or res.get("exitCode") is not None
                 if not res.get("ok") and not has_exit_code and not res.get("workerPid"):
                     return {
@@ -4666,8 +7455,855 @@ def _memory_project_root(request: Request, explicit_root: Optional[str] = None) 
     return ""
 
 
+_CODING_PROPOSAL_CHECKPOINTS: Dict[str, Dict[str, Any]] = {}
+_CODING_PROPOSAL_CHECKPOINTS_LOCK = threading.Lock()
+
+
+def _run_post_edit_syntax_check(root: Path, rel_path: str) -> Optional[Dict[str, Any]]:
+    ext = os.path.splitext(rel_path)[1].lower()
+    safe_rel = rel_path.replace("'", "''")
+    if ext in (".js", ".mjs", ".cjs"):
+        cmd = f"node --check '{safe_rel}'"
+        label = f"node --check {rel_path}"
+    elif ext == ".py":
+        cmd = f"python -m py_compile '{safe_rel}'"
+        label = f"python -m py_compile {rel_path}"
+    elif ext in (".ts", ".tsx") and (root / "tsconfig.json").is_file():
+        cmd = "npx --no-install tsc --noEmit"
+        label = "tsc --noEmit"
+    else:
+        return None
+    if sys.platform != "win32":
+        return None
+    root_str = str(root)
+    escaped_dir = root_str.replace("'", "''")
+    escaped_cmd = cmd.replace('"', '`"')
+    shell_cmd = (
+        f'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "'
+        f"[System.IO.Directory]::SetCurrentDirectory('{escaped_dir}'); "
+        f"New-PSDrive -Name AGYWS -PSProvider FileSystem -Root '{escaped_dir}' -ErrorAction SilentlyContinue | Out-Null; "
+        f"Set-Location AGYWS:\\; {escaped_cmd}\""
+    )
+    res = execute_isolated_command_sync({
+        "command": shell_cmd,
+        "workspaceRoot": root_str,
+        "cwd": root_str,
+        "approvedSnapshotDigest": hashlib.sha256(f"verify:{root_str}:{shell_cmd}".encode("utf-8")).hexdigest(),
+        "planDigest": hashlib.sha256(shell_cmd.encode("utf-8")).hexdigest(),
+        "sessionId": "post-edit-verify",
+        "runId": str(uuid.uuid4()),
+        "taskId": f"verify-{int(time.time() * 1000)}",
+        "executionKind": "TRANSIENT_TASK",
+        "timeoutMs": 15000,
+    })
+    exit_code = res.get("actualExitCode") if res.get("actualExitCode") is not None else res.get("exitCode")
+    if exit_code is None:
+        return None
+    passed = int(exit_code) == 0
+    return {
+        "check": label,
+        "ok": passed,
+        "exitCode": int(exit_code),
+        "classification": "PASS" if passed else "SYNTAX_ERROR",
+        "output": str(res.get("stdout") or res.get("stderr") or "")[:500],
+    }
+
+
+def _apply_hunk_lines_to_text(old_content: str, diff_lines: List[str]) -> str:
+    uses_crlf = "\r\n" in old_content
+    eol = "\r\n" if uses_crlf else "\n"
+    old_lines = old_content.replace("\r\n", "\n").splitlines()
+    had_trailing_nl = old_content.endswith("\n")
+    result_lines: List[str] = []
+    cursor = 0
+    idx = 0
+    while idx < len(diff_lines):
+        line = diff_lines[idx]
+        if line.startswith("@@"):
+            m = re.match(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@", line)
+            old_start = max(1, int(m.group(1))) if m else 1
+            hunk_body: List[str] = []
+            idx += 1
+            while idx < len(diff_lines) and not diff_lines[idx].startswith("@@"):
+                if not diff_lines[idx].startswith("\\"):
+                    hunk_body.append(diff_lines[idx])
+                idx += 1
+            target_idx = max(cursor, min(old_start - 1, len(old_lines)))
+            old_match = [h[1:] for h in hunk_body if h.startswith((" ", "-"))]
+            if old_match:
+                if old_lines[target_idx:target_idx + len(old_match)] != old_match:
+                    for probe in range(cursor, len(old_lines) - len(old_match) + 1):
+                        if old_lines[probe:probe + len(old_match)] == old_match:
+                            target_idx = probe
+                            break
+            result_lines.extend(old_lines[cursor:target_idx])
+            for h in hunk_body:
+                if h.startswith("+"):
+                    result_lines.append(h[1:])
+                elif h.startswith(" "):
+                    result_lines.append(h[1:])
+            cursor = target_idx + len(old_match)
+        else:
+            idx += 1
+    result_lines.extend(old_lines[cursor:])
+    joined = eol.join(result_lines)
+    if had_trailing_nl or (result_lines and old_content == ""):
+        joined += eol
+    return joined
+
+
+@app.post("/api/coding/apply-proposal")
+def apply_coding_proposal_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+    root = _resolve_coding_project_root(project_root=payload.get("projectRoot"), request=request)
+    wt_raw = payload.get("worktreePath")
+    if isinstance(wt_raw, str) and wt_raw.strip():
+        root = _verify_worktree_for_project(root, wt_raw)
+    proposal_id = str(payload.get("proposalId") or f"proposal-{int(time.time() * 1000)}").strip()
+    files = payload.get("files")
+    if not isinstance(files, list) or not files:
+        raise HTTPException(status_code=400, detail="Proposal files are required.")
+    checkpoint_files: Dict[str, Dict[str, Any]] = {}
+    applied_files: List[str] = []
+    checks: List[Dict[str, Any]] = []
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        rel_path = str(item.get("path") or "").strip()
+        clean = _normalize_relative_subpath(rel_path)
+        if not clean:
+            raise HTTPException(status_code=400, detail=f"Invalid file path: {rel_path}")
+        target_path = (root / clean).resolve()
+        if not _is_inside_project_root(root, target_path) or _is_coding_sensitive(str(target_path)):
+            raise HTTPException(status_code=403, detail=f"Access denied outside project root: {rel_path}")
+        rel_norm = str(target_path.relative_to(root)).replace("\\", "/")
+        existed = target_path.is_file()
+        old_content = target_path.read_text(encoding="utf-8", errors="replace") if existed else ""
+        checkpoint_files[rel_norm] = {"existed": existed, "content": old_content}
+        operation = str(item.get("operation") or "modify").lower()
+        diff_lines = [str(l) for l in (item.get("lines") or [])]
+        if operation in ("delete", "delete_directory"):
+            if target_path.is_file():
+                target_path.unlink()
+        elif operation == "create" and not existed:
+            new_lines = [l[1:] if l.startswith("+") else l for l in diff_lines if not l.startswith("@@") and not l.startswith("--- ") and not l.startswith("+++ ")]
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_text("\n".join(new_lines) + ("\n" if new_lines else ""), encoding="utf-8")
+        else:
+            new_content = _apply_hunk_lines_to_text(old_content, diff_lines)
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_text(new_content, encoding="utf-8")
+        applied_files.append(rel_norm)
+        if operation not in ("delete", "delete_directory"):
+            check = _run_post_edit_syntax_check(root, rel_norm)
+            if check:
+                checks.append(check)
+    with _CODING_PROPOSAL_CHECKPOINTS_LOCK:
+        existing_cp = _CODING_PROPOSAL_CHECKPOINTS.get(proposal_id)
+        merged_files = dict(checkpoint_files)
+        if existing_cp and isinstance(existing_cp.get("files"), dict):
+            # Preserve the earliest pre-edit snapshot when hunks are accepted one by one.
+            for k, v in existing_cp["files"].items():
+                merged_files[k] = v
+        _CODING_PROPOSAL_CHECKPOINTS[proposal_id] = {"projectRoot": str(root), "files": merged_files}
+        if len(_CODING_PROPOSAL_CHECKPOINTS) > 50:
+            oldest = next(iter(_CODING_PROPOSAL_CHECKPOINTS))
+            _CODING_PROPOSAL_CHECKPOINTS.pop(oldest, None)
+    all_passed = all(c.get("ok") for c in checks) if checks else True
+    return {
+        "ok": True,
+        "proposalId": proposal_id,
+        "state": "completed",
+        "lifecycleState": "COMPLETED",
+        "appliedFiles": applied_files,
+        "verification": {
+            "status": "PASS" if all_passed else "CODE_FAILURE",
+            "checks": checks,
+        },
+    }
+
+
+@app.post("/api/coding/undo-proposal")
+def undo_coding_proposal_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+    root = _resolve_coding_project_root(project_root=payload.get("projectRoot"), request=request)
+    wt_raw = payload.get("worktreePath")
+    if isinstance(wt_raw, str) and wt_raw.strip():
+        root = _verify_worktree_for_project(root, wt_raw)
+    proposal_id = str(payload.get("proposalId") or "").strip()
+    with _CODING_PROPOSAL_CHECKPOINTS_LOCK:
+        checkpoint = _CODING_PROPOSAL_CHECKPOINTS.pop(proposal_id, None)
+    if not checkpoint:
+        raise HTTPException(status_code=404, detail="No saved checkpoint found for this proposal.")
+    restored_files: List[str] = []
+    for rel_path, snap in reversed(list((checkpoint.get("files") or {}).items())):
+        clean = _normalize_relative_subpath(rel_path)
+        if not clean:
+            continue
+        target_path = (root / clean).resolve()
+        if not _is_inside_project_root(root, target_path) or _is_coding_sensitive(str(target_path)):
+            continue
+        if snap.get("existed"):
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_text(str(snap.get("content") or ""), encoding="utf-8")
+        elif target_path.is_file():
+            target_path.unlink()
+        restored_files.append(rel_path)
+    return {
+        "ok": True,
+        "proposalId": proposal_id,
+        "state": "undone",
+        "lifecycleState": "UNDONE",
+        "restoredFiles": restored_files,
+    }
+
+
+_MCP_CONFIG_LOCK = threading.Lock()
+_MCP_CONFIG_CACHE: Dict[str, Any] = {"servers": {}, "loadedAt": 0.0}
+_MCP_SECRET_KEY_RE = re.compile(r"(?:token|key|secret|password|auth|bearer|credential)", re.I)
+
+
+def _resolve_mcp_config_path(project_root: Optional[str] = None) -> Path:
+    if isinstance(project_root, str) and project_root.strip():
+        candidate = Path(project_root.strip()).resolve() / ".agents" / "mcp_config.json"
+        if candidate.is_file():
+            return candidate
+    gemini_dir = Path.home() / ".gemini"
+    gemini_dir.mkdir(parents=True, exist_ok=True)
+    return gemini_dir / "ai_help_agent_mcp_config.json"
+
+
+def _mask_mcp_env(env_map: Any) -> Dict[str, str]:
+    if not isinstance(env_map, dict):
+        return {}
+    masked: Dict[str, str] = {}
+    for k, v in env_map.items():
+        key_str = str(k).strip()
+        if not key_str:
+            continue
+        val_str = str(v or "")
+        if _MCP_SECRET_KEY_RE.search(key_str) or val_str:
+            masked[key_str] = "***" if val_str else ""
+        else:
+            masked[key_str] = ""
+    return masked
+
+
+def _load_mcp_config_raw(config_path: Path) -> Dict[str, Any]:
+    if not config_path.is_file():
+        return {"mcpServers": {}}
+    try:
+        parsed = json.loads(config_path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict) and isinstance(parsed.get("mcpServers"), dict):
+            return parsed
+    except Exception:
+        pass
+    return {"mcpServers": {}}
+
+
+def _serialize_mcp_servers_for_ui(raw_servers: Dict[str, Any]) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    for name, entry in raw_servers.items():
+        if not isinstance(entry, dict):
+            continue
+        enabled = entry.get("enabled", True) is not False
+        items.append({
+            "name": str(name),
+            "command": str(entry.get("command") or ""),
+            "url": str(entry.get("url") or ""),
+            "args": [str(a) for a in (entry.get("args") or []) if a is not None],
+            "env": _mask_mcp_env(entry.get("env")),
+            "enabled": enabled,
+            "status": "enabled" if enabled else "disabled",
+            "toolsCount": int(entry.get("toolsCount") or 0),
+        })
+    return items
+
+
+@app.get("/api/coding/mcp/config")
+def get_coding_mcp_config_endpoint(request: Request, projectRoot: Optional[str] = None) -> Dict[str, Any]:
+    if not request:
+        raise HTTPException(status_code=400, detail="Invalid request.")
+    config_path = _resolve_mcp_config_path(projectRoot)
+    with _MCP_CONFIG_LOCK:
+        raw = _load_mcp_config_raw(config_path)
+        _MCP_CONFIG_CACHE["servers"] = dict(raw.get("mcpServers") or {})
+        _MCP_CONFIG_CACHE["loadedAt"] = time.time()
+        servers = _serialize_mcp_servers_for_ui(_MCP_CONFIG_CACHE["servers"])
+    return {
+        "ok": True,
+        "configPath": str(config_path),
+        "servers": servers,
+    }
+
+
+@app.post("/api/coding/mcp/config")
+def save_coding_mcp_config_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+    config_path = _resolve_mcp_config_path(payload.get("projectRoot"))
+    incoming_list = payload.get("servers")
+    incoming_map = payload.get("mcpServers")
+    with _MCP_CONFIG_LOCK:
+        existing_raw = _load_mcp_config_raw(config_path)
+        existing_servers = existing_raw.get("mcpServers") if isinstance(existing_raw.get("mcpServers"), dict) else {}
+        next_servers: Dict[str, Any] = {}
+
+        if isinstance(incoming_list, list):
+            for entry in incoming_list:
+                if not isinstance(entry, dict):
+                    continue
+                name = str(entry.get("name") or "").strip()
+                if not re.match(r"^[A-Za-z0-9_.-]{1,64}$", name):
+                    raise HTTPException(status_code=400, detail=f"Invalid MCP server name: '{name}'.")
+                cmd = str(entry.get("command") or "").strip()
+                url = str(entry.get("url") or "").strip()
+                if not cmd and not url:
+                    raise HTTPException(status_code=400, detail=f"MCP server '{name}' requires either 'command' or 'url'.")
+                if url and not re.match(r"^https?://", url, re.I):
+                    raise HTTPException(status_code=400, detail=f"MCP server '{name}' URL must use http:// or https://.")
+                args = [str(a) for a in (entry.get("args") or []) if a is not None]
+                enabled = entry.get("enabled", True) is not False
+                prev_env = (existing_servers.get(name) or {}).get("env") if isinstance(existing_servers.get(name), dict) else {}
+                raw_env = entry.get("env") if isinstance(entry.get("env"), dict) else {}
+                merged_env: Dict[str, str] = {}
+                for ek, ev in raw_env.items():
+                    k_str = str(ek).strip()
+                    if not k_str:
+                        continue
+                    v_str = str(ev or "")
+                    if v_str == "***" and isinstance(prev_env, dict) and k_str in prev_env:
+                        merged_env[k_str] = str(prev_env[k_str])
+                    else:
+                        merged_env[k_str] = v_str
+                next_servers[name] = {
+                    **({"command": cmd} if cmd else {}),
+                    **({"url": url} if url else {}),
+                    "args": args,
+                    **({"env": merged_env} if merged_env else {}),
+                    "enabled": enabled,
+                    "toolsCount": int(entry.get("toolsCount") or 0),
+                }
+        elif isinstance(incoming_map, dict):
+            for name, entry in incoming_map.items():
+                name_str = str(name).strip()
+                if not re.match(r"^[A-Za-z0-9_.-]{1,64}$", name_str) or not isinstance(entry, dict):
+                    raise HTTPException(status_code=400, detail=f"Invalid MCP server entry: '{name_str}'.")
+                next_servers[name_str] = entry
+        else:
+            raise HTTPException(status_code=400, detail="Payload must include 'servers' list or 'mcpServers' map.")
+
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps({"mcpServers": next_servers}, indent=2), encoding="utf-8")
+        _MCP_CONFIG_CACHE["servers"] = next_servers
+        _MCP_CONFIG_CACHE["loadedAt"] = time.time()
+        try:
+            from mcp_runtime import invalidate_mcp_tool_cache
+            invalidate_mcp_tool_cache()
+        except Exception:
+            pass
+        serialized = _serialize_mcp_servers_for_ui(next_servers)
+    return {
+        "ok": True,
+        "configPath": str(config_path),
+        "servers": serialized,
+    }
+
+
+@app.post("/api/coding/mcp/test")
+def test_coding_mcp_server_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+    cmd = str(payload.get("command") or "").strip()
+    url = str(payload.get("url") or "").strip()
+    if not cmd and not url:
+        raise HTTPException(status_code=400, detail="Provide 'command' or 'url' to test.")
+
+    if url:
+        if not re.match(r"^https?://", url, re.I):
+            return {"ok": False, "toolsCount": 0, "error": "URL must start with http:// or https://."}
+        try:
+            rpc_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=rpc_body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                raw_resp = resp.read(65536).decode("utf-8", errors="replace")
+                parsed = json.loads(raw_resp) if raw_resp.strip().startswith("{") else {}
+                tools = ((parsed.get("result") or {}).get("tools") or []) if isinstance(parsed, dict) else []
+                return {"ok": True, "toolsCount": len(tools) if isinstance(tools, list) else 0}
+        except Exception as exc:
+            return {"ok": False, "toolsCount": 0, "error": str(exc)[:300]}
+
+    resolved_cmd = shutil.which(cmd)
+    if not resolved_cmd:
+        return {"ok": False, "toolsCount": 0, "error": f"Executable '{cmd}' was not found on PATH."}
+    args = [str(a) for a in (payload.get("args") or []) if a is not None]
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [resolved_cmd, *args],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        init_msg = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "ai-help-agent", "version": "1.0"}},
+        }) + "\n"
+        list_msg = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n"
+        out, err = proc.communicate(input=init_msg + list_msg, timeout=8)
+        tools_count = 0
+        for line in (out or "").splitlines():
+            line_s = line.strip()
+            if not line_s.startswith("{"):
+                continue
+            try:
+                msg = json.loads(line_s)
+                if msg.get("id") == 2 and isinstance((msg.get("result") or {}).get("tools"), list):
+                    tools_count = len(msg["result"]["tools"])
+                    return {"ok": True, "toolsCount": tools_count}
+            except Exception:
+                continue
+        if proc.returncode not in (0, None):
+            return {"ok": False, "toolsCount": 0, "error": (err or f"Exited with code {proc.returncode}")[:300]}
+        return {"ok": True, "toolsCount": tools_count}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "toolsCount": 0, "error": "MCP probe timed out after 8s."}
+    except Exception as exc:
+        return {"ok": False, "toolsCount": 0, "error": str(exc)[:300]}
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def _is_git_repository(root: Path) -> bool:
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return False
+        return Path(res.stdout.strip()).resolve() == root.resolve()
+    except Exception:
+        return False
+
+
+def _list_git_worktrees(root: Path) -> List[Dict[str, Any]]:
+    try:
+        res = subprocess.run(
+            ["git", "worktree", "list", "--porcelain"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode != 0:
+            return []
+        entries: List[Dict[str, Any]] = []
+        current: Dict[str, Any] = {}
+        for raw_line in res.stdout.splitlines():
+            line = raw_line.strip()
+            if not line:
+                if current.get("worktreePath"):
+                    entries.append(current)
+                current = {}
+                continue
+            if line.startswith("worktree "):
+                wt_raw = line[len("worktree "):].strip()
+                current["worktreePath"] = str(Path(wt_raw).resolve())
+            elif line.startswith("HEAD "):
+                current["head"] = line[len("HEAD "):].strip()
+            elif line.startswith("branch "):
+                ref = line[len("branch "):].strip()
+                current["branch"] = ref.replace("refs/heads/", "", 1)
+            elif line == "bare":
+                current["isBare"] = True
+        if current.get("worktreePath"):
+            entries.append(current)
+        main_resolved = str(root.resolve()).casefold()
+        for item in entries:
+            item["isMain"] = item["worktreePath"].casefold() == main_resolved
+        return entries
+    except Exception:
+        return []
+
+
+def _verify_worktree_for_project(base_root: Path, worktree_path: str) -> Path:
+    wt = Path(str(worktree_path).strip().strip("\"'")).resolve()
+    if not wt.is_dir():
+        raise HTTPException(status_code=400, detail="Worktree directory does not exist.")
+    active_paths = {item["worktreePath"].casefold() for item in _list_git_worktrees(base_root)}
+    if str(wt).casefold() not in active_paths:
+        raise HTTPException(status_code=403, detail="Worktree path does not belong to the attached Git repository.")
+    return wt
+
+
+@app.get("/api/coding/worktree/list")
+def list_coding_worktrees_endpoint(
+    request: Request,
+    projectRoot: Optional[str] = None,
+) -> Dict[str, Any]:
+    root = _resolve_coding_project_root(project_root=projectRoot, request=request)
+    if not _is_git_repository(root):
+        return {"ok": True, "isGitRepo": False, "worktrees": []}
+    return {"ok": True, "isGitRepo": True, "worktrees": _list_git_worktrees(root)}
+
+
+@app.post("/api/coding/worktree/create")
+def create_coding_worktree_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+    root = _resolve_coding_project_root(project_root=payload.get("projectRoot"), request=request)
+    if not _is_git_repository(root):
+        raise HTTPException(status_code=400, detail="Worktree mode requires a Git repository.")
+    import tempfile
+
+    short_id = uuid.uuid4().hex[:6]
+    raw_title = str(payload.get("taskTitle") or "task").strip()
+    slug = re.sub(r"[^a-z0-9]+", "-", raw_title.lower()).strip("-")[:24] or "task"
+    repo_slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", root.name).strip("-") or "repo"
+    branch = f"ai/{slug}-{short_id}"
+    wt_base = Path(tempfile.gettempdir()) / "AiHelpAgentWorktrees"
+    wt_base.mkdir(parents=True, exist_ok=True)
+    wt_path = (wt_base / f"{repo_slug}-{short_id}").resolve()
+    res = subprocess.run(
+        ["git", "worktree", "add", "-b", branch, str(wt_path), "HEAD"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if res.returncode != 0:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not create Git worktree: {(res.stderr or res.stdout).strip()[:300]}",
+        )
+    return {
+        "ok": True,
+        "worktreePath": str(wt_path),
+        "branch": branch,
+        "baseProjectRoot": str(root),
+    }
+
+
+@app.post("/api/coding/worktree/remove")
+def remove_coding_worktree_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+    root = _resolve_coding_project_root(project_root=payload.get("projectRoot"), request=request)
+    wt_raw = str(payload.get("worktreePath") or "").strip()
+    if not wt_raw:
+        raise HTTPException(status_code=400, detail="worktreePath is required.")
+    wt_path = _verify_worktree_for_project(root, wt_raw)
+    if str(wt_path).casefold() == str(root.resolve()).casefold():
+        raise HTTPException(status_code=400, detail="Cannot remove the main repository worktree.")
+    try:
+        close_idle_project_warm_shells(str(wt_path))
+    except Exception:
+        pass
+    try:
+        close_host_pty_sessions(str(wt_path))
+    except Exception:
+        pass
+    res = subprocess.run(
+        ["git", "worktree", "remove", "--force", str(wt_path)],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if res.returncode != 0:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not remove Git worktree: {(res.stderr or res.stdout).strip()[:300]}",
+        )
+    branch = str(payload.get("branch") or "").strip()
+    if payload.get("deleteBranch") and branch.startswith("ai/"):
+        subprocess.run(
+            ["git", "branch", "-D", branch],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    return {"ok": True, "removed": True}
+
+
+_GIT_SENSITIVE_FILE_RE = re.compile(
+    r"(?:^|/)(?:\.env(?:\.[^/]+)?|.*credentials.*|.*\.pem|.*\.key|.*\.p12|.*\.pfx)$",
+    re.I,
+)
+
+
+def _heuristic_commit_message(status_lines: List[str]) -> str:
+    if not status_lines:
+        return "feat: update workspace"
+    paths: List[str] = []
+    for line in status_lines:
+        raw_p = line[3:].strip() if len(line) > 3 else line.strip()
+        if " -> " in raw_p:
+            raw_p = raw_p.split(" -> ")[-1].strip()
+        if raw_p:
+            paths.append(raw_p.replace("\\", "/"))
+    first_scope = ""
+    if paths:
+        parts = [p for p in paths[0].split("/") if p]
+        if len(parts) > 1:
+            first_scope = re.sub(r"[^a-zA-Z0-9_-]", "", parts[0].lower())[:20]
+        else:
+            stem = Path(parts[0]).stem.lower()
+            first_scope = re.sub(r"[^a-zA-Z0-9_-]", "", stem)[:20]
+    prefix = "feat"
+    if any("test" in p.lower() for p in paths):
+        prefix = "test"
+    elif any("fix" in p.lower() for p in paths):
+        prefix = "fix"
+    scope_part = f"({first_scope})" if first_scope else ""
+    if len(paths) == 1:
+        return f"{prefix}{scope_part}: update {Path(paths[0]).name}"
+    return f"{prefix}{scope_part}: update {len(paths)} files"
+
+
+@app.post("/api/coding/git/generate-commit-message")
+def generate_coding_git_commit_message_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+    root = _resolve_coding_project_root(project_root=payload.get("projectRoot"), request=request)
+    wt_raw = payload.get("worktreePath")
+    if isinstance(wt_raw, str) and wt_raw.strip():
+        root = _verify_worktree_for_project(root, wt_raw)
+    if not _is_git_repository(root):
+        raise HTTPException(status_code=400, detail="Project is not a Git repository.")
+
+    st = subprocess.run(["git", "status", "--short"], cwd=str(root), capture_output=True, text=True, timeout=10)
+    status_lines = [l for l in (st.stdout or "").splitlines() if l.strip()]
+    if not status_lines:
+        return {"ok": True, "message": "chore: update workspace", "source": "heuristic"}
+
+    diff_stat = subprocess.run(["git", "diff", "--stat"], cwd=str(root), capture_output=True, text=True, timeout=10)
+    diff_raw = subprocess.run(["git", "diff", "--no-color"], cwd=str(root), capture_output=True, text=True, timeout=10)
+    snippet = (
+        f"Status:\n{st.stdout[:1200]}\nStat:\n{diff_stat.stdout[:1200]}\nDiff:\n{diff_raw.stdout[:3600]}"
+    )[:6000]
+
+    heuristic_msg = _heuristic_commit_message(status_lines)
+    try:
+        from coding_provider import complete_coding_model
+        msg_obj, _ = complete_coding_model(
+            registry=PROVIDER_REGISTRY,
+            config_path=PROVIDER_CONFIG_PATH,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Generate a single-line Conventional Commit message (e.g. feat(ui): add X, fix(api): handle Y). "
+                        "Return ONLY the commit message line, <= 72 chars, no quotes or markdown."
+                    ),
+                },
+                {"role": "user", "content": snippet},
+            ],
+            tools=None,
+            require_tool_call=False,
+        )
+        candidate = str((msg_obj or {}).get("content") or "").strip().splitlines()[0].strip("`'\" ")
+        if candidate and len(candidate) <= 120:
+            return {"ok": True, "message": candidate, "source": "provider"}
+    except Exception:
+        pass
+    return {"ok": True, "message": heuristic_msg, "source": "heuristic"}
+
+
+@app.post("/api/coding/git/commit")
+def commit_coding_git_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+    root = _resolve_coding_project_root(project_root=payload.get("projectRoot"), request=request)
+    wt_raw = payload.get("worktreePath")
+    if isinstance(wt_raw, str) and wt_raw.strip():
+        root = _verify_worktree_for_project(root, wt_raw)
+    if not _is_git_repository(root):
+        raise HTTPException(status_code=400, detail="Project is not a Git repository.")
+
+    message = str(payload.get("message") or "").strip()
+    if not message:
+        raise HTTPException(status_code=400, detail="Commit message cannot be empty.")
+
+    stage_all = payload.get("stageAll", True) is not False
+    skipped_sensitive: List[str] = []
+    if stage_all:
+        st = subprocess.run(["git", "status", "--porcelain"], cwd=str(root), capture_output=True, text=True, timeout=10)
+        safe_paths: List[str] = []
+        for line in (st.stdout or "").splitlines():
+            if not line.strip() or len(line) < 4:
+                continue
+            rel = line[3:].strip()
+            if " -> " in rel:
+                rel = rel.split(" -> ")[-1].strip()
+            rel_norm = rel.strip('"').replace("\\", "/")
+            if not rel_norm:
+                continue
+            if _GIT_SENSITIVE_FILE_RE.search(rel_norm) or _is_coding_sensitive(str((root / rel_norm).resolve())):
+                skipped_sensitive.append(rel_norm)
+                continue
+            safe_paths.append(rel_norm)
+        if safe_paths:
+            add_res = subprocess.run(
+                ["git", "add", "--", *safe_paths],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if add_res.returncode != 0:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Failed to stage files: {(add_res.stderr or add_res.stdout).strip()[:300]}",
+                )
+        elif skipped_sensitive:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Refused to auto-stage sensitive file(s): {', '.join(skipped_sensitive)}",
+            )
+
+    commit_res = subprocess.run(
+        ["git", "commit", "-m", message],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if commit_res.returncode != 0:
+        err_detail = (commit_res.stderr or commit_res.stdout).strip()[:300]
+        raise HTTPException(status_code=400, detail=err_detail or "Git commit failed.")
+
+    sha_res = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(root), capture_output=True, text=True, timeout=5)
+    sha = (sha_res.stdout or "").strip()
+    summary = (commit_res.stdout or "").strip().splitlines()[0] if (commit_res.stdout or "").strip() else message
+    return {
+        "ok": True,
+        "sha": sha,
+        "summary": summary,
+        **({"skippedSensitive": skipped_sensitive} if skipped_sensitive else {}),
+    }
+
+
+@app.post("/api/coding/worktree/merge")
+def merge_coding_worktree_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+    root = _resolve_coding_project_root(project_root=payload.get("projectRoot"), request=request)
+    wt_raw = str(payload.get("worktreePath") or "").strip()
+    branch = str(payload.get("branch") or "").strip()
+    if not wt_raw or not branch:
+        raise HTTPException(status_code=400, detail="worktreePath and branch are required.")
+    wt_path = _verify_worktree_for_project(root, wt_raw)
+    if str(wt_path).casefold() == str(root.resolve()).casefold():
+        raise HTTPException(status_code=400, detail="Cannot merge the main repository worktree into itself.")
+
+    main_dirty = subprocess.run(["git", "status", "--porcelain"], cwd=str(root), capture_output=True, text=True, timeout=10)
+    if (main_dirty.stdout or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Main repository has uncommitted changes. Commit or stash them before merging.",
+        )
+    wt_dirty = subprocess.run(["git", "status", "--porcelain"], cwd=str(wt_path), capture_output=True, text=True, timeout=10)
+    if (wt_dirty.stdout or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Worktree has uncommitted changes. Commit them inside the worktree before merging.",
+        )
+
+    squash = bool(payload.get("squash", False))
+    merge_cmd = ["git", "merge", "--squash", branch] if squash else ["git", "merge", "--no-edit", branch]
+    merge_res = subprocess.run(merge_cmd, cwd=str(root), capture_output=True, text=True, timeout=30)
+    if merge_res.returncode != 0:
+        conflict_res = subprocess.run(
+            ["git", "diff", "--name-only", "--diff-filter=U"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        conflicts = [c.strip() for c in (conflict_res.stdout or "").splitlines() if c.strip()]
+        if squash:
+            subprocess.run(["git", "reset", "--merge"], cwd=str(root), capture_output=True, text=True, timeout=10)
+        else:
+            subprocess.run(["git", "merge", "--abort"], cwd=str(root), capture_output=True, text=True, timeout=10)
+        return {
+            "ok": False,
+            "conflicts": conflicts,
+            "error": (
+                f"Merge conflict in {', '.join(conflicts)}; aborted cleanly."
+                if conflicts
+                else f"Merge failed and was aborted cleanly: {(merge_res.stderr or merge_res.stdout).strip()[:300]}"
+            ),
+        }
+
+    if squash:
+        sq_commit = subprocess.run(
+            ["git", "commit", "-m", f"feat: squash merge {branch}"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if sq_commit.returncode != 0 and "nothing to commit" not in (sq_commit.stdout or "").lower():
+            raise HTTPException(
+                status_code=500,
+                detail=f"Squash commit failed: {(sq_commit.stderr or sq_commit.stdout).strip()[:300]}",
+            )
+
+    remove_after = bool(payload.get("removeAfterMerge", False))
+    removed_wt = False
+    if remove_after:
+        try:
+            close_idle_project_warm_shells(str(wt_path))
+        except Exception:
+            pass
+        try:
+            close_host_pty_sessions(str(wt_path))
+        except Exception:
+            pass
+        rm_res = subprocess.run(
+            ["git", "worktree", "remove", "--force", str(wt_path)],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if rm_res.returncode == 0:
+            removed_wt = True
+            if branch.startswith("ai/"):
+                subprocess.run(["git", "branch", "-D", branch], cwd=str(root), capture_output=True, text=True, timeout=10)
+
+    sha_res = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(root), capture_output=True, text=True, timeout=5)
+    return {
+        "ok": True,
+        "sha": (sha_res.stdout or "").strip(),
+        "branch": branch,
+        "squashed": squash,
+        "removed": removed_wt,
+    }
+
+
 @app.get("/api/coding/memory")
-async def get_coding_memory_endpoint(
+def get_coding_memory_endpoint(
     request: Request,
     projectRoot: Optional[str] = None,
     category: Optional[str] = None,
@@ -4675,21 +8311,38 @@ async def get_coding_memory_endpoint(
 ) -> Dict[str, Any]:
     root = _memory_project_root(request, projectRoot)
     if not root:
-        return {"ok": True, "entries": [], "count": 0, "projectRoot": None}
+        return {"ok": True, "entries": [], "count": 0, "projectRoot": None, "exists": False, "content": "", "entriesCount": 0}
     entries = UNIVERSAL_MEMORY.read_scratchpad_entries(
         project_root=root,
         category=category,
         query=query,
         limit=50,
     )
-    return {"ok": True, "entries": entries, "count": len(entries), "projectRoot": root}
+    from project_memory import read_project_memory
+    md_mem = read_project_memory(root)
+    return {
+        "ok": True,
+        "entries": entries,
+        "count": len(entries),
+        "projectRoot": root,
+        "exists": md_mem["exists"],
+        "content": md_mem["content"],
+        "entriesCount": md_mem["entriesCount"],
+    }
 
 
 @app.post("/api/coding/memory")
-async def save_coding_memory_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+def save_coding_memory_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
     root = _memory_project_root(request, payload.get("projectRoot") if isinstance(payload, dict) else None)
     if not root:
         raise HTTPException(status_code=400, detail="Attach a project before saving project memory.")
+    if isinstance(payload, dict) and "content" in payload:
+        from project_memory import write_project_memory
+        try:
+            saved_md = write_project_memory(root, str(payload.get("content") or ""))
+        except ValueError as err:
+            raise HTTPException(status_code=422, detail=str(err)) from err
+        return {"ok": True, "projectRoot": root, **saved_md}
     key = str(payload.get("key") or "").strip()
     note = str(payload.get("note") or "").strip()
     category = str(payload.get("category") or "scratchpad").strip()
@@ -4710,7 +8363,7 @@ async def save_coding_memory_endpoint(request: Request, payload: Dict[str, Any])
 
 
 @app.delete("/api/coding/memory")
-async def delete_coding_memory_endpoint(
+def delete_coding_memory_endpoint(
     request: Request,
     key: str,
     projectRoot: Optional[str] = None,
@@ -4724,7 +8377,7 @@ async def delete_coding_memory_endpoint(
 
 
 @app.get("/api/coding/rules")
-async def coding_rules_endpoint(
+def coding_rules_endpoint(
     request: Request,
     activeFiles: Optional[str] = None,
     prompt: Optional[str] = None,
@@ -4744,17 +8397,23 @@ async def coding_rules_endpoint(
 
 
 @app.get("/api/coding/workflows")
-async def coding_workflows_endpoint(
+def coding_workflows_endpoint(
     request: Request,
     projectRoot: Optional[str] = None,
 ) -> Dict[str, Any]:
     root = _memory_project_root(request, projectRoot) or ""
+    if root:
+        cached = get_cached_project_state(root)
+        if cached and isinstance(cached.get("workflows"), list):
+            return {"ok": True, "workflows": cached["workflows"], "cached": True}
     workflows = SlashWorkflowManager.list_workflows(root)
+    if root:
+        cache_project_state(root, {"workflows": workflows})
     return {"ok": True, "workflows": workflows}
 
 
 @app.post("/api/coding/context-budget")
-async def coding_context_budget_endpoint(
+def coding_context_budget_endpoint(
     request: Request,
     payload: Dict[str, Any],
 ) -> Dict[str, Any]:
@@ -4781,11 +8440,52 @@ async def coding_context_budget_endpoint(
 
 
 @app.post("/api/coding/compact")
-async def coding_compact_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
+def coding_compact_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
     messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
     keep_recent = max(2, min(12, int(payload.get("keepRecent") or 6)))
     result = compact_coding_messages(messages, keep_recent=keep_recent)
     return {"ok": True, **result}
+
+
+def _find_next_edit_cross_file_target_sync(
+    project_root_str: str,
+    file_path: str,
+    lines: List[str],
+    cursor_line: int,
+    recent_edit: str,
+) -> Optional[Dict[str, Any]]:
+    try:
+        norm_graph_root = os.path.normcase(os.path.realpath(os.path.abspath(project_root_str)))
+        indexed_graph_root = (
+            os.path.normcase(os.path.realpath(os.path.abspath(UNIVERSAL_CODE_GRAPH.index.project_root)))
+            if getattr(UNIVERSAL_CODE_GRAPH.index, "project_root", None)
+            else ""
+        )
+        if indexed_graph_root != norm_graph_root:
+            UNIVERSAL_CODE_GRAPH.index.scan_and_update(project_root_str)
+        focus_snippet = recent_edit or (lines[cursor_line - 1] if cursor_line <= len(lines) else "")
+        candidate_syms = [
+            tok for tok in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]{2,})\b", focus_snippet)
+            if tok not in {"const", "let", "var", "function", "return", "async", "await", "export", "import", "from", "class", "def", "self"}
+        ]
+        for sym in candidate_syms[:4]:
+            callers = UNIVERSAL_CODE_GRAPH.find_callers(sym, file_path, project_root=project_root_str) or []
+            refs_res = UNIVERSAL_CODE_GRAPH.get_symbol_references(sym, project_root=project_root_str) or {}
+            ref_defs = refs_res.get("definitions") if isinstance(refs_res, dict) else []
+            for ref in [*callers, *(ref_defs or [])]:
+                if not isinstance(ref, dict):
+                    continue
+                ref_file = str(ref.get("file") or ref.get("path") or ref.get("filePath") or ref.get("callerFile") or "").replace("\\", "/").lstrip("./")
+                if ref_file and ref_file != file_path:
+                    ref_line = max(1, int(ref.get("line") or ref.get("callerLine") or 1))
+                    return {
+                        "nextFilePath": ref_file,
+                        "nextTargetLine": ref_line,
+                        "jumpReason": f"Caller/reference to `{sym}` in {ref_file}:{ref_line}",
+                    }
+    except Exception:
+        return None
+    return None
 
 
 @app.post("/api/coding/next-edit")
@@ -4802,40 +8502,14 @@ async def coding_next_edit_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
     lines = content.splitlines()
     cross_file_target: Optional[Dict[str, Any]] = None
     if project_root_str:
-        try:
-            norm_graph_root = os.path.normcase(os.path.realpath(os.path.abspath(project_root_str)))
-            indexed_graph_root = (
-                os.path.normcase(os.path.realpath(os.path.abspath(UNIVERSAL_CODE_GRAPH.index.project_root)))
-                if getattr(UNIVERSAL_CODE_GRAPH.index, "project_root", None)
-                else ""
-            )
-            if indexed_graph_root != norm_graph_root:
-                UNIVERSAL_CODE_GRAPH.index.scan_and_update(project_root_str)
-            focus_snippet = recent_edit or (lines[cursor_line - 1] if cursor_line <= len(lines) else "")
-            candidate_syms = [
-                tok for tok in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]{2,})\b", focus_snippet)
-                if tok not in {"const", "let", "var", "function", "return", "async", "await", "export", "import", "from", "class", "def", "self"}
-            ]
-            for sym in candidate_syms[:4]:
-                callers = UNIVERSAL_CODE_GRAPH.find_callers(sym, file_path, project_root=project_root_str) or []
-                refs_res = UNIVERSAL_CODE_GRAPH.get_symbol_references(sym, project_root=project_root_str) or {}
-                ref_defs = refs_res.get("definitions") if isinstance(refs_res, dict) else []
-                for ref in [*callers, *(ref_defs or [])]:
-                    if not isinstance(ref, dict):
-                        continue
-                    ref_file = str(ref.get("file") or ref.get("path") or ref.get("filePath") or ref.get("callerFile") or "").replace("\\", "/").lstrip("./")
-                    if ref_file and ref_file != file_path:
-                        ref_line = max(1, int(ref.get("line") or ref.get("callerLine") or 1))
-                        cross_file_target = {
-                            "nextFilePath": ref_file,
-                            "nextTargetLine": ref_line,
-                            "jumpReason": f"Caller/reference to `{sym}` in {ref_file}:{ref_line}",
-                        }
-                        break
-                if cross_file_target:
-                    break
-        except Exception:
-            cross_file_target = None
+        cross_file_target = await asyncio.to_thread(
+            _find_next_edit_cross_file_target_sync,
+            project_root_str,
+            file_path,
+            lines,
+            cursor_line,
+            recent_edit,
+        )
 
     for diag in diagnostics[:5]:
         if not isinstance(diag, dict):
@@ -4939,7 +8613,7 @@ async def coding_next_edit_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 @app.post("/api/coding/rename-preview")
-async def coding_rename_preview_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
+def coding_rename_preview_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
     project_root_str = str(payload.get("projectRoot") or "").strip()
     file_path = str(payload.get("filePath") or "").strip().replace("\\", "/").lstrip("./")[:300]
     old_name = str(payload.get("oldName") or "").strip()
@@ -5053,7 +8727,7 @@ _BACKGROUND_QUEUE_PATH = Path.home() / ".ai-help-agent" / "background-queue.json
 
 
 @app.get("/api/coding/background-queue")
-async def coding_background_queue_list() -> Dict[str, Any]:
+def coding_background_queue_list() -> Dict[str, Any]:
     try:
         if _BACKGROUND_QUEUE_PATH.exists():
             items = json.loads(_BACKGROUND_QUEUE_PATH.read_text(encoding="utf-8"))
@@ -5065,7 +8739,7 @@ async def coding_background_queue_list() -> Dict[str, Any]:
 
 
 @app.post("/api/coding/background-queue")
-async def coding_background_queue_enqueue(payload: Dict[str, Any]) -> Dict[str, Any]:
+def coding_background_queue_enqueue(payload: Dict[str, Any]) -> Dict[str, Any]:
     prompt = str(payload.get("prompt") or "").strip()[:2000]
     project_root_str = str(payload.get("projectRoot") or "").strip()[:500]
     if not prompt:
@@ -5636,7 +9310,7 @@ async def extract_pdf(file: UploadFile = File(...)) -> Dict[str, Any]:
         if len(contents) > MAX_PDF_MB * 1024 * 1024:
             raise HTTPException(status_code=400, detail=f"File exceeds {MAX_PDF_MB}MB limit.")
         
-        text, pages = extract_pdf_text(contents)
+        text, pages = await asyncio.to_thread(extract_pdf_text, contents)
         return {
             "text": text,
             "pages": pages,
@@ -7399,6 +11073,7 @@ async def run_websocket_server():
 
 
 async def run_all_websocket_servers():
+    _install_proactor_connection_reset_filter(asyncio.get_running_loop())
     await asyncio.gather(
         run_websocket_server(),
         run_coding_websocket_server(

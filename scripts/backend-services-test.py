@@ -9332,11 +9332,20 @@ class ProviderModelValidationTests(unittest.TestCase):
         gemini = self.registry.add_provider(
             "gemini", "gemini-3.6-flash", "https://generativelanguage.googleapis.com/v1beta", "secret"
         )
+        nvidia = self.registry.add_provider(
+            "nvidia",
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "https://integrate.api.nvidia.com/v1",
+            "secret",
+        )
         custom = self.registry.add_provider("custom", "my-private-model", "https://llm.example/v1", "secret")
 
-        self.assertEqual([groq.type, gemini.type, custom.model], ["groq", "gemini", "my-private-model"])
+        self.assertEqual([groq.type, gemini.type, nvidia.type, custom.model], ["groq", "gemini", "nvidia", "my-private-model"])
         self.assertIsNone(provider_model_error("custom", "my-private-model", "https://llm.example/v1"))
         self.assertEqual(provider_model_for_capability("groq", "vision"), "qwen/qwen3.8-27b")
+        self.assertEqual(provider_model_for_capability("nvidia", "vision"), "nvidia/nemotron-3.5-super-vl-120b-a12b")
+        self.assertEqual(PROVIDER_PRESETS["nvidia"]["model"], "nvidia/nemotron-3.5-super-vl-120b-a12b")
+        self.assertEqual(PROVIDER_PRESETS["nvidia"]["baseURL"], "https://integrate.api.nvidia.com/v1")
         self.assertIsNone(provider_model_for_capability("deepseek", "vision"))
 
 
@@ -12243,6 +12252,65 @@ class CodingRequestAuthenticationTests(unittest.TestCase):
         unapproved_res = cors.preflight_response(unapproved_req)
         self.assertEqual(unapproved_res.status_code, 400)
 
+    def test_cors_pna_and_unhandled_error_preserve_cors_for_trusted_origins(self):
+        import index
+        from starlette.requests import Request
+        from starlette.responses import Response
+
+        trusted_origin = next(
+            origin for origin in index.TRUSTED_RENDERER_ORIGINS if origin != "null"
+        )
+
+        async def ok_pna(_r):
+            return Response(status_code=200, headers={"Access-Control-Allow-Origin": trusted_origin})
+
+        pna_req = Request({
+            "type": "http",
+            "method": "OPTIONS",
+            "path": "/api/coding/project-attach",
+            "headers": [
+                (b"origin", trusted_origin.encode("ascii")),
+                (b"access-control-request-private-network", b"true"),
+            ],
+            "client": ("127.0.0.1", 43210),
+            "server": ("127.0.0.1", 3001),
+            "scheme": "http",
+            "query_string": b"",
+        })
+        pna_res = asyncio.run(index.ensure_cors_headers_on_pna_and_errors(pna_req, ok_pna))
+        self.assertEqual(pna_res.headers.get("access-control-allow-private-network"), "true")
+
+        async def boom(_r):
+            raise RuntimeError("boom")
+
+        err_req = Request({
+            "type": "http",
+            "method": "POST",
+            "path": "/api/coding/project-attach",
+            "headers": [(b"origin", trusted_origin.encode("ascii"))],
+            "client": ("127.0.0.1", 43210),
+            "server": ("127.0.0.1", 3001),
+            "scheme": "http",
+            "query_string": b"",
+        })
+        err_res = asyncio.run(index.ensure_cors_headers_on_pna_and_errors(err_req, boom))
+        self.assertEqual(err_res.status_code, 500)
+        self.assertEqual(err_res.headers.get("access-control-allow-origin"), trusted_origin)
+
+        untrusted_req = Request({
+            "type": "http",
+            "method": "POST",
+            "path": "/api/coding/project-attach",
+            "headers": [(b"origin", b"https://malicious.example")],
+            "client": ("127.0.0.1", 43210),
+            "server": ("127.0.0.1", 3001),
+            "scheme": "http",
+            "query_string": b"",
+        })
+        untrusted_res = asyncio.run(index.ensure_cors_headers_on_pna_and_errors(untrusted_req, boom))
+        self.assertEqual(untrusted_res.status_code, 500)
+        self.assertNotIn("access-control-allow-origin", untrusted_res.headers)
+
     def test_cors_origin_policy_rejects_unconfigured_and_untrusted_ports(self):
         import index
         from starlette.datastructures import Headers
@@ -12411,6 +12479,130 @@ class CodingRequestAuthenticationTests(unittest.TestCase):
             finally:
                 coro_empty.close()
 
+
+class CodingProjectRemovalTests(unittest.TestCase):
+    def test_removal_requires_authorization_and_purges_only_the_target_project(self):
+        import coding_websocket
+        import index
+        from fastapi.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root_one = Path(temp_dir) / "Ai_Help_Agent"
+            root_two = Path(temp_dir) / "Other_Project"
+            root_one.mkdir()
+            root_two.mkdir()
+            state_path = Path(temp_dir) / "coding-project-state.json"
+            auth_headers = {"X-Coding-Auth": index.CODING_AUTH_TOKEN}
+
+            with (
+                patch.object(coding_websocket, "_backend_project_state_path", state_path),
+                patch.dict(coding_websocket._active_backend_project, {}, clear=True),
+                patch.dict(coding_websocket._attached_backend_projects, {}, clear=True),
+                patch.dict(coding_websocket._GLOBAL_PROJECT_STATE_CACHE, {}, clear=True),
+                patch.object(index, "_known_registered_project_roots", []),
+                patch.object(index, "close_idle_project_warm_shells", return_value={"closed": 0}),
+                TestClient(index.app) as client,
+            ):
+                coding_websocket._active_backend_project.update(
+                    {"projectRoot": None, "status": "PROJECT_DETACHED", "updatedAt": 0}
+                )
+                coding_websocket.set_backend_project_state(str(root_one))
+                coding_websocket.set_backend_project_state(str(root_two))
+
+                unauthorized = client.post(
+                    "/api/coding/project-remove",
+                    json={"projectRoot": str(root_one)},
+                )
+                self.assertIn(unauthorized.status_code, {401, 403})
+
+                removed = client.post(
+                    "/api/coding/project-remove",
+                    json={"projectRoot": str(root_one)},
+                    headers=auth_headers,
+                )
+                self.assertEqual(removed.status_code, 200)
+                self.assertNotIn(str(root_one), removed.json()["attachedProjects"])
+                self.assertIn(str(root_two), removed.json()["attachedProjects"])
+                self.assertEqual(
+                    json.loads(state_path.read_text(encoding="utf-8"))["projectRoot"],
+                    str(root_two),
+                )
+
+                purged = client.post(
+                    "/api/coding/project-detach",
+                    json={"projectRoot": str(root_two), "purgeCache": True},
+                    headers=auth_headers,
+                )
+                self.assertEqual(purged.status_code, 200)
+                self.assertEqual(purged.json()["status"], "PROJECT_DETACHED")
+                self.assertFalse(state_path.exists())
+                self.assertNotIn(
+                    coding_websocket._normalize_backend_project_key(str(root_two)).casefold(),
+                    coding_websocket._GLOBAL_PROJECT_STATE_CACHE,
+                )
+
+    def test_persist_backend_state_clears_readonly_hidden_and_attach_uses_global_cache(self):
+        import coding_websocket
+        import index
+        from fastapi.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_dir = Path(temp_dir) / "Hello"
+            project_dir.mkdir()
+            state_path = Path(temp_dir) / "coding-project-state.json"
+            state_path.write_text(
+                json.dumps({
+                    "projectRoot": str(project_dir),
+                    "updatedAt": 1,
+                    "authorizationSource": "trusted_local_application",
+                }),
+                encoding="utf-8",
+            )
+            if sys.platform == "win32":
+                import ctypes
+                ctypes.windll.kernel32.SetFileAttributesW(str(state_path), 0x01 | 0x02)
+
+            other_dir = Path(temp_dir) / "Payment_Reconcile"
+            other_dir.mkdir()
+            auth_headers = {"X-Coding-Auth": index.CODING_AUTH_TOKEN}
+
+            with (
+                patch.object(coding_websocket, "_backend_project_state_path", state_path),
+                patch.dict(coding_websocket._active_backend_project, {}, clear=True),
+                patch.dict(coding_websocket._attached_backend_projects, {}, clear=True),
+                patch.dict(coding_websocket._GLOBAL_PROJECT_STATE_CACHE, {}, clear=True),
+                patch.object(index, "_known_registered_project_roots", []),
+                patch.object(index, "prewarm_warm_shell_async"),
+                TestClient(index.app) as client,
+            ):
+                coding_websocket._active_backend_project.update(
+                    {"projectRoot": None, "status": "PROJECT_DETACHED", "updatedAt": 0}
+                )
+                coding_websocket.set_backend_project_state(str(other_dir))
+                self.assertEqual(
+                    json.loads(state_path.read_text(encoding="utf-8"))["projectRoot"],
+                    str(other_dir),
+                )
+
+                first_attach = client.post(
+                    "/api/coding/project-attach",
+                    json={"projectRoot": str(project_dir)},
+                    headers=auth_headers,
+                )
+                self.assertEqual(first_attach.status_code, 200)
+                with patch.object(
+                    index,
+                    "_resolve_attach_project_dir_sync",
+                    side_effect=AssertionError("Cached project-attach should not re-scan disk"),
+                ):
+                    second_attach = client.post(
+                        "/api/coding/project-attach",
+                        json={"projectRoot": str(project_dir).lower()},
+                        headers=auth_headers,
+                    )
+                    self.assertEqual(second_attach.status_code, 200)
+                    self.assertEqual(second_attach.json()["projectRoot"], str(project_dir))
+                    self.assertTrue(second_attach.json().get("cached"))
 
 class CodingWebSocketAuthenticationTests(unittest.IsolatedAsyncioTestCase):
     async def test_websocket_requires_trusted_origin_and_launch_token(self):
@@ -12632,6 +12824,584 @@ class CodingWebSocketAuthenticationTests(unittest.IsolatedAsyncioTestCase):
         err_fail = next((m for m in sent_fail if m.get("type") == "error"), None)
         self.assertIsNotNone(err_fail, sent_fail)
         self.assertEqual(err_fail.get("classification"), "PROVIDER_FAILURE")
+
+
+class DualModeTerminalAndOsc633Tests(unittest.IsolatedAsyncioTestCase):
+    def test_pty_init_script_emits_full_osc633_and_conditional_clamp(self):
+        import index
+
+        sandbox_script = index._build_pty_powershell_init_script(r"C:\Workspace\Demo", clamp_workspace=True)
+        host_script = index._build_pty_powershell_init_script(r"C:\Workspace\Demo", clamp_workspace=False)
+
+        for script in (sandbox_script, host_script):
+            self.assertIn('"]633;A"', script)
+            self.assertIn('"]633;B"', script)
+            self.assertIn('"]633;P;Cwd="', script)
+            self.assertIn('"]633;D;"', script)
+            self.assertIn("[Console]::Out.Write", script)
+
+        self.assertIn("New-PSDrive -Name AGYWS", sandbox_script)
+        self.assertIn("function global:Set-Location", sandbox_script)
+        self.assertNotIn("New-PSDrive -Name AGYWS", host_script)
+        self.assertNotIn("function global:Set-Location", host_script)
+
+    async def test_host_mode_websocket_requires_trusted_origin_and_forbids_exec(self):
+        import index
+
+        class FakeWebSocket:
+            def __init__(self, origin, query_params, frames=None):
+                self.headers = {"origin": origin} if origin is not None else {}
+                self.query_params = query_params
+                self._frames = list(frames or [])
+                self.sent = []
+                self.closed_code = None
+                self.accepted = False
+
+            async def accept(self):
+                self.accepted = True
+
+            async def send_json(self, payload):
+                self.sent.append(payload)
+
+            async def close(self, code=1000):
+                self.closed_code = code
+
+            async def receive_text(self):
+                if not self._frames:
+                    from fastapi import WebSocketDisconnect
+                    raise WebSocketDisconnect()
+                return self._frames.pop(0)
+
+        # 1. Missing origin must reject mode=host
+        ws_no_origin = FakeWebSocket(None, {"workspaceRoot": r"C:\Temp\Proj", "mode": "host"})
+        await index.terminal_websocket_endpoint(ws_no_origin)
+        self.assertEqual(ws_no_origin.closed_code, 1008)
+        self.assertEqual(ws_no_origin.sent[0]["hostFallback"], "ZERO")
+
+        # 2. Invalid mode must reject
+        trusted_origin = next(o for o in index.TRUSTED_RENDERER_ORIGINS if o != "null")
+        ws_bad_mode = FakeWebSocket(trusted_origin, {"workspaceRoot": r"C:\Temp\Proj", "mode": "bogus"})
+        await index.terminal_websocket_endpoint(ws_bad_mode)
+        self.assertEqual(ws_bad_mode.closed_code, 1008)
+        self.assertEqual(ws_bad_mode.sent[0]["hostFallback"], "ZERO")
+
+        # 3. Trusted origin mode=host rejects exec frames and closes host session cleanly
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_host_sess = MagicMock()
+            fake_host_sess.pid = 42424
+            fake_host_sess.closed = False
+            fake_host_sess.is_alive.return_value = True
+            fake_host_sess.exit_code.return_value = 0
+
+            def fake_read_loop(on_out, stop_ev):
+                stop_ev.wait(0.2)
+
+            fake_host_sess.read_loop.side_effect = fake_read_loop
+
+            ws_host = FakeWebSocket(
+                trusted_origin,
+                {"workspaceRoot": tmpdir, "sessionId": "host-test-1", "mode": "host"},
+                frames=[
+                    json.dumps({"type": "exec", "requestId": "req-1", "command": "echo hi"}),
+                    json.dumps({"type": "close", "closeWorker": True}),
+                ],
+            )
+            with patch.object(index, "_resolve_coding_project_root", return_value=Path(tmpdir)), \
+                 patch.object(index, "HostConPtySession", return_value=fake_host_sess), \
+                 patch.object(index.sys, "platform", "win32"):
+                await index.terminal_websocket_endpoint(ws_host)
+
+            ready_msg = next((m for m in ws_host.sent if m.get("type") == "ready"), None)
+            self.assertIsNotNone(ready_msg, ws_host.sent)
+            self.assertEqual(ready_msg["mode"], "host")
+            self.assertEqual(ready_msg["workerPid"], 42424)
+            err_msg = next((m for m in ws_host.sent if m.get("type") == "error"), None)
+            self.assertIsNotNone(err_msg, ws_host.sent)
+            self.assertEqual(err_msg["hostFallback"], "ZERO")
+            self.assertGreaterEqual(fake_host_sess.close.call_count, 1)
+
+
+class BrowserVerifierTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rejects_non_localhost_urls(self) -> None:
+        import browser_verifier
+
+        for bad_url in (
+            "https://example.com",
+            "http://google.com:80",
+            "file:///C:/Windows/System32/drivers/etc/hosts",
+            "javascript:alert(1)",
+            "",
+        ):
+            with self.assertRaises(ValueError):
+                await browser_verifier.verify_in_browser(bad_url)
+
+        self.assertEqual(
+            browser_verifier.validate_localhost_url("http://localhost:5174/"),
+            "http://localhost:5174/",
+        )
+        self.assertEqual(
+            browser_verifier.validate_localhost_url("http://127.0.0.1:3001/health"),
+            "http://127.0.0.1:3001/health",
+        )
+
+    async def test_captures_errors_and_guarantees_teardown(self) -> None:
+        import browser_verifier
+        import types
+
+        closed = {"page": False, "context": False, "browser": False}
+
+        class FakeMsg:
+            def __init__(self, msg_type: str, text: str) -> None:
+                self.type = msg_type
+                self.text = text
+
+        class FakeResp:
+            def __init__(self, url: str, status: int, status_text: str) -> None:
+                self.url = url
+                self.status = status
+                self.status_text = status_text
+
+        class FakePage:
+            def __init__(self) -> None:
+                self.url = "http://localhost:5174/"
+                self._handlers: dict = {}
+
+            def set_default_timeout(self, _ms: int) -> None:
+                pass
+
+            def on(self, event: str, fn) -> None:
+                self._handlers[event] = fn
+
+            async def goto(self, _url: str, **_kwargs) -> None:
+                self._handlers["console"](FakeMsg("error", "TypeError: boom"))
+                self._handlers["pageerror"](RuntimeError("uncaught"))
+                self._handlers["response"](FakeResp("http://localhost:5174/api/bad", 500, "Server Error"))
+
+            async def wait_for_load_state(self, _state: str, **_kwargs) -> None:
+                pass
+
+            async def title(self) -> str:
+                return "AI Help Agent"
+
+            async def evaluate(self, _expr: str) -> str:
+                return "x" * 2500
+
+            async def close(self) -> None:
+                closed["page"] = True
+
+        class FakeContext:
+            async def new_page(self) -> FakePage:
+                return FakePage()
+
+            async def close(self) -> None:
+                closed["context"] = True
+
+        class FakeBrowser:
+            async def new_context(self, **_kwargs) -> FakeContext:
+                return FakeContext()
+
+            async def close(self) -> None:
+                closed["browser"] = True
+
+        class FakeChromium:
+            async def launch(self, **_kwargs) -> FakeBrowser:
+                return FakeBrowser()
+
+        class FakePlaywrightCM:
+            async def __aenter__(self):
+                return types.SimpleNamespace(chromium=FakeChromium())
+
+            async def __aexit__(self, *_args):
+                return False
+
+        fake_pw_mod = types.ModuleType("playwright")
+        fake_pw_async = types.ModuleType("playwright.async_api")
+        fake_pw_async.async_playwright = lambda: FakePlaywrightCM()
+        fake_pw_mod.async_api = fake_pw_async
+
+        with patch.dict(sys.modules, {"playwright": fake_pw_mod, "playwright.async_api": fake_pw_async}):
+            res = await browser_verifier.verify_in_browser("http://localhost:5174/")
+
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["available"])
+        self.assertEqual(res["title"], "AI Help Agent")
+        self.assertEqual(res["consoleErrorCount"], 2)
+        self.assertEqual(res["httpErrorCount"], 1)
+        self.assertEqual(len(res["textExcerpt"]), 2000)
+        self.assertTrue(all(closed.values()), closed)
+
+
+class SymbolIndexAndMcpTests(unittest.TestCase):
+    def test_symbol_index_extracts_and_skips_ignored_dirs(self) -> None:
+        import symbol_index
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "src").mkdir()
+            (root / "src" / "auth.ts").write_text(
+                "export interface UserSession { id: string }\nexport async function authenticateUser() {}\n",
+                encoding="utf-8",
+            )
+            (root / "node_modules" / "pkg").mkdir(parents=True)
+            (root / "node_modules" / "pkg" / "index.js").write_text(
+                "function ignoredPkgFn() {}\n",
+                encoding="utf-8",
+            )
+            syms = symbol_index.search_symbols(str(root), "authenticateUser", limit=10)
+            self.assertEqual(len(syms), 1)
+            self.assertEqual(syms[0]["symbolName"], "authenticateUser")
+            self.assertEqual(syms[0]["relPath"], "src/auth.ts")
+            self.assertEqual(syms[0]["lineNumber"], 2)
+
+            ignored = symbol_index.search_symbols(str(root), "ignoredPkgFn", limit=10)
+            self.assertEqual(ignored, [])
+
+            ctx = symbol_index.build_codebase_context(str(root), "@codebase how does authenticateUser work", max_chars=2500)
+            self.assertIn("<codebase_symbols>", ctx)
+            self.assertIn("authenticateUser", ctx)
+
+
+class McpRuntimeTests(unittest.TestCase):
+    def test_rejects_disabled_and_unknown_servers(self) -> None:
+        import mcp_runtime
+
+        cfg = {
+            "mcpServers": {
+                "disabled_srv": {"command": "npx", "args": [], "enabled": False},
+            }
+        }
+        res_unknown = mcp_runtime.call_mcp_tool(cfg, "missing_srv", "ping", {})
+        self.assertFalse(res_unknown["ok"])
+        self.assertIn("Unknown", res_unknown["error"])
+
+        res_disabled = mcp_runtime.call_mcp_tool(cfg, "disabled_srv", "ping", {})
+        self.assertFalse(res_disabled["ok"])
+        self.assertIn("disabled", res_disabled["error"])
+
+    def test_mocked_tools_list_and_call_with_timeout_cleanup(self) -> None:
+        import subprocess
+        import mcp_runtime
+
+        mcp_runtime.invalidate_mcp_tool_cache()
+        cfg = {
+            "mcpServers": {
+                "docs": {"command": "python", "args": ["-m", "fake_mcp"], "enabled": True},
+            }
+        }
+
+        class FakeProc:
+            def __init__(self, mode: str) -> None:
+                self.mode = mode
+                self.returncode = 0
+                self.killed = False
+                self._alive = mode == "timeout"
+
+            def poll(self):
+                return None if self._alive else self.returncode
+
+            def kill(self) -> None:
+                self.killed = True
+                self._alive = False
+
+            def communicate(self, input=None, timeout=None):
+                if self.mode == "timeout":
+                    raise subprocess.TimeoutExpired(cmd="fake_mcp", timeout=timeout or 1)
+                if '"tools/list"' in (input or ""):
+                    return (
+                        json.dumps({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "result": {"tools": [{"name": "search_docs", "description": "Search docs"}]},
+                        }) + "\n",
+                        "",
+                    )
+                return (
+                    json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "result": {"content": [{"type": "text", "text": "result sk-secret1234567890abcd"}]},
+                    }) + "\n",
+                    "",
+                )
+
+        with patch.object(mcp_runtime.shutil, "which", return_value="C:\\Python\\python.exe"), \
+             patch.object(mcp_runtime.subprocess, "Popen", side_effect=[FakeProc("ok"), FakeProc("ok")]):
+            tools = mcp_runtime.list_enabled_mcp_tools(cfg)
+            self.assertEqual(len(tools), 1)
+            self.assertEqual(tools[0]["serverName"], "docs")
+            self.assertEqual(tools[0]["toolName"], "search_docs")
+            ctx = mcp_runtime.build_mcp_tools_context(tools)
+            self.assertIn("<mcp_tools>", ctx)
+            self.assertIn("docs/search_docs", ctx)
+
+            call_res = mcp_runtime.call_mcp_tool(cfg, "docs", "search_docs", {"q": "auth"})
+            self.assertTrue(call_res["ok"])
+            self.assertIn("[REDACTED]", call_res["output"])
+            self.assertNotIn("sk-secret1234567890abcd", call_res["output"])
+
+        timeout_proc = FakeProc("timeout")
+        with patch.object(mcp_runtime.shutil, "which", return_value="C:\\Python\\python.exe"), \
+             patch.object(mcp_runtime.subprocess, "Popen", return_value=timeout_proc):
+            timeout_res = mcp_runtime.call_mcp_tool(cfg, "docs", "search_docs", {"q": "hang"}, timeout_s=1.0)
+            self.assertFalse(timeout_res["ok"])
+            self.assertIn("timed out", timeout_res["error"])
+            self.assertTrue(timeout_proc.killed)
+
+
+class MultimodalPayloadTests(unittest.TestCase):
+    def test_gemini_and_openai_multimodal_conversion_and_fallback(self) -> None:
+        import coding_provider
+
+        sample_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        messages = [
+            {"role": "system", "content": "You are a coding agent."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Fix this UI bug"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{sample_b64}"}},
+                ],
+            },
+        ]
+        self.assertTrue(coding_provider._has_vision_parts(messages))
+
+        gem_captured = {}
+
+        class FakeHttpxResponse:
+            status_code = 200
+            text = '{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}'
+
+            def raise_for_status(self) -> None:
+                pass
+
+            def json(self):
+                return {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
+
+        def fake_httpx_post(url, headers=None, json=None, **_kwargs):
+            gem_captured["payload"] = json
+            return FakeHttpxResponse()
+
+        fake_provider = type(
+            "P",
+            (),
+            {"id": "gem", "provider": "gemini", "model": "gemini-2.5-flash", "base_url": "https://generativelanguage.googleapis.com/v1beta"},
+        )()
+        with patch.object(coding_provider.httpx, "post", side_effect=fake_httpx_post):
+            coding_provider._gemini_request(fake_provider, "fake-key", messages, None, False)
+
+        user_parts = gem_captured["payload"]["contents"][0]["parts"]
+        self.assertEqual(user_parts[0], {"text": "Fix this UI bug"})
+        self.assertEqual(user_parts[1]["inlineData"]["mimeType"], "image/png")
+        self.assertEqual(user_parts[1]["inlineData"]["data"], sample_b64)
+
+        oa_messages = coding_provider._openai_messages(messages)
+        oa_user = [m for m in oa_messages if m["role"] == "user"][0]
+        self.assertIsInstance(oa_user["content"], list)
+        self.assertEqual(oa_user["content"][1]["type"], "image_url")
+        self.assertTrue(oa_user["content"][1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+        stripped = coding_provider._strip_vision_parts(messages)
+        self.assertFalse(coding_provider._has_vision_parts(stripped))
+        self.assertIn("Fix this UI bug", stripped[1]["content"])
+
+
+class GitCommitAndWorktreeMergeTests(unittest.TestCase):
+    def _init_temp_git_repo(self, tmpdir: str) -> Path:
+        import subprocess
+        root = Path(tmpdir)
+        subprocess.run(["git", "init"], cwd=str(root), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(root), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(root), check=True, capture_output=True)
+        subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=str(root), check=True, capture_output=True)
+        subprocess.run(["git", "config", "core.hooksPath", str(root / ".nohooks")], cwd=str(root), check=True, capture_output=True)
+        (root / "app.txt").write_text("line1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.txt"], cwd=str(root), check=True, capture_output=True)
+        subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "--no-verify", "-m", "feat: init"], cwd=str(root), check=True, capture_output=True)
+        return root
+
+    def test_generate_commit_message_commit_and_worktree_merge_and_conflict_abort(self) -> None:
+        import subprocess
+        import index
+        from fastapi.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = self._init_temp_git_repo(tmpdir)
+            (root / "feature.py").write_text("def hello():\n    return 'hi'\n", encoding="utf-8")
+            (root / ".env").write_text("SECRET=123\n", encoding="utf-8")
+
+            auth_headers = {"X-Coding-Auth": index.CODING_AUTH_TOKEN}
+            with patch.object(index, "_resolve_coding_project_root", return_value=root), \
+                 TestClient(index.app) as client:
+                gen_res = client.post("/api/coding/git/generate-commit-message", headers=auth_headers, json={"projectRoot": str(root)})
+                self.assertEqual(gen_res.status_code, 200, gen_res.text)
+                self.assertTrue(gen_res.json()["ok"])
+                self.assertTrue(len(gen_res.json()["message"]) > 3)
+
+                commit_res = client.post("/api/coding/git/commit", headers=auth_headers, json={
+                    "projectRoot": str(root),
+                    "message": "feat: add hello helper",
+                    "stageAll": True,
+                })
+                self.assertEqual(commit_res.status_code, 200, commit_res.text)
+                c_data = commit_res.json()
+                self.assertTrue(c_data["ok"])
+                self.assertIn(".env", c_data.get("skippedSensitive", []))
+                # Remove untracked .env so main repo is clean for merge test
+                (root / ".env").unlink()
+
+                # Create worktree, commit inside it, then merge back cleanly
+                wt_create = client.post("/api/coding/worktree/create", headers=auth_headers, json={"projectRoot": str(root), "taskTitle": "wt test"})
+                self.assertEqual(wt_create.status_code, 200, wt_create.text)
+                wt_info = wt_create.json()
+                wt_path = Path(wt_info["worktreePath"])
+                wt_branch = wt_info["branch"]
+                (wt_path / "wt_file.txt").write_text("from worktree\n", encoding="utf-8")
+                wt_commit = client.post("/api/coding/git/commit", headers=auth_headers, json={
+                    "projectRoot": str(root),
+                    "worktreePath": str(wt_path),
+                    "message": "feat: worktree change",
+                    "stageAll": True,
+                })
+                self.assertEqual(wt_commit.status_code, 200, wt_commit.text)
+
+                merge_res = client.post("/api/coding/worktree/merge", headers=auth_headers, json={
+                    "projectRoot": str(root),
+                    "worktreePath": str(wt_path),
+                    "branch": wt_branch,
+                    "squash": False,
+                    "removeAfterMerge": True,
+                })
+                self.assertEqual(merge_res.status_code, 200, merge_res.text)
+                m_data = merge_res.json()
+                self.assertTrue(m_data["ok"])
+                self.assertTrue(m_data["removed"])
+                self.assertTrue((root / "wt_file.txt").is_file())
+
+                # Conflict abort test
+                wt_create2 = client.post("/api/coding/worktree/create", headers=auth_headers, json={"projectRoot": str(root), "taskTitle": "conflict"})
+                self.assertEqual(wt_create2.status_code, 200, wt_create2.text)
+                wt2 = wt_create2.json()
+                wt2_path = Path(wt2["worktreePath"])
+                wt2_branch = wt2["branch"]
+                (wt2_path / "app.txt").write_text("from worktree branch\n", encoding="utf-8")
+                subprocess.run(["git", "add", "app.txt"], cwd=str(wt2_path), check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-m", "feat: wt edit"], cwd=str(wt2_path), check=True, capture_output=True)
+                (root / "app.txt").write_text("from main branch\n", encoding="utf-8")
+                subprocess.run(["git", "add", "app.txt"], cwd=str(root), check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-m", "feat: main edit"], cwd=str(root), check=True, capture_output=True)
+
+                conflict_res = client.post("/api/coding/worktree/merge", headers=auth_headers, json={
+                    "projectRoot": str(root),
+                    "worktreePath": str(wt2_path),
+                    "branch": wt2_branch,
+                    "squash": False,
+                    "removeAfterMerge": False,
+                })
+                self.assertEqual(conflict_res.status_code, 200, conflict_res.text)
+                conf_data = conflict_res.json()
+                self.assertFalse(conf_data["ok"])
+                self.assertIn("app.txt", conf_data.get("conflicts", []))
+                # Verify repo is clean (aborted)
+                st_after = subprocess.run(["git", "status", "--porcelain"], cwd=str(root), capture_output=True, text=True)
+                self.assertEqual((st_after.stdout or "").strip(), "")
+
+                # Cleanup second worktree
+                client.post("/api/coding/worktree/remove", headers=auth_headers, json={
+                    "projectRoot": str(root),
+                    "worktreePath": str(wt2_path),
+                    "branch": wt2_branch,
+                    "deleteBranch": True,
+                })
+
+
+class ProjectMemoryTests(unittest.TestCase):
+    def test_project_memory_dedup_secret_guard_and_cap(self):
+        import project_memory
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Secret rejection on append_project_memory_fact and write_project_memory
+            with self.assertRaises(ValueError):
+                project_memory.append_project_memory_fact(
+                    root,
+                    "Commands & Ports",
+                    "OPENAI_API_KEY=sk-1234567890abcdef1234567890abcdef",
+                )
+            with self.assertRaises(ValueError):
+                project_memory.write_project_memory(
+                    root,
+                    "## Commands & Ports\n- token: ghp_1234567890abcdefghijklmnopqrstuvwxyz\n",
+                )
+
+            # Deduplication on append_project_memory_fact
+            first = project_memory.append_project_memory_fact(root, "Commands & Ports", "Dev port: 5000")
+            self.assertTrue(first["saved"])
+            self.assertFalse(first["deduplicated"])
+            self.assertEqual(first["entriesCount"], 1)
+
+            dup = project_memory.append_project_memory_fact(root, "Commands & Ports", "dev port: 5000!")
+            self.assertFalse(dup["saved"])
+            self.assertTrue(dup["deduplicated"])
+            self.assertEqual(dup["entriesCount"], 1)
+
+            # 1500-char context cap
+            big_lines = "\n".join(f"- Fact number {i} with padding text for length testing" for i in range(60))
+            project_memory.write_project_memory(root, f"## Architecture & Conventions\n{big_lines}\n")
+            ctx = project_memory.load_project_memory_context(root, max_chars=1500)
+            self.assertLessEqual(len(ctx), 1510)
+            self.assertIn("...", ctx)
+
+    def test_project_memory_endpoints(self):
+        import index
+        from fastapi.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            client = TestClient(index.app)
+            auth_headers = {"X-Coding-Auth": index.CODING_AUTH_TOKEN}
+
+            with patch.object(index, "_resolve_coding_project_root", return_value=root):
+                # Initially missing
+                r_empty = client.get("/api/coding/memory", params={"projectRoot": str(root)}, headers=auth_headers)
+                self.assertEqual(r_empty.status_code, 200)
+                data_empty = r_empty.json()
+                self.assertFalse(data_empty["exists"])
+                self.assertEqual(data_empty["entriesCount"], 0)
+
+                # Reject secret with 422
+                r_secret = client.post(
+                    "/api/coding/memory",
+                    headers=auth_headers,
+                    json={"projectRoot": str(root), "content": "- API_KEY=sk-abcdefghijklmnop1234567890\n"},
+                )
+                self.assertEqual(r_secret.status_code, 422)
+
+                # Save valid memory
+                r_save = client.post(
+                    "/api/coding/memory",
+                    headers=auth_headers,
+                    json={"projectRoot": str(root), "content": "## Commands & Ports\n- Dev port: 5000\n"},
+                )
+                self.assertEqual(r_save.status_code, 200)
+                data_save = r_save.json()
+                self.assertTrue(data_save["exists"])
+                self.assertEqual(data_save["entriesCount"], 1)
+
+                # Read back
+                r_read = client.get("/api/coding/memory", params={"projectRoot": str(root)}, headers=auth_headers)
+                self.assertEqual(r_read.status_code, 200)
+                self.assertIn("Dev port: 5000", r_read.json()["content"])
+
+                # Clear memory
+                r_clear = client.post(
+                    "/api/coding/memory",
+                    headers=auth_headers,
+                    json={"projectRoot": str(root), "content": ""},
+                )
+                self.assertEqual(r_clear.status_code, 200)
+                self.assertFalse(r_clear.json()["exists"])
+                self.assertEqual(r_clear.json()["entriesCount"], 0)
 
 
 if __name__ == "__main__":

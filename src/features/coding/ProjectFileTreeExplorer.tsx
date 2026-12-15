@@ -1,11 +1,15 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
+import { normalizeProjectRoot } from './codingSessionStore';
 import {
+  loadWorkspaceDirectoryChildren,
   loadWorkspaceFileTree,
   readWorkspaceFile,
   type WorkspaceFileTreeNode,
 } from './workspaceProjectApi';
 import type { WorkspaceViewerTab } from './workspace/viewer/useWorkspaceFileViewer';
 import { CodeMirrorReadOnlyViewer } from './workspace/viewer/CodeMirrorReadOnlyViewer';
+import { runtimeConfig } from '../../config/runtimeConfig';
+import { codingFetch } from './codingTransport';
 
 interface AppliedFile {
   path: string;
@@ -14,10 +18,12 @@ interface AppliedFile {
 export interface ViewerPropsContract {
   openTabs: WorkspaceViewerTab[];
   activeTab: WorkspaceViewerTab | null;
+  worktreePath?: string | null;
   onSelectTab: (path: string) => void;
   onCloseTab: (path: string) => void;
   onCloseAllTabs: () => void;
   onRetry: () => void;
+  onFileSaved?: (path: string, nextContent: string) => void;
 }
 
 interface ProjectFileTreeExplorerProps {
@@ -62,6 +68,83 @@ function filterTree(nodes: WorkspaceFileTreeNode[], query: string): WorkspaceFil
   });
 }
 
+interface CachedProjectTree {
+  nodes: WorkspaceFileTreeNode[];
+  expanded: Set<string>;
+  truncated: boolean;
+}
+
+const fileTreeByProjectCache = new Map<string, CachedProjectTree>();
+const fileTreeGenerationByProject = new Map<string, number>();
+
+export function evictProjectFileTreeCache(projectRoot: string): void {
+  const key = normalizeProjectRoot(projectRoot);
+  if (!key) return;
+  fileTreeGenerationByProject.set(key, (fileTreeGenerationByProject.get(key) || 0) + 1);
+  fileTreeByProjectCache.delete(key);
+}
+
+export async function prewarmWorkspaceFileTrees(
+  projectRoots: string[],
+  signal?: AbortSignal,
+): Promise<void> {
+  for (const root of projectRoots) {
+    if (signal?.aborted) return;
+    if (!root || !root.trim()) continue;
+    const key = normalizeProjectRoot(root);
+    if (fileTreeByProjectCache.has(key)) continue;
+    const generation = fileTreeGenerationByProject.get(key) || 0;
+    try {
+      const result = await loadWorkspaceFileTree('.', root, { lazy: true, signal });
+      if (signal?.aborted) return;
+      if ((fileTreeGenerationByProject.get(key) || 0) !== generation) continue;
+      if (!fileTreeByProjectCache.has(key)) {
+        fileTreeByProjectCache.set(key, {
+          nodes: result.nodes,
+          expanded: new Set(['.']),
+          truncated: result.truncated,
+        });
+      }
+    } catch {
+      if (signal?.aborted) return;
+    }
+  }
+}
+
+function mergeTopLevelNodesPreservingChildren(
+  freshTopLevel: WorkspaceFileTreeNode[],
+  previousNodes: WorkspaceFileTreeNode[],
+): WorkspaceFileTreeNode[] {
+  const prevByPath = new Map(previousNodes.map((n) => [n.path, n]));
+  return freshTopLevel.map((node) => {
+    const prev = prevByPath.get(node.path);
+    if (prev && prev.type === 'directory' && prev.childrenLoaded && prev.children) {
+      return {
+        ...node,
+        children: prev.children,
+        childrenLoaded: true,
+      };
+    }
+    return node;
+  });
+}
+
+function updateFolderChildrenInTree(
+  items: WorkspaceFileTreeNode[],
+  targetPath: string,
+  children: WorkspaceFileTreeNode[],
+): WorkspaceFileTreeNode[] {
+  return items.map((item) => {
+    if (item.path === targetPath) {
+      return { ...item, children, childrenLoaded: true, hasChildren: children.length > 0 };
+    }
+    if (item.children && item.children.length > 0 && targetPath.startsWith(`${item.path}/`)) {
+      return { ...item, children: updateFolderChildrenInTree(item.children, targetPath, children) };
+    }
+    return item;
+  });
+}
+
 export function ProjectFileTreeExplorer({
   projectRoot,
   refreshVersion,
@@ -69,23 +152,104 @@ export function ProjectFileTreeExplorer({
   onOpenFile,
   viewerProps,
 }: ProjectFileTreeExplorerProps) {
-  const [nodes, setNodes] = useState<WorkspaceFileTreeNode[]>([]);
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set(['.']));
+  const cacheKey = useMemo(() => normalizeProjectRoot(projectRoot), [projectRoot]);
+  const initialCached = fileTreeByProjectCache.get(cacheKey);
+  const [nodes, setNodes] = useState<WorkspaceFileTreeNode[]>(() => initialCached?.nodes || []);
+  const [nodesOwnerKey, setNodesOwnerKey] = useState<string>(() => (initialCached ? cacheKey : ''));
+  const [expanded, setExpanded] = useState<Set<string>>(() => (
+    initialCached ? new Set(initialCached.expanded) : new Set(['.'])
+  ));
+  const [loadingFolders, setLoadingFolders] = useState<Set<string>>(() => new Set());
   const [selected, setSelected] = useState<string | null>(null);
   const [search, setSearch] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [truncated, setTruncated] = useState(false);
+  const [loading, setLoading] = useState(!initialCached);
+  const [truncated, setTruncated] = useState(Boolean(initialCached?.truncated));
   const [refreshAttempt, setRefreshAttempt] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [changeBadges, setChangeBadges] = useState<Map<string, 'NEW' | 'MODIFIED'>>(() => new Map());
+
+  const activeCached = nodesOwnerKey === cacheKey ? null : fileTreeByProjectCache.get(cacheKey);
+  const renderedNodes = nodesOwnerKey === cacheKey ? nodes : (activeCached?.nodes || []);
+  const renderedExpanded = nodesOwnerKey === cacheKey ? expanded : (activeCached?.expanded || new Set(['.']));
 
   // Editor layout controls
   const [showTree, setShowTree] = useState<boolean>(true);
   const [wrapLines, setWrapLines] = useState<boolean>(true);
   const [copied, setCopied] = useState<boolean>(false);
+  const [editableDraft, setEditableDraft] = useState<boolean>(false);
+  const [draftContent, setDraftContent] = useState<string>('');
+  const [savingFile, setSavingFile] = useState<boolean>(false);
+  const [saveBadge, setSaveBadge] = useState<{ ok: boolean; label: string } | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  const activeViewerPath = viewerProps?.activeTab?.path || null;
+  const activeViewerContent = viewerProps?.activeTab?.content || '';
+
+  useEffect(() => {
+    setEditableDraft(false);
+    setDraftContent(activeViewerContent);
+    setSaveBadge(null);
+    setSaveError(null);
+  }, [activeViewerPath]);
+
+  useEffect(() => {
+    if (!editableDraft) {
+      setDraftContent(activeViewerContent);
+    }
+  }, [activeViewerContent, editableDraft]);
+
+  const draftHasChanges = Boolean(editableDraft && viewerProps?.activeTab && draftContent !== activeViewerContent);
+
+  const handleSaveDraft = useCallback(async (contentOverride?: string) => {
+    const tab = viewerProps?.activeTab;
+    if (!tab?.path || !editableDraft || savingFile) return;
+    const textToSave = typeof contentOverride === 'string' ? contentOverride : draftContent;
+    if (textToSave === tab.content) return;
+    setSavingFile(true);
+    setSaveError(null);
+    setSaveBadge(null);
+    try {
+      const response = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/write-file`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectRoot: projectRoot || undefined,
+          worktreePath: viewerProps?.worktreePath || undefined,
+          path: tab.path,
+          content: textToSave,
+        }),
+      });
+      const data = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        detail?: string;
+        verification?: { ok?: boolean; check?: string; exitCode?: number | null } | null;
+      };
+      if (!response.ok || !data.ok) {
+        throw new Error(data.detail || `Save failed (HTTP ${response.status}).`);
+      }
+      setDraftContent(textToSave);
+      viewerProps?.onFileSaved?.(tab.path, textToSave);
+      if (data.verification) {
+        setSaveBadge({
+          ok: Boolean(data.verification.ok),
+          label: data.verification.ok
+            ? `Saved · ${data.verification.check || 'Verified'} (exit ${data.verification.exitCode ?? 0})`
+            : `Saved · ${data.verification.check || 'Syntax warning'} (exit ${data.verification.exitCode ?? 1})`,
+        });
+      } else {
+        setSaveBadge({ ok: true, label: 'Saved' });
+      }
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingFile(false);
+    }
+  }, [draftContent, editableDraft, projectRoot, savingFile, viewerProps]);
 
   const previousPaths = useRef<Set<string> | null>(null);
   const previousRoot = useRef(projectRoot);
+  const treeAbortRef = useRef<AbortController | null>(null);
+  const folderAbortMapRef = useRef<Map<string, AbortController>>(new Map());
 
   const appliedFilesKey = useMemo(() => (
     appliedFiles
@@ -95,53 +259,111 @@ export function ProjectFileTreeExplorer({
 
   useEffect(() => {
     let active = true;
+    const key = normalizeProjectRoot(projectRoot);
+    const generation = fileTreeGenerationByProject.get(key) || 0;
+    if (treeAbortRef.current) {
+      treeAbortRef.current.abort();
+      treeAbortRef.current = null;
+    }
+    for (const ctrl of folderAbortMapRef.current.values()) {
+      ctrl.abort();
+    }
+    folderAbortMapRef.current.clear();
+
     if (previousRoot.current !== projectRoot) {
       previousPaths.current = null;
       previousRoot.current = projectRoot;
     }
-    setLoading(true);
-    setError(null);
 
-    void loadWorkspaceFileTree()
-      .then((result) => {
-        if (!active) return;
-        const currentPaths = new Set<string>();
-        const collectPaths = (items: WorkspaceFileTreeNode[]) => {
-          items.forEach((node) => {
-            currentPaths.add(node.path.replace(/\\/g, '/'));
-            if (node.children) collectPaths(node.children);
-          });
-        };
-        collectPaths(result.nodes);
+    const cached = fileTreeByProjectCache.get(key);
+    if (cached && refreshAttempt === 0) {
+      // 0 ms instant switch from per-project cache
+      setNodes(cached.nodes);
+      setNodesOwnerKey(key);
+      setExpanded(new Set(cached.expanded));
+      setTruncated(cached.truncated);
+      setLoading(false);
+      setError(null);
+    } else if (!cached) {
+      setNodes([]);
+      setNodesOwnerKey(key);
+      setLoading(true);
+      setError(null);
+    }
 
-        if (previousPaths.current) {
-          const nextBadges = new Map<string, 'NEW' | 'MODIFIED'>();
-          for (const path of appliedFilesKey.split('\n').filter(Boolean)) {
-            if (currentPaths.has(path)) {
-              nextBadges.set(path, previousPaths.current.has(path) ? 'MODIFIED' : 'NEW');
+    const controller = new AbortController();
+    treeAbortRef.current = controller;
+
+    const runFetch = () => {
+      if (!active || controller.signal.aborted) return;
+      void loadWorkspaceFileTree('.', projectRoot, { lazy: true, signal: controller.signal })
+        .then((result) => {
+          if (!active || controller.signal.aborted) return;
+          if ((fileTreeGenerationByProject.get(key) || 0) !== generation) return;
+          const prevEntry = fileTreeByProjectCache.get(key);
+          const mergedNodes = prevEntry
+            ? mergeTopLevelNodesPreservingChildren(result.nodes, prevEntry.nodes)
+            : result.nodes;
+          const currentPaths = new Set<string>();
+          const collectPaths = (items: WorkspaceFileTreeNode[]) => {
+            items.forEach((node) => {
+              currentPaths.add(node.path.replace(/\\/g, '/'));
+              if (node.children) collectPaths(node.children);
+            });
+          };
+          collectPaths(mergedNodes);
+
+          if (previousPaths.current) {
+            const nextBadges = new Map<string, 'NEW' | 'MODIFIED'>();
+            for (const path of appliedFilesKey.split('\n').filter(Boolean)) {
+              if (currentPaths.has(path)) {
+                nextBadges.set(path, previousPaths.current.has(path) ? 'MODIFIED' : 'NEW');
+              }
             }
+            setChangeBadges(nextBadges);
+          } else {
+            setChangeBadges(new Map());
           }
-          setChangeBadges(nextBadges);
-        } else {
-          setChangeBadges(new Map());
-        }
 
-        previousPaths.current = currentPaths;
-        setNodes(result.nodes);
-        setTruncated(result.truncated);
-        setExpanded(new Set(['.']));
-      })
-      .catch((reason: unknown) => {
-        if (active) setError(reason instanceof Error ? reason.message : String(reason));
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+          previousPaths.current = currentPaths;
+          const nextExpanded = prevEntry?.expanded ? new Set(prevEntry.expanded) : new Set(['.']);
+          fileTreeByProjectCache.set(key, {
+            nodes: mergedNodes,
+            expanded: nextExpanded,
+            truncated: result.truncated,
+          });
+          setNodes(mergedNodes);
+          setNodesOwnerKey(key);
+          setTruncated(result.truncated);
+          setExpanded(nextExpanded);
+        })
+        .catch((reason: unknown) => {
+          if (!active || controller.signal.aborted) return;
+          if ((reason as { name?: string })?.name === 'AbortError') return;
+          if (!cached) {
+            setError(reason instanceof Error ? reason.message : String(reason));
+          }
+        })
+        .finally(() => {
+          if (active && !controller.signal.aborted) {
+            setLoading(false);
+          }
+        });
+    };
 
-    return () => { active = false; };
+    // Stale-while-revalidate: 300ms debounce when cached; immediate shallow fetch when cold
+    const timer = cached && refreshAttempt === 0
+      ? window.setTimeout(runFetch, 300)
+      : (runFetch(), null);
+
+    return () => {
+      active = false;
+      if (timer !== null) window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [projectRoot, refreshVersion, appliedFilesKey, refreshAttempt]);
 
-  const visibleNodes = useMemo(() => filterTree(nodes, search.trim().toLowerCase()), [nodes, search]);
+  const visibleNodes = useMemo(() => filterTree(renderedNodes, search.trim().toLowerCase()), [renderedNodes, search]);
   const appliedPaths = useMemo(() => new Set(appliedFilesKey.split('\n').filter(Boolean)), [appliedFilesKey]);
 
   // Collect all folder paths for Expand All / Collapse All
@@ -155,13 +377,13 @@ export function ProjectFileTreeExplorer({
         }
       });
     };
-    walk(nodes);
+    walk(renderedNodes);
     return paths;
-  }, [nodes]);
+  }, [renderedNodes]);
 
   const areAllExpanded = useMemo(() => (
-    allFolderPaths.length > 0 && allFolderPaths.every((p) => expanded.has(p))
-  ), [allFolderPaths, expanded]);
+    allFolderPaths.length > 0 && allFolderPaths.every((p) => renderedExpanded.has(p))
+  ), [allFolderPaths, renderedExpanded]);
 
   const toggleExpandAll = useCallback(() => {
     if (areAllExpanded) {
@@ -190,14 +412,56 @@ export function ProjectFileTreeExplorer({
     }
   }, [viewerProps, onOpenFile]);
 
-  const toggleFolder = useCallback((folderPath: string) => {
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(folderPath)) next.delete(folderPath);
-      else next.add(folderPath);
-      return next;
-    });
-  }, []);
+  const toggleFolder = useCallback((node: WorkspaceFileTreeNode) => {
+    const folderPath = node.path;
+    const isCurrentlyExpanded = expanded.has(folderPath);
+    const nextExpanded = new Set(expanded);
+    if (isCurrentlyExpanded) nextExpanded.delete(folderPath);
+    else nextExpanded.add(folderPath);
+    setExpanded(nextExpanded);
+
+    const key = normalizeProjectRoot(projectRoot);
+    const cached = fileTreeByProjectCache.get(key);
+    if (cached) {
+      fileTreeByProjectCache.set(key, { ...cached, expanded: new Set(nextExpanded) });
+    }
+
+    if (!isCurrentlyExpanded && node.type === 'directory' && node.childrenLoaded === false) {
+      const generation = fileTreeGenerationByProject.get(key) || 0;
+      const existingCtrl = folderAbortMapRef.current.get(folderPath);
+      if (existingCtrl) existingCtrl.abort();
+      const ctrl = new AbortController();
+      folderAbortMapRef.current.set(folderPath, ctrl);
+      setLoadingFolders((prev) => new Set(prev).add(folderPath));
+      void loadWorkspaceDirectoryChildren(folderPath, projectRoot, ctrl.signal)
+        .then((children) => {
+          if (ctrl.signal.aborted) return;
+          if ((fileTreeGenerationByProject.get(key) || 0) !== generation) return;
+          setNodes((prevNodes) => {
+            const updated = updateFolderChildrenInTree(prevNodes, folderPath, children);
+            const curCache = fileTreeByProjectCache.get(key);
+            fileTreeByProjectCache.set(key, {
+              nodes: updated,
+              expanded: curCache?.expanded || new Set(nextExpanded),
+              truncated: Boolean(curCache?.truncated),
+            });
+            return updated;
+          });
+        })
+        .catch((err: unknown) => {
+          if ((err as { name?: string })?.name === 'AbortError') return;
+        })
+        .finally(() => {
+          folderAbortMapRef.current.delete(folderPath);
+          setLoadingFolders((prev) => {
+            if (!prev.has(folderPath)) return prev;
+            const next = new Set(prev);
+            next.delete(folderPath);
+            return next;
+          });
+        });
+    }
+  }, [expanded, projectRoot]);
 
   const handleCopyCode = async () => {
     if (!viewerProps?.activeTab?.content) return;
@@ -215,7 +479,7 @@ export function ProjectFileTreeExplorer({
 
   const renderNode = (node: WorkspaceFileTreeNode, depth = 0) => {
     const isDirectory = node.type === 'directory';
-    const isExpanded = expanded.has(node.path) || Boolean(search.trim());
+    const isExpanded = renderedExpanded.has(node.path) || Boolean(search.trim());
     const isSelected = selected === node.path || activeTab?.path === node.path;
     const badge = appliedPaths.has(node.path.replace(/\\/g, '/'))
       ? changeBadges.get(node.path.replace(/\\/g, '/'))
@@ -227,7 +491,7 @@ export function ProjectFileTreeExplorer({
           type="button"
           onClick={() => {
             if (isDirectory) {
-              toggleFolder(node.path);
+              toggleFolder(node);
             } else {
               void handleFileClick(node.path);
             }
@@ -256,11 +520,15 @@ export function ProjectFileTreeExplorer({
           </span>
 
           {isDirectory ? (
-            node.children && (
+            loadingFolders.has(node.path) ? (
+              <span className="shrink-0 text-[10px] text-sky-400 font-mono">...</span>
+            ) : node.childrenLoaded && node.children ? (
               <span className="shrink-0 text-[10px] text-slate-500 font-mono">
                 {node.children.length}
               </span>
-            )
+            ) : node.hasChildren ? (
+              <span className="shrink-0 text-[10px] text-slate-600 font-mono">+</span>
+            ) : null
           ) : (
             <span className="shrink-0 text-[10px] text-slate-500 font-mono opacity-80 group-hover:opacity-100">
               {formatSize(node.size)}
@@ -433,6 +701,9 @@ export function ProjectFileTreeExplorer({
                         >
                           <span className="text-[11px]">{getFileIcon(tab.name)}</span>
                           <span>{tab.name}</span>
+                          {tab.path === activeTab.path && draftHasChanges && (
+                            <span className="text-amber-400 font-bold" title="Unsaved changes">•</span>
+                          )}
                         </button>
                         <button
                           type="button"
@@ -450,8 +721,45 @@ export function ProjectFileTreeExplorer({
                   })}
                 </div>
 
-                {/* Editor Action Buttons (Copy, Wrap Lines) */}
+                {/* Editor Action Buttons (Edit, Save, Copy, Wrap Lines) */}
                 <div className="flex items-center gap-1.5 shrink-0 pl-2">
+                  {!activeTab.loading && !activeTab.error && !activeTab.isBinary && (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="viewer-edit-toggle"
+                        onClick={() => {
+                          setSaveError(null);
+                          setSaveBadge(null);
+                          setEditableDraft((prev) => {
+                            const next = !prev;
+                            setDraftContent(activeTab.content);
+                            return next;
+                          });
+                        }}
+                        title={editableDraft ? 'Switch back to Read-Only mode' : 'Switch to Edit mode (Ctrl+S to save directly)'}
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-mono border transition-colors ${
+                          editableDraft
+                            ? 'border-amber-400/60 bg-amber-500/20 text-amber-200'
+                            : 'border-slate-700 bg-slate-800/60 text-slate-300 hover:border-amber-500/40'
+                        }`}
+                      >
+                        {editableDraft ? 'Read-Only' : 'Edit'}
+                      </button>
+                      {editableDraft && (
+                        <button
+                          type="button"
+                          data-testid="viewer-save-button"
+                          disabled={!draftHasChanges || savingFile}
+                          onClick={() => void handleSaveDraft()}
+                          title="Save changes to disk (Ctrl+S)"
+                          className="rounded border border-emerald-500/50 bg-emerald-600/80 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                        >
+                          {savingFile ? 'Saving…' : 'Save (Ctrl+S)'}
+                        </button>
+                      )}
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={() => setWrapLines((prev) => !prev)}
@@ -482,12 +790,34 @@ export function ProjectFileTreeExplorer({
                   {activeTab.path}
                 </span>
                 <div className="flex items-center gap-2 text-[10px] shrink-0">
-                  <span className="rounded bg-sky-500/10 px-1.5 py-0.2 text-[9px] text-sky-300 border border-sky-500/20 font-semibold">
-                    READ ONLY
+                  <span
+                    className={`rounded px-1.5 py-0.2 text-[9px] border font-semibold ${
+                      editableDraft
+                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                        : 'bg-sky-500/10 text-sky-300 border-sky-500/20'
+                    }`}
+                  >
+                    {editableDraft ? (draftHasChanges ? 'EDITING •' : 'EDITING') : 'READ ONLY'}
                   </span>
+                  {saveBadge && (
+                    <span
+                      className={`rounded px-1.5 py-0.2 text-[9px] border ${
+                        saveBadge.ok
+                          ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                          : 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+                      }`}
+                    >
+                      {saveBadge.label}
+                    </span>
+                  )}
                   <span>{activeTab.lines.length} lines</span>
                 </div>
               </div>
+              {saveError && (
+                <div className="border-b border-rose-500/30 bg-rose-950/30 px-3 py-1 text-[11px] text-rose-200 shrink-0">
+                  {saveError}
+                </div>
+              )}
 
               {/* CodeMirror Code Content */}
               <div className="flex-1 min-h-0 overflow-hidden relative">
@@ -503,9 +833,12 @@ export function ProjectFileTreeExplorer({
                   </div>
                 ) : (
                   <CodeMirrorReadOnlyViewer
-                    content={activeTab.content}
+                    content={editableDraft ? draftContent : activeTab.content}
                     path={activeTab.path}
                     wrapLines={wrapLines}
+                    editableDraft={editableDraft}
+                    onDraftChange={(next) => setDraftContent(next)}
+                    onSaveDraft={(next) => void handleSaveDraft(next)}
                   />
                 )}
               </div>

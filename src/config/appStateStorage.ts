@@ -6,6 +6,7 @@ const EXACT_KEYS = new Set([
   'meeting-history-retention-days',
   'chat-history',
   'coding-session-state',
+  'coding-saved-projects-v1',
   'coding-preferences-v1',
   'coding-active-session-v1',
   'ai-help-agent-provider-settings-v1',
@@ -22,7 +23,7 @@ const EXACT_KEYS = new Set([
 function isAllowedAppStateKey(key: string): boolean {
   return EXACT_KEYS.has(key)
     || /^coding-agent-(?:sessions|preferences)-v\d+$/.test(key)
-    || /^ai-help-agent-provider-selection:(?:assistant|general)$/.test(key)
+    || /^ai-help-agent-provider-selection:(?:assistant|general|meeting)$/.test(key)
     || /^screen-reading-[a-z0-9-]+$/.test(key);
 }
 

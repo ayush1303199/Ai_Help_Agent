@@ -39,6 +39,8 @@ export interface CodingActivityResult {
   executed?: boolean;
   startLine?: number;
   endLine?: number;
+  additions?: number;
+  deletions?: number;
 }
 
 export interface CodingActivityError {
@@ -205,6 +207,10 @@ export function parseCodingActivityEvent(value: unknown): CodingActivityEvent | 
     const resultEndLine = nonnegativeInteger(rawResult.endLine) ?? nonnegativeInteger(rawResult.end_line);
     if (resultStartLine !== undefined) result.startLine = resultStartLine;
     if (resultEndLine !== undefined) result.endLine = resultEndLine;
+    const resultAdditions = nonnegativeInteger(rawResult.additions);
+    const resultDeletions = nonnegativeInteger(rawResult.deletions);
+    if (resultAdditions !== undefined) result.additions = resultAdditions;
+    if (resultDeletions !== undefined) result.deletions = resultDeletions;
   }
 
   const error = isRecord(value.error) ? {

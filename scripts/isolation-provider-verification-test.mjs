@@ -2090,7 +2090,10 @@ async function testV44857FFailClosedSupervisorIdentityTrust() {
   assert.strictEqual(liveRes.diagnostics.supervisorIdentityVerified, false, 'supervisorIdentityVerified must never be true for live host');
   assert.strictEqual(liveRes.client, undefined, 'No client descriptor must be exposed for live host');
   assert.ok(
-    liveRes.reasonCode === 'SUPERVISOR_IDENTITY_UNVERIFIED' || liveRes.reasonCode === 'SERVICE_UNREACHABLE' || liveRes.reasonCode === 'SERVICE_PIPE_NOT_FOUND',
+    liveRes.reasonCode === 'APPCONTAINER_RUNTIME_PROOFS_UNVERIFIED' ||
+      liveRes.reasonCode === 'SUPERVISOR_IDENTITY_UNVERIFIED' ||
+      liveRes.reasonCode === 'SERVICE_UNREACHABLE' ||
+      liveRes.reasonCode === 'SERVICE_PIPE_NOT_FOUND',
     `Expected fail-closed reasonCode, got: ${liveRes.reasonCode}`
   );
 

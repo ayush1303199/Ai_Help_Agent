@@ -41,7 +41,13 @@ export function useWorkspaceLayout(options: UseWorkspaceLayoutOptions = {}): Use
   }, []);
 
   const toggleCollapse = useCallback(() => {
-    setIsCollapsed((prev) => !prev);
+    setIsCollapsed((prev) => {
+      const next = !prev;
+      if (next) {
+        setIsExpanded(false);
+      }
+      return next;
+    });
   }, []);
 
   const toggleExpand = useCallback(() => {

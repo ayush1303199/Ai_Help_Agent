@@ -28,13 +28,14 @@ from backend_config import (
     CODING_PROVIDER_INPUT_LIMIT_TOKENS,
     MODEL_REQUEST_TIMEOUT_SECONDS,
 )
+_CODING_ATTEMPT_TIMEOUT_SECONDS = min(float(MODEL_REQUEST_TIMEOUT_SECONDS), 25.0)
 from coding_intelligence import SecretTransformer
 
 
 OPENAI_COMPATIBLE = {
     "groq", "openai", "deepseek", "openrouter", "together", "llama",
-    "mistral", "xai", "perplexity", "fireworks", "cerebras", "custom",
-    "custom-openai",
+    "mistral", "xai", "perplexity", "fireworks", "cerebras", "nvidia",
+    "custom", "custom-openai",
 }
 CODING_MAX_COMPLETION_TOKENS = max(1024, CODING_COMPLETION_TOKENS)
 _logger = logging.getLogger(__name__)
@@ -195,6 +196,19 @@ def classify_coding_provider_exception(error: Exception) -> Optional[Dict[str, A
             "suggestedAction": "INSPECT_PROVIDER_ERROR",
         }
     return None
+
+
+_provider_cooldowns: Dict[str, float] = {}
+_provider_cooldowns_lock = threading.Lock()
+_last_failover_notes: Dict[str, str] = {}
+_last_failover_notes_lock = threading.Lock()
+
+
+def pop_coding_failover_note(request_id: str) -> Optional[str]:
+    if not request_id:
+        return None
+    with _last_failover_notes_lock:
+        return _last_failover_notes.pop(request_id, None)
 
 
 class CodingProviderRequestError(RuntimeError):
@@ -1430,7 +1444,7 @@ def _request_provider_completion(
     client = OpenAI(
         api_key=api_key,
         base_url=provider.base_url or None,
-        timeout=MODEL_REQUEST_TIMEOUT_SECONDS,
+        timeout=_CODING_ATTEMPT_TIMEOUT_SECONDS,
     )
     if on_token is not None and not tools:
         streamed_parts: List[str] = []
@@ -1861,7 +1875,7 @@ def _anthropic_request(
                 f"{provider.base_url.rstrip('/')}/messages",
                 headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
                 json={**body, "stream": True},
-                timeout=MODEL_REQUEST_TIMEOUT_SECONDS,
+                timeout=_CODING_ATTEMPT_TIMEOUT_SECONDS,
             ) as stream_res:
                 stream_res.raise_for_status()
                 for line in stream_res.iter_lines():
@@ -1892,7 +1906,7 @@ def _anthropic_request(
         f"{provider.base_url.rstrip('/')}/messages",
         headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
         json=body,
-        timeout=MODEL_REQUEST_TIMEOUT_SECONDS,
+        timeout=_CODING_ATTEMPT_TIMEOUT_SECONDS,
     )
     response.raise_for_status()
     payload = response.json()
@@ -2028,7 +2042,7 @@ def _gemini_request(
                 f"{provider.base_url.rstrip('/')}/models/{provider.model}:streamGenerateContent?alt=sse",
                 headers={"x-goog-api-key": api_key, "content-type": "application/json"},
                 json=body,
-                timeout=MODEL_REQUEST_TIMEOUT_SECONDS,
+                timeout=_CODING_ATTEMPT_TIMEOUT_SECONDS,
             ) as stream_res:
                 stream_res.raise_for_status()
                 for line in stream_res.iter_lines():
@@ -2060,7 +2074,7 @@ def _gemini_request(
         f"{provider.base_url.rstrip('/')}/models/{provider.model}:generateContent",
         headers={"x-goog-api-key": api_key, "content-type": "application/json"},
         json=body,
-        timeout=MODEL_REQUEST_TIMEOUT_SECONDS,
+        timeout=_CODING_ATTEMPT_TIMEOUT_SECONDS,
     )
     response.raise_for_status()
     payload = response.json()
@@ -2113,10 +2127,32 @@ def complete_coding_model(
     last_provider_error = None
     last_provider_id = None
     context_failure = None
-    for provider in candidates:
+    failover_reason: Optional[str] = None
+    now_mono = time.monotonic()
+    non_cooled = []
+    cooled = []
+    for cand in candidates:
+        cid = str(getattr(cand, "id", "") or "")
+        with _provider_cooldowns_lock:
+            exp = _provider_cooldowns.get(cid, 0.0)
+        if exp > now_mono:
+            cooled.append(cand)
+        else:
+            non_cooled.append(cand)
+    ordered_candidates = [*non_cooled, *cooled] if non_cooled else candidates
+    for provider in ordered_candidates:
         provider_id = str(getattr(provider, "id", "") or "")
         with _provider_quota_blocks_lock:
             blocked_classification = _provider_quota_blocks.get(provider_id)
+        if blocked_classification and len(ordered_candidates) > 1:
+            failover_reason = failover_reason or "quota exhausted (429)"
+            last_provider_error = CodingProviderQuotaBlocked(
+                provider_id,
+                blocked_classification,
+            )
+            last_provider_id = provider_id
+            errors.append(f"{provider.type}: provider quota remains blocked pending user confirmation.")
+            continue
         if blocked_classification:
             last_provider_error = CodingProviderQuotaBlocked(
                 provider_id,
@@ -2210,6 +2246,11 @@ def complete_coding_model(
                     request_id=request_id,
                     session_id=session_id,
                 )
+                if failover_reason and request_id:
+                    with _last_failover_notes_lock:
+                        _last_failover_notes[request_id] = (
+                            f"Switched provider to {provider_type} ({provider.model}) after {failover_reason}"
+                        )
                 return message, provider
             except CodingContextTooLargeError as error:
                 context_failure = error
@@ -2236,8 +2277,26 @@ def complete_coding_model(
                     )
                     continue
                 if not vision_fallback_used and _has_vision_parts(active_messages) and _is_unsupported_vision_error(error):
+                    has_remaining_vision_candidate = any(
+                        str(getattr(cand[0], "provider", "") or "").lower() in ("gemini", "google", "openai", "anthropic")
+                        for cand in candidates[candidate_idx + 1:]
+                    )
+                    if has_remaining_vision_candidate:
+                        failover_reason = f"vision fallback from {provider_type}"
+                        _logger.warning(
+                            "CODING_VISION_PROVIDER_FAILOVER %s",
+                            json.dumps({
+                                "providerId": provider.id,
+                                "model": provider.model,
+                                "requestId": request_id,
+                                "sessionId": session_id,
+                                "reason": "trying_next_vision_capable_provider",
+                            }, ensure_ascii=True),
+                        )
+                        break
                     vision_fallback_used = True
                     active_messages = _strip_vision_parts(active_messages)
+                    failover_reason = "images skipped (active model does not support vision)"
                     retry_count = max(retry_count, int(metrics.get("retryCount", 0))) + 1
                     retry_reason = "vision_text_fallback"
                     _logger.warning(
@@ -2252,6 +2311,15 @@ def complete_coding_model(
                     )
                     continue
                 classification = classify_coding_provider_exception(error)
+                err_lower = str(error).lower()
+                is_transient_failover = (
+                    (classification and classification.get("category") in ("PROVIDER_QUOTA_EXHAUSTED", "LLM_PROVIDER_TIMEOUT", "RATE_LIMITED"))
+                    or "429" in err_lower
+                    or "502" in err_lower
+                    or "503" in err_lower
+                    or "timeout" in err_lower
+                    or "timed out" in err_lower
+                )
                 if (
                     classification
                     and classification.get("category") == "PROVIDER_QUOTA_EXHAUSTED"
@@ -2259,9 +2327,19 @@ def complete_coding_model(
                 ):
                     with _provider_quota_blocks_lock:
                         _provider_quota_blocks[provider_id] = dict(classification)
+                if is_transient_failover and provider_id:
+                    with _provider_cooldowns_lock:
+                        _provider_cooldowns[provider_id] = time.monotonic() + 60.0
+                    failover_reason = (
+                        "rate limit (429)" if "429" in err_lower or (classification and classification.get("category") == "PROVIDER_QUOTA_EXHAUSTED")
+                        else "gateway error (502/503)" if ("502" in err_lower or "503" in err_lower)
+                        else "timeout (25s)"
+                    )
                 last_provider_error = error
                 last_provider_id = provider_id
                 errors.append(f"{provider.type}: {str(error)[:240]}")
+                if is_transient_failover:
+                    break
                 context_failure = None
                 break
     if context_failure:

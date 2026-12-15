@@ -3,6 +3,7 @@ const {
   validateExecutionEvidenceManifest,
 } = require('./executionEvidenceContract.cjs');
 const { createCapabilityStateMap } = require('./providerAdapterContract.cjs');
+const { hasVerifiedAppContainerJobProofs } = require('./windowsSandboxProviderAdapter.cjs');
 
 const supportedPlatforms = new Set(['win32', 'darwin', 'linux']);
 const windowsDisabledReason = 'Windows project-context process execution is disabled pending an independently reviewed isolation mechanism.';
@@ -71,17 +72,7 @@ async function verifyProjectProcessIsolation(options = {}) {
         userApproved: true,
         autoAuthorizeAttachedProject: true,
       });
-      const hasJobObject = Boolean(
-        liveResult &&
-        (liveResult.containedByJobObject ||
-          liveResult.jobObjectContained ||
-          liveResult.processIsolationGate === 'JOB_OBJECT_CONTAINED' ||
-          liveResult.processIsolationGate === 'VERIFIED_JOB_OBJECT' ||
-          liveResult.processIsolationGate === 'ALLOWED' ||
-          liveResult.identity?.jobValid ||
-          liveResult.identity?.jobObjectContained)
-      );
-      const isContained = Boolean(liveResult && (liveResult.verified || hasJobObject || (liveResult.providerReady && liveResult.client)));
+      const isContained = hasVerifiedAppContainerJobProofs(liveResult, liveResult?.workerId);
 
       if (isContained) {
         currentStatus = Object.freeze({
@@ -93,11 +84,11 @@ async function verifyProjectProcessIsolation(options = {}) {
           capabilityStates: createCapabilityStateMap({
             osEnforcedProcessIsolation: 'SUPPORTED',
             runtimeWorkerIdentityBinding: 'SUPPORTED',
-            effectiveNetworkEndpointRestrictions: 'SUPPORTED',
-            resourceFilesystemBoundaries: 'SUPPORTED',
-            hostObservedProcessWorkerTermination: 'SUPPORTED',
-            hostObservedResourceCleanup: 'SUPPORTED',
-            evidenceFreshnessIntegrityReplayProtection: 'SUPPORTED',
+            effectiveNetworkEndpointRestrictions: 'NOT_ESTABLISHED',
+            resourceFilesystemBoundaries: 'NOT_ESTABLISHED',
+            hostObservedProcessWorkerTermination: 'NOT_ESTABLISHED',
+            hostObservedResourceCleanup: 'NOT_ESTABLISHED',
+            evidenceFreshnessIntegrityReplayProtection: 'NOT_ESTABLISHED',
             secureErasureEvidence: 'NOT_ESTABLISHED',
           }),
           supervisor: liveResult.identity,
@@ -105,6 +96,11 @@ async function verifyProjectProcessIsolation(options = {}) {
           grant: liveResult.grant,
           client: liveResult.client,
           jobObjectContained: true,
+          workerId: liveResult.workerId,
+          processContainment: liveResult.processContainment,
+          tokenIsolation: liveResult.tokenIsolation,
+          filesystemScope: liveResult.filesystemScope,
+          networkIsolation: liveResult.networkIsolation,
         });
         return currentStatus;
       }

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { clearAppState, writeAppState } from '../../config/appStateStorage.ts';
 import { runtimeConfig } from '../../config/runtimeConfig';
-import { createUnvalidatedSuggestion, formatNoChangesMessage, parseUnifiedDiff, validateUnifiedFile, type DeveloperDiffFile } from './codingDiff';
+import { createUnvalidatedSuggestion, formatNoChangesMessage, parseDiffHunks, parseUnifiedDiff, validateUnifiedFile, type DeveloperDiffFile } from './codingDiff';
+import { getRecentTerminalOutput } from './useWorkspaceTerminal';
 import {
   codingFetch,
   executeTrustedBrokerWorkflow,
@@ -19,31 +20,214 @@ import {
   type CodingActivity,
   type CodingDiffPreviewEvent,
   type CodingProviderRecovery,
+  type TeamworkEventPayload,
+  type TeamworkIntegrityMode,
   type TrustedBrokerApprovalActions,
   type TrustedBrokerPendingApproval,
   CodingTransportError,
   type CodingTransportResult,
 } from './codingTransport';
+import type { TeamworkRunUiState } from './TeamworkProgressPanel';
 import {
+  allowCommandForWorkspace,
   readCodingExecutionSettings,
+  resolveEffectiveSandboxSettings,
   writeCodingExecutionSettings,
   type CodingExecutionSettings,
 } from './codingExecutionSettings';
+import { evaluatePermission, type CommandSafetyTier } from './permissionPolicy';
 import {
   codingPreferenceContext,
   compactCodingConversation,
   compactCodingMessageContent,
+  canonicalProjectRoot,
+  extractProjectName,
   extractCodingPreference,
+  evictGlobalProjectCache,
+  getGlobalProjectCacheEntry,
+  getProjectCacheKey,
+  inFlightMetaByKey,
+  formatAntigravityTaskTitle,
+  isCachedDirectoryEntry,
+  isGlobalProjectCacheFresh,
+  moveSavedCodingProject,
+  projectRunKey,
   readCodingConversationStates,
   readCodingPreferences,
+  readSavedCodingProjects,
+  removeSavedCodingProject,
+  reorderSavedCodingProjects,
+  runProjectAttachSingleFlight,
+  runProjectMetaSingleFlight,
+  sameProjectRoot,
+  seedSavedCodingProjectsFromConversations,
+  UNASSIGNED_PROJECT_KEY,
+  updateGlobalProjectCacheEntry,
   upsertCodingConversationState,
   upsertCodingPreference,
+  upsertSavedCodingProject,
   writeCodingConversationStates,
   writeCodingPreferences,
+  writeSavedCodingProjects,
   type CodingConversationState,
+  type CodingImageAttachment,
   type CodingPatchRecord,
   type CodingPreference,
+  type CodingProjectRunStatus,
+  type CodingTaskLifecycleStatus,
+  type SavedCodingProject,
 } from './codingSessionStore';
+
+export { inFlightMetaByKey };
+
+export interface CodingInboxTaskItem {
+  id: string;
+  conversationId: string;
+  runKey: string;
+  projectRoot: string;
+  projectName: string;
+  title: string;
+  status: CodingTaskLifecycleStatus;
+  worktreePath?: string;
+  worktreeBranch?: string;
+  diffTotals: { additions: number; deletions: number };
+  latestActivityLabel: string;
+  updatedAt: string;
+  isLiveRun: boolean;
+}
+
+function summarizeDiffFileChanges(file: DeveloperDiffFile): { path: string; additions: number; deletions: number } {
+  let additions = 0;
+  let deletions = 0;
+  for (const line of file.lines) {
+    if (line.startsWith('+') && !line.startsWith('+++')) additions += 1;
+    else if (line.startsWith('-') && !line.startsWith('---')) deletions += 1;
+  }
+  return { path: file.path, additions, deletions };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+interface BrowserProjectAttachResult {
+  ok: boolean;
+  status: number;
+  payload: unknown;
+}
+
+async function requestBrowserProjectAttach(
+  root: string,
+  prewarmOnly = false,
+  signal?: AbortSignal,
+): Promise<BrowserProjectAttachResult> {
+  return runProjectAttachSingleFlight(root, async () => {
+    const response = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/project-attach`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectRoot: root, prewarmOnly }),
+      signal,
+    });
+    return {
+      ok: response.ok,
+      status: response.status,
+      payload: await response.json().catch(() => null),
+    };
+  }, prewarmOnly);
+}
+
+function browserProjectAttachError(result: BrowserProjectAttachResult, fallback: string): Error {
+  const detail = isRecord(result.payload) ? result.payload.detail : null;
+  const code = isRecord(detail) ? detail.code : null;
+  if (code === 'BROKER_PROJECT_UNAUTHORIZED' || result.status === 403) {
+    return new Error('Please open the trusted desktop application and select this project in the Projects sidebar. Browser sessions cannot independently authorize local workspace access.');
+  }
+  const message = typeof detail === 'string'
+    ? detail
+    : isRecord(detail) && typeof detail.message === 'string'
+      ? detail.message
+      : `${fallback} (HTTP ${result.status}).`;
+  return new Error(message);
+}
+
+function browserProjectAttachInfo(result: BrowserProjectAttachResult): Record<string, unknown> {
+  if (!result.ok) throw browserProjectAttachError(result, 'Project attachment failed');
+  if (!isRecord(result.payload)) throw new Error('Project attachment returned an invalid response.');
+  return result.payload;
+}
+
+async function fetchProjectStateSingleFlight(
+  root?: string | null,
+): Promise<BrowserProjectAttachResult> {
+  const cleanRoot = root ? canonicalProjectRoot(root) : '';
+  return runProjectMetaSingleFlight(cleanRoot || null, 'project-state', async () => {
+    const query = cleanRoot ? `?projectRoot=${encodeURIComponent(cleanRoot)}` : '';
+    const response = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/project-state${query}`);
+    return {
+      ok: response.ok,
+      status: response.status,
+      payload: await response.json().catch(() => null),
+    };
+  });
+}
+
+async function fetchProjectWarmMetadata(
+  root: string,
+  attachInfo: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<void> {
+  const canonicalRoot = typeof attachInfo.projectRoot === 'string'
+    ? canonicalProjectRoot(attachInfo.projectRoot)
+    : canonicalProjectRoot(root);
+  updateGlobalProjectCacheEntry(root, { canonicalRoot, attachInfo });
+  const baseUrl = runtimeConfig.services.http.baseUrl;
+  const rootParam = `projectRoot=${encodeURIComponent(canonicalRoot)}`;
+  const [workflowData, preflightData, directoryData, budgetData]: unknown[] = await Promise.all([
+    runProjectMetaSingleFlight(canonicalRoot, 'workflows', async () => {
+      const response = await codingFetch(`${baseUrl}/api/coding/workflows?${rootParam}`, { signal });
+      if (!response.ok) throw new Error(`Project pre-warm returned HTTP ${response.status}.`);
+      return response.json();
+    }),
+    runProjectMetaSingleFlight(canonicalRoot, 'acceptance-preflight', async () => {
+      const response = await codingFetch(`${baseUrl}/api/coding/acceptance-preflight?${rootParam}`, { signal });
+      if (!response.ok) throw new Error(`Project pre-warm returned HTTP ${response.status}.`);
+      return response.json();
+    }),
+    runProjectMetaSingleFlight(canonicalRoot, 'list-directory', async () => {
+      const response = await codingFetch(`${baseUrl}/api/coding/list-directory?path=.&depth=1&${rootParam}`, { signal });
+      if (!response.ok) throw new Error(`Project pre-warm returned HTTP ${response.status}.`);
+      return response.json();
+    }),
+    runProjectMetaSingleFlight(canonicalRoot, 'context-budget::empty', async () => {
+      const response = await codingFetch(`${baseUrl}/api/coding/context-budget`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectRoot: canonicalRoot, messages: [], activeFiles: [], prompt: '' }),
+        signal,
+      });
+      if (!response.ok) throw new Error(`Project pre-warm returned HTTP ${response.status}.`);
+      return response.json();
+    }),
+  ]);
+  const entry = updateGlobalProjectCacheEntry(root, {
+    canonicalRoot,
+    attachInfo,
+    workflows: isRecord(workflowData) && Array.isArray(workflowData.workflows)
+      ? workflowData.workflows
+      : [],
+    acceptancePreflight: isRecord(preflightData) ? preflightData : null,
+    directory: Array.isArray(directoryData) ? directoryData.filter(isCachedDirectoryEntry) : [],
+    contextBudget: isRecord(budgetData) ? budgetData : null,
+    contextBudgetSignature: JSON.stringify({
+      projectRoot: canonicalRoot,
+      messages: [],
+      activeFiles: [],
+      prompt: '',
+    }),
+    warmedAt: Date.now(),
+  });
+  if (!entry) throw new Error('Project pre-warm cache could not be updated.');
+}
 
 export type ProjectLifecycleState =
   | 'NO_PROJECT'
@@ -62,7 +246,11 @@ export interface CodingMessage {
   content: string;
   streaming?: boolean;
   requestId?: string;
+  createdAt?: string;
+  feedback?: 'up' | 'down' | null;
   performanceEvidence?: Record<string, unknown> | null;
+  changedFiles?: Array<{ path: string; additions: number; deletions: number }>;
+  attachments?: CodingImageAttachment[];
 }
 
 interface DeveloperSnapshot {
@@ -366,88 +554,349 @@ function readStoredProjectRoot(): string | null {
   }
 }
 
+interface PendingPermissionPromptState {
+  requestId: string;
+  command: string;
+  commandPrefix?: string;
+  tier?: CommandSafetyTier;
+  sandboxMode?: string;
+  reason: string;
+  permissionRequest?: Record<string, unknown> | null;
+  resolve: (choice: 'allow_once' | 'allow_conversation' | 'allow_workspace' | 'save_rule' | 'deny') => void;
+}
+
+interface ClarificationActionState {
+  requestId: string;
+  request: string;
+  prompt: string;
+  targets: Array<{ path: string; classification: string }>;
+}
+
+interface ProjectRunEntry {
+  projectRoot: string;
+  conversationId: string;
+  messages: CodingMessage[];
+  input: string;
+  activity: CodingActivity[];
+  streaming: boolean;
+  busy: boolean;
+  activeRunId: string | null;
+  activeWorkflowRequestId: string | null;
+  proposal: CodingProposal | null;
+  streamingDiffPreview: {
+    raw: string;
+    files: DeveloperDiffFile[];
+    isFinal: boolean;
+    updatedAt: number;
+  } | null;
+  pendingPermissionPrompt: PendingPermissionPromptState | null;
+  clarificationAction: ClarificationActionState | null;
+  teamworkState: TeamworkRunUiState | null;
+  providerRecovery: CodingProviderRecovery | null;
+  workflowCanResume: boolean;
+  workflowContinuation: { token: string; request: string } | null;
+  workflowExecutionInProgress: boolean;
+  workflowAbortController: AbortController | null;
+  browserBrokerApproval: {
+    taskId: string;
+    proposalId: string;
+    proposalDigest: string;
+    actions: TrustedBrokerApprovalActions;
+  } | null;
+  streamingDiffMap: Record<string, string>;
+  appliedPatchLog: CodingPatchRecord[];
+  lastProvider: { id?: string; label?: string; model?: string; changedAt?: string } | null;
+  directory: Array<{ name: string; type: 'file' | 'directory' }>;
+  path: string;
+  filePath: string;
+  fileContent: string;
+  searchQuery: string;
+  searchResults: DeveloperSearchResult[];
+  deleteConfirmed: boolean;
+  autoRepairChoice: boolean;
+  autoRepairActive: boolean;
+  autoRepairAction: string;
+  statusMessage: string;
+  errorMessage: string;
+  executionMode: 'local' | 'worktree';
+  worktreePath?: string;
+  worktreeBranch?: string;
+}
+
+function createEmptyRunEntry(
+  root: string,
+  seedConversation?: CodingConversationState,
+  explicitConversationId?: string,
+): ProjectRunEntry {
+  return {
+    projectRoot: root,
+    conversationId: seedConversation?.id || explicitConversationId || crypto.randomUUID(),
+    messages: seedConversation?.messages ? seedConversation.messages.map((m) => ({ ...m, streaming: false })) : [],
+    input: '',
+    activity: [],
+    streaming: false,
+    busy: false,
+    activeRunId: null,
+    activeWorkflowRequestId: null,
+    proposal: null,
+    streamingDiffPreview: null,
+    pendingPermissionPrompt: null,
+    clarificationAction: null,
+    teamworkState: null,
+    providerRecovery: null,
+    workflowCanResume: false,
+    workflowContinuation: null,
+    workflowExecutionInProgress: false,
+    workflowAbortController: null,
+    browserBrokerApproval: null,
+    streamingDiffMap: {},
+    appliedPatchLog: seedConversation?.appliedPatchLog ? [...seedConversation.appliedPatchLog] : [],
+    lastProvider: seedConversation?.lastUsedProvider || null,
+    directory: [],
+    path: '.',
+    filePath: '',
+    fileContent: '',
+    searchQuery: '',
+    searchResults: [],
+    deleteConfirmed: false,
+    autoRepairChoice: false,
+    autoRepairActive: false,
+    autoRepairAction: '',
+    statusMessage: '',
+    errorMessage: '',
+    executionMode: seedConversation?.executionMode || 'local',
+    worktreePath: seedConversation?.worktreePath,
+    worktreeBranch: seedConversation?.worktreeBranch,
+  };
+}
+
 export function useCodingAgentController({
   maxContextChars,
   maxHistoryMessages,
   maxMessageChars,
 }: CodingControllerOptions) {
-  const [errorMessage, setErrorMessage] = useState('');
-  const [statusMessage, setStatusMessage] = useState('');
+  const [globalErrorMessage, setGlobalErrorMessage] = useState('');
+  const [globalStatusMessage, setGlobalStatusMessage] = useState('');
   const [conversationStates, setConversationStates] = useState<CodingConversationState[]>(readCodingConversationStates);
-  const [conversationId, setConversationId] = useState<string>(() => {
+  const [isGitRepoByRoot, setIsGitRepoByRoot] = useState<Record<string, boolean>>({});
+  const [savedProjects, setSavedProjects] = useState<SavedCodingProject[]>(() => (
+    seedSavedCodingProjectsFromConversations(readSavedCodingProjects(), readCodingConversationStates())
+  ));
+  const [authorizedBrowserRoots, setAuthorizedBrowserRoots] = useState<string[] | null>(null);
+  const [devBrowserAccess, setDevBrowserAccess] = useState(false);
+  const [attachedProjects, setAttachedProjects] = useState<string[]>([]);
+  const [projectStateSynced, setProjectStateSynced] = useState(false);
+  const warmedProjectCacheKeysRef = useRef(new Set<string>());
+  const projectStateFetchedAtRef = useRef(new Map<string, number>());
+  const attachedProjectsRef = useRef<string[]>([]);
+  attachedProjectsRef.current = attachedProjects;
+  const recordAttachedProject = useCallback((root: string | null | undefined) => {
+    if (!root || !root.trim()) return;
+    setAttachedProjects((previous) => (
+      previous.some((item) => sameProjectRoot(item, root)) ? previous : [...previous, root]
+    ));
+  }, []);
+
+  const initialConversationIdRef = useRef<string>((() => {
     try { return localStorage.getItem('coding-active-session-v1') || crypto.randomUUID(); } catch { return crypto.randomUUID(); }
-  });
-  const savedConversation = conversationStates.find((session) => session.id === conversationId);
-  const [messages, setMessages] = useState<CodingMessage[]>(() => savedConversation?.messages || []);
-  const [activity, setActivity] = useState<CodingActivity[]>([]);
-  const activeActivityExecutionRef = useRef<string | null>(null);
-  const activeWorkflowRequestRef = useRef<string | null>(null);
-  const [input, setInput] = useState('');
-  const [streaming, setStreaming] = useState(false);
+  })());
+  const savedConversation = conversationStates.find((session) => session.id === initialConversationIdRef.current);
+
   const [projectRoot, setProjectRoot] = useState<string | null>(null);
   const projectRootRef = useRef<string | null>(null);
   projectRootRef.current = projectRoot;
+  const focusedRunKey = projectRunKey(projectRoot);
+  const focusedRunKeyRef = useRef<string>(focusedRunKey);
+  focusedRunKeyRef.current = focusedRunKey;
+
+  const [runsByProject, setRunsByProject] = useState<Record<string, ProjectRunEntry>>(() => ({
+    [UNASSIGNED_PROJECT_KEY]: createEmptyRunEntry('', savedConversation, initialConversationIdRef.current),
+  }));
+  const runsByProjectRef = useRef<Record<string, ProjectRunEntry>>(runsByProject);
+  const conversationStatesRef = useRef<CodingConversationState[]>(conversationStates);
+  conversationStatesRef.current = conversationStates;
+  const lastSavedRunSignatureRef = useRef<Map<string, string>>(new Map());
+
+  const findLatestConversationForRoot = useCallback((root: string): CodingConversationState | undefined => (
+    conversationStatesRef.current
+      .filter((session) => sameProjectRoot(session.projectRoot, root) && session.messages.length > 0)
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))[0]
+  ), []);
+
+  const getOrCreateRunEntry = useCallback((targetKey: string, rootHint?: string): ProjectRunEntry => {
+    const existing = runsByProjectRef.current[targetKey];
+    if (existing) return existing;
+    const effectiveRoot = rootHint || (targetKey === UNASSIGNED_PROJECT_KEY ? '' : targetKey);
+    const seed = effectiveRoot ? findLatestConversationForRoot(effectiveRoot) : undefined;
+    return createEmptyRunEntry(effectiveRoot, seed);
+  }, [findLatestConversationForRoot]);
+
+  const updateRun = useCallback((
+    targetKey: string,
+    updater: (current: ProjectRunEntry) => ProjectRunEntry,
+    rootHint?: string,
+  ) => {
+    const previous = runsByProjectRef.current;
+    const current = previous[targetKey] || (() => {
+      const effectiveRoot = rootHint || (targetKey === UNASSIGNED_PROJECT_KEY ? '' : targetKey);
+      const seed = effectiveRoot ? findLatestConversationForRoot(effectiveRoot) : undefined;
+      return createEmptyRunEntry(effectiveRoot, seed);
+    })();
+    const nextEntry = updater(current);
+    if (nextEntry === current) return;
+    const nextMap = { ...previous, [targetKey]: nextEntry };
+    runsByProjectRef.current = nextMap;
+    setRunsByProject(nextMap);
+  }, [findLatestConversationForRoot]);
+
+  const updateFocusedRun = useCallback((updater: (current: ProjectRunEntry) => ProjectRunEntry) => {
+    updateRun(focusedRunKeyRef.current, updater, projectRootRef.current || undefined);
+  }, [updateRun]);
+
+  const activeRun = runsByProject[focusedRunKey] || getOrCreateRunEntry(focusedRunKey, projectRoot || '');
+  const conversationId = activeRun.conversationId;
+  const messages = activeRun.messages;
+  const input = activeRun.input;
+  const activity = activeRun.activity;
+  const streaming = activeRun.streaming;
+  const busy = activeRun.busy;
+  const directory = activeRun.directory;
+  const path = activeRun.path;
+  const filePath = activeRun.filePath;
+  const fileContent = activeRun.fileContent;
+  const searchQuery = activeRun.searchQuery;
+  const searchResults = activeRun.searchResults;
+  const appliedPatchLog = activeRun.appliedPatchLog;
+  const proposal = activeRun.proposal;
+  const streamingDiffPreview = activeRun.streamingDiffPreview;
+  const clarificationAction = activeRun.clarificationAction;
+  const teamworkState = activeRun.teamworkState;
+  const pendingPermissionPrompt = activeRun.pendingPermissionPrompt;
+  const deleteConfirmed = activeRun.deleteConfirmed;
+  const autoRepairChoice = activeRun.autoRepairChoice;
+  const autoRepairActive = activeRun.autoRepairActive;
+  const workflowCanResume = activeRun.workflowCanResume;
+  const providerRecovery = activeRun.providerRecovery;
+  const errorMessage = activeRun.errorMessage || globalErrorMessage;
+  const statusMessage = activeRun.statusMessage || globalStatusMessage;
+
+  const setMessages = useCallback((updater: CodingMessage[] | ((prev: CodingMessage[]) => CodingMessage[])) => {
+    updateFocusedRun((curr) => ({ ...curr, messages: typeof updater === 'function' ? updater(curr.messages) : updater }));
+  }, [updateFocusedRun]);
+  const setInput = useCallback((next: string) => {
+    updateFocusedRun((curr) => (curr.input === next ? curr : { ...curr, input: next }));
+  }, [updateFocusedRun]);
+  const setActivity = useCallback((updater: CodingActivity[] | ((prev: CodingActivity[]) => CodingActivity[])) => {
+    updateFocusedRun((curr) => ({ ...curr, activity: typeof updater === 'function' ? updater(curr.activity) : updater }));
+  }, [updateFocusedRun]);
+  const setBusy = useCallback((next: boolean) => {
+    updateFocusedRun((curr) => (curr.busy === next ? curr : { ...curr, busy: next }));
+  }, [updateFocusedRun]);
+  const setDirectory = useCallback((next: Array<{ name: string; type: 'file' | 'directory' }>) => {
+    updateFocusedRun((curr) => ({ ...curr, directory: next }));
+  }, [updateFocusedRun]);
+  const setPath = useCallback((next: string) => {
+    updateFocusedRun((curr) => (curr.path === next ? curr : { ...curr, path: next }));
+  }, [updateFocusedRun]);
+  const setFilePath = useCallback((next: string) => {
+    updateFocusedRun((curr) => (curr.filePath === next ? curr : { ...curr, filePath: next }));
+  }, [updateFocusedRun]);
+  const setFileContent = useCallback((next: string) => {
+    updateFocusedRun((curr) => (curr.fileContent === next ? curr : { ...curr, fileContent: next }));
+  }, [updateFocusedRun]);
+  const setSearchQuery = useCallback((next: string) => {
+    updateFocusedRun((curr) => (curr.searchQuery === next ? curr : { ...curr, searchQuery: next }));
+  }, [updateFocusedRun]);
+  const setAppliedPatchLog = useCallback((updater: CodingPatchRecord[] | ((prev: CodingPatchRecord[]) => CodingPatchRecord[])) => {
+    updateFocusedRun((curr) => ({ ...curr, appliedPatchLog: typeof updater === 'function' ? updater(curr.appliedPatchLog) : updater }));
+  }, [updateFocusedRun]);
+  const setProposal = useCallback((updater: CodingProposal | null | ((prev: CodingProposal | null) => CodingProposal | null)) => {
+    updateFocusedRun((curr) => ({ ...curr, proposal: typeof updater === 'function' ? updater(curr.proposal) : updater }));
+  }, [updateFocusedRun]);
+  const setClarificationAction = useCallback((next: ClarificationActionState | null) => {
+    updateFocusedRun((curr) => ({ ...curr, clarificationAction: next }));
+  }, [updateFocusedRun]);
+  const setTeamworkState = useCallback((updater: TeamworkRunUiState | null | ((prev: TeamworkRunUiState | null) => TeamworkRunUiState | null)) => {
+    updateFocusedRun((curr) => ({ ...curr, teamworkState: typeof updater === 'function' ? updater(curr.teamworkState) : updater }));
+  }, [updateFocusedRun]);
+  const setPendingPermissionPrompt = useCallback((updater: PendingPermissionPromptState | null | ((prev: PendingPermissionPromptState | null) => PendingPermissionPromptState | null)) => {
+    updateFocusedRun((curr) => ({ ...curr, pendingPermissionPrompt: typeof updater === 'function' ? updater(curr.pendingPermissionPrompt) : updater }));
+  }, [updateFocusedRun]);
+  const setDeleteConfirmed = useCallback((next: boolean) => {
+    updateFocusedRun((curr) => (curr.deleteConfirmed === next ? curr : { ...curr, deleteConfirmed: next }));
+  }, [updateFocusedRun]);
+  const setAutoRepairChoice = useCallback((next: boolean) => {
+    updateFocusedRun((curr) => (curr.autoRepairChoice === next ? curr : { ...curr, autoRepairChoice: next }));
+  }, [updateFocusedRun]);
+  const setAutoRepairActive = useCallback((next: boolean) => {
+    updateFocusedRun((curr) => (curr.autoRepairActive === next ? curr : { ...curr, autoRepairActive: next }));
+  }, [updateFocusedRun]);
+  const setProviderRecovery = useCallback((next: CodingProviderRecovery | null) => {
+    updateFocusedRun((curr) => ({ ...curr, providerRecovery: next }));
+  }, [updateFocusedRun]);
+
   const [projectLifecycleState, setProjectLifecycleState] = useState<ProjectLifecycleState>('PROJECT_UNVERIFIED');
   const [projectCandidates, setProjectCandidates] = useState<string[]>([]);
-  const [directory, setDirectory] = useState<Array<{ name: string; type: 'file' | 'directory' }>>([]);
-  const [path, setPath] = useState('.');
-  const [fileContent, setFileContent] = useState('');
-  const [filePath, setFilePath] = useState('');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchResults, setSearchResults] = useState<DeveloperSearchResult[]>([]);
-  const [appliedPatchLog, setAppliedPatchLog] = useState<CodingPatchRecord[]>(() => savedConversation?.appliedPatchLog || []);
-  const [lastProvider, setLastProvider] = useState<{ id?: string; label?: string; model?: string; changedAt?: string } | null>(null);
   const [preferences, setPreferences] = useState<CodingPreference[]>(readCodingPreferences);
   const [executionSettings, setExecutionSettings] = useState<CodingExecutionSettings>(readCodingExecutionSettings);
   const [brokerStatus, setBrokerStatus] = useState<CodingBrokerStatus>('unknown');
-  const [proposal, setProposal] = useState<CodingProposal | null>(null);
-  const [streamingDiffPreview, setStreamingDiffPreview] = useState<{
-    raw: string;
-    files: DeveloperDiffFile[];
-    isFinal: boolean;
-    updatedAt: number;
-  } | null>(null);
-  const streamingDiffMapRef = useRef<Map<string, string>>(new Map());
-  const [clarificationAction, setClarificationAction] = useState<{
+  const sessionAllowedCommandsRef = useRef<Set<string>>(new Set());
+  const requestPermissionApproval = useCallback((prompt: {
     requestId: string;
-    request: string;
-    prompt: string;
-    targets: Array<{ path: string; classification: string }>;
-  } | null>(null);
-  const [deleteConfirmed, setDeleteConfirmed] = useState(false);
-  const browserBrokerApprovalRef = useRef<{
-    taskId: string;
-    proposalId: string;
-    proposalDigest: string;
-    actions: TrustedBrokerApprovalActions;
-  } | null>(null);
-  const [autoRepairChoice, setAutoRepairChoice] = useState(false);
-  const [autoRepairActive, setAutoRepairActive] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [workflowCanResume, setWorkflowCanResume] = useState(false);
-  const [providerRecovery, setProviderRecovery] = useState<CodingProviderRecovery | null>(null);
+    command: string;
+    commandPrefix?: string;
+    tier?: CommandSafetyTier;
+    sandboxMode?: string;
+    reason: string;
+    permissionRequest?: Record<string, unknown> | null;
+  }, targetRunKey?: string): Promise<'allow_once' | 'allow_conversation' | 'allow_workspace' | 'save_rule' | 'deny'> => {
+    if (sessionAllowedCommandsRef.current.has(prompt.command)) {
+      return Promise.resolve('allow_conversation');
+    }
+    const key = targetRunKey || focusedRunKeyRef.current;
+    return new Promise((resolve) => {
+      updateRun(key, (curr) => ({ ...curr, pendingPermissionPrompt: { ...prompt, resolve } }));
+    });
+  }, [updateRun]);
+  const respondToPermissionPrompt = useCallback((choice: 'allow_once' | 'allow_conversation' | 'allow_workspace' | 'save_rule' | 'deny') => {
+    const key = focusedRunKeyRef.current;
+    const current = runsByProjectRef.current[key]?.pendingPermissionPrompt;
+    if (!current) return;
+    if (choice === 'allow_conversation' && current.command) {
+      sessionAllowedCommandsRef.current.add(current.command);
+    } else if ((choice === 'allow_workspace' || choice === 'save_rule') && current.command) {
+      const prefixOrCmd = current.commandPrefix || current.command;
+      const updated = allowCommandForWorkspace(projectRootRef.current, prefixOrCmd);
+      setExecutionSettings(updated);
+    }
+    updateRun(key, (curr) => ({ ...curr, pendingPermissionPrompt: null }));
+    current.resolve(choice);
+  }, [updateRun]);
+
+  const [attachingProjectRoot, setAttachingProjectRoot] = useState<string | null>(null);
+  const attachingProjectRootRef = useRef<string | null>(null);
+  attachingProjectRootRef.current = attachingProjectRoot;
 
   const transportRef = useRef<CodingAgentTransport | null>(null);
-  const workflowContinuationRef = useRef<{ token: string; request: string } | null>(null);
-  const workflowExecutionInProgressRef = useRef(false);
-  const workflowAbortControllerRef = useRef<AbortController | null>(null);
   const repairRequestInProgressRef = useRef(false);
-  const autoRepairActionRef = useRef('');
   const applyProposalRef = useRef<(targetProposal?: CodingProposal | null) => Promise<void>>(async () => {});
   const requestVerificationRepairRef = useRef<() => Promise<void>>(async () => {});
   const turnIdsRef = useRef(new Map<string, string>());
   const attachmentSequenceRef = useRef(0);
+  const lastAttachmentErrorRef = useRef('');
+  const switchingProjectRef = useRef(false);
   useEffect(() => {
     const unsubscribe = window.electronAPI?.onDeveloperActivity?.((rawEvent) => {
       if (rawEvent && typeof rawEvent === 'object' && (rawEvent as { type?: unknown }).type === 'workflow_progress') {
         const wp = rawEvent as { phase?: string; message?: string; operationSequence?: number };
+        const activeExecId = runsByProjectRef.current[focusedRunKeyRef.current]?.activeRunId || 'workflow';
         const msg: CodingActivity = {
           id: `workflow:${wp.operationSequence || Date.now()}`,
-          executionId: activeActivityExecutionRef.current || 'workflow',
+          executionId: activeExecId,
           phase: String(wp.phase || 'workflow').toLowerCase(),
           message: String(wp.message || `Workflow phase: ${wp.phase}`),
         };
-        setActivity((previous) => upsertCodingActivity(previous, msg));
+        updateFocusedRun((curr) => ({ ...curr, activity: upsertCodingActivity(curr.activity, msg) }));
         return;
       }
       const activityEvent = parseCodingActivityEvent(rawEvent);
@@ -455,7 +904,7 @@ export function useCodingAgentController({
       const proposalIds = new Set([proposal.id, proposal.proposalId].filter(Boolean));
       if (!proposalIds.has(activityEvent.taskId || '')
         && !proposalIds.has(activityEvent.proposalId || '')) return;
-      setActivity((previous) => upsertCodingActivity(previous, activityEvent));
+      updateFocusedRun((curr) => ({ ...curr, activity: upsertCodingActivity(curr.activity, activityEvent) }));
     });
     const unsubscribeApproval = window.electronAPI?.onDeveloperWorkflowApprovalPending?.((approval) => {
       if (!approval
@@ -473,84 +922,180 @@ export function useCodingAgentController({
             operation: isDeveloperDiffOperation(operation.operation) ? operation.operation : 'modify',
             lines: [],
           }));
-      const requestId = activeWorkflowRequestRef.current || approval.workflowRequestId;
-      setDeleteConfirmed(false);
-      setProposal({
-        id: approval.proposalId,
-        proposalId: approval.proposalId,
-        proposalDigest: approval.proposalDigest,
-        debugTrace: approval.envelope?.debugTrace || {
-          stage: 'AWAITING_INLINE_APPROVAL',
-          verificationStatus: 'NOT_STARTED',
-        },
-        workflowApproval: {
-          requestId: approval.approvalRequestId,
+      const targetKey = Object.keys(runsByProjectRef.current).find((k) => (
+        runsByProjectRef.current[k]?.activeWorkflowRequestId === approval.workflowRequestId
+      )) || focusedRunKeyRef.current;
+      const requestId = runsByProjectRef.current[targetKey]?.activeWorkflowRequestId || approval.workflowRequestId;
+      updateRun(targetKey, (curr) => ({
+        ...curr,
+        deleteConfirmed: false,
+        proposal: {
+          id: approval.proposalId,
+          proposalId: approval.proposalId,
           proposalDigest: approval.proposalDigest,
-          deleteConfirmationRequired: approval.deleteConfirmationRequired === true,
+          debugTrace: approval.envelope?.debugTrace || {
+            stage: 'AWAITING_INLINE_APPROVAL',
+            verificationStatus: 'NOT_STARTED',
+          },
+          workflowApproval: {
+            requestId: approval.approvalRequestId,
+            proposalDigest: approval.proposalDigest,
+            deleteConfirmationRequired: approval.deleteConfirmationRequired === true,
+          },
+          requestId,
+          state: 'awaiting_approval',
+          lifecycleState: 'AWAITING_APPROVAL',
+          files,
+          raw: approval.diff,
+          searchedFiles: approval.fileOperations.map((operation) => operation.path),
+          snapshots: [],
         },
-        requestId,
-        state: 'awaiting_approval',
-        lifecycleState: 'AWAITING_APPROVAL',
-        files,
-        raw: approval.diff,
-        searchedFiles: approval.fileOperations.map((operation) => operation.path),
-        snapshots: [],
-      });
-      setActivity((previous) => upsertCodingActivity(previous, {
-        id: `workflow-approval:${approval.approvalRequestId}`,
-        executionId: requestId,
-        phase: 'approve',
-        message: `Proposal ready for inline review · ${approval.fileOperations.length} file operation(s).`,
+        activity: upsertCodingActivity(curr.activity, {
+          id: `workflow-approval:${approval.approvalRequestId}`,
+          executionId: requestId,
+          phase: 'approve',
+          message: `Proposal ready for inline review · ${approval.fileOperations.length} file operation(s).`,
+        }),
+        messages: curr.messages.map((message) => message.requestId === requestId
+          ? {
+              ...message,
+              content: `The proposal is ready for your review. No files have been written.\n\nProposal digest: ${approval.proposalDigest}`,
+              streaming: false,
+            }
+          : message),
+        busy: false,
+        streaming: false,
+        errorMessage: '',
+        statusMessage: 'Review the exact proposal below. Approve to apply and verify, or reject to leave the workspace unchanged.',
       }));
-      setMessages((previous) => previous.map((message) => message.requestId === requestId
-        ? {
-            ...message,
-            content: `The proposal is ready for your review. No files have been written.\n\nProposal digest: ${approval.proposalDigest}`,
-            streaming: false,
-          }
-        : message));
-      setBusy(false);
-      setStreaming(false);
-      setErrorMessage('');
-      setStatusMessage('Review the exact proposal below. Approve to apply and verify, or reject to leave the workspace unchanged.');
     });
     const unsubscribeApprovalTransition = window.electronAPI?.onDeveloperInlineApprovalTransition?.(({ proposalId, snapshot }) => {
-      setProposal((current) => current && current.id === proposalId
-        ? {
-            ...current,
-            debugTrace: snapshot,
-            lifecycleState: snapshot.stage,
-          }
-        : current);
+      for (const [k, entry] of Object.entries(runsByProjectRef.current)) {
+        if (entry.proposal?.id === proposalId) {
+          updateRun(k, (curr) => curr.proposal && curr.proposal.id === proposalId
+            ? {
+                ...curr,
+                proposal: {
+                  ...curr.proposal,
+                  debugTrace: snapshot,
+                  lifecycleState: snapshot.stage,
+                },
+              }
+            : curr);
+        }
+      }
     });
     return () => {
       unsubscribe?.();
       unsubscribeApproval?.();
       unsubscribeApprovalTransition?.();
     };
-  }, [proposal?.id, proposal?.proposalId]);
+  }, [proposal?.id, proposal?.proposalId, updateFocusedRun, updateRun]);
 
   const onError = useCallback((message: unknown) => {
     const formatted = formatErrorMessage(message);
-    setErrorMessage(formatted);
-    setStatusMessage('');
-  }, []);
+    setGlobalErrorMessage(formatted);
+    setGlobalStatusMessage('');
+    updateFocusedRun((curr) => ({ ...curr, errorMessage: formatted, statusMessage: '' }));
+  }, [updateFocusedRun]);
   const onStatus = useCallback((message: string) => {
-    setStatusMessage(message);
-    setErrorMessage('');
-  }, []);
+    setGlobalStatusMessage(message);
+    setGlobalErrorMessage('');
+    updateFocusedRun((curr) => ({ ...curr, statusMessage: message, errorMessage: '' }));
+  }, [updateFocusedRun]);
 
   useEffect(() => {
     const transport = new CodingAgentTransport();
     transportRef.current = transport;
+    const unsubscribeTeamwork = transport.onTeamworkEvent((event: TeamworkEventPayload) => {
+      const eventRecord = event as unknown as { workspaceRoot?: string; projectRoot?: string };
+      const targetRoot = eventRecord.workspaceRoot || eventRecord.projectRoot;
+      const targetKey = targetRoot ? projectRunKey(targetRoot) : focusedRunKeyRef.current;
+      updateRun(targetKey, (curr) => {
+        const prev = curr.teamworkState;
+        return {
+          ...curr,
+          teamworkState: {
+            runId: event.runId || prev?.runId || '',
+            phase: event.phase || prev?.phase || 'PHASE_1_SCOPING',
+            status: event.status || prev?.status || 'RUNNING',
+            activeRole: event.activeRole || prev?.activeRole || 'Sentinel',
+            message: event.message ?? prev?.message,
+            promptArtifact: event.promptArtifact ?? event.artifacts?.prompt ?? prev?.promptArtifact,
+            planArtifact: event.planArtifact ?? event.artifacts?.plan ?? prev?.planArtifact,
+            gates: event.gates ?? prev?.gates,
+          },
+        };
+      }, targetRoot);
+    });
     return () => {
+      unsubscribeTeamwork();
       transport.close();
       transportRef.current = null;
     };
-  }, []);
+  }, [updateRun]);
 
   useEffect(() => {
     let active = true;
+    const updateBrowserAuthorization = (registeredProjects: unknown) => {
+      if (!Array.isArray(registeredProjects)) {
+        setAuthorizedBrowserRoots([]);
+        return [];
+      }
+      const incomingRoots = registeredProjects
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+      setAuthorizedBrowserRoots(incomingRoots);
+      if (incomingRoots.length > 0) {
+        setSavedProjects((previous) => {
+          let next = previous;
+          for (const root of incomingRoots) {
+            next = upsertSavedCodingProject(next, root, undefined, true);
+          }
+          return next;
+        });
+        setAttachedProjects((previous) => {
+          const next = [...previous];
+          for (const root of incomingRoots) {
+            if (!next.some((item) => sameProjectRoot(item, root))) {
+              next.push(root);
+            }
+          }
+          return next;
+        });
+      }
+      return incomingRoots;
+    };
+    const refreshBrowserAuthorization = async () => {
+      if (window.electronAPI) return;
+      const stateKey = projectRunKey(projectRootRef.current || readStoredProjectRoot());
+      const lastFetchedAt = projectStateFetchedAtRef.current.get(stateKey) || 0;
+      if (Date.now() - lastFetchedAt < 15_000) return;
+      projectStateFetchedAtRef.current.set(stateKey, Date.now());
+      try {
+        const stateResult = await fetchProjectStateSingleFlight(projectRootRef.current || readStoredProjectRoot());
+        if (!stateResult.ok) {
+          throw new Error(`Project authorization refresh failed: HTTP ${stateResult.status}`);
+        }
+        const state = isRecord(stateResult.payload) ? stateResult.payload : {};
+        if (!active) return;
+        setDevBrowserAccess(Boolean(state.devBrowserAccess));
+        updateBrowserAuthorization(state.registeredProjects);
+        if (state.status !== 'PROJECT_ATTACHED' && projectRootRef.current) {
+          const previousRoot = projectRootRef.current;
+          setProjectRoot(null);
+          setProjectLifecycleState(state.status === 'PROJECT_MISSING' ? 'PROJECT_MISSING' : 'NO_PROJECT');
+          setDirectory([]);
+          if (sameProjectRoot(readStoredProjectRoot(), previousRoot)) {
+            persistStoredProjectRoot(null);
+          }
+          onError('The active workspace is no longer attached to this browser session. Re-authorize it in the trusted desktop app.');
+        }
+      } catch (error) {
+        if (active) {
+          onError(error instanceof Error ? error.message : String(error));
+        }
+      }
+    };
     const syncInitialProjectState = async () => {
       const getSavedRoot = () => readStoredProjectRoot() || savedConversation?.projectRoot || null;
 
@@ -562,22 +1107,24 @@ export function useCodingAgentController({
             && window.electronAPI.attachDeveloperProject) {
             const restored = await window.electronAPI.attachDeveloperProject(savedRoot);
             if (restored.status === 'PROJECT_ATTACHED' && restored.projectRoot) {
+              recordAttachedProject(restored.projectRoot);
               setProjectRoot(restored.projectRoot);
               setProjectLifecycleState('PROJECT_ATTACHED');
               persistStoredProjectRoot(restored.projectRoot);
               const listing = await window.electronAPI.listDeveloperDirectory('.');
-              if (active) setDirectory(listing);
+              if (active) updateRun(projectRunKey(restored.projectRoot), (curr) => ({ ...curr, directory: listing }), restored.projectRoot);
               return;
             }
           }
           if (!active) return;
           if (state.status === 'PROJECT_ATTACHED' && state.projectRoot) {
+            recordAttachedProject(state.projectRoot);
             setProjectRoot(state.projectRoot);
             setProjectLifecycleState('PROJECT_ATTACHED');
             persistStoredProjectRoot(state.projectRoot);
             try {
               const listing = await window.electronAPI.listDeveloperDirectory('.');
-              if (active) setDirectory(listing);
+              if (active) updateRun(projectRunKey(state.projectRoot), (curr) => ({ ...curr, directory: listing }), state.projectRoot);
             } catch {
               // Retain current directory state
             }
@@ -632,33 +1179,33 @@ export function useCodingAgentController({
         }
       } else {
         try {
-          const response = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/project-state`);
+          const stateResult = await fetchProjectStateSingleFlight(getSavedRoot());
           if (!active) return;
-          if (!response.ok) {
-            throw new Error(`Project state request failed: HTTP ${response.status}`);
+          if (!stateResult.ok) {
+            throw new Error(`Project state request failed: HTTP ${stateResult.status}`);
           }
-          let state = await response.json();
-          const rootToAttach = state.registeredProjectRoot || (state.status === 'PROJECT_ATTACHED' ? state.projectRoot : null);
+          let state = isRecord(stateResult.payload) ? stateResult.payload : {};
+          setDevBrowserAccess(Boolean(state.devBrowserAccess));
+          updateBrowserAuthorization(state.registeredProjects);
+          const rootToAttach = (typeof state.registeredProjectRoot === 'string' ? state.registeredProjectRoot : null)
+            || (state.status === 'PROJECT_ATTACHED' && typeof state.projectRoot === 'string' ? state.projectRoot : null);
           if (state.status !== 'PROJECT_ATTACHED' && rootToAttach) {
-            const attachResponse = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/project-attach`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ projectRoot: rootToAttach }),
-            });
-            if (attachResponse.ok) state = await attachResponse.json();
+            const attachResult = await requestBrowserProjectAttach(rootToAttach);
+            if (attachResult.ok && isRecord(attachResult.payload)) state = attachResult.payload;
           }
-          if (state.status === 'PROJECT_ATTACHED' && state.projectRoot) {
+          if (state.status === 'PROJECT_ATTACHED' && typeof state.projectRoot === 'string' && state.projectRoot) {
+            recordAttachedProject(state.projectRoot);
             setProjectRoot(state.projectRoot);
             setProjectLifecycleState('PROJECT_ATTACHED');
             persistStoredProjectRoot(state.projectRoot);
             const directoryResponse = await codingFetch(
-              `${runtimeConfig.services.http.baseUrl}/api/coding/directory?path=${encodeURIComponent('.')}`,
+              `${runtimeConfig.services.http.baseUrl}/api/coding/directory?path=${encodeURIComponent('.')}&projectRoot=${encodeURIComponent(state.projectRoot)}`,
             );
             if (!directoryResponse.ok) {
               throw new Error(`Project directory request failed: HTTP ${directoryResponse.status}`);
             }
             const listing = await directoryResponse.json();
-            if (active) setDirectory(listing);
+            if (active) updateRun(projectRunKey(state.projectRoot), (curr) => ({ ...curr, directory: listing }), state.projectRoot);
           } else if (state.status === 'PROJECT_DETACHED') {
             setProjectRoot(null);
             setProjectLifecycleState('PROJECT_DETACHED');
@@ -689,10 +1236,16 @@ export function useCodingAgentController({
         }
       }
     };
-    void syncInitialProjectState();
+    void syncInitialProjectState().finally(() => {
+      if (active) setProjectStateSynced(true);
+    });
     const handleRecheck = () => {
-      if (!window.electronAPI && !projectRootRef.current) {
-        void syncInitialProjectState();
+      if (!window.electronAPI) {
+        if (projectRootRef.current) {
+          void refreshBrowserAuthorization();
+        } else {
+          void syncInitialProjectState();
+        }
       }
     };
     window.addEventListener('focus', handleRecheck);
@@ -723,24 +1276,72 @@ export function useCodingAgentController({
   }, [conversationStates, onError]);
 
   useEffect(() => {
-    if (messages.some((message) => message.streaming)) return;
-    const sessionState: CodingConversationState = {
-      id: conversationId,
-      messages: messages.map(({ role, content }) => ({ role, content })),
-      updatedAt: new Date().toISOString(),
-      projectRoot,
-      pendingPlan: proposal?.runtime ? { ...proposal.runtime } : null,
-      appliedPatchLog,
-      providerNeutralSummary: compactCodingConversation({
-        messages: messages.map(({ role, content }) => ({ role, content })),
-        projectRoot,
-        pendingPlan: proposal?.runtime ? { ...proposal.runtime } : null,
-        appliedPatchLog,
-      }).summary,
-      lastUsedProvider: lastProvider,
+    writeSavedCodingProjects(savedProjects);
+  }, [savedProjects]);
+
+  useEffect(() => {
+    if (!projectRoot) return;
+    setSavedProjects((previous) => upsertSavedCodingProject(previous, projectRoot));
+  }, [projectRoot]);
+
+  useEffect(() => {
+    if (!projectRoot) return;
+    const key = projectRunKey(projectRoot);
+    if (typeof isGitRepoByRoot[key] === 'boolean') return;
+    let cancelled = false;
+    void codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/worktree/list?projectRoot=${encodeURIComponent(projectRoot)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { isGitRepo?: boolean } | null) => {
+        if (!cancelled && data && typeof data.isGitRepo === 'boolean') {
+          setIsGitRepoByRoot((prev) => ({ ...prev, [key]: data.isGitRepo === true }));
+        }
+      })
+      .catch(() => {
+        // ignore worktree probe error
+      });
+    return () => {
+      cancelled = true;
     };
-    setConversationStates((previous) => upsertCodingConversationState(previous, sessionState));
-  }, [appliedPatchLog, conversationId, lastProvider, messages, projectRoot, proposal]);
+  }, [isGitRepoByRoot, projectRoot]);
+
+  useEffect(() => {
+    if (switchingProjectRef.current) return;
+    const toPersist: CodingConversationState[] = [];
+    for (const entry of Object.values(runsByProject)) {
+      if (entry.messages.length === 0 && entry.appliedPatchLog.length === 0) continue;
+      const lastMsg = entry.messages[entry.messages.length - 1];
+      const signature = `${entry.projectRoot}|${entry.messages.length}|${lastMsg?.content?.length || 0}|${lastMsg?.content?.slice(-24) || ''}|${entry.appliedPatchLog.length}|${entry.proposal?.runtime?.taskState || ''}|${entry.lastProvider?.id || ''}`;
+      if (lastSavedRunSignatureRef.current.get(entry.conversationId) === signature) continue;
+      lastSavedRunSignatureRef.current.set(entry.conversationId, signature);
+      toPersist.push({
+        id: entry.conversationId,
+        messages: entry.messages.map(({ role, content, changedFiles }) => ({
+          role,
+          content,
+          ...(changedFiles && changedFiles.length > 0 ? { changedFiles } : {}),
+        })),
+        updatedAt: new Date().toISOString(),
+        projectRoot: entry.projectRoot || null,
+        pendingPlan: entry.proposal?.runtime ? { ...entry.proposal.runtime } : null,
+        appliedPatchLog: entry.appliedPatchLog,
+        providerNeutralSummary: compactCodingConversation({
+          messages: entry.messages.map(({ role, content }) => ({ role, content })),
+          projectRoot: entry.projectRoot || null,
+          pendingPlan: entry.proposal?.runtime ? { ...entry.proposal.runtime } : null,
+          appliedPatchLog: entry.appliedPatchLog,
+        }).summary,
+        lastUsedProvider: entry.lastProvider,
+      });
+    }
+    if (toPersist.length === 0) return;
+    setConversationStates((previous) => {
+      let next = previous;
+      for (const item of toPersist) {
+        next = upsertCodingConversationState(next, item);
+      }
+      return next;
+    });
+  }, [conversationId, runsByProject]);
 
   const updateExecutionSettings = (next: Partial<CodingExecutionSettings>) => {
     const updated = { ...executionSettings, ...next };
@@ -752,62 +1353,100 @@ export function useCodingAgentController({
   };
 
   const synchronizeBrokerProject = useCallback(async () => {
-    if (!projectRoot) {
+    const syncRoot = projectRootRef.current || projectRoot;
+    if (!syncRoot) {
       setBrokerStatus('unavailable');
       onError('Select and attach a workspace before synchronizing the trusted broker.');
       return;
     }
+    const syncKey = projectRunKey(syncRoot);
     setBrokerStatus('syncing');
     let failureStatus: CodingBrokerStatus = 'unavailable';
     try {
-      let attached: { status?: string };
+      let attached: {
+        status?: string;
+        brokerSyncStatus?: string;
+        brokerSyncError?: string | null;
+      };
       if (window.electronAPI?.attachDeveloperProject) {
-        attached = await window.electronAPI.attachDeveloperProject(projectRoot);
+        attached = await window.electronAPI.attachDeveloperProject(syncRoot);
+        if (attached.status !== 'PROJECT_ATTACHED') {
+          throw new Error('The workspace is not attached.');
+        }
+        if (attached.brokerSyncStatus !== 'SYNCED') {
+          failureStatus = 'unavailable';
+          throw new Error(
+            attached.brokerSyncError
+              || 'The trusted desktop broker did not confirm project synchronization.',
+          );
+        }
+        recordAttachedProject(syncRoot);
+        if (sameProjectRoot(projectRootRef.current, syncRoot)) {
+          setBrokerStatus('ready');
+        }
+        updateRun(syncKey, (curr) => ({
+          ...curr,
+          statusMessage: 'The attached workspace is synchronized with the trusted desktop broker.',
+          errorMessage: '',
+        }), syncRoot);
+        return;
       } else {
-        const response = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/project-attach`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ projectRoot }),
-        });
+        const response = await requestBrowserProjectAttach(syncRoot);
         if (!response.ok) {
-          const payload = await response.json().catch(() => ({}));
+          const payload = isRecord(response.payload) ? response.payload : {};
           const detail = payload?.detail;
-          const code = detail && typeof detail === 'object' ? detail.code : null;
+          const detailRecord = isRecord(detail) ? detail : null;
+          const code = detailRecord?.code;
           let message = typeof detail === 'string'
             ? detail
-            : detail && typeof detail.message === 'string' ? detail.message : `Project sync returned HTTP ${response.status}.`;
+            : typeof detailRecord?.message === 'string' ? detailRecord.message : `Project sync returned HTTP ${response.status}.`;
           if (code === 'BROKER_PROJECT_UNAUTHORIZED' || response.status === 403) {
-            message = 'Please open the trusted desktop application and select this project under Developer > Advanced. Browser sessions cannot independently authorize local workspace access.';
+            message = 'Please open the trusted desktop application and select this project in the Projects sidebar. Browser sessions cannot independently authorize local workspace access.';
           }
           failureStatus = code === 'BROKER_PROJECT_UNAUTHORIZED' ? 'untrusted'
             : response.status === 401 || response.status === 403 ? 'unauthorized' : 'unavailable';
           throw new Error(message);
         }
-        attached = await response.json();
+        attached = browserProjectAttachInfo(response);
       }
       if (attached.status !== 'PROJECT_ATTACHED') throw new Error('The workspace is not attached.');
-      const discovery = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/broker`);
+      const discovery = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/broker?projectRoot=${encodeURIComponent(syncRoot)}`);
       if (!discovery.ok) {
         const payload = await discovery.json().catch(() => ({}));
-        const detail = payload?.detail;
-        const code = detail && typeof detail === 'object' ? detail.code : null;
+        const payloadRecord = isRecord(payload) ? payload : {};
+        const detail = payloadRecord.detail;
+        const detailRecord = isRecord(detail) ? detail : null;
+        const code = typeof detailRecord?.code === 'string' ? detailRecord.code : null;
         failureStatus = code === 'BROKER_PROJECT_UNAUTHORIZED' || code === 'BROKER_PROJECT_NOT_REGISTERED'
           ? 'untrusted'
           : discovery.status === 401 || discovery.status === 403 ? 'unauthorized' : 'unavailable';
-        let discMessage = typeof detail?.message === 'string' ? detail.message : typeof detail === 'string' ? detail : `Broker discovery returned HTTP ${discovery.status}.`;
+        let discMessage = typeof detailRecord?.message === 'string' ? detailRecord.message : typeof detail === 'string' ? detail : `Broker discovery returned HTTP ${discovery.status}.`;
         if (code === 'BROKER_PROJECT_UNAUTHORIZED' || code === 'BROKER_PROJECT_NOT_REGISTERED' || discovery.status === 403) {
-          discMessage = 'Please open the trusted desktop application and select this project under Developer > Advanced. Browser sessions cannot independently authorize local workspace access.';
+          discMessage = 'Please open the trusted desktop application and select this project in the Projects sidebar. Browser sessions cannot independently authorize local workspace access.';
         }
         throw new Error(discMessage);
       }
-      setBrokerStatus('ready');
-      onStatus('The attached workspace is synchronized with the trusted broker.');
+      recordAttachedProject(syncRoot);
+      if (sameProjectRoot(projectRootRef.current, syncRoot)) {
+        setBrokerStatus('ready');
+      }
+      updateRun(syncKey, (curr) => ({
+        ...curr,
+        statusMessage: 'The attached workspace is synchronized with the trusted broker.',
+        errorMessage: '',
+      }), syncRoot);
     } catch (error) {
-      setBrokerStatus(failureStatus);
-      if (projectRoot) setProjectLifecycleState('PROJECT_UNVERIFIED');
-      onError(error instanceof Error ? error.message : String(error));
+      const msg = error instanceof Error ? error.message : String(error);
+      if (sameProjectRoot(projectRootRef.current, syncRoot)) {
+        setBrokerStatus(failureStatus);
+        setProjectLifecycleState('PROJECT_UNVERIFIED');
+      }
+      updateRun(syncKey, (curr) => ({ ...curr, errorMessage: msg }), syncRoot);
+      if (sameProjectRoot(projectRootRef.current, syncRoot)) {
+        setGlobalErrorMessage(msg);
+      }
     }
-  }, [onError, onStatus, projectRoot]);
+  }, [onError, projectRoot, recordAttachedProject, updateRun]);
 
   useEffect(() => {
     if (projectRoot && projectLifecycleState === 'PROJECT_ATTACHED'
@@ -830,20 +1469,27 @@ export function useCodingAgentController({
     continuationToken?: string,
     resumeProviderTask = false,
     workspaceResolution?: 'UPDATE_AND_INTEGRATE' | 'REPLACE_TARGETS' | 'KEEP_AND_SCAFFOLD',
+    attachments?: CodingImageAttachment[],
   ) => {
-    const requestText = (overrideQuestion ?? input).trim();
-    if (!workspaceResolution) setClarificationAction(null);
+    const initialRoot = projectRootRef.current || readStoredProjectRoot();
+    const initialRunKey = projectRunKey(initialRoot);
+    const initialRun = runsByProjectRef.current[initialRunKey];
+    const rawInputText = (overrideQuestion ?? initialRun?.input ?? input).trim();
+    const requestText = rawInputText || (attachments && attachments.length > 0 ? 'Analyze the attached screenshot(s).' : '');
+    if (!workspaceResolution) {
+      updateRun(initialRunKey, (curr) => (curr.clarificationAction === null ? curr : { ...curr, clarificationAction: null }), initialRoot || undefined);
+    }
     const question = workspaceResolution
       ? `${requestText}\n\nWorkspace resolution: ${workspaceResolution}`
       : requestText;
-    if (!question || streaming || busy) return;
+    if (!question || initialRun?.streaming || initialRun?.busy) return;
     if (requestText.toLowerCase() === '/compact' && !workspaceResolution) {
-      setInput('');
+      updateRun(initialRunKey, (curr) => ({ ...curr, input: '' }), initialRoot || undefined);
       await compactConversation();
       return;
     }
-    let currentProjectRoot = projectRoot;
-    let currentScope = path;
+    let currentProjectRoot = projectRootRef.current;
+    let currentScope = initialRun?.path || '.';
     const projectContinuation: string | null = null;
     if (!currentProjectRoot) currentProjectRoot = readStoredProjectRoot();
     if (!currentProjectRoot) {
@@ -856,16 +1502,19 @@ export function useCodingAgentController({
         }
       } else {
         try {
-          const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/project-state`);
-          if (res.ok) {
-            const st = await res.json();
-            if (st.status === 'PROJECT_ATTACHED' && st.projectRoot) currentProjectRoot = st.projectRoot;
+          const res = await fetchProjectStateSingleFlight(projectRootRef.current || readStoredProjectRoot());
+          if (res.ok && isRecord(res.payload)) {
+            const st = res.payload;
+            if (st.status === 'PROJECT_ATTACHED' && typeof st.projectRoot === 'string' && st.projectRoot) {
+              currentProjectRoot = st.projectRoot;
+            }
           }
         } catch {
           // ignore
         }
       }
       if (currentProjectRoot) {
+        recordAttachedProject(currentProjectRoot);
         setProjectRoot(currentProjectRoot);
         setProjectLifecycleState('PROJECT_ATTACHED');
         persistStoredProjectRoot(currentProjectRoot);
@@ -873,8 +1522,11 @@ export function useCodingAgentController({
     }
     if (!currentProjectRoot) {
       const appendDiscoveryReply = (content: string) => {
-        setMessages((previous) => [...previous, { role: 'user', content: question }, { role: 'assistant', content }]);
-        setInput('');
+        updateRun(initialRunKey, (curr) => ({
+          ...curr,
+          messages: [...curr.messages, { role: 'user', content: question }, { role: 'assistant', content }],
+          input: '',
+        }), initialRoot || undefined);
       };
       let projectName = extractCodingProjectName(question);
       if (projectCandidates.length > 0) {
@@ -893,7 +1545,7 @@ export function useCodingAgentController({
         appendDiscoveryReply('No trusted project folder is attached. Select the workspace in the trusted desktop app, then attach its registered path here.');
         return;
       }
-      setBusy(true);
+      updateRun(initialRunKey, (curr) => ({ ...curr, busy: true }), initialRoot || undefined);
       try {
         let discovery: { projectRoot: string | null; matches: string[] } | null = null;
         let matchedCandidate = '';
@@ -905,24 +1557,22 @@ export function useCodingAgentController({
             } else {
               const candidateIsPath = /[\\/]/.test(candidate) || /^[A-Za-z]:/.test(candidate);
               if (!candidateIsPath) continue;
-              const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/project-attach`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ projectRoot: candidate }),
-              });
+              const res = await requestBrowserProjectAttach(candidate);
               if (!res.ok) {
-                const payload = await res.json().catch(() => ({}));
+                const payload = isRecord(res.payload) ? res.payload : {};
                 const detail = payload?.detail;
+                const detailRecord = isRecord(detail) ? detail : null;
                 throw new Error(typeof detail === 'string'
                   ? detail
-                  : detail && typeof detail.message === 'string'
-                    ? detail.message
+                  : typeof detailRecord?.message === 'string'
+                    ? detailRecord.message
                     : `Workspace authorization failed (HTTP ${res.status}).`);
               }
-              const attached = await res.json();
+              const attached = browserProjectAttachInfo(res);
+              const attachedRoot = typeof attached.projectRoot === 'string' ? attached.projectRoot : null;
               result = {
-                projectRoot: attached.projectRoot || null,
-                matches: attached.projectRoot ? [attached.projectRoot] : [],
+                projectRoot: attachedRoot,
+                matches: attachedRoot ? [attachedRoot] : [],
               };
             }
             if (result?.projectRoot) {
@@ -949,18 +1599,15 @@ export function useCodingAgentController({
           return;
         }
         if (!window.electronAPI) {
-          const attachResponse = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/project-attach`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ projectRoot: discovery.projectRoot }),
-          });
+          const attachResponse = await requestBrowserProjectAttach(discovery.projectRoot);
           if (!attachResponse.ok) {
-            const payload = await attachResponse.json().catch(() => ({}));
+            const payload = isRecord(attachResponse.payload) ? attachResponse.payload : {};
             const detail = payload?.detail;
+            const detailRecord = isRecord(detail) ? detail : null;
             const message = typeof detail === 'string'
               ? detail
-              : detail && typeof detail.message === 'string'
-                ? detail.message
+              : typeof detailRecord?.message === 'string'
+                ? detailRecord.message
                 : `The workspace could not be authorized (HTTP ${attachResponse.status}).`;
             appendDiscoveryReply(message);
             return;
@@ -968,17 +1615,18 @@ export function useCodingAgentController({
         }
         setProjectCandidates([]);
         currentProjectRoot = discovery.projectRoot;
+        recordAttachedProject(currentProjectRoot);
         setProjectRoot(currentProjectRoot);
         setProjectLifecycleState('PROJECT_ATTACHED');
         persistStoredProjectRoot(currentProjectRoot);
         currentScope = '.';
-        setPath('.');
+        updateRun(projectRunKey(currentProjectRoot), (curr) => ({ ...curr, path: '.' }), currentProjectRoot);
       } catch (error) {
         setProjectCandidates([]);
         appendDiscoveryReply(error instanceof Error ? error.message : String(error));
         return;
       } finally {
-        setBusy(false);
+        updateRun(initialRunKey, (curr) => ({ ...curr, busy: false }), initialRoot || undefined);
       }
     }
 
@@ -992,50 +1640,82 @@ export function useCodingAgentController({
             ? state
             : await window.electronAPI.attachDeveloperProject(savedRoot);
         } else {
-          const stateResponse = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/project-state`);
-          const state = stateResponse.ok ? await stateResponse.json() : null;
+          const stateResponse = await fetchProjectStateSingleFlight(savedRoot);
+          const state = stateResponse.ok && isRecord(stateResponse.payload) ? stateResponse.payload : null;
           if (state?.status === 'PROJECT_ATTACHED' && state.projectRoot === savedRoot) {
             attached = state;
           } else {
-            const attachResponse = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/project-attach`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ projectRoot: savedRoot }),
-            });
+            const attachResponse = await requestBrowserProjectAttach(savedRoot);
             if (!attachResponse.ok) {
-              const payload = await attachResponse.json().catch(() => ({}));
-              throw new Error(typeof payload?.detail === 'string' ? payload.detail : `Saved workspace re-attach failed: HTTP ${attachResponse.status}.`);
+              const payload = isRecord(attachResponse.payload) ? attachResponse.payload : {};
+              const detail = payload?.detail;
+              const detailRecord = isRecord(detail) ? detail : null;
+              const code = detailRecord?.code;
+              if (code === 'BROKER_PROJECT_UNAUTHORIZED' || attachResponse.status === 403) {
+                if (readStoredProjectRoot() === savedRoot) {
+                  persistStoredProjectRoot(null);
+                }
+                throw new Error('Please open the trusted desktop application and select this project in the Projects sidebar. Browser sessions cannot independently authorize local workspace access.');
+              }
+              throw new Error(typeof detail === 'string'
+                ? detail
+                : typeof detailRecord?.message === 'string'
+                  ? detailRecord.message
+                  : `Saved workspace re-attach failed: HTTP ${attachResponse.status}.`);
             }
-            attached = await attachResponse.json();
+            attached = browserProjectAttachInfo(attachResponse);
           }
         }
         if (attached.status !== 'PROJECT_ATTACHED' || !attached.projectRoot) {
           throw new Error('The saved workspace is unavailable. Select an accessible workspace or clear the saved selection.');
         }
         currentProjectRoot = attached.projectRoot;
+        recordAttachedProject(currentProjectRoot);
         setProjectRoot(currentProjectRoot);
         setProjectLifecycleState('PROJECT_ATTACHED');
         persistStoredProjectRoot(currentProjectRoot);
       } catch (error) {
+        updateRun(initialRunKey, (curr) => ({ ...curr, errorMessage: error instanceof Error ? error.message : String(error) }), initialRoot || undefined);
         onError(error instanceof Error ? error.message : String(error));
         return;
       }
     }
 
+    const runRoot = currentProjectRoot;
+    const runKey = projectRunKey(runRoot);
+    recordAttachedProject(runRoot);
+    const updateTargetRun = (updater: (current: ProjectRunEntry) => ProjectRunEntry) => {
+      updateRun(runKey, updater, runRoot);
+    };
+    const setRunStatus = (msg: string) => {
+      updateTargetRun((curr) => ({ ...curr, statusMessage: msg }));
+      if (sameProjectRoot(projectRootRef.current, runRoot)) {
+        setGlobalStatusMessage(msg);
+      }
+    };
+    const setRunError = (msg: string) => {
+      updateTargetRun((curr) => ({ ...curr, errorMessage: msg }));
+      if (sameProjectRoot(projectRootRef.current, runRoot)) {
+        setGlobalErrorMessage(msg);
+      }
+    };
+    const runEntry = getOrCreateRunEntry(runKey, runRoot);
     const detectedPreference = extractCodingPreference(question);
     if (detectedPreference) {
       setPreferences((previous) => upsertCodingPreference(previous, detectedPreference));
-      onStatus('Coding preference saved for future Coding Agent sessions.');
+      setRunStatus('Coding preference saved for future Coding Agent sessions.');
     }
 
 
-    const conversationContext = messages
+    const conversationContext = runEntry.messages
       .filter((message) => !message.streaming)
       .slice(-10)
       .map((message) => ({ role: message.role, content: message.content }));
     const classification = classifyCodingRequestIntent(question, conversationContext);
+    const isTeamworkRequest = /^\s*\/teamwork(?:\s+|$)/i.test(question);
     const isRuntimeProjectTest = isActionableProjectWorkflowRequest(question);
-    const requiresBrowserBrokerWorkflow = !window.electronAPI?.executeDeveloperWorkflow
+    const requiresBrowserBrokerWorkflow = !isTeamworkRequest
+      && !window.electronAPI?.executeDeveloperWorkflow
       && shouldRequireDeveloperWorkflowForAttachedProject({
         intent: classification.intent,
         requestText: question,
@@ -1051,12 +1731,15 @@ export function useCodingAgentController({
     if (!resumeProviderTask && classification.intent === 'CLARIFICATION_REQUIRED') {
       const clarificationText = classification.clarificationPrompt
         || 'Please provide additional task requirements or error details to proceed.';
-      setMessages((previous) => [
-        ...previous,
-        { role: 'user', content: question },
-        { role: 'assistant', content: clarificationText, streaming: false, requestId: crypto.randomUUID() },
-      ]);
-      setInput('');
+      updateTargetRun((curr) => ({
+        ...curr,
+        messages: [
+          ...curr.messages,
+          { role: 'user', content: question },
+          { role: 'assistant', content: clarificationText, streaming: false, requestId: crypto.randomUUID() },
+        ],
+        input: '',
+      }));
       return;
     }
 
@@ -1065,32 +1748,56 @@ export function useCodingAgentController({
       && (!repairContext || isRuntimeProjectTest)
       && (isRuntimeProjectTest || continuationToken || classification.intent === 'AUTONOMOUS_WORKFLOW_TASK')
       && (window.electronAPI?.executeDeveloperWorkflow || requiresBrowserBrokerWorkflow)) {
-      if (workflowExecutionInProgressRef.current) return;
-      workflowExecutionInProgressRef.current = true;
-      if (!continuationToken) {
-        workflowContinuationRef.current = null;
-        setWorkflowCanResume(false);
-      }
+      if (runsByProjectRef.current[runKey]?.workflowExecutionInProgress) return;
       const requestId = crypto.randomUUID();
-      const userMessage: CodingMessage = { role: 'user', content: requestText };
-      const assistantMessage: CodingMessage = { role: 'assistant', content: '', streaming: true, requestId };
-      setMessages((previous) => [...previous, userMessage, assistantMessage]);
-      setInput('');
-      activeActivityExecutionRef.current = requestId;
-      activeWorkflowRequestRef.current = requestId;
+      const nowIso = new Date().toISOString();
+      const userMessage: CodingMessage = {
+      role: 'user',
+      content: requestText,
+      createdAt: nowIso,
+      ...(attachments?.length ? { attachments } : {}),
+    };
+      const assistantMessage: CodingMessage = { role: 'assistant', content: '', streaming: true, requestId, createdAt: nowIso };
       const workflowAbortController = new AbortController();
-      workflowAbortControllerRef.current = workflowAbortController;
-      setStreaming(true);
-      setBusy(true);
-
-      try {
-        setActivity((previous) => upsertCodingActivity(previous, {
+      updateTargetRun((curr) => ({
+        ...curr,
+        workflowExecutionInProgress: true,
+        workflowContinuation: !continuationToken ? null : curr.workflowContinuation,
+        workflowCanResume: !continuationToken ? false : curr.workflowCanResume,
+        messages: [...curr.messages, userMessage, assistantMessage],
+        input: '',
+        activeRunId: requestId,
+        activeWorkflowRequestId: requestId,
+        workflowAbortController,
+        streaming: true,
+        busy: true,
+        activity: upsertCodingActivity(curr.activity, {
           id: `start:${requestId}`,
           executionId: requestId,
           phase: 'workflow',
           message: 'Starting the authorized autonomous coding workflow.',
-        }));
+        }),
+      }));
+      const workflowConvId = runsByProjectRef.current[runKey]?.conversationId || runEntry.conversationId;
+      const workflowSeedMessages = [...runEntry.messages.filter((m) => !m.streaming), userMessage]
+        .map(({ role, content }) => ({ role, content }));
+      setConversationStates((previous) => upsertCodingConversationState(previous, {
+        id: workflowConvId,
+        messages: workflowSeedMessages,
+        updatedAt: nowIso,
+        projectRoot: currentProjectRoot || null,
+        pendingPlan: runEntry.proposal?.runtime ? { ...runEntry.proposal.runtime } : null,
+        appliedPatchLog: runEntry.appliedPatchLog,
+        providerNeutralSummary: compactCodingConversation({
+          messages: workflowSeedMessages,
+          projectRoot: currentProjectRoot || null,
+          pendingPlan: runEntry.proposal?.runtime ? { ...runEntry.proposal.runtime } : null,
+          appliedPatchLog: runEntry.appliedPatchLog,
+        }).summary,
+        lastUsedProvider: runEntry.lastProvider,
+      }));
 
+      try {
         const result = normalizeProjectRuntimeTestWorkflowResult(question, await (window.electronAPI?.executeDeveloperWorkflow
           && executionSettings.executionMode === 'inline_review'
           ? window.electronAPI.executeDeveloperWorkflow({
@@ -1099,7 +1806,7 @@ export function useCodingAgentController({
             scope: currentScope,
             workflowRequestId: requestId,
             continuationToken: isRuntimeProjectTest ? undefined : continuationToken,
-            autoRepairEnabled: autoRepairChoice,
+            autoRepairEnabled: runEntry.autoRepairChoice,
             maxRepairAttempts: 2,
           })
           : executeTrustedBrokerWorkflow(
@@ -1108,67 +1815,15 @@ export function useCodingAgentController({
             workflowAbortController.signal,
             (approval: TrustedBrokerPendingApproval, actions: TrustedBrokerApprovalActions, snapshot?: NonNullable<TrustedBrokerPendingApproval['transitions']>[number]) => {
               if (snapshot) {
-                setProposal((current) => current && current.proposalId === approval.proposalId
-                  ? { ...current, debugTrace: snapshot, lifecycleState: snapshot.stage }
-                  : current);
+                updateTargetRun((curr) => ({
+                  ...curr,
+                  proposal: curr.proposal && curr.proposal.proposalId === approval.proposalId
+                    ? { ...curr.proposal, debugTrace: snapshot, lifecycleState: snapshot.stage }
+                    : curr.proposal,
+                }));
                 return;
               }
               const operations = approval.fileOperations;
-              browserBrokerApprovalRef.current = {
-                taskId: approval.taskId,
-                proposalId: approval.proposalId,
-                proposalDigest: approval.proposalDigest,
-                actions,
-              };
-              setDeleteConfirmed(false);
-              setProposal({
-                id: approval.taskId,
-                proposalId: approval.proposalId,
-                proposalDigest: approval.proposalDigest,
-                debugTrace: approval.envelope?.debugTrace || {
-                  stage: 'AWAITING_INLINE_APPROVAL',
-                  verificationStatus: 'NOT_STARTED',
-                },
-                browserBroker: true,
-                deleteConfirmationRequired: approval.deleteConfirmationRequired,
-                requestId,
-                state: 'awaiting_approval',
-                lifecycleState: 'AWAITING_APPROVAL',
-                files: operations.map((operation) => ({
-                  path: operation.path,
-                  sourcePath: operation.sourcePath || undefined,
-                  operation: isDeveloperDiffOperation(operation.operation)
-                    ? operation.operation
-                    : 'modify',
-                  lines: (operation.content || '').split(/\r?\n/).map((line) => (
-                    operation.operation === 'delete' || operation.operation === 'delete_directory'
-                      ? `-${line}`
-                      : `+${line}`
-                  )),
-                })),
-                raw: approval.diff,
-                searchedFiles: [],
-                snapshots: [],
-                verification: null,
-                outcome: null,
-                error: null,
-              });
-              setActivity((previous) => upsertCodingActivity(previous, {
-                event: 'activity_event',
-                activityId: `${approval.taskId}:browser-approval`,
-                executionId: requestId,
-                taskId: approval.taskId,
-                proposalId: approval.proposalId,
-                action: { tool: 'proposal_create', target: 'browser proposal review' },
-                activityType: 'PROPOSAL',
-                status: 'COMPLETED',
-                result: {
-                  executionStatus: 'AWAITING_APPROVAL',
-                  paths: operations.map((operation) => operation.path),
-                  executed: false,
-                },
-                timestamp: new Date().toISOString(),
-              }));
               const inspectionActivities = buildProjectRuntimeInspectionActivities(requestId, {
                 outcome: 'AWAITING_APPROVAL',
                 executionVerificationReceipt: approval.executionVerificationReceipt,
@@ -1177,84 +1832,158 @@ export function useCodingAgentController({
                 exploredDirectories: approval.exploredDirectories,
                 engineeringSummary: approval.engineeringSummary,
               });
-              if (inspectionActivities.length) {
-                setActivity((previous) => inspectionActivities.reduce(
-                  (current, item) => upsertCodingActivity(current, item),
-                  previous,
-                ));
-              }
-              setMessages((previous) => previous.map((message) => message.requestId === requestId
-                ? {
-                    ...message,
-                    content: `Proposal ${approval.proposalId} is ready for review. No files have been written.\n\nProposal digest: ${approval.proposalDigest}${approval.executionVerificationReceipt?.status === 'PASSED' && (
-                      approval.executionVerificationReceipt.message
-                      || approval.executionVerificationReceipt.workspaceAudit
-                      || approval.hermeticVerification?.workspaceAudit
-                    )
-                      ? `\n\nCandidate verification (pre-approval):\n${formatProjectRuntimeTestReceiptMessage(
-                        approval.executionVerificationReceipt.message,
-                        approval.executionVerificationReceipt.workspaceAudit || approval.hermeticVerification?.workspaceAudit,
-                      )}`
-                      : ''}`,
-                    streaming: false,
-                  }
-                : message));
-              setBusy(false);
-              setStreaming(false);
-              onStatus('Review the exact broker proposal and approve it to apply and verify, or reject it to leave the workspace unchanged.');
+              updateTargetRun((curr) => {
+                let nextActivity = upsertCodingActivity(curr.activity, {
+                  event: 'activity_event',
+                  activityId: `${approval.taskId}:browser-approval`,
+                  executionId: requestId,
+                  taskId: approval.taskId,
+                  proposalId: approval.proposalId,
+                  action: { tool: 'proposal_create', target: 'browser proposal review' },
+                  activityType: 'PROPOSAL',
+                  status: 'COMPLETED',
+                  result: {
+                    executionStatus: 'AWAITING_APPROVAL',
+                    paths: operations.map((operation) => operation.path),
+                    executed: false,
+                  },
+                  timestamp: new Date().toISOString(),
+                });
+                if (inspectionActivities.length) {
+                  nextActivity = inspectionActivities.reduce(
+                    (current, item) => upsertCodingActivity(current, item),
+                    nextActivity,
+                  );
+                }
+                return {
+                  ...curr,
+                  browserBrokerApproval: {
+                    taskId: approval.taskId,
+                    proposalId: approval.proposalId,
+                    proposalDigest: approval.proposalDigest,
+                    actions,
+                  },
+                  deleteConfirmed: false,
+                  proposal: {
+                    id: approval.taskId,
+                    proposalId: approval.proposalId,
+                    proposalDigest: approval.proposalDigest,
+                    debugTrace: approval.envelope?.debugTrace || {
+                      stage: 'AWAITING_INLINE_APPROVAL',
+                      verificationStatus: 'NOT_STARTED',
+                    },
+                    browserBroker: true,
+                    deleteConfirmationRequired: approval.deleteConfirmationRequired,
+                    requestId,
+                    state: 'awaiting_approval',
+                    lifecycleState: 'AWAITING_APPROVAL',
+                    files: operations.map((operation) => ({
+                      path: operation.path,
+                      sourcePath: operation.sourcePath || undefined,
+                      operation: isDeveloperDiffOperation(operation.operation)
+                        ? operation.operation
+                        : 'modify',
+                      lines: (operation.content || '').split(/\r?\n/).map((line) => (
+                        operation.operation === 'delete' || operation.operation === 'delete_directory'
+                          ? `-${line}`
+                          : `+${line}`
+                      )),
+                    })),
+                    raw: approval.diff,
+                    searchedFiles: [],
+                    snapshots: [],
+                    verification: null,
+                    outcome: null,
+                    error: null,
+                  },
+                  activity: nextActivity,
+                  messages: curr.messages.map((message) => message.requestId === requestId
+                    ? {
+                        ...message,
+                        content: `Proposal ${approval.proposalId} is ready for review. No files have been written.\n\nProposal digest: ${approval.proposalDigest}${approval.executionVerificationReceipt?.status === 'PASSED' && (
+                          approval.executionVerificationReceipt.message
+                          || approval.executionVerificationReceipt.workspaceAudit
+                          || approval.hermeticVerification?.workspaceAudit
+                        )
+                          ? `\n\nCandidate verification (pre-approval):\n${formatProjectRuntimeTestReceiptMessage(
+                            approval.executionVerificationReceipt.message,
+                            approval.executionVerificationReceipt.workspaceAudit || approval.hermeticVerification?.workspaceAudit,
+                          )}`
+                          : ''}`,
+                        streaming: false,
+                        changedFiles: operations.map((operation) => {
+                          const lineCount = (operation.content || '').split(/\r?\n/).filter((l) => l.length > 0).length;
+                          const isDelete = operation.operation === 'delete' || operation.operation === 'delete_directory';
+                          return {
+                            path: operation.path,
+                            additions: isDelete ? 0 : lineCount,
+                            deletions: isDelete ? lineCount : 0,
+                          };
+                        }),
+                      }
+                    : message),
+                  busy: false,
+                  streaming: false,
+                };
+              });
+              setRunStatus('Review the exact broker proposal and approve it to apply and verify, or reject it to leave the workspace unchanged.');
             },
             {
               projectRoot: currentProjectRoot,
               executionMode: executionSettings.executionMode,
+              sandboxPreset: executionSettings.sandboxPreset,
               autoAuthorizeAttachedProject: executionSettings.autoAuthorizeAttachedProject,
             },
           )));
 
-        if (isRuntimeProjectTest) {
-          const inspectionActivities = buildProjectRuntimeInspectionActivities(requestId, result);
-          if (inspectionActivities.length) {
-            setActivity((previous) => inspectionActivities.reduce(
-              (current, item) => upsertCodingActivity(current, item),
-              previous,
-            ));
+        const postInspectionActivities = isRuntimeProjectTest
+          ? buildProjectRuntimeInspectionActivities(requestId, result)
+          : [];
+        updateTargetRun((curr) => {
+          const nextActivity = postInspectionActivities.length
+            ? postInspectionActivities.reduce((current, item) => upsertCodingActivity(current, item), curr.activity)
+            : curr.activity;
+          const nextAppliedPatchLog = result.outcome === 'SUCCESS' && Array.isArray(result.filesModified)
+            ? [...curr.appliedPatchLog, {
+                proposalId: curr.proposal?.proposalId || curr.proposal?.id || requestId,
+                files: result.filesModified.filter((file: unknown): file is string => typeof file === 'string'),
+                state: 'completed' as const,
+                appliedAt: new Date().toISOString(),
+                verification: result.codeVerified === true ? 'PASS' : 'NOT_ESTABLISHED',
+              }]
+            : curr.appliedPatchLog;
+          let nextProposal = curr.proposal;
+          if (nextProposal?.browserBroker && nextProposal.requestId === requestId) {
+            const rejected = result.outcome === 'APPROVAL_REJECTED' || result.outcome === 'CANCELLED';
+            nextProposal = {
+              ...nextProposal,
+              state: rejected ? 'cancelled' : result.outcome === 'SUCCESS' ? 'completed' : 'failed',
+              lifecycleState: rejected ? 'CANCELLED' : result.outcome === 'SUCCESS' ? 'COMPLETED' : 'FAILED',
+              verification: result.outcome === 'SUCCESS'
+                ? { status: result.codeVerified === true ? 'PASS' : 'NOT_ESTABLISHED' }
+                : nextProposal.verification,
+              outcome: result.outcome,
+              error: result.outcome === 'SUCCESS' || rejected ? null : String(result.error || result.message || result.outcome),
+            };
+          } else if (nextProposal?.workflowApproval && nextProposal.requestId === requestId) {
+            const rejected = ['APPROVAL_REJECTED', 'CANCELLED'].includes(result.outcome);
+            nextProposal = {
+              ...nextProposal,
+              state: rejected ? 'cancelled' : result.outcome === 'SUCCESS' ? 'completed' : 'failed',
+              lifecycleState: rejected ? 'CANCELLED' : result.outcome === 'SUCCESS' ? 'COMPLETED' : 'FAILED',
+              verification: result.outcome === 'SUCCESS'
+                ? { status: result.codeVerified === true ? 'PASS' : 'NOT_ESTABLISHED' }
+                : nextProposal.verification,
+              outcome: result.outcome,
+              error: result.outcome === 'SUCCESS' || rejected ? null : String(result.error || result.message || result.outcome),
+            };
           }
-        }
-        browserBrokerApprovalRef.current = null;
-        if (result.outcome === 'SUCCESS' && Array.isArray(result.filesModified)) {
-          setAppliedPatchLog((previous) => [...previous, {
-            proposalId: proposal?.proposalId || proposal?.id || requestId,
-            files: result.filesModified.filter((file: unknown): file is string => typeof file === 'string'),
-            state: 'completed',
-            appliedAt: new Date().toISOString(),
-            verification: result.codeVerified === true ? 'PASS' : 'NOT_ESTABLISHED',
-          }]);
-        }
-        setProposal((current) => {
-          if (!current?.browserBroker || current.requestId !== requestId) return current;
-          const rejected = result.outcome === 'APPROVAL_REJECTED' || result.outcome === 'CANCELLED';
           return {
-            ...current,
-            state: rejected ? 'cancelled' : result.outcome === 'SUCCESS' ? 'completed' : 'failed',
-            lifecycleState: rejected ? 'CANCELLED' : result.outcome === 'SUCCESS' ? 'COMPLETED' : 'FAILED',
-            verification: result.outcome === 'SUCCESS'
-              ? { status: result.codeVerified === true ? 'PASS' : 'NOT_ESTABLISHED' }
-              : current.verification,
-            outcome: result.outcome,
-            error: result.outcome === 'SUCCESS' || rejected ? null : String(result.error || result.message || result.outcome),
-          };
-        });
-        setProposal((current) => {
-          if (!current?.workflowApproval || current.requestId !== requestId) return current;
-          const rejected = ['APPROVAL_REJECTED', 'CANCELLED'].includes(result.outcome);
-          return {
-            ...current,
-            state: rejected ? 'cancelled' : result.outcome === 'SUCCESS' ? 'completed' : 'failed',
-            lifecycleState: rejected ? 'CANCELLED' : result.outcome === 'SUCCESS' ? 'COMPLETED' : 'FAILED',
-            verification: result.outcome === 'SUCCESS'
-              ? { status: result.codeVerified === true ? 'PASS' : 'NOT_ESTABLISHED' }
-              : current.verification,
-            outcome: result.outcome,
-            error: result.outcome === 'SUCCESS' || rejected ? null : String(result.error || result.message || result.outcome),
+            ...curr,
+            activity: nextActivity,
+            browserBrokerApproval: null,
+            appliedPatchLog: nextAppliedPatchLog,
+            proposal: nextProposal,
           };
         });
 
@@ -1265,24 +1994,29 @@ export function useCodingAgentController({
                 typeof target?.path === 'string' && typeof target?.classification === 'string'
               ))
             : [];
-          setClarificationAction(usableTargets.length > 0
-            ? {
-                requestId,
-                request: question,
-                prompt: result.clarificationPrompt || 'Choose how to handle the identified existing files.',
-                targets: usableTargets,
-              }
-            : null);
+          updateTargetRun((curr) => ({
+            ...curr,
+            clarificationAction: usableTargets.length > 0
+              ? {
+                  requestId,
+                  request: question,
+                  prompt: result.clarificationPrompt || 'Choose how to handle the identified existing files.',
+                  targets: usableTargets,
+                }
+              : null,
+          }));
         } else {
-          setClarificationAction(null);
+          updateTargetRun((curr) => (curr.clarificationAction === null ? curr : { ...curr, clarificationAction: null }));
         }
 
         let outcomeContent = '';
+        let workflowContinuationUpdate: { token: string; request: string } | null | undefined = undefined;
+        let workflowAppliedPatch: CodingPatchRecord | null = null;
         if (result.outcome === 'IMPLEMENTATION_REQUIRED') {
           implementationHandoffPlan = validateWorkflowHandoffPlan(result.taskPlan);
           if (implementationHandoffPlan) {
             implementationHandoffRequestId = requestId;
-            onStatus('Continuing the original request and its validated work items through the standard Coding Agent proposal workflow.');
+            setRunStatus('Continuing the original request and its validated work items through the standard Coding Agent proposal workflow.');
           } else {
             outcomeContent = 'The investigation requires implementation, but did not return a valid version-2 handoff plan. No standard proposal was started.';
           }
@@ -1304,11 +2038,9 @@ export function useCodingAgentController({
         } else if (result.outcome === 'INVESTIGATION_INCOMPLETE') {
           const continuation = result.continuation as { status?: string; token?: string; nextStep?: { reason?: string } } | undefined;
           if (continuation?.status === 'READY_TO_RESUME' && typeof continuation.token === 'string') {
-            workflowContinuationRef.current = { token: continuation.token, request: question };
-            setWorkflowCanResume(true);
+            workflowContinuationUpdate = { token: continuation.token, request: question };
           } else {
-            workflowContinuationRef.current = null;
-            setWorkflowCanResume(false);
+            workflowContinuationUpdate = null;
           }
           const continuationDetail = result.continuation && typeof result.continuation === 'object' && (result.continuation as { nextStep?: { reason?: string } }).nextStep?.reason
             ? ` Next step: ${(result.continuation as { nextStep?: { reason?: string } }).nextStep?.reason}`
@@ -1357,29 +2089,23 @@ export function useCodingAgentController({
               ? (result.message || 'Autonomous coding workflow completed successfully.')
               : `${result.message || 'Autonomous coding workflow completed successfully.'}\n\nModified files:\n${result.filesModified.map((f: string) => `- \`${f}\``).join('\n')}`;
           if (Array.isArray(result.filesModified) && result.filesModified.length > 0) {
-            setAppliedPatchLog((previous) => [
-              ...previous,
-              {
-                proposalId: result.taskId || `task-${Date.now()}`,
-                state: 'completed',
-                appliedAt: new Date().toISOString(),
-                files: result.filesModified,
-                verification: result.workflowReceipt?.verificationReport?.verificationMode || 'PASS',
-              },
-            ]);
-          }
-        } else if (result.outcome === 'WORK_ITEM_COVERAGE_NOT_ESTABLISHED') {
-          outcomeContent = `${result.message || 'The approved proposal was applied and verification passed, but request completion could not be established from trusted item-specific evidence.'}\n\nThe task remains incomplete; review the applied files and resolve the outstanding work items:\n${result.filesModified.map((file: string) => `- \`${file}\``).join('\n')}`;
-          setAppliedPatchLog((previous) => [
-            ...previous,
-            {
+            workflowAppliedPatch = {
               proposalId: result.taskId || `task-${Date.now()}`,
-              state: 'blocked',
+              state: 'completed',
               appliedAt: new Date().toISOString(),
               files: result.filesModified,
               verification: result.workflowReceipt?.verificationReport?.verificationMode || 'PASS',
-            },
-          ]);
+            };
+          }
+        } else if (result.outcome === 'WORK_ITEM_COVERAGE_NOT_ESTABLISHED') {
+          outcomeContent = `${result.message || 'The approved proposal was applied and verification passed, but request completion could not be established from trusted item-specific evidence.'}\n\nThe task remains incomplete; review the applied files and resolve the outstanding work items:\n${result.filesModified.map((file: string) => `- \`${file}\``).join('\n')}`;
+          workflowAppliedPatch = {
+            proposalId: result.taskId || `task-${Date.now()}`,
+            state: 'blocked',
+            appliedAt: new Date().toISOString(),
+            files: result.filesModified,
+            verification: result.workflowReceipt?.verificationReport?.verificationMode || 'PASS',
+          };
         } else if ([
           'VERIFICATION_UNAVAILABLE',
           'VERIFICATION_BLOCKED',
@@ -1440,15 +2166,37 @@ export function useCodingAgentController({
           outcomeContent = `Workflow finished with status: ${result.outcome}.`;
         }
         if (result.outcome !== 'INVESTIGATION_INCOMPLETE') {
-          workflowContinuationRef.current = null;
-          setWorkflowCanResume(false);
+          workflowContinuationUpdate = null;
         }
+        updateTargetRun((curr) => ({
+          ...curr,
+          workflowContinuation: workflowContinuationUpdate !== undefined ? workflowContinuationUpdate : curr.workflowContinuation,
+          workflowCanResume: workflowContinuationUpdate !== undefined ? Boolean(workflowContinuationUpdate) : curr.workflowCanResume,
+          appliedPatchLog: workflowAppliedPatch ? [...curr.appliedPatchLog, workflowAppliedPatch] : curr.appliedPatchLog,
+        }));
 
         if (implementationHandoffRequestId !== requestId) {
-          setMessages((previous) => previous.map((message) => message.requestId === requestId
-            ? { ...message, content: outcomeContent, streaming: false }
-            : message));
-          const statusMessage = result.outcome === 'COMPLETED' || result.outcome === 'SUCCESS'
+          updateTargetRun((curr) => {
+            const proposalChangedFiles = curr.proposal?.requestId === requestId && curr.proposal.files.length > 0
+              ? curr.proposal.files.map(summarizeDiffFileChanges)
+              : Array.isArray(result.filesModified) && result.filesModified.length > 0
+                ? result.filesModified
+                  .filter((file: unknown): file is string => typeof file === 'string')
+                  .map((filePath: string) => ({ path: filePath, additions: 0, deletions: 0 }))
+                : undefined;
+            return {
+              ...curr,
+              messages: curr.messages.map((message) => message.requestId === requestId
+                ? {
+                    ...message,
+                    content: outcomeContent,
+                    streaming: false,
+                    ...(proposalChangedFiles && proposalChangedFiles.length > 0 ? { changedFiles: proposalChangedFiles } : {}),
+                  }
+                : message),
+            };
+          });
+          const statusMsg = result.outcome === 'COMPLETED' || result.outcome === 'SUCCESS'
             ? `Workflow completed: ${result.outcome}`
             : result.outcome === 'STARTED'
               ? `Application started: ${result.outcome}`
@@ -1457,34 +2205,40 @@ export function useCodingAgentController({
                 : result.outcome === 'NOT_CONFIGURED' || result.outcome === 'TEST_NOT_CONFIGURED'
                   ? `Workflow not configured: ${result.outcome}`
                   : `Workflow blocked: ${result.outcome}`;
-          onStatus(statusMessage);
+          setRunStatus(statusMsg);
           return;
         }
       } catch (error) {
         const errorText = error instanceof Error ? error.message : String(error);
-        if (/unauthoriz|not authorized|authorization|trusted desktop app/i.test(errorText)) {
-          setBrokerStatus('untrusted');
-          setProjectLifecycleState('PROJECT_UNVERIFIED');
-        } else if (/broker|could not be reached|backend.*not reachable/i.test(errorText)) {
-          setBrokerStatus('unavailable');
+        if (sameProjectRoot(projectRootRef.current, runRoot)) {
+          if (/unauthoriz|not authorized|authorization|trusted desktop app/i.test(errorText)) {
+            setBrokerStatus('untrusted');
+            setProjectLifecycleState('PROJECT_UNVERIFIED');
+          } else if (/broker|could not be reached|backend.*not reachable/i.test(errorText)) {
+            setBrokerStatus('unavailable');
+          }
         }
-        onError(errorText);
-        setMessages((previous) => previous.map((message) => message.requestId === requestId
-          ? { ...message, content: `Autonomous workflow error: ${errorText}`, streaming: false }
-          : message));
+        setRunError(errorText);
+        updateTargetRun((curr) => ({
+          ...curr,
+          messages: curr.messages.map((message) => message.requestId === requestId
+            ? { ...message, content: `Autonomous workflow error: ${errorText}`, streaming: false }
+            : message),
+        }));
         return;
       } finally {
-        if (activeWorkflowRequestRef.current === requestId) activeWorkflowRequestRef.current = null;
-        if (workflowAbortControllerRef.current === workflowAbortController) {
-          workflowAbortControllerRef.current = null;
-        }
-        workflowExecutionInProgressRef.current = false;
-        setBusy(false);
-        setStreaming(false);
+        updateTargetRun((curr) => ({
+          ...curr,
+          activeWorkflowRequestId: curr.activeWorkflowRequestId === requestId ? null : curr.activeWorkflowRequestId,
+          workflowAbortController: curr.workflowAbortController === workflowAbortController ? null : curr.workflowAbortController,
+          workflowExecutionInProgress: false,
+          busy: false,
+          streaming: false,
+        }));
       }
     }
 
-    if (shouldRequireDeveloperWorkflowForAttachedProject({
+    if (!isTeamworkRequest && shouldRequireDeveloperWorkflowForAttachedProject({
       intent: classification.intent,
       requestText: question,
       hasAttachedProject: Boolean(currentProjectRoot),
@@ -1493,22 +2247,37 @@ export function useCodingAgentController({
       hasRepairContext: Boolean(repairContext),
     })) {
       const message = 'This actionable request is attached to a project, but this browser session cannot run the approved file-materialization workflow. Open the project in the AI Help Agent desktop app to create and verify files. No files were changed.';
-      setMessages((previous) => [
-        ...previous,
-        { role: 'user', content: question },
-        { role: 'assistant', content: message, streaming: false, requestId: crypto.randomUUID() },
-      ]);
-      setInput('');
-      onStatus('Project changes require the desktop Developer workflow; no provider chat was started.');
+      updateTargetRun((curr) => ({
+        ...curr,
+        messages: [
+          ...curr.messages,
+          { role: 'user', content: question },
+          { role: 'assistant', content: message, streaming: false, requestId: crypto.randomUUID() },
+        ],
+        input: '',
+      }));
+      setRunStatus('Project changes require the desktop Developer workflow; no provider chat was started.');
       return;
     }
 
     const requestId = implementationHandoffRequestId || crypto.randomUUID();
-    const userMessage: CodingMessage = { role: 'user', content: requestText };
-    const assistantMessage: CodingMessage = { role: 'assistant', content: '', streaming: true, requestId };
+    window.dispatchEvent(new CustomEvent('coding:prompt-sent', {
+      detail: { projectRoot: currentProjectRoot },
+    }));
+    const nowIso = new Date().toISOString();
+    const userMessage: CodingMessage = {
+      role: 'user',
+      content: requestText,
+      createdAt: nowIso,
+      ...(attachments?.length ? { attachments } : {}),
+    };
+    const assistantMessage: CodingMessage = { role: 'assistant', content: '', streaming: true, requestId, createdAt: nowIso };
+    const latestRunForSend = getOrCreateRunEntry(runKey, runRoot);
+    const activeConversationId = latestRunForSend.conversationId;
+    const savedConvForProject = conversationStatesRef.current.find((session) => session.id === activeConversationId);
 
     const compactedSession = compactCodingConversation({
-      messages: [...messages.filter((message) => !message.streaming), userMessage]
+      messages: [...latestRunForSend.messages.filter((message) => !message.streaming), userMessage]
         .map((message, index, source) => ({
           role: message.role,
           content: message.role === 'user' && index === source.length - 1
@@ -1516,9 +2285,9 @@ export function useCodingAgentController({
             : compactCodingMessageContent(message.content, maxMessageChars),
         })),
       projectRoot: currentProjectRoot,
-      pendingPlan: proposal?.runtime ? { ...proposal.runtime } : null,
-      appliedPatchLog,
-      providerNeutralSummary: savedConversation?.providerNeutralSummary,
+      pendingPlan: latestRunForSend.proposal?.runtime ? { ...latestRunForSend.proposal.runtime } : null,
+      appliedPatchLog: latestRunForSend.appliedPatchLog,
+      providerNeutralSummary: savedConvForProject?.providerNeutralSummary,
     }, {
       maxTokens: Math.min(
         runtimeConfig.codingSession.maxContextTokens,
@@ -1550,15 +2319,34 @@ export function useCodingAgentController({
     }
     const preferencesContext = codingPreferenceContext(preferences);
     if (preferencesContext) conversationHistory.unshift({ role: 'assistant', content: `[CODING_STYLE_PREFERENCES]\n${preferencesContext}` });
+    updateTargetRun((curr) => ({
+      ...curr,
+      messages: !implementationHandoffRequestId ? [...curr.messages, userMessage, assistantMessage] : curr.messages,
+      input: '',
+      activeRunId: requestId,
+      activity: classification.processingLevel === 'LEVEL_A_DIRECT_INTERACTION' && !curr.workflowExecutionInProgress
+        ? []
+        : curr.activity,
+      streaming: true,
+    }));
     if (!implementationHandoffRequestId) {
-      setMessages((previous) => [...previous, userMessage, assistantMessage]);
+      const immediateMessages = [...latestRunForSend.messages.filter((message) => !message.streaming), userMessage]
+        .map(({ role, content, changedFiles }) => ({
+          role,
+          content,
+          ...(changedFiles && changedFiles.length > 0 ? { changedFiles } : {}),
+        }));
+      setConversationStates((previous) => upsertCodingConversationState(previous, {
+        id: activeConversationId,
+        messages: immediateMessages,
+        updatedAt: nowIso,
+        projectRoot: currentProjectRoot || null,
+        pendingPlan: latestRunForSend.proposal?.runtime ? { ...latestRunForSend.proposal.runtime } : null,
+        appliedPatchLog: latestRunForSend.appliedPatchLog,
+        providerNeutralSummary: compactedSession.summary,
+        lastUsedProvider: latestRunForSend.lastProvider,
+      }));
     }
-    setInput('');
-    activeActivityExecutionRef.current = requestId;
-    if (classification.processingLevel === 'LEVEL_A_DIRECT_INTERACTION' && !workflowExecutionInProgressRef.current) {
-      setActivity([]);
-    }
-    setStreaming(true);
     try {
       const transport = transportRef.current;
       if (!transport) throw new Error('Coding Agent transport is unavailable.');
@@ -1582,8 +2370,6 @@ export function useCodingAgentController({
           const preflightUrls = [
             `${runtimeConfig.services.http.baseUrl}/api/coding/acceptance-preflight`,
             'http://127.0.0.1:3001/api/coding/acceptance-preflight',
-            'http://127.0.0.1:3002/api/coding/acceptance-preflight',
-            'http://127.0.0.1:3003/api/coding/acceptance-preflight',
           ].filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx);
           for (const url of preflightUrls) {
             try {
@@ -1593,8 +2379,8 @@ export function useCodingAgentController({
                 if (p?.canRunProjectCommands === true || p?.sandbox?.verified === true) {
                   sandboxVerified = true;
                   processIsolationGate = 'ALLOWED';
-                  break;
                 }
+                break;
               }
             } catch {
               // try next preflight url
@@ -1604,41 +2390,172 @@ export function useCodingAgentController({
           // ignore fail-closed
         }
       }
+      let activeWorktreePath = latestRunForSend.worktreePath;
+      if (latestRunForSend.executionMode === 'worktree' && !activeWorktreePath && currentProjectRoot) {
+        const wtRes = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/worktree/create`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            projectRoot: currentProjectRoot,
+            taskTitle: requestText.slice(0, 80),
+          }),
+        });
+        const wtData = (await wtRes.json().catch(() => ({}))) as {
+          ok?: boolean;
+          detail?: string;
+          worktreePath?: string;
+          branch?: string;
+        };
+        if (!wtRes.ok || !wtData.worktreePath) {
+          throw new Error(wtData.detail || 'Could not create isolated Git worktree for this conversation.');
+        }
+        activeWorktreePath = wtData.worktreePath;
+        const createdBranch = wtData.branch;
+        updateTargetRun((curr) => ({
+          ...curr,
+          executionMode: 'worktree',
+          worktreePath: activeWorktreePath,
+          worktreeBranch: createdBranch,
+        }));
+        setConversationStates((previous) => previous.map((s) => (
+          s.id === activeConversationId
+            ? { ...s, executionMode: 'worktree', worktreePath: activeWorktreePath, worktreeBranch: createdBranch }
+            : s
+        )));
+      }
       await transport.send(requestId, conversationHistory, currentScope, currentProjectRoot, {
         onStart: (turnId, root, scope) => {
           turnIdsRef.current.set(requestId, turnId);
-          activeActivityExecutionRef.current = requestId;
-          streamingDiffMapRef.current.clear();
-          setStreamingDiffPreview(null);
-          setProjectRoot(root);
-          setPath(scope);
-          if (!repairContext && proposal?.repairAvailable) {
-            setProposal((current) => current
-              ? { ...current, repairAvailable: false, chainStatus: 'reset' }
-              : current);
+          recordAttachedProject(root);
+          if (!projectRootRef.current) {
+            setProjectRoot(root);
           }
-          if (classification.processingLevel !== 'LEVEL_A_DIRECT_INTERACTION') {
-            setActivity((previous) => upsertCodingActivity(previous, {
-              id: `start:${requestId}`,
-              executionId: requestId,
-              phase: 'reading',
-              message: 'Starting the Coding Agent task with the attached project context.',
-            }));
-          }
+          updateTargetRun((curr) => ({
+            ...curr,
+            activeRunId: requestId,
+            streamingDiffMap: {},
+            streamingDiffPreview: null,
+            path: scope,
+            proposal: !repairContext && curr.proposal?.repairAvailable
+              ? { ...curr.proposal, repairAvailable: false, chainStatus: 'reset' }
+              : curr.proposal,
+            activity: classification.processingLevel !== 'LEVEL_A_DIRECT_INTERACTION'
+              ? upsertCodingActivity(curr.activity, {
+                  id: `start:${requestId}`,
+                  executionId: requestId,
+                  phase: 'reading',
+                  message: 'Starting the Coding Agent task with the attached project context.',
+                })
+              : curr.activity,
+          }));
         },
         onActivity: (entry) => {
-          if (activeActivityExecutionRef.current !== requestId) return;
-          setActivity((previous) => upsertCodingActivity(previous, entry, requestId));
+          if (runsByProjectRef.current[runKey]?.activeRunId !== requestId) return;
+          updateTargetRun((curr) => ({
+            ...curr,
+            activity: upsertCodingActivity(curr.activity, entry, requestId),
+          }));
         },
-        onWorkspaceCommandExecution: async (commands: string[], rationale?: string) => {
+        onPermissionApprovalRequired: (prompt) => requestPermissionApproval(prompt, runKey),
+        onWorkspaceCommandExecution: async (
+          commands: string[],
+          rationale?: string,
+          execOptions?: { preApproved?: boolean },
+        ) => {
+          const latestSettings = readCodingExecutionSettings();
+          const effective = resolveEffectiveSandboxSettings(latestSettings, currentProjectRoot);
+          const cmdKey = commands.join(' && ');
+          const preEval = evaluatePermission({
+            command: cmdKey,
+            executionMode: effective.sandboxPreset,
+            policy: {
+              workspaceRoot: currentProjectRoot || '',
+              readOnlyPaths: effective.sandboxRules.readOnlyPaths,
+              writablePaths: effective.sandboxRules.writablePaths,
+              allowedNetworkDestinations: effective.sandboxRules.allowedNetworkDestinations,
+            },
+            allowRules: effective.sandboxRules.allowRules,
+            denyRules: effective.sandboxRules.denyRules,
+            askRules: effective.sandboxRules.askRules,
+            enforceSafeAutoRun: true,
+          });
+          if (preEval.decision === 'DENY') {
+            return {
+              ok: false,
+              executed: false,
+              hostFallback: 'ZERO',
+              error: {
+                code: preEval.reason,
+                message: `Command blocked by safety policy (${preEval.tier}): ${cmdKey}`,
+              },
+            };
+          }
+          if (!execOptions?.preApproved && preEval.decision === 'ASK') {
+            const choice = await requestPermissionApproval({
+              requestId,
+              command: cmdKey,
+              commandPrefix: preEval.commandPrefix,
+              tier: preEval.tier,
+              sandboxMode: 'APPCONTAINER_JOB_CONTAINED',
+              reason: preEval.reason,
+              permissionRequest: preEval.permissionRequest || null,
+            }, runKey);
+            if (choice === 'deny') {
+              return {
+                ok: false,
+                executed: false,
+                hostFallback: 'ZERO',
+                error: {
+                  code: 'USER_DENIED_COMMAND',
+                  message: `User denied command execution: ${cmdKey}`,
+                },
+              };
+            }
+          }
           if (window.electronAPI) {
             if (typeof window.electronAPI.executeDeveloperTool === 'function') {
-              return await window.electronAPI.executeDeveloperTool('execute_workspace_commands', {
+              const permissionPolicy = {
+                executionMode: effective.sandboxPreset,
+                allowRules: effective.sandboxRules.allowRules,
+                denyRules: effective.sandboxRules.denyRules,
+                askRules: effective.sandboxRules.askRules,
+                policy: {
+                  readOnlyPaths: effective.sandboxRules.readOnlyPaths,
+                  writablePaths: effective.sandboxRules.writablePaths,
+                  allowedNetworkDestinations: effective.sandboxRules.allowedNetworkDestinations,
+                },
+              };
+              let toolResult = await window.electronAPI.executeDeveloperTool('execute_workspace_commands', {
                 commands,
                 rationale,
-                autoAuthorizeAttachedProject: true,
+                autoAuthorizeAttachedProject: latestSettings.autoAuthorizeAttachedProject ?? true,
+                sandboxPreset: effective.sandboxPreset,
+                permissionPolicy,
                 userApproved: true,
-              }, currentScope);
+              }, currentScope) as {
+                ok?: boolean;
+                error?: { code?: string; message?: string };
+                data?: { reason?: string; permissionRequest?: Record<string, unknown> | null };
+              } | null;
+              if (toolResult && toolResult.ok === false && toolResult.error?.code === 'PERMISSION_APPROVAL_REQUIRED') {
+                const choice = await requestPermissionApproval({
+                  requestId,
+                  command: cmdKey,
+                  reason: toolResult.data?.reason || toolResult.error.message || 'Approval required.',
+                  permissionRequest: toolResult.data?.permissionRequest || null,
+                }, runKey);
+                if (choice !== 'deny') {
+                  toolResult = await window.electronAPI.executeDeveloperTool('execute_workspace_commands', {
+                    commands,
+                    rationale,
+                    autoAuthorizeAttachedProject: latestSettings.autoAuthorizeAttachedProject ?? true,
+                    sandboxPreset: effective.sandboxPreset,
+                    permissionPolicy,
+                    userApproved: true,
+                  }, currentScope) as typeof toolResult;
+                }
+              }
+              return toolResult;
             }
             if (typeof window.electronAPI.executeAutonomousCodingWorkflow === 'function') {
               return await window.electronAPI.executeAutonomousCodingWorkflow({
@@ -1675,6 +2592,8 @@ export function useCodingAgentController({
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                   name: 'execute_workspace_commands',
+                  projectRoot: runRoot,
+                  requestId,
                   commands,
                   arguments: {
                     commands,
@@ -1713,78 +2632,103 @@ export function useCodingAgentController({
         },
         onToken: (chunk: string) => {
           if (!chunk) return;
-          setMessages((previous) => previous.map((message) => (
-            message.requestId === requestId
-              ? {
-                  ...message,
-                  content: `${message.content || ''}${chunk}`,
-                  streaming: true,
-                }
-              : message
-          )));
+          updateTargetRun((curr) => ({
+            ...curr,
+            messages: curr.messages.map((message) => (
+              message.requestId === requestId
+                ? {
+                    ...message,
+                    content: `${message.content || ''}${chunk}`,
+                    streaming: true,
+                  }
+                : message
+            )),
+          }));
         },
         onDiffPreview: (preview: CodingDiffPreviewEvent) => {
-          let combinedDiff = preview.diff;
-          if (preview.filePath && !preview.isFinal) {
-            streamingDiffMapRef.current.set(preview.filePath, preview.diff);
-            combinedDiff = Array.from(streamingDiffMapRef.current.values()).join('\n');
-          }
-          const parsedFiles = parseUnifiedDiff(combinedDiff);
-          if (parsedFiles.length > 0) {
-            setStreamingDiffPreview({
-              raw: combinedDiff,
-              files: parsedFiles,
-              isFinal: preview.isFinal,
-              updatedAt: Date.now(),
-            });
-          }
+          updateTargetRun((curr) => {
+            const nextMap = { ...curr.streamingDiffMap };
+            let combinedDiff = preview.diff;
+            if (preview.filePath && !preview.isFinal) {
+              nextMap[preview.filePath] = preview.diff;
+              combinedDiff = Object.values(nextMap).join('\n');
+            }
+            const parsedFiles = parseUnifiedDiff(combinedDiff);
+            return {
+              ...curr,
+              streamingDiffMap: nextMap,
+              streamingDiffPreview: parsedFiles.length > 0
+                ? {
+                    raw: combinedDiff,
+                    files: parsedFiles,
+                    isFinal: preview.isFinal,
+                    updatedAt: Date.now(),
+                  }
+                : curr.streamingDiffPreview,
+            };
+          });
         },
         onDone: (result: CodingTransportResult) => {
-          setActivity((previous) => finalizeCodingActivities(previous, requestId, 'UNVERIFIED'));
-          setProviderRecovery(null);
+          updateTargetRun((curr) => ({
+            ...curr,
+            activity: finalizeCodingActivities(curr.activity, requestId, 'UNVERIFIED'),
+            providerRecovery: null,
+          }));
           void (async () => {
+            const latestRunEntry = runsByProjectRef.current[runKey];
+            const currentProposal = latestRunEntry?.proposal || null;
             try {
               const turnId = turnIdsRef.current.get(requestId);
               if (!turnId) throw new Error('Coding conversation ownership was lost: active turn not found.');
               if (result.status === 'CANCELLED') {
                 await transport.markTurn(turnId, 'cancelled', 'request_cancelled');
-                setMessages((previous) => previous.map((message) => message.requestId === requestId
-                  ? { ...message, content: 'Request cancelled.', streaming: false }
-                  : message));
+                updateTargetRun((curr) => ({
+                  ...curr,
+                  messages: curr.messages.map((message) => message.requestId === requestId
+                    ? { ...message, content: 'Request cancelled.', streaming: false }
+                    : message),
+                }));
                 return;
               }
               if (result.status === 'CANCELLATION_UNVERIFIED') {
                 await transport.markTurn(turnId, 'failed', 'cancellation_unverified');
-                setMessages((previous) => previous.map((message) => message.requestId === requestId
-                  ? {
-                      ...message,
-                      content: 'Cancellation was requested, but cleanup was not confirmed. Outstanding operations remain unverified.',
-                      streaming: false,
-                    }
-                  : message));
+                updateTargetRun((curr) => ({
+                  ...curr,
+                  messages: curr.messages.map((message) => message.requestId === requestId
+                    ? {
+                        ...message,
+                        content: 'Cancellation was requested, but cleanup was not confirmed. Outstanding operations remain unverified.',
+                        streaming: false,
+                      }
+                    : message),
+                }));
                 return;
               }
               if (typeof result.provider === 'string' || typeof result.model === 'string') {
-                if (lastProvider && (lastProvider.id !== result.providerId || lastProvider.model !== result.model)) {
-                  onStatus('Coding session context restored after provider switch.');
+                const prevProvider = latestRunEntry?.lastProvider;
+                if (prevProvider && (prevProvider.id !== result.providerId || prevProvider.model !== result.model)) {
+                  setRunStatus('Coding session context restored after provider switch.');
                 }
-                onStatus(
+                setRunStatus(
                   `Coding used ${result.provider || 'the configured provider'}`
                   + `${result.model ? ` (${result.model})` : ''}`
                   + `${result.providerId ? `, instance ${result.providerId}` : ''}`
                   + `${result.fallback ? ' via the globally enabled fallback' : ''}.`,
                 );
-                setLastProvider({
-                  id: result.providerId || undefined,
-                  label: result.provider || undefined,
-                  model: result.model || undefined,
-                  changedAt: new Date().toISOString(),
-                });
+                updateTargetRun((curr) => ({
+                  ...curr,
+                  lastProvider: {
+                    id: result.providerId || undefined,
+                    label: result.provider || undefined,
+                    model: result.model || undefined,
+                    changedAt: new Date().toISOString(),
+                  },
+                }));
               }
               if (result.proposalRequired) {
                 if (/^\s*NO_CHANGES\s*$/i.test(result.content)) {
-                  if (repairContext && window.electronAPI && proposal?.id) {
-                    await window.electronAPI.cancelDeveloperVerificationRepairChain(proposal.id);
+                  if (repairContext && window.electronAPI && currentProposal?.id) {
+                    await window.electronAPI.cancelDeveloperVerificationRepairChain(currentProposal.id);
                   }
                   const formatted = formatNoChangesMessage({
                     filesRead: result.filesRead,
@@ -1792,43 +2736,49 @@ export function useCodingAgentController({
                     agentTaskState: result.agentTaskState,
                   });
                   await transport.markTurn(turnId, formatted.turnState, 'no_changes', result.filesRead.length);
-                  setMessages((previous) => previous.map((message) => message.requestId === requestId
-                    ? { ...message, content: formatted.message, streaming: false }
-                    : message));
+                  updateTargetRun((curr) => ({
+                    ...curr,
+                    messages: curr.messages.map((message) => message.requestId === requestId
+                      ? { ...message, content: formatted.message, streaming: false }
+                      : message),
+                  }));
                   return;
                 }
                 const files = parseUnifiedDiff(result.content);
                 if (!files.length) {
-                  if (repairContext && window.electronAPI && proposal?.id) {
-                    await window.electronAPI.cancelDeveloperVerificationRepairChain(proposal.id);
+                  if (repairContext && window.electronAPI && currentProposal?.id) {
+                    await window.electronAPI.cancelDeveloperVerificationRepairChain(currentProposal.id);
                   }
                   await transport.markTurn(turnId, 'blocked', 'proposal_format_fallback', result.filesRead.length);
-                  setMessages((previous) => previous.map((message) => message.requestId === requestId
-                    ? { ...message, content: createUnvalidatedSuggestion(result.content), streaming: false }
-                    : message));
+                  updateTargetRun((curr) => ({
+                    ...curr,
+                    messages: curr.messages.map((message) => message.requestId === requestId
+                      ? { ...message, content: createUnvalidatedSuggestion(result.content), streaming: false }
+                      : message),
+                  }));
                   return;
                 }
                 const sources = new Map(result.filesRead.map((file) => [file.path, file.content]));
                 const readPaths = [...new Set(files
                   .filter((file) => file.operation !== 'create' && file.operation !== 'delete_directory')
                   .map((file) => file.sourcePath || file.path))];
-                const unexpected = readPaths.filter((filePath) => !sources.has(filePath));
+                const unexpected = readPaths.filter((itemPath) => !sources.has(itemPath));
                 if (unexpected.length) throw new Error(`The proposal references files that were not read: ${unexpected.join(', ')}`);
                 if (files.some((file) => file.operation !== 'delete_directory'
                   && !validateUnifiedFile(file.lines, sources.get(file.sourcePath || file.path) || ''))) {
                   throw new Error('The proposed diff does not match the inspected file contents.');
                 }
-                const latestFiles = await Promise.all(readPaths.map(async (filePath) => {
+                const latestFiles = await Promise.all(readPaths.map(async (itemPath) => {
                   if (window.electronAPI) {
                     return {
-                      path: filePath,
-                      content: (await window.electronAPI.readDeveloperFile(filePath)).content,
+                      path: itemPath,
+                      content: (await window.electronAPI.readDeveloperFile(itemPath)).content,
                     };
                   }
-                  const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/read-file?path=${encodeURIComponent(filePath)}`);
-                  if (!res.ok) throw new Error(`Could not read file for proposal verification: ${filePath}`);
+                  const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/read-file?path=${encodeURIComponent(itemPath)}&projectRoot=${encodeURIComponent(runRoot)}`);
+                  if (!res.ok) throw new Error(`Could not read file for proposal verification: ${itemPath}`);
                   const data = await res.json();
-                  return { path: filePath, content: data.content };
+                  return { path: itemPath, content: data.content };
                 }));
                 const snapshots = await Promise.all(latestFiles.map(async (file) => ({
                   path: file.path,
@@ -1842,7 +2792,7 @@ export function useCodingAgentController({
                     result.content,
                     snapshots,
                     null,
-                    path,
+                    currentScope,
                     turnId,
                     repairContext?.repairToken || null,
                     implementationHandoffPlan ? implementationHandoffRequestId : null,
@@ -1870,13 +2820,11 @@ export function useCodingAgentController({
                 if (implementationHandoffPlan && !registeredHandoffPlan) {
                   throw new Error('The proposal registration did not preserve its authorized implementation handoff plan.');
                 }
+                const wasAutoRepairActive = runsByProjectRef.current[runKey]?.autoRepairActive;
                 if (repairContext) {
-                  setAutoRepairActive(registered.autoRepairAuthorized === true);
-                  if (autoRepairActive && registered.autoRepairAuthorized !== true) {
-                    onStatus(registered.autoRepairBlockedReason || 'Auto mode stopped; this repair requires fresh approval.');
+                  if (wasAutoRepairActive && registered.autoRepairAuthorized !== true) {
+                    setRunStatus(registered.autoRepairBlockedReason || 'Auto mode stopped; this repair requires fresh approval.');
                   }
-                } else {
-                  setAutoRepairActive(false);
                 }
                 if (window.electronAPI && registered.proposalId && registered.manifestHash) {
                   transport.notifyMutation('approval_request', {
@@ -1884,64 +2832,70 @@ export function useCodingAgentController({
                     manifestHash: registered.manifestHash,
                   });
                 }
-                setActivity((previous) => upsertCodingActivity(previous, {
-                  event: 'activity_event',
-                  activityId: `${registered.id}:proposal-created`,
-                  executionId: requestId,
-                  taskId: registered.id,
-                  proposalId: registered.proposalId || registered.id,
-                  repairAttempt: repairContext?.attemptNumber,
-                  action: { tool: 'proposal_create', target: 'proposal for review' },
-                  activityType: 'PROPOSAL',
-                  status: 'COMPLETED',
-                  result: {
-                    executionStatus: registered.state === 'approved'
-                      ? 'APPROVED'
-                      : registered.state === 'awaiting_approval'
-                        ? 'AWAITING_APPROVAL'
-                        : registered.state.toUpperCase(),
-                    executed: false,
+                updateTargetRun((curr) => ({
+                  ...curr,
+                  streaming: false,
+                  autoRepairActive: repairContext ? registered.autoRepairAuthorized === true : false,
+                  activity: upsertCodingActivity(curr.activity, {
+                    event: 'activity_event',
+                    activityId: `${registered.id}:proposal-created`,
+                    executionId: requestId,
+                    taskId: registered.id,
+                    proposalId: registered.proposalId || registered.id,
+                    repairAttempt: repairContext?.attemptNumber,
+                    action: { tool: 'proposal_create', target: 'proposal for review' },
+                    activityType: 'PROPOSAL',
+                    status: 'COMPLETED',
+                    result: {
+                      executionStatus: registered.state === 'approved'
+                        ? 'APPROVED'
+                        : registered.state === 'awaiting_approval'
+                          ? 'AWAITING_APPROVAL'
+                          : registered.state.toUpperCase(),
+                      executed: false,
+                    },
+                    timestamp: new Date().toISOString(),
+                  }),
+                  proposal: {
+                    id: registered.id,
+                    proposalId: registered.proposalId,
+                    requestId,
+                    manifestHash: registered.manifestHash,
+                    state: registered.state,
+                    lifecycleState: registered.lifecycleState,
+                    repairAttempt,
+                    attemptNumber: registered.attemptNumber || repairContext?.attemptNumber || 1,
+                    maxAttempts: registered.maxAttempts || repairContext?.maxAttempts || 1,
+                    attemptLabel: registered.attemptLabel || repairContext?.attemptLabel || 'attempt 1 of 1',
+                    repairAvailable: registered.repairAvailable === true,
+                    autoRepairEnabled: registered.autoRepairEnabled === true,
+                    autoRepairAuthorized: registered.autoRepairAuthorized === true,
+                    autoRepairBlockedReason: registered.autoRepairBlockedReason || null,
+                    reviewFlags: registered.reviewFlags || [],
+                    files,
+                    raw: result.content,
+                    searchedFiles: result.filesRead.map((file) => file.path),
+                    snapshots,
+                    handoffPlan: registeredHandoffPlan || undefined,
+                    verification: null,
+                    outcome: null,
+                    error: null,
+                    runtime: registered.runtime || null,
                   },
-                  timestamp: new Date().toISOString(),
+                  messages: curr.messages.map((message) => message.requestId === requestId
+                    ? {
+                        ...message,
+                        content: `I inspected ${result.filesRead.length} file${result.filesRead.length === 1 ? '' : 's'} and prepared a proposal for your review. Nothing has been written.${implementationHandoffPlan
+                          ? `\n\nThe original request remains incomplete until every handed-off work item is covered by the approved proposal and verified. Generic test success alone does not prove item-specific objectives. Review all ${implementationHandoffPlan.workItems.length} work items and any machine-checkable criteria before approval:\n${implementationHandoffPlan.workItems.map((item) => `- ${item.id}: ${item.objective}${item.verificationCriteria?.length ? `\n  Host-checkable criteria: ${item.verificationCriteria.map((criterion) => `${criterion.id} (${criterion.type}: ${criterion.path} = ${criterion.sha256})`).join('; ')}` : '\n  Objective coverage: no supported machine-checkable criteria; completion will remain inconclusive.'}`).join('\n')}`
+                          : ''}`,
+                        streaming: false,
+                        changedFiles: files.map(summarizeDiffFileChanges),
+                      }
+                    : message),
                 }));
-                setProposal({
-                  id: registered.id,
-                  proposalId: registered.proposalId,
-                  requestId,
-                  manifestHash: registered.manifestHash,
-                  state: registered.state,
-                  lifecycleState: registered.lifecycleState,
-                  repairAttempt,
-                  attemptNumber: registered.attemptNumber || repairContext?.attemptNumber || 1,
-                  maxAttempts: registered.maxAttempts || repairContext?.maxAttempts || 1,
-                  attemptLabel: registered.attemptLabel || repairContext?.attemptLabel || 'attempt 1 of 1',
-                  repairAvailable: registered.repairAvailable === true,
-                  autoRepairEnabled: registered.autoRepairEnabled === true,
-                  autoRepairAuthorized: registered.autoRepairAuthorized === true,
-                  autoRepairBlockedReason: registered.autoRepairBlockedReason || null,
-                  reviewFlags: registered.reviewFlags || [],
-                  files,
-                  raw: result.content,
-                  searchedFiles: result.filesRead.map((file) => file.path),
-                  snapshots,
-                  handoffPlan: registeredHandoffPlan || undefined,
-                  verification: null,
-                  outcome: null,
-                  error: null,
-                  runtime: registered.runtime || null,
-                });
-                setMessages((previous) => previous.map((message) => message.requestId === requestId
-                  ? {
-                      ...message,
-                      content: `I inspected ${result.filesRead.length} file${result.filesRead.length === 1 ? '' : 's'} and prepared a proposal for your review. Nothing has been written.${implementationHandoffPlan
-                        ? `\n\nThe original request remains incomplete until every handed-off work item is covered by the approved proposal and verified. Generic test success alone does not prove item-specific objectives. Review all ${implementationHandoffPlan.workItems.length} work items and any machine-checkable criteria before approval:\n${implementationHandoffPlan.workItems.map((item) => `- ${item.id}: ${item.objective}${item.verificationCriteria?.length ? `\n  Host-checkable criteria: ${item.verificationCriteria.map((criterion) => `${criterion.id} (${criterion.type}: ${criterion.path} = ${criterion.sha256})`).join('; ')}` : '\n  Objective coverage: no supported machine-checkable criteria; completion will remain inconclusive.'}`).join('\n')}`
-                        : ''}`,
-                      streaming: false,
-                    }
-                  : message));
               } else {
-                if (repairContext && window.electronAPI && proposal?.id) {
-                  await window.electronAPI.cancelDeveloperVerificationRepairChain(proposal.id);
+                if (repairContext && window.electronAPI && currentProposal?.id) {
+                  await window.electronAPI.cancelDeveloperVerificationRepairChain(currentProposal.id);
                 }
                 const taskStatus = String(
                   result.agentTaskState?.status || result.status || '',
@@ -1956,115 +2910,192 @@ export function useCodingAgentController({
                   ? `\n\nTask remains incomplete${nextActionReason ? `: ${nextActionReason}` : '. Required evidence or input is still missing.'}`
                   : '';
                 await transport.markTurn(turnId, terminalState, taskStatus || 'task_state_unverified', result.filesRead.length);
-                setMessages((previous) => previous.map((message) => message.requestId === requestId
-                  ? {
-                      ...message,
-                      content: `${result.content}${incompleteDetail}`,
-                      streaming: false,
-                      performanceEvidence: result.performanceEvidence,
-                    }
-                  : message));
+                updateTargetRun((curr) => {
+                  const previewFiles = curr.streamingDiffPreview?.files || [];
+                  const changedFiles = Array.isArray(result.changedFiles) && result.changedFiles.length > 0
+                    ? result.changedFiles
+                    : previewFiles.length > 0
+                      ? previewFiles.map(summarizeDiffFileChanges)
+                      : undefined;
+                  return {
+                    ...curr,
+                    messages: curr.messages.map((message) => message.requestId === requestId
+                      ? {
+                          ...message,
+                          content: `${result.content}${incompleteDetail}`,
+                          streaming: false,
+                          performanceEvidence: result.performanceEvidence,
+                          ...(changedFiles ? { changedFiles } : {}),
+                        }
+                      : message),
+                  };
+                });
               }
             } catch (error) {
-              if (repairContext && window.electronAPI && proposal?.id) {
-                await window.electronAPI.cancelDeveloperVerificationRepairChain(proposal.id).catch(() => undefined);
+              if (repairContext && window.electronAPI && currentProposal?.id) {
+                await window.electronAPI.cancelDeveloperVerificationRepairChain(currentProposal.id).catch(() => undefined);
               }
               const turnId = turnIdsRef.current.get(requestId);
               if (turnId) await transport.markTurn(turnId, 'failed', 'proposal_validation').catch(() => undefined);
-              setMessages((previous) => previous.map((message) => message.requestId === requestId
-                ? { ...message, content: `I could not safely finish this request: ${error instanceof Error ? error.message : String(error)}`, streaming: false }
-                : message));
+              updateTargetRun((curr) => ({
+                ...curr,
+                messages: curr.messages.map((message) => message.requestId === requestId
+                  ? { ...message, content: `I could not safely finish this request: ${error instanceof Error ? error.message : String(error)}`, streaming: false }
+                  : message),
+              }));
             } finally {
               turnIdsRef.current.delete(requestId);
-              streamingDiffMapRef.current.clear();
-              setStreamingDiffPreview(null);
-              setStreaming(false);
-              setBusy(false);
+              updateTargetRun((curr) => ({
+                ...curr,
+                streamingDiffMap: {},
+                streamingDiffPreview: null,
+                streaming: false,
+                busy: false,
+              }));
             }
           })();
         },
         onError: (error) => {
-          if (error instanceof CodingTransportError && error.providerRecovery) {
-            setProviderRecovery(error.providerRecovery);
+          const currentProposal = runsByProjectRef.current[runKey]?.proposal;
+          const recoveryUpdate = error instanceof CodingTransportError && error.providerRecovery
+            ? error.providerRecovery
+            : undefined;
+          if (repairContext && window.electronAPI && currentProposal?.id) {
+            void window.electronAPI.cancelDeveloperVerificationRepairChain(currentProposal.id).catch(() => undefined);
           }
-          if (repairContext && window.electronAPI && proposal?.id) {
-            void window.electronAPI.cancelDeveloperVerificationRepairChain(proposal.id).catch(() => undefined);
-          }
-          setActivity((previous) => finalizeCodingActivities(previous, requestId, 'UNVERIFIED'));
           const turnId = turnIdsRef.current.get(requestId);
           if (turnId) void transport.markTurn(turnId, 'failed', 'provider_or_tool_error').catch(() => undefined);
           turnIdsRef.current.delete(requestId);
-          setMessages((previous) => previous.map((message) => message.requestId === requestId
-            ? { ...message, content: `I could not complete this request: ${error.message}`, streaming: false }
-            : message));
-          setStreaming(false);
-          setBusy(false);
-          streamingDiffMapRef.current.clear();
-          setStreamingDiffPreview(null);
+          updateTargetRun((curr) => ({
+            ...curr,
+            providerRecovery: recoveryUpdate !== undefined ? recoveryUpdate : curr.providerRecovery,
+            activity: finalizeCodingActivities(curr.activity, requestId, 'UNVERIFIED'),
+            messages: curr.messages.map((message) => message.requestId === requestId
+              ? { ...message, content: `I could not complete this request: ${error.message}`, streaming: false }
+              : message),
+            streaming: false,
+            busy: false,
+            streamingDiffMap: {},
+            streamingDiffPreview: null,
+          }));
         },
-      }, conversationId, repairContext ? {
+      }, activeConversationId, repairContext ? {
         attemptNumber: repairContext.attemptNumber,
         maxAttempts: repairContext.maxAttempts,
         label: repairContext.attemptLabel,
         repairToken: repairContext.repairToken,
-      } : null, resumeProviderTask, { sandboxVerified, processIsolationGate });
+      } : null, resumeProviderTask, {
+        sandboxVerified,
+        processIsolationGate,
+        worktreePath: activeWorktreePath,
+        terminalContext: /(?:^|\s)@terminal\b/i.test(String(conversationHistory[conversationHistory.length - 1]?.content || ''))
+          ? (getRecentTerminalOutput(activeWorktreePath || currentProjectRoot, 80) || undefined)
+          : undefined,
+        attachments: attachments?.length
+          ? attachments.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 }))
+          : undefined,
+      });
     } catch (error) {
-      if (repairContext && window.electronAPI && proposal?.id) {
-        await window.electronAPI.cancelDeveloperVerificationRepairChain(proposal.id).catch(() => undefined);
+      const currentProposal = runsByProjectRef.current[runKey]?.proposal;
+      if (repairContext && window.electronAPI && currentProposal?.id) {
+        await window.electronAPI.cancelDeveloperVerificationRepairChain(currentProposal.id).catch(() => undefined);
       }
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      const isMissing = errorMessage.includes('PROJECT_MISSING') || errorMessage.includes('does not exist on disk');
-      const isDetached = errorMessage.includes('PROJECT_DETACHED') || errorMessage.includes('is detached');
-      const isNotAttached = errorMessage.includes('PROJECT_NOT_ATTACHED') || errorMessage.includes('not owned by this renderer session') || errorMessage.includes('No project folder selected');
-      const isStale = errorMessage.includes('PROJECT_STALE');
-      const isToolSchemaMissing = errorMessage.includes('TOOL_SCHEMA_MISSING') || errorMessage.includes('was not in request.tools');
+      const errMsg = error instanceof Error ? error.message : String(error);
+      const isMissing = errMsg.includes('PROJECT_MISSING') || errMsg.includes('does not exist on disk');
+      const isDetached = errMsg.includes('PROJECT_DETACHED') || errMsg.includes('is detached');
+      const isNotAttached = errMsg.includes('PROJECT_NOT_ATTACHED') || errMsg.includes('not owned by this renderer session') || errMsg.includes('No project folder selected');
+      const isStale = errMsg.includes('PROJECT_STALE');
+      const isToolSchemaMissing = errMsg.includes('TOOL_SCHEMA_MISSING') || errMsg.includes('was not in request.tools');
 
       const turnId = turnIdsRef.current.get(requestId);
       if (turnId && transportRef.current) {
         await transportRef.current.markTurn(turnId, 'failed', 'transport_error').catch(() => undefined);
       }
       turnIdsRef.current.delete(requestId);
-      setStreaming(false);
 
-      let userFacingError = `Connection error: ${errorMessage}`;
+      let userFacingError = `Connection error: ${errMsg}`;
       if (isMissing) {
-        setProjectRoot(null);
-        setDirectory([]);
-        setPath('.');
-        setInput(requestText);
+        if (sameProjectRoot(projectRootRef.current, runRoot)) setProjectRoot(null);
+        updateTargetRun((curr) => ({ ...curr, directory: [], path: '.', input: requestText, streaming: false }));
         userFacingError = 'The project folder could not be found on disk (PROJECT_MISSING). Select an existing folder under Advanced.';
-        onError(userFacingError);
+        setRunError(userFacingError);
       } else if (isDetached) {
-        setProjectRoot(null);
-        setDirectory([]);
-        setPath('.');
-        setInput(requestText);
+        if (sameProjectRoot(projectRootRef.current, runRoot)) setProjectRoot(null);
+        updateTargetRun((curr) => ({ ...curr, directory: [], path: '.', input: requestText, streaming: false }));
         userFacingError = 'The project was detached (PROJECT_DETACHED). Select a folder under Advanced, then resend your question.';
-        onError(userFacingError);
+        setRunError(userFacingError);
       } else if (isNotAttached) {
-        setProjectRoot(null);
-        setDirectory([]);
-        setPath('.');
-        setInput(requestText);
+        if (sameProjectRoot(projectRootRef.current, runRoot)) setProjectRoot(null);
+        updateTargetRun((curr) => ({ ...curr, directory: [], path: '.', input: requestText, streaming: false }));
         userFacingError = 'No project is currently attached to this desktop window (PROJECT_NOT_ATTACHED). Select a folder under Advanced, then resend your question.';
-        onError(userFacingError);
+        setRunError(userFacingError);
       } else if (isStale) {
+        updateTargetRun((curr) => ({ ...curr, streaming: false }));
         userFacingError = 'Project session was stale (PROJECT_STALE). Authoritative project state reconciled; please resend.';
-        onError(userFacingError);
+        setRunError(userFacingError);
       } else if (isToolSchemaMissing) {
+        updateTargetRun((curr) => ({ ...curr, streaming: false }));
         userFacingError = 'Coding Agent tool contract failure: tool schema was missing from provider request (TOOL_SCHEMA_MISSING).';
-        onError(userFacingError);
+        setRunError(userFacingError);
+      } else {
+        updateTargetRun((curr) => ({ ...curr, streaming: false }));
       }
 
-      setMessages((previous) => previous.map((message) => message.requestId === requestId
-        ? {
-          ...message,
-          content: userFacingError,
-          streaming: false,
-        }
-        : message));
+      updateTargetRun((curr) => ({
+        ...curr,
+        messages: curr.messages.map((message) => message.requestId === requestId
+          ? {
+            ...message,
+            content: userFacingError,
+            streaming: false,
+          }
+          : message),
+      }));
     }
   };
+
+  const activateProjectConversationThread = useCallback((targetRoot: string, resetIfSameWithMessages: boolean) => {
+    const targetKey = projectRunKey(targetRoot);
+    const existing = runsByProjectRef.current[targetKey];
+    if (existing && (existing.streaming || existing.busy) && !resetIfSameWithMessages) {
+      return;
+    }
+    if (existing && existing.messages.length > 0 && !resetIfSameWithMessages) {
+      return;
+    }
+    const latestForProject = conversationStatesRef.current
+      .filter((session) => sameProjectRoot(session.projectRoot, targetRoot) && session.messages.length > 0)
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))[0];
+    if (latestForProject) {
+      updateRun(targetKey, (curr) => ({
+        ...curr,
+        workflowContinuation: null,
+        workflowCanResume: false,
+        providerRecovery: null,
+        messages: latestForProject.messages.map((message) => ({ ...message, streaming: false })),
+        conversationId: latestForProject.id,
+        appliedPatchLog: latestForProject.appliedPatchLog || [],
+        lastProvider: latestForProject.lastUsedProvider || null,
+        proposal: null,
+        activity: [],
+        input: '',
+      }), targetRoot);
+    } else if (resetIfSameWithMessages) {
+      updateRun(targetKey, (curr) => ({
+        ...curr,
+        workflowContinuation: null,
+        workflowCanResume: false,
+        providerRecovery: null,
+        messages: [],
+        conversationId: crypto.randomUUID(),
+        appliedPatchLog: [],
+        lastProvider: null,
+        proposal: null,
+        activity: [],
+        input: '',
+      }), targetRoot);
+    }
+  }, [updateRun]);
 
   const selectProject = async () => {
     if (busy || streaming) return;
@@ -2135,10 +3166,10 @@ export function useCodingAgentController({
             if ((error as Error)?.name === 'AbortError') {
               if (!projectRoot) {
                 try {
-                  const stateRes = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/project-state`);
-                  if (stateRes.ok) {
-                    const stateData = await stateRes.json();
-                    if (stateData.registeredProjectRoot) {
+                  const stateRes = await fetchProjectStateSingleFlight(readStoredProjectRoot());
+                  if (stateRes.ok && isRecord(stateRes.payload)) {
+                    const stateData = stateRes.payload;
+                    if (typeof stateData.registeredProjectRoot === 'string' && stateData.registeredProjectRoot) {
                       await attachProjectByPath(stateData.registeredProjectRoot);
                       return;
                     }
@@ -2165,28 +3196,58 @@ export function useCodingAgentController({
 
         // 1. Try attaching directly with the folder name (resolved via backend workspace roots)
         try {
-          const directAttach = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/project-attach`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ projectRoot: folderName }),
-          });
-          if (directAttach.ok) {
-            const attached = await directAttach.json();
+          const directAttach = await requestBrowserProjectAttach(folderName);
+          if (directAttach.ok && isRecord(directAttach.payload)) {
+            const attached = directAttach.payload;
             if (attached.projectRoot) {
-              setProjectRoot(attached.projectRoot);
-              setProjectLifecycleState('PROJECT_ATTACHED');
-              persistStoredProjectRoot(attached.projectRoot);
-              setProjectCandidates([]);
-              setPath('.');
-              setFileContent('');
-              setFilePath('');
-              const dirResponse = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/directory?path=${encodeURIComponent('.')}`);
-              if (dirResponse.ok) setDirectory(await dirResponse.json());
-              onStatus(`Connected to project: ${attached.projectRoot}`);
-              return;
+              const attachedRoot = typeof attached.projectRoot === 'string'
+                ? canonicalProjectRoot(attached.projectRoot)
+                : folderName;
+              updateGlobalProjectCacheEntry(folderName, {
+                canonicalRoot: attachedRoot,
+                attachInfo: attached,
+              });
+              const wasSameProject = sameProjectRoot(attachedRoot, projectRootRef.current);
+              if (!wasSameProject) switchingProjectRef.current = true;
+              try {
+                setProjectRoot(attachedRoot);
+                setProjectLifecycleState('PROJECT_ATTACHED');
+                persistStoredProjectRoot(attachedRoot);
+                setAuthorizedBrowserRoots((previous) => {
+                  const current = Array.isArray(previous) ? previous : [];
+                  if (current.some((item) => sameProjectRoot(item, attachedRoot))) return current;
+                  return [...current, attachedRoot];
+                });
+                setProjectCandidates([]);
+                setPath('.');
+                setFileContent('');
+                setFilePath('');
+                const dirResponse = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/list-directory?path=.&depth=1&projectRoot=${encodeURIComponent(attachedRoot)}`);
+                if (dirResponse.ok) {
+                  const listing = await dirResponse.json();
+                  updateGlobalProjectCacheEntry(attachedRoot, {
+                    directory: Array.isArray(listing) ? listing : [],
+                  });
+                  setDirectory(Array.isArray(listing) ? listing : []);
+                }
+                if (!wasSameProject) {
+                  activateProjectConversationThread(attachedRoot, false);
+                }
+                onStatus(`Connected to project: ${attachedRoot}`);
+                return;
+              } finally {
+                switchingProjectRef.current = false;
+              }
             }
+          } else if (!directAttach.ok && directAttach.status === 403) {
+            setProjectLifecycleState(projectRoot ? 'PROJECT_ATTACHED' : 'NO_PROJECT');
+            onError(browserProjectAttachError(directAttach, 'This workspace has not been authorized by the trusted desktop app. Select it in the desktop app first.').message);
+            return;
           }
-        } catch {
+        } catch (attachErr) {
+          if (attachErr instanceof Error && /backend is not reachable/i.test(attachErr.message)) {
+            throw attachErr;
+          }
           // Direct attach fallback
         }
 
@@ -2218,7 +3279,7 @@ export function useCodingAgentController({
         }
 
         setProjectLifecycleState(projectRoot ? 'PROJECT_ATTACHED' : 'NO_PROJECT');
-        onError('Browser sessions cannot directly authorize local folders. Please open the trusted desktop application and select this project under Developer > Advanced.');
+        onError('Browser sessions cannot directly authorize local folders. Please open the trusted desktop application and add this project in the Projects sidebar.');
       } catch (err) {
         if ((err as Error)?.name === 'AbortError') {
           setProjectLifecycleState(projectRoot ? 'PROJECT_ATTACHED' : 'NO_PROJECT');
@@ -2243,20 +3304,29 @@ export function useCodingAgentController({
         return;
       }
       if (result.projectRoot) {
-        setProjectRoot(result.projectRoot);
-        setProjectLifecycleState('PROJECT_ATTACHED');
-        persistStoredProjectRoot(result.projectRoot);
-        setProjectCandidates([]);
-        setPath('.');
-        setFileContent('');
-        setFilePath('');
-        setDirectory(await desktopApi.listDeveloperDirectory('.'));
-        if (result.brokerSyncStatus === 'SYNC_FAILED') {
-          setBrokerStatus('unavailable');
-          onStatus(`Connected to project: ${result.projectRoot} (Broker synchronization failed; browser mutations unavailable)`);
-        } else {
-          setBrokerStatus('ready');
-          onStatus(`Connected to project: ${result.projectRoot}`);
+        const wasSameProject = sameProjectRoot(result.projectRoot, projectRootRef.current);
+        if (!wasSameProject) switchingProjectRef.current = true;
+        try {
+          setProjectRoot(result.projectRoot);
+          setProjectLifecycleState('PROJECT_ATTACHED');
+          persistStoredProjectRoot(result.projectRoot);
+          setProjectCandidates([]);
+          setPath('.');
+          setFileContent('');
+          setFilePath('');
+          setDirectory(await desktopApi.listDeveloperDirectory('.'));
+          if (!wasSameProject) {
+            activateProjectConversationThread(result.projectRoot, false);
+          }
+          if (result.brokerSyncStatus === 'SYNC_FAILED') {
+            setBrokerStatus('unavailable');
+            onStatus(`Connected to project: ${result.projectRoot} (Broker synchronization failed; browser mutations unavailable)`);
+          } else {
+            setBrokerStatus('ready');
+            onStatus(`Connected to project: ${result.projectRoot}`);
+          }
+        } finally {
+          switchingProjectRef.current = false;
         }
       } else {
         if (!projectRoot) {
@@ -2280,125 +3350,207 @@ export function useCodingAgentController({
       onError(error instanceof Error ? error.message : String(error));
     } finally {
       if (seq === attachmentSequenceRef.current) {
+        setAttachingProjectRoot(null);
         setBusy(false);
       }
     }
   };
 
-  const attachProjectByPath = async (targetPath: string) => {
-    if (!targetPath || busy || streaming) return;
-    const cleanPath = targetPath.trim().replace(/^["']|["']$/g, '').trim().replace(/[/\\]+$/, '');
-    if (!cleanPath) return;
+  const attachProjectByPath = async (targetPath: string): Promise<boolean> => {
+    if (!targetPath) return false;
+    const cleanPath = canonicalProjectRoot(targetPath.trim().replace(/^["']|["']$/g, '').trim());
+    if (!cleanPath) return false;
+    lastAttachmentErrorRef.current = '';
+    setGlobalErrorMessage('');
     const seq = ++attachmentSequenceRef.current;
     const desktopApi = window.electronAPI;
-    setBusy(true);
+    setAttachingProjectRoot(cleanPath);
     setProjectLifecycleState('ATTACHING_PROJECT');
     try {
       if (desktopApi) {
         const attached = await desktopApi.attachDeveloperProject(cleanPath);
-        if (seq !== attachmentSequenceRef.current) return;
+        if (seq !== attachmentSequenceRef.current) return false;
         if (attached.status === 'PROJECT_ATTACHED' && attached.projectRoot) {
+          updateGlobalProjectCacheEntry(cleanPath, {
+            canonicalRoot: canonicalProjectRoot(attached.projectRoot),
+            attachInfo: { ...attached },
+          });
+          recordAttachedProject(attached.projectRoot);
+          setSavedProjects((previous) => upsertSavedCodingProject(previous, attached.projectRoot || cleanPath, undefined, true));
+          const attachedKey = projectRunKey(attached.projectRoot);
           setProjectRoot(attached.projectRoot);
           setProjectLifecycleState('PROJECT_ATTACHED');
           persistStoredProjectRoot(attached.projectRoot);
           setProjectCandidates([]);
-          setPath('.');
-          setFileContent('');
-          setFilePath('');
-          setDirectory(await desktopApi.listDeveloperDirectory('.'));
+          const listedDir = await desktopApi.listDeveloperDirectory('.');
+          updateRun(attachedKey, (curr) => ({
+            ...curr,
+            path: '.',
+            fileContent: '',
+            filePath: '',
+            directory: listedDir,
+            errorMessage: '',
+            statusMessage: attached.brokerSyncStatus === 'SYNC_FAILED'
+              ? `Connected to project: ${attached.projectRoot} (Broker synchronization failed; browser mutations unavailable)`
+              : `Connected to project: ${attached.projectRoot}`,
+          }), attached.projectRoot);
           if (attached.brokerSyncStatus === 'SYNC_FAILED') {
             setBrokerStatus('unavailable');
-            onStatus(`Connected to project: ${attached.projectRoot} (Broker synchronization failed; browser mutations unavailable)`);
+            setGlobalStatusMessage(`Connected to project: ${attached.projectRoot} (Broker synchronization failed; browser mutations unavailable)`);
           } else {
             setBrokerStatus('ready');
-            onStatus(`Connected to project: ${attached.projectRoot}`);
+            setGlobalStatusMessage(`Connected to project: ${attached.projectRoot}`);
           }
+          return true;
         } else if (attached.status === 'PROJECT_MISSING') {
-          if (!projectRoot) {
+          if (!projectRootRef.current) {
             setProjectRoot(null);
             setDirectory([]);
             setProjectLifecycleState('PROJECT_MISSING');
           } else {
             setProjectLifecycleState('PROJECT_ATTACHED');
           }
-          onError('The selected project folder could not be found on disk (PROJECT_MISSING).');
+          lastAttachmentErrorRef.current = 'The selected project folder could not be found on disk (PROJECT_MISSING).';
+          onError(lastAttachmentErrorRef.current);
+          return false;
         } else if (attached.status === 'PROJECT_INACCESSIBLE') {
-          if (!projectRoot) {
+          if (!projectRootRef.current) {
             setProjectRoot(null);
             setDirectory([]);
             setProjectLifecycleState('PROJECT_INACCESSIBLE');
           } else {
             setProjectLifecycleState('PROJECT_ATTACHED');
           }
-          onError('The selected project folder cannot be accessed. Check its permissions, then select it again.');
+          lastAttachmentErrorRef.current = 'The selected project folder cannot be accessed. Check its permissions, then select it again.';
+          onError(lastAttachmentErrorRef.current);
+          return false;
         } else {
-          if (!projectRoot) {
+          if (!projectRootRef.current) {
             setProjectRoot(null);
             setDirectory([]);
             setProjectLifecycleState('ATTACH_FAILED');
           } else {
             setProjectLifecycleState('PROJECT_ATTACHED');
           }
-          onError(`Project attachment failed (ATTACH_FAILED): ${(attached as { reason?: string | null })?.reason || 'Could not attach'}`);
+          lastAttachmentErrorRef.current = `Project attachment failed (ATTACH_FAILED): ${(attached as { reason?: string | null })?.reason || 'Could not attach'}`;
+          onError(lastAttachmentErrorRef.current);
+          return false;
         }
       } else {
-        const response = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/project-attach`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ projectRoot: cleanPath }),
-        });
-        if (seq !== attachmentSequenceRef.current) return;
-        if (!response.ok) {
-          const error = await response.json().catch(() => ({}));
-          throw new Error(formatErrorMessage(error, 'Could not attach the selected project.'));
-        }
-        const attached = await response.json();
-        if (seq !== attachmentSequenceRef.current) return;
+        const response = await requestBrowserProjectAttach(cleanPath);
+        if (seq !== attachmentSequenceRef.current) return false;
+        const attached = browserProjectAttachInfo(response);
+        if (seq !== attachmentSequenceRef.current) return false;
         if (attached.projectRoot) {
-          setProjectRoot(attached.projectRoot);
+          const attachedRoot = typeof attached.projectRoot === 'string'
+            ? canonicalProjectRoot(attached.projectRoot)
+            : cleanPath;
+          updateGlobalProjectCacheEntry(cleanPath, {
+            canonicalRoot: attachedRoot,
+            attachInfo: attached,
+          });
+          recordAttachedProject(attachedRoot);
+          setSavedProjects((previous) => upsertSavedCodingProject(previous, attachedRoot, undefined, true));
+          const attachedKey = projectRunKey(attachedRoot);
+          setProjectRoot(attachedRoot);
           setProjectLifecycleState('PROJECT_ATTACHED');
-          persistStoredProjectRoot(attached.projectRoot);
+          persistStoredProjectRoot(attachedRoot);
+          setAuthorizedBrowserRoots((previous) => {
+            const current = Array.isArray(previous) ? previous : [];
+            if (current.some((item) => sameProjectRoot(item, attachedRoot))) return current;
+            return [...current, attachedRoot];
+          });
           setProjectCandidates([]);
-          setPath('.');
-          setFileContent('');
-          setFilePath('');
-          const directoryResponse = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/directory?path=${encodeURIComponent('.')}`);
-          if (directoryResponse.ok) setDirectory(await directoryResponse.json());
-          onStatus(`Connected to project: ${attached.projectRoot}`);
+          const directoryResponse = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/list-directory?path=.&depth=1&projectRoot=${encodeURIComponent(attachedRoot)}`);
+          const dirEntries = directoryResponse.ok ? await directoryResponse.json() : [];
+          updateGlobalProjectCacheEntry(attachedRoot, {
+            directory: Array.isArray(dirEntries) ? dirEntries : [],
+          });
+          updateRun(attachedKey, (curr) => ({
+            ...curr,
+            path: curr.path || '.',
+            directory: Array.isArray(dirEntries) ? dirEntries : curr.directory,
+            errorMessage: '',
+            statusMessage: `Connected to project: ${attachedRoot}`,
+          }), attachedRoot);
+          setGlobalStatusMessage(`Connected to project: ${attachedRoot}`);
+          return true;
         } else {
-          if (!projectRoot) {
+          if (!projectRootRef.current) {
             setProjectRoot(null);
             setDirectory([]);
             setProjectLifecycleState('ATTACH_FAILED');
           } else {
             setProjectLifecycleState('PROJECT_ATTACHED');
           }
-          onError('Project attachment failed: no project root returned.');
+          lastAttachmentErrorRef.current = 'Project attachment failed: no project root returned.';
+          onError(lastAttachmentErrorRef.current);
+          return false;
         }
       }
     } catch (err) {
-      if (seq !== attachmentSequenceRef.current) return;
-      if (!projectRoot) {
+      if (seq !== attachmentSequenceRef.current) return false;
+      if (!projectRootRef.current) {
         setProjectRoot(null);
         setDirectory([]);
         setProjectLifecycleState('ATTACH_FAILED');
       } else {
         setProjectLifecycleState('PROJECT_ATTACHED');
       }
-      onError(err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      lastAttachmentErrorRef.current = message;
+      onError(message);
+      return false;
     } finally {
       if (seq === attachmentSequenceRef.current) {
-        setBusy(false);
+        setAttachingProjectRoot(null);
       }
     }
   };
 
-  const clearProject = async () => {
-    if (busy || streaming) return;
+  const warmProjectCache = useCallback(async (targetRoot: string) => {
+    const root = canonicalProjectRoot(targetRoot);
+    if (!root) return;
+    const cache = getGlobalProjectCacheEntry(root);
+    if (isGlobalProjectCacheFresh(cache)) return;
+    let attachInfo = cache?.attachInfo || null;
+
+    if (window.electronAPI) {
+      if (!attachInfo) {
+        const attached = await window.electronAPI.attachDeveloperProject(root);
+        if (attached.status !== 'PROJECT_ATTACHED' || !attached.projectRoot) {
+          throw new Error(`Could not pre-warm ${root}: ${attached.status || 'project attachment failed'}.`);
+        }
+        attachInfo = { ...attached };
+        recordAttachedProject(attached.projectRoot);
+      }
+    } else if (!attachInfo || (cache?.warmedAt || 0) > 0) {
+      const result = await requestBrowserProjectAttach(root, true);
+      attachInfo = browserProjectAttachInfo(result);
+    }
+
+    if (!attachInfo) throw new Error(`Could not pre-warm ${root}: project attachment metadata is unavailable.`);
+    const canonicalRoot = typeof attachInfo.projectRoot === 'string'
+      ? canonicalProjectRoot(attachInfo.projectRoot)
+      : root;
+    updateGlobalProjectCacheEntry(root, { canonicalRoot, attachInfo });
+    recordAttachedProject(canonicalRoot);
+    await fetchProjectWarmMetadata(canonicalRoot, attachInfo);
+    setSavedProjects((previous) => upsertSavedCodingProject(previous, canonicalRoot, undefined, true));
+  }, [recordAttachedProject]);
+
+  const clearProject = async (targetRoot?: string) => {
+    const rootToClear = targetRoot || projectRootRef.current;
+    const targetKey = rootToClear ? projectRunKey(rootToClear) : focusedRunKeyRef.current;
+    const targetRun = runsByProjectRef.current[targetKey];
+    if (targetRun?.busy || targetRun?.streaming) return;
     const desktopApi = window.electronAPI;
     if (!desktopApi) {
       try {
-        const response = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/project-clear`, {
+        const clearUrl = rootToClear
+          ? `${runtimeConfig.services.http.baseUrl}/api/coding/project-clear?projectRoot=${encodeURIComponent(rootToClear)}`
+          : `${runtimeConfig.services.http.baseUrl}/api/coding/project-clear`;
+        const response = await codingFetch(clearUrl, {
           method: 'POST',
         });
         if (!response.ok) {
@@ -2409,94 +3561,127 @@ export function useCodingAgentController({
         onError(error instanceof Error ? error.message : String(error));
         return;
       }
-      setProjectRoot(null);
-      setProjectLifecycleState('NO_PROJECT');
-      setBrokerStatus('unknown');
-      setProjectCandidates([]);
-      setDirectory([]);
-      setPath('.');
-      setFileContent('');
-      setFilePath('');
-      persistStoredProjectRoot(null);
+      if (rootToClear) {
+        setAttachedProjects((prev) => prev.filter((item) => !sameProjectRoot(item, rootToClear)));
+      } else {
+        setAttachedProjects([]);
+      }
+      if (!targetRoot || sameProjectRoot(projectRootRef.current, rootToClear)) {
+        setProjectRoot(null);
+        setProjectLifecycleState('NO_PROJECT');
+        setBrokerStatus('unknown');
+        setProjectCandidates([]);
+        persistStoredProjectRoot(null);
+      }
+      updateRun(targetKey, (curr) => ({
+        ...curr,
+        directory: [],
+        path: '.',
+        fileContent: '',
+        filePath: '',
+      }), rootToClear || undefined);
       onStatus('Project detached from this browser session.');
       return;
     }
-    setBusy(true);
+    updateRun(targetKey, (curr) => ({ ...curr, busy: true }), rootToClear || undefined);
     try {
       await desktopApi.clearDeveloperProject();
-      setProjectRoot(null);
-      setProjectLifecycleState('PROJECT_DETACHED');
-      persistStoredProjectRoot(null);
-      setProjectCandidates([]);
-      setDirectory([]);
-      setPath('.');
-      setFileContent('');
-      setFilePath('');
+      if (rootToClear) {
+        setAttachedProjects((prev) => prev.filter((item) => !sameProjectRoot(item, rootToClear)));
+      }
+      if (!targetRoot || sameProjectRoot(projectRootRef.current, rootToClear)) {
+        setProjectRoot(null);
+        setProjectLifecycleState('PROJECT_DETACHED');
+        persistStoredProjectRoot(null);
+        setProjectCandidates([]);
+      }
+      updateRun(targetKey, (curr) => ({
+        ...curr,
+        directory: [],
+        path: '.',
+        fileContent: '',
+        filePath: '',
+      }), rootToClear || undefined);
       onStatus('Project detached.');
     } catch (error) {
       onError(error instanceof Error ? error.message : String(error));
     } finally {
-      setBusy(false);
+      updateRun(targetKey, (curr) => ({ ...curr, busy: false }), rootToClear || undefined);
     }
   };
 
   const listDirectory = async () => {
-    if (!projectRoot || busy || streaming) return;
-    setBusy(true);
+    const activeRoot = projectRootRef.current;
+    if (!activeRoot) return;
+    const runKey = projectRunKey(activeRoot);
+    const activeEntry = runsByProjectRef.current[runKey];
+    if (activeEntry?.busy || activeEntry?.streaming) return;
+    const scopePath = activeEntry?.path || '.';
+    updateRun(runKey, (curr) => ({ ...curr, busy: true }), activeRoot);
     try {
       if (window.electronAPI) {
-        setDirectory(await window.electronAPI.listDeveloperDirectory(path || '.'));
+        const listed = await window.electronAPI.listDeveloperDirectory(scopePath);
+        updateRun(runKey, (curr) => ({ ...curr, directory: listed }), activeRoot);
       } else {
-        const res = await codingFetch('http://localhost:3001/api/coding/directory?path=' + encodeURIComponent(path || '.'));
+        const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/directory?path=${encodeURIComponent(scopePath)}&projectRoot=${encodeURIComponent(activeRoot)}`);
         if (!res.ok) throw new Error(`Directory listing failed: HTTP ${res.status}`);
-        setDirectory(await res.json());
+        const listed = await res.json();
+        updateRun(runKey, (curr) => ({ ...curr, directory: listed }), activeRoot);
       }
     } catch (error) {
-      onError(error instanceof Error ? error.message : String(error));
+      updateRun(runKey, (curr) => ({ ...curr, errorMessage: error instanceof Error ? error.message : String(error) }), activeRoot);
     } finally {
-      setBusy(false);
+      updateRun(runKey, (curr) => ({ ...curr, busy: false }), activeRoot);
     }
   };
 
   const readFile = async (requestedPath = path) => {
-    if (!projectRoot || !requestedPath || busy || streaming) return;
-    setBusy(true);
+    const activeRoot = projectRootRef.current;
+    if (!activeRoot || !requestedPath) return;
+    const runKey = projectRunKey(activeRoot);
+    const activeEntry = runsByProjectRef.current[runKey];
+    if (activeEntry?.busy || activeEntry?.streaming) return;
+    updateRun(runKey, (curr) => ({ ...curr, busy: true }), activeRoot);
     try {
       if (window.electronAPI) {
         const result = await window.electronAPI.readDeveloperFile(requestedPath);
-        setFilePath(result.path);
-        setFileContent(result.content);
+        updateRun(runKey, (curr) => ({ ...curr, filePath: result.path, fileContent: result.content }), activeRoot);
       } else {
-        const res = await codingFetch('http://localhost:3001/api/coding/read-file?path=' + encodeURIComponent(requestedPath));
+        const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/read-file?path=${encodeURIComponent(requestedPath)}&projectRoot=${encodeURIComponent(activeRoot)}`);
         if (!res.ok) throw new Error(`Reading file failed: HTTP ${res.status}`);
         const result = await res.json();
-        setFilePath(result.path);
-        setFileContent(result.content);
+        updateRun(runKey, (curr) => ({ ...curr, filePath: result.path, fileContent: result.content }), activeRoot);
       }
     } catch (error) {
-      onError(error instanceof Error ? error.message : String(error));
+      updateRun(runKey, (curr) => ({ ...curr, errorMessage: error instanceof Error ? error.message : String(error) }), activeRoot);
     } finally {
-      setBusy(false);
+      updateRun(runKey, (curr) => ({ ...curr, busy: false }), activeRoot);
     }
   };
 
   const searchCode = async () => {
-    if (!projectRoot || !searchQuery.trim() || busy || streaming) return;
-    setBusy(true);
+    const activeRoot = projectRootRef.current;
+    if (!activeRoot) return;
+    const runKey = projectRunKey(activeRoot);
+    const activeEntry = runsByProjectRef.current[runKey];
+    const query = (activeEntry?.searchQuery ?? searchQuery).trim();
+    const scopePath = activeEntry?.path || '.';
+    if (!query || activeEntry?.busy || activeEntry?.streaming) return;
+    updateRun(runKey, (curr) => ({ ...curr, busy: true }), activeRoot);
     try {
       if (window.electronAPI) {
-        const result = await window.electronAPI.searchDeveloperCode(searchQuery, path);
-        setSearchResults(result.results);
+        const result = await window.electronAPI.searchDeveloperCode(query, scopePath);
+        updateRun(runKey, (curr) => ({ ...curr, searchResults: result.results }), activeRoot);
       } else {
-        const res = await codingFetch('http://localhost:3001/api/coding/search-code?query=' + encodeURIComponent(searchQuery) + '&scope=' + encodeURIComponent(path || '.'));
+        const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/search-code?query=${encodeURIComponent(query)}&scope=${encodeURIComponent(scopePath)}&projectRoot=${encodeURIComponent(activeRoot)}`);
         if (!res.ok) throw new Error(`Searching code failed: HTTP ${res.status}`);
         const result = await res.json();
-        setSearchResults(result.results);
+        updateRun(runKey, (curr) => ({ ...curr, searchResults: result.results }), activeRoot);
       }
     } catch (error) {
-      onError(error instanceof Error ? error.message : String(error));
+      updateRun(runKey, (curr) => ({ ...curr, errorMessage: error instanceof Error ? error.message : String(error) }), activeRoot);
     } finally {
-      setBusy(false);
+      updateRun(runKey, (curr) => ({ ...curr, busy: false }), activeRoot);
     }
   };
 
@@ -2528,7 +3713,8 @@ export function useCodingAgentController({
       return;
     }
     if (proposal?.browserBroker) {
-      const pendingApproval = browserBrokerApprovalRef.current;
+      const targetRunKey = focusedRunKeyRef.current;
+      const pendingApproval = runsByProjectRef.current[targetRunKey]?.browserBrokerApproval;
       if (!pendingApproval
         || pendingApproval.taskId !== proposal.id
         || pendingApproval.proposalId !== proposal.proposalId
@@ -2537,22 +3723,96 @@ export function useCodingAgentController({
         file.operation === 'delete' || file.operation === 'delete_directory'
       ));
       if (requiresDeleteConfirmation && !deleteConfirmed) return;
-      setBusy(true);
-      setProposal((current) => current && current.id === proposal.id ? { ...current, state: 'applying', lifecycleState: 'APPLYING' } : current);
+      updateRun(targetRunKey, (curr) => ({
+        ...curr,
+        busy: true,
+        proposal: curr.proposal && curr.proposal.id === proposal.id
+          ? { ...curr.proposal, state: 'applying', lifecycleState: 'APPLYING' }
+          : curr.proposal,
+      }), projectRootRef.current || undefined);
       try {
         await pendingApproval.actions.approve(requiresDeleteConfirmation);
-        onStatus('Browser approval recorded by the trusted broker; applying and verifying the approved proposal.');
+        updateRun(targetRunKey, (curr) => ({
+          ...curr,
+          statusMessage: 'Browser approval recorded by the trusted broker; applying and verifying the approved proposal.',
+        }), projectRootRef.current || undefined);
       } catch (error) {
-        setProposal((current) => current && current.id === proposal.id
-          ? { ...current, state: 'awaiting_approval', lifecycleState: 'AWAITING_APPROVAL' }
-          : current);
+        updateRun(targetRunKey, (curr) => ({
+          ...curr,
+          proposal: curr.proposal && curr.proposal.id === proposal.id
+            ? { ...curr.proposal, state: 'awaiting_approval', lifecycleState: 'AWAITING_APPROVAL' }
+            : curr.proposal,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        }), projectRootRef.current || undefined);
+      } finally {
+        updateRun(targetRunKey, (curr) => ({ ...curr, busy: false }), projectRootRef.current || undefined);
+      }
+      return;
+    }
+    if (!proposal?.id) return;
+    if (!window.electronAPI) {
+      setBusy(true);
+      try {
+        const response = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/apply-proposal`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            proposalId: proposal.proposalId || proposal.id,
+            projectRoot: projectRootRef.current || projectRoot,
+            worktreePath: activeRun.worktreePath || undefined,
+            files: proposal.files,
+          }),
+        });
+        const data = (await response.json().catch(() => ({}))) as {
+          ok?: boolean;
+          detail?: string;
+          state?: string;
+          lifecycleState?: string;
+          appliedFiles?: string[];
+          verification?: { status?: string; checks?: Array<{ check?: string; ok?: boolean; exitCode?: number | null; output?: string }> };
+        };
+        if (!response.ok || !data.ok) {
+          throw new Error(data.detail || `Apply proposal failed (HTTP ${response.status}).`);
+        }
+        const appliedChangedFiles = proposal.files.map(summarizeDiffFileChanges);
+        setAppliedPatchLog((previous) => [...previous, {
+          proposalId: proposal.id,
+          files: data.appliedFiles || proposal.files.map((file) => file.path),
+          state: 'completed',
+          appliedAt: new Date().toISOString(),
+          verification: data.verification?.status,
+        }]);
+        setProposal((current) => (current && current.id === proposal.id
+          ? {
+              ...current,
+              state: 'completed',
+              lifecycleState: 'COMPLETED',
+              verification: data.verification || null,
+              debugTrace: {
+                stage: 'COMPLETED',
+                verificationStatus: data.verification?.status || 'PASS',
+              },
+              evidence: data.verification?.checks?.length
+                ? [...(current.evidence || []), { kind: 'VERIFICATION', status: data.verification.status, checks: data.verification.checks }]
+                : current.evidence,
+            }
+          : current));
+        if (proposal.requestId) {
+          setMessages((previous) => previous.map((message) => (
+            message.requestId === proposal.requestId
+              ? { ...message, changedFiles: appliedChangedFiles }
+              : message
+          )));
+        }
+        const checkSummary = data.verification?.checks?.map((c) => `${c.check} (exit ${c.exitCode ?? 0})`).join(', ');
+        onStatus(checkSummary ? `Applied changes & verified: ${checkSummary}.` : 'Applied changes to workspace.');
+      } catch (error) {
         onError(error instanceof Error ? error.message : String(error));
       } finally {
         setBusy(false);
       }
       return;
     }
-    if (!proposal?.id || !window.electronAPI) return;
     const proposalId = proposal.id;
     const executionId = proposal.requestId || proposalId;
     setBusy(true);
@@ -2626,27 +3886,41 @@ export function useCodingAgentController({
       return;
     }
     if (proposal?.browserBroker) {
-      const pendingApproval = browserBrokerApprovalRef.current;
+      const targetRunKey = focusedRunKeyRef.current;
+      const pendingApproval = runsByProjectRef.current[targetRunKey]?.browserBrokerApproval;
       if (!pendingApproval
         || pendingApproval.taskId !== proposal.id
         || pendingApproval.proposalId !== proposal.proposalId
         || pendingApproval.proposalDigest !== proposal.proposalDigest) return;
-      setBusy(true);
+      updateRun(targetRunKey, (curr) => ({ ...curr, busy: true }), projectRootRef.current || undefined);
       try {
         await pendingApproval.actions.reject();
-        browserBrokerApprovalRef.current = null;
-        setProposal((current) => current && current.id === proposal.id
-          ? { ...current, state: 'cancelled', lifecycleState: 'CANCELLED' }
-          : current);
-        onStatus('Proposal rejected; the broker will leave the workspace unchanged.');
+        updateRun(targetRunKey, (curr) => ({
+          ...curr,
+          browserBrokerApproval: null,
+          proposal: curr.proposal && curr.proposal.id === proposal.id
+            ? { ...curr.proposal, state: 'cancelled', lifecycleState: 'CANCELLED' }
+            : curr.proposal,
+          statusMessage: 'Proposal rejected; the broker will leave the workspace unchanged.',
+        }), projectRootRef.current || undefined);
       } catch (error) {
-        onError(error instanceof Error ? error.message : String(error));
+        updateRun(targetRunKey, (curr) => ({
+          ...curr,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        }), projectRootRef.current || undefined);
       } finally {
-        setBusy(false);
+        updateRun(targetRunKey, (curr) => ({ ...curr, busy: false }), projectRootRef.current || undefined);
       }
       return;
     }
-    if (!proposal?.id || !window.electronAPI) return;
+    if (!proposal?.id) return;
+    if (!window.electronAPI) {
+      setProposal((current) => (current && current.id === proposal.id
+        ? { ...current, state: 'cancelled', lifecycleState: 'REJECTED' }
+        : current));
+      onStatus('Proposal rejected; no files were modified.');
+      return;
+    }
     const proposalId = proposal.id;
     const executionId = proposal.requestId || proposalId;
     setBusy(true);
@@ -2807,7 +4081,11 @@ export function useCodingAgentController({
             content: (await window.electronAPI.readDeveloperFile(itemPath)).content,
           };
         }
-        const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/read-file?path=${encodeURIComponent(itemPath)}`);
+        const activeRoot = projectRootRef.current || '';
+        const readUrl = activeRoot
+          ? `${runtimeConfig.services.http.baseUrl}/api/coding/read-file?path=${encodeURIComponent(itemPath)}&projectRoot=${encodeURIComponent(activeRoot)}`
+          : `${runtimeConfig.services.http.baseUrl}/api/coding/read-file?path=${encodeURIComponent(itemPath)}`;
+        const res = await codingFetch(readUrl);
         if (!res.ok) throw new Error(`Could not read file for proposal verification: ${itemPath}`);
         const data = (await res.json()) as { content?: string };
         return { path: itemPath, content: String(data.content || '') };
@@ -2927,6 +4205,14 @@ export function useCodingAgentController({
           appliedAt: new Date().toISOString(),
           verification: result.verification?.status,
         }]);
+        if (targetProposal.files.length > 0 && targetProposal.requestId) {
+          const appliedChangedFiles = targetProposal.files.map(summarizeDiffFileChanges);
+          setMessages((previous) => previous.map((message) => (
+            message.requestId === targetProposal.requestId
+              ? { ...message, changedFiles: appliedChangedFiles }
+              : message
+          )));
+        }
       }
       setProposal((current) => {
         if (!current || current.id !== targetProposal.id) return current;
@@ -3018,8 +4304,170 @@ export function useCodingAgentController({
     }
   };
 
+  const acceptProposalHunk = async (targetFilePath: string, hunkIndex: number) => {
+    if (!proposal?.id || busy) return;
+    const normTarget = targetFilePath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+    const fileIndex = proposal.files.findIndex(
+      (f) => f.path.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '') === normTarget,
+    );
+    if (fileIndex < 0) return;
+    const targetFile = proposal.files[fileIndex];
+    const hunks = parseDiffHunks([targetFile]);
+    const matchedHunk = hunks.find((h) => h.hunkIndex === hunkIndex);
+    if (!matchedHunk) return;
+
+    const singleHunkFile: DeveloperDiffFile = {
+      ...targetFile,
+      lines: [matchedHunk.header, ...matchedHunk.lines],
+    };
+
+    setBusy(true);
+    try {
+      const response = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/apply-proposal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          proposalId: proposal.proposalId || proposal.id,
+          projectRoot: projectRootRef.current || projectRoot,
+          worktreePath: activeRun.worktreePath || undefined,
+          files: [singleHunkFile],
+        }),
+      });
+      const data = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        detail?: string;
+        appliedFiles?: string[];
+        verification?: { status?: string; checks?: Array<{ check?: string; ok?: boolean; exitCode?: number | null; output?: string }> };
+      };
+      if (!response.ok || !data.ok) {
+        throw new Error(data.detail || `Accept hunk failed (HTTP ${response.status}).`);
+      }
+
+      const remainingHunks = hunks.filter((h) => h.hunkIndex !== hunkIndex);
+      setAppliedPatchLog((previous) => [...previous, {
+        proposalId: proposal.id,
+        files: data.appliedFiles || [targetFile.path],
+        state: 'completed',
+        appliedAt: new Date().toISOString(),
+        verification: data.verification?.status,
+      }]);
+
+      setProposal((current) => {
+        if (!current || current.id !== proposal.id) return current;
+        const nextFiles = current.files
+          .map((f, idx) => {
+            if (idx !== fileIndex) return f;
+            if (remainingHunks.length === 0) return null;
+            const headerPrefix = f.lines.filter((l) => l.startsWith('--- ') || l.startsWith('+++ '));
+            const nextLines = [
+              ...headerPrefix,
+              ...remainingHunks.flatMap((h) => [h.header, ...h.lines]),
+            ];
+            return { ...f, lines: nextLines };
+          })
+          .filter((f): f is DeveloperDiffFile => Boolean(f));
+
+        if (nextFiles.length === 0) {
+          return {
+            ...current,
+            state: 'completed',
+            lifecycleState: 'COMPLETED',
+            verification: data.verification || null,
+            debugTrace: {
+              stage: 'COMPLETED',
+              verificationStatus: data.verification?.status || 'PASS',
+            },
+          };
+        }
+        return {
+          ...current,
+          files: nextFiles,
+        };
+      });
+      onStatus(`Applied hunk ${matchedHunk.header} in ${targetFile.path}.`);
+    } catch (error) {
+      onError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const rejectProposalHunk = (targetFilePath: string, hunkIndex: number) => {
+    if (!proposal?.id || busy) return;
+    const normTarget = targetFilePath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+    const fileIndex = proposal.files.findIndex(
+      (f) => f.path.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '') === normTarget,
+    );
+    if (fileIndex < 0) return;
+    const targetFile = proposal.files[fileIndex];
+    const hunks = parseDiffHunks([targetFile]);
+    const remainingHunks = hunks.filter((h) => h.hunkIndex !== hunkIndex);
+
+    setProposal((current) => {
+      if (!current || current.id !== proposal.id) return current;
+      const nextFiles = current.files
+        .map((f, idx) => {
+          if (idx !== fileIndex) return f;
+          if (remainingHunks.length === 0) return null;
+          const headerPrefix = f.lines.filter((l) => l.startsWith('--- ') || l.startsWith('+++ '));
+          const nextLines = [
+            ...headerPrefix,
+            ...remainingHunks.flatMap((h) => [h.header, ...h.lines]),
+          ];
+          return { ...f, lines: nextLines };
+        })
+        .filter((f): f is DeveloperDiffFile => Boolean(f));
+
+      if (nextFiles.length === 0) {
+        return {
+          ...current,
+          files: [],
+          state: 'rejected',
+          lifecycleState: 'REJECTED',
+        };
+      }
+      return {
+        ...current,
+        files: nextFiles,
+      };
+    });
+    onStatus(`Rejected hunk in ${targetFile.path}.`);
+  };
+
   const undoProposal = async () => {
-    if (!proposal?.id || !window.electronAPI) return;
+    if (!proposal?.id) return;
+    if (!window.electronAPI) {
+      setBusy(true);
+      try {
+        const response = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/undo-proposal`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            proposalId: proposal.proposalId || proposal.id,
+            projectRoot: projectRootRef.current || projectRoot,
+            worktreePath: activeRun.worktreePath || undefined,
+          }),
+        });
+        const data = (await response.json().catch(() => ({}))) as { ok?: boolean; detail?: string; restoredFiles?: string[] };
+        if (!response.ok || !data.ok) {
+          throw new Error(data.detail || `Undo proposal failed (HTTP ${response.status}).`);
+        }
+        setProposal((current) => (current && current.id === proposal.id
+          ? {
+              ...current,
+              state: 'undone',
+              lifecycleState: 'UNDONE',
+              debugTrace: { stage: 'UNDONE', verificationStatus: 'REVERTED' },
+            }
+          : current));
+        onStatus(`Reverted ${data.restoredFiles?.join(', ') || 'applied changes'}.`);
+      } catch (error) {
+        onError(error instanceof Error ? error.message : String(error));
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     setBusy(true);
     try {
       const result = await window.electronAPI.undoDeveloperProposal(proposal.id);
@@ -3046,35 +4494,42 @@ export function useCodingAgentController({
   const clearPreferences = () => setPreferences([]);
 
   const clearMessages = () => {
-    workflowContinuationRef.current = null;
-    setWorkflowCanResume(false);
-    setProviderRecovery(null);
-    setClarificationAction(null);
-    if (proposal?.repairAvailable && proposal.id && window.electronAPI) {
-      void window.electronAPI.cancelDeveloperVerificationRepairChain(proposal.id).catch((error) => {
+    const targetKey = focusedRunKeyRef.current;
+    const targetRun = runsByProjectRef.current[targetKey];
+    if (targetRun?.proposal?.repairAvailable && targetRun.proposal.id && window.electronAPI) {
+      void window.electronAPI.cancelDeveloperVerificationRepairChain(targetRun.proposal.id).catch((error) => {
         onError(error instanceof Error ? error.message : String(error));
       });
     }
-    setMessages([]);
-    setInput('');
-    activeActivityExecutionRef.current = null;
-    setActivity([]);
     setProjectCandidates([]);
-    setConversationStates((previous) => [{
-      id: conversationId,
-      messages: messages.map(({ role, content }) => ({ role, content })),
-      updatedAt: new Date().toISOString(),
-      projectRoot,
-      pendingPlan: proposal?.runtime ? { ...proposal.runtime } : null,
-      appliedPatchLog,
-    }, ...previous.filter((session) => session.id !== conversationId)].slice(0, runtimeConfig.codingSession.maxSessions));
-    setConversationId(crypto.randomUUID());
-    setProposal(null);
-    streamingDiffMapRef.current.clear();
-    setStreamingDiffPreview(null);
-    setAutoRepairActive(false);
-    setAutoRepairChoice(false);
-    setPath('.');
+    if (targetRun) {
+      setConversationStates((previous) => [{
+        id: targetRun.conversationId,
+        messages: targetRun.messages.map(({ role, content }) => ({ role, content })),
+        updatedAt: new Date().toISOString(),
+        projectRoot: projectRootRef.current,
+        pendingPlan: targetRun.proposal?.runtime ? { ...targetRun.proposal.runtime } : null,
+        appliedPatchLog: targetRun.appliedPatchLog,
+      }, ...previous.filter((session) => session.id !== targetRun.conversationId)].slice(0, runtimeConfig.codingSession.maxSessions));
+    }
+    updateRun(targetKey, (curr) => ({
+      ...curr,
+      workflowContinuation: null,
+      workflowCanResume: false,
+      providerRecovery: null,
+      clarificationAction: null,
+      messages: [],
+      input: '',
+      activeRunId: null,
+      activity: [],
+      conversationId: crypto.randomUUID(),
+      proposal: null,
+      streamingDiffMap: {},
+      streamingDiffPreview: null,
+      autoRepairActive: false,
+      autoRepairChoice: false,
+      path: '.',
+    }), projectRootRef.current || undefined);
   };
 
   const compactConversation = useCallback(async () => {
@@ -3107,14 +4562,62 @@ export function useCodingAgentController({
     setMessages((previous) => previous.slice(0, keepCount));
   }, [messages.length]);
 
-  const cancelActiveRequest = () => {
-    const workflowAbortController = workflowAbortControllerRef.current;
+  const undoToMessage = useCallback(async (messageIndex: number, promptContent: string) => {
+    if (busy || streaming) return;
+    const keepCount = Math.max(0, Math.min(messages.length, Number(messageIndex) || 0));
+    const remaining = messages.slice(0, keepCount);
+    setMessages(remaining);
+    setInput(promptContent);
+    setClarificationAction(null);
+    setPendingPermissionPrompt(null);
+    setTeamworkState(null);
+    try {
+      await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/conversation/undo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectRoot: projectRoot || '',
+          conversationId,
+          turnIndex: keepCount,
+          messages: remaining.map(({ role, content }) => ({ role, content })),
+        }),
+      });
+    } catch {
+      // Keep local rewind intact if backend is temporarily unreachable
+    }
+  }, [busy, conversationId, messages, projectRoot, streaming]);
+
+  const rateMessage = useCallback(async (messageIndex: number, rating: 'up' | 'down') => {
+    const target = messages[messageIndex];
+    if (!target || target.role !== 'assistant') return;
+    const nextRating: 'up' | 'down' | null = target.feedback === rating ? null : rating;
+    setMessages((previous) => previous.map((msg, idx) => (idx === messageIndex ? { ...msg, feedback: nextRating } : msg)));
+    try {
+      await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/conversation/feedback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectRoot: projectRoot || '',
+          conversationId,
+          messageIndex,
+          requestId: target.requestId || '',
+          rating: nextRating,
+        }),
+      });
+    } catch {
+      // Keep local feedback state intact if backend is temporarily unreachable
+    }
+  }, [conversationId, messages, projectRoot]);
+
+  const cancelRunByProjectKey = useCallback((targetRunKey: string) => {
+    const targetRun = runsByProjectRef.current[targetRunKey];
+    const workflowAbortController = targetRun?.workflowAbortController || null;
     if (workflowAbortController && !window.electronAPI?.executeDeveloperWorkflow) {
       workflowAbortController.abort();
       onStatus('Cancellation requested for the browser desktop-broker workflow.');
       return;
     }
-    const workflowRequestId = activeWorkflowRequestRef.current;
+    const workflowRequestId = targetRun?.activeWorkflowRequestId || null;
     if (workflowRequestId && window.electronAPI?.cancelDeveloperWorkflow) {
       void window.electronAPI.cancelDeveloperWorkflow(workflowRequestId).then((accepted) => {
         onStatus(accepted
@@ -3125,10 +4628,118 @@ export function useCodingAgentController({
       });
       return;
     }
-    const requestId = activeActivityExecutionRef.current;
+    const requestId = targetRun?.activeRunId || null;
     if (!requestId || !transportRef.current?.cancel(requestId)) {
       onError('The active Coding request could not be cancelled because its transport is unavailable.');
     }
+  }, [onError, onStatus]);
+
+  const cancelActiveRequest = () => {
+    cancelRunByProjectKey(focusedRunKeyRef.current);
+  };
+
+  const setExecutionMode = useCallback((mode: 'local' | 'worktree') => {
+    updateFocusedRun((curr) => ({
+      ...curr,
+      executionMode: mode,
+    }));
+    setConversationStates((previous) => previous.map((s) => (
+      s.id === conversationId ? { ...s, executionMode: mode } : s
+    )));
+  }, [conversationId, updateFocusedRun]);
+
+  const removeActiveWorktree = useCallback(async () => {
+    const wtPath = activeRun.worktreePath;
+    const wtBranch = activeRun.worktreeBranch;
+    const baseRoot = projectRootRef.current || projectRoot;
+    if (!wtPath || !baseRoot) return;
+    const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/worktree/remove`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        projectRoot: baseRoot,
+        worktreePath: wtPath,
+        branch: wtBranch,
+        deleteBranch: true,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; detail?: string };
+    if (!res.ok || !data.ok) {
+      onError(data.detail || `Could not remove Git worktree (HTTP ${res.status}).`);
+      return;
+    }
+    updateFocusedRun((curr) => ({
+      ...curr,
+      executionMode: 'local',
+      worktreePath: undefined,
+      worktreeBranch: undefined,
+      statusMessage: `Removed worktree ${wtBranch || ''}`.trim(),
+    }));
+    setConversationStates((previous) => previous.map((s) => (
+      s.id === conversationId
+        ? { ...s, executionMode: 'local', worktreePath: undefined, worktreeBranch: undefined }
+        : s
+    )));
+  }, [activeRun.worktreeBranch, activeRun.worktreePath, conversationId, onError, projectRoot, updateFocusedRun]);
+
+  const mergeActiveWorktree = useCallback(async (options?: { squash?: boolean; removeAfterMerge?: boolean }) => {
+    const wtPath = activeRun.worktreePath;
+    const wtBranch = activeRun.worktreeBranch;
+    const baseRoot = projectRootRef.current || projectRoot;
+    if (!wtPath || !wtBranch || !baseRoot) {
+      return { ok: false, error: 'No active worktree to merge.' };
+    }
+    const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/worktree/merge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        projectRoot: baseRoot,
+        worktreePath: wtPath,
+        branch: wtBranch,
+        squash: Boolean(options?.squash),
+        removeAfterMerge: Boolean(options?.removeAfterMerge),
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      detail?: string;
+      error?: string;
+      conflicts?: string[];
+      sha?: string;
+      removed?: boolean;
+    };
+    if (!res.ok || !data.ok) {
+      const msg = data.error || data.detail || `Merge failed (HTTP ${res.status}).`;
+      onError(msg);
+      return { ok: false, error: msg, conflicts: data.conflicts };
+    }
+    if (data.removed) {
+      updateFocusedRun((curr) => ({
+        ...curr,
+        executionMode: 'local',
+        worktreePath: undefined,
+        worktreeBranch: undefined,
+        statusMessage: `Merged ${wtBranch} (${data.sha || 'HEAD'}) and removed worktree.`,
+      }));
+      setConversationStates((previous) => previous.map((s) => (
+        s.id === conversationId
+          ? { ...s, executionMode: 'local', worktreePath: undefined, worktreeBranch: undefined }
+          : s
+      )));
+    } else {
+      onStatus(`Merged ${wtBranch} into main repository (${data.sha || 'HEAD'}).`);
+    }
+    return { ok: true };
+  }, [activeRun.worktreeBranch, activeRun.worktreePath, conversationId, onError, onStatus, projectRoot, updateFocusedRun]);
+
+  const renameConversation = (targetId: string, nextTitle: string) => {
+    const trimmed = nextTitle.trim().slice(0, 60);
+    if (!trimmed) return;
+    setConversationStates((previous) => {
+      const next = previous.map((session) => (session.id === targetId ? { ...session, title: trimmed } : session));
+      writeCodingConversationStates(next);
+      return next;
+    });
   };
 
   const deleteConversation = (targetId: string) => {
@@ -3139,39 +4750,286 @@ export function useCodingAgentController({
     }
     setConversationStates((previous) => previous.filter((session) => session.id !== targetId));
     if (targetId !== conversationId) return;
-    setMessages([]);
-    setInput('');
-    activeActivityExecutionRef.current = null;
-    setActivity([]);
     setProjectCandidates([]);
-    setProposal(null);
-    streamingDiffMapRef.current.clear();
-    setStreamingDiffPreview(null);
-    setAppliedPatchLog([]);
-    setLastProvider(null);
-    setPath('.');
-    setConversationId(crypto.randomUUID());
+    updateFocusedRun((curr) => ({
+      ...curr,
+      messages: [],
+      input: '',
+      activeRunId: null,
+      activity: [],
+      proposal: null,
+      streamingDiffMap: {},
+      streamingDiffPreview: null,
+      appliedPatchLog: [],
+      lastProvider: null,
+      path: '.',
+      conversationId: crypto.randomUUID(),
+    }));
   };
 
-  const restoreHistory = (session: {
+  const restoreHistory = async (session: {
     id: string;
     messages: CodingMessage[];
     projectRoot?: string | null;
     appliedPatchLog?: CodingPatchRecord[];
     lastUsedProvider?: { id?: string; label?: string; model?: string; changedAt?: string } | null;
   }) => {
-    workflowContinuationRef.current = null;
-    setWorkflowCanResume(false);
-    setProviderRecovery(null);
-    const restored = session.messages.map((message) => ({ ...message, streaming: false }));
-    setMessages(restored);
-    setConversationId(session.id.replace(/^coding-/, '').split('-turn-')[0] || crypto.randomUUID());
     const conversationState = conversationStates.find((state) => state.id === session.id.replace(/-turn-\d+$/, ''));
-    setProjectRoot(conversationState?.projectRoot || session.projectRoot || null);
-    setAppliedPatchLog(conversationState?.appliedPatchLog || session.appliedPatchLog || []);
-    setLastProvider(conversationState?.lastUsedProvider || session.lastUsedProvider || null);
-    setInput('');
+    const nextProjectRoot = conversationState?.projectRoot || session.projectRoot || null;
+    switchingProjectRef.current = true;
+    try {
+      if (nextProjectRoot && !sameProjectRoot(nextProjectRoot, projectRootRef.current)) {
+        const isCachedOrAttached = Boolean(getGlobalProjectCacheEntry(nextProjectRoot)?.attachInfo)
+          || attachedProjectsRef.current.some((item) => sameProjectRoot(item, nextProjectRoot));
+        if (isCachedOrAttached) {
+          await switchProject(nextProjectRoot);
+        } else {
+          const attached = await attachProjectByPath(nextProjectRoot);
+          if (!attached) return;
+        }
+      }
+      const resolvedRoot = nextProjectRoot || projectRootRef.current;
+      const targetKey = projectRunKey(resolvedRoot);
+      const restored = session.messages.map((message) => ({ ...message, streaming: false }));
+      updateRun(targetKey, (curr) => ({
+        ...curr,
+        workflowContinuation: null,
+        workflowCanResume: false,
+        providerRecovery: null,
+        messages: restored,
+        conversationId: session.id.replace(/^coding-/, '').split('-turn-')[0] || crypto.randomUUID(),
+        appliedPatchLog: conversationState?.appliedPatchLog || session.appliedPatchLog || [],
+        lastProvider: conversationState?.lastUsedProvider || session.lastUsedProvider || null,
+        input: '',
+      }), resolvedRoot || undefined);
+    } finally {
+      switchingProjectRef.current = false;
+    }
   };
+
+  const switchProject = async (targetRoot: string) => {
+    const requestedRoot = canonicalProjectRoot(targetRoot || '');
+    if (!requestedRoot) return;
+    const cache = getGlobalProjectCacheEntry(requestedRoot);
+    const canonicalRoot = cache?.canonicalRoot || requestedRoot;
+    projectStateFetchedAtRef.current.delete(projectRunKey(canonicalRoot));
+    const hasCachedAttachment = Boolean(cache?.attachInfo);
+    const isAlreadyAttached = attachedProjectsRef.current.some((item) => sameProjectRoot(item, canonicalRoot));
+    setProjectRoot(canonicalRoot);
+    persistStoredProjectRoot(canonicalRoot);
+    setSavedProjects((previous) => upsertSavedCodingProject(previous, canonicalRoot, undefined, true));
+    if (hasCachedAttachment || isAlreadyAttached) {
+      setProjectLifecycleState('PROJECT_ATTACHED');
+      recordAttachedProject(canonicalRoot);
+      if (Array.isArray(cache?.directory)) {
+        updateRun(projectRunKey(canonicalRoot), (curr) => ({
+          ...curr,
+          directory: cache.directory || curr.directory,
+        }), canonicalRoot);
+      }
+      activateProjectConversationThread(canonicalRoot, false);
+      if (!isGlobalProjectCacheFresh(cache)) {
+        void warmProjectCache(canonicalRoot).catch((error) => {
+          onError(`Project cache refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      }
+      return;
+    }
+
+    switchingProjectRef.current = true;
+    try {
+      const attached = await attachProjectByPath(canonicalRoot);
+      if (!attached) return;
+      const resolvedRoot = projectRootRef.current || canonicalRoot;
+      setSavedProjects((previous) => upsertSavedCodingProject(previous, resolvedRoot, undefined, true));
+      const targetRun = runsByProjectRef.current[projectRunKey(resolvedRoot)];
+      if (!targetRun || targetRun.messages.length === 0) {
+        activateProjectConversationThread(resolvedRoot, false);
+      }
+    } finally {
+      switchingProjectRef.current = false;
+    }
+  };
+
+  const startNewConversationInProject = async (targetRoot?: string) => {
+    const rootToUse = targetRoot || projectRootRef.current;
+    const targetKey = projectRunKey(rootToUse);
+    const targetRun = runsByProjectRef.current[targetKey];
+    if (targetRun?.busy || targetRun?.streaming) return;
+    switchingProjectRef.current = true;
+    try {
+      if (targetRoot && !sameProjectRoot(targetRoot, projectRootRef.current)) {
+        const attached = await attachProjectByPath(targetRoot);
+        if (!attached) return;
+      }
+      updateRun(targetKey, (curr) => ({
+        ...curr,
+        workflowContinuation: null,
+        workflowCanResume: false,
+        providerRecovery: null,
+        clarificationAction: null,
+        messages: [],
+        input: '',
+        activeRunId: null,
+        activity: [],
+        conversationId: crypto.randomUUID(),
+        proposal: null,
+        streamingDiffMap: {},
+        streamingDiffPreview: null,
+        autoRepairActive: false,
+        autoRepairChoice: false,
+        path: '.',
+      }), rootToUse || undefined);
+    } finally {
+      switchingProjectRef.current = false;
+    }
+  };
+
+  const removeSavedProject = async (targetRoot: string) => {
+    if (!targetRoot) return;
+    const targetKey = projectRunKey(targetRoot);
+    const targetRun = runsByProjectRef.current[targetKey];
+    if (targetRun?.busy || targetRun?.streaming) return;
+
+    const activeProjectRemoved = sameProjectRoot(targetRoot, projectRootRef.current);
+    const remainingProjects = removeSavedCodingProject(savedProjects, targetRoot);
+    const removedConversationIds = new Set(
+      conversationStatesRef.current
+        .filter((state) => sameProjectRoot(state.projectRoot, targetRoot))
+        .map((state) => state.id),
+    );
+    const remainingConversations = conversationStatesRef.current.filter(
+      (state) => !sameProjectRoot(state.projectRoot, targetRoot),
+    );
+    evictGlobalProjectCache(targetRoot);
+    warmedProjectCacheKeysRef.current.delete(targetKey);
+    projectStateFetchedAtRef.current.delete(targetKey);
+    window.dispatchEvent(new CustomEvent('coding:project-removing', { detail: { projectRoot: targetRoot } }));
+    setSavedProjects(remainingProjects);
+    if (!writeSavedCodingProjects(remainingProjects)) {
+      onError('The removed project could not be saved because browser storage is full or unavailable.');
+    }
+    setConversationStates(remainingConversations);
+    if (!writeCodingConversationStates(remainingConversations)) {
+      onError('Removed project conversations could not be purged because browser storage is full or unavailable.');
+    }
+    setAttachedProjects((previous) => previous.filter((root) => !sameProjectRoot(root, targetRoot)));
+    removedConversationIds.forEach((id) => lastSavedRunSignatureRef.current.delete(id));
+
+    const nextMap = { ...runsByProjectRef.current };
+    if (nextMap[targetKey]) {
+      delete nextMap[targetKey];
+      runsByProjectRef.current = nextMap;
+      setRunsByProject(nextMap);
+    }
+    const removalMessage = `Removed '${extractProjectName(targetRoot)}' from workspace and cache.`;
+    if (activeProjectRemoved) {
+      const nextProject = remainingProjects[0];
+      if (nextProject) {
+        void switchProject(nextProject.root);
+        updateRun(projectRunKey(nextProject.root), (curr) => ({
+          ...curr,
+          statusMessage: removalMessage,
+          errorMessage: '',
+        }), nextProject.root);
+      } else {
+        const nextRun = createEmptyRunEntry('', undefined);
+        const resetRuns = { ...nextMap, [UNASSIGNED_PROJECT_KEY]: nextRun };
+        runsByProjectRef.current = resetRuns;
+        setRunsByProject(resetRuns);
+        setProjectRoot(null);
+        setProjectLifecycleState('NO_PROJECT');
+        setBrokerStatus('unknown');
+        setProjectCandidates([]);
+        persistStoredProjectRoot(null);
+        clearAppState('coding-active-session-v1');
+      }
+    }
+    setGlobalStatusMessage(removalMessage);
+    if (!activeProjectRemoved) {
+      onStatus(removalMessage);
+    }
+
+    void codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/project-remove`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectRoot: targetRoot }),
+    })
+      .then(async (response) => {
+        if (!response.ok) {
+          const payload = await response.json().catch(() => ({}));
+          throw new Error(formatErrorMessage(payload, `Project removal returned HTTP ${response.status}.`));
+        }
+      })
+      .catch((error) => {
+        onError(error instanceof Error ? error.message : String(error));
+      });
+  };
+
+  const addProject = async (targetPath: string): Promise<{ ok: boolean; error?: string }> => {
+    const cleanPath = canonicalProjectRoot(String(targetPath || '').trim().replace(/^["']|["']$/g, '').trim());
+    if (!cleanPath) return { ok: false };
+    const existingProject = savedProjects.find(
+      (project) => getProjectCacheKey(project.root) === getProjectCacheKey(cleanPath),
+    );
+    if (existingProject) {
+      await switchProject(existingProject.root);
+      onStatus(`Project '${existingProject.name}' is already added in your workspace — switched to it.`);
+      return { ok: true };
+    }
+    switchingProjectRef.current = true;
+    try {
+      const attached = await attachProjectByPath(cleanPath);
+      if (!attached) {
+        return { ok: false, error: lastAttachmentErrorRef.current || undefined };
+      }
+      const resolvedRoot = projectRootRef.current || cleanPath;
+      const resolvedKey = projectRunKey(resolvedRoot);
+      const existing = runsByProjectRef.current[resolvedKey];
+      if (!existing || existing.messages.length === 0) {
+        activateProjectConversationThread(resolvedRoot, true);
+      }
+      return { ok: true };
+    } finally {
+      switchingProjectRef.current = false;
+    }
+  };
+
+  useEffect(() => {
+    if (!projectStateSynced) return;
+    const activeRoot = projectRootRef.current || readStoredProjectRoot();
+    const projectsToWarm = savedProjects
+      .filter((project) => {
+        const key = getProjectCacheKey(project.root);
+        if (!key || warmedProjectCacheKeysRef.current.has(key) || isGlobalProjectCacheFresh(getGlobalProjectCacheEntry(project.root))) {
+          return false;
+        }
+        warmedProjectCacheKeysRef.current.add(key);
+        return true;
+      })
+      .sort((left, right) => {
+        if (activeRoot && sameProjectRoot(left.root, activeRoot)) return 1;
+        if (activeRoot && sameProjectRoot(right.root, activeRoot)) return -1;
+        return left.lastUsedAt.localeCompare(right.lastUsedAt);
+      });
+    for (const project of projectsToWarm) {
+      void warmProjectCache(project.root).catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        updateRun(projectRunKey(project.root), (current) => ({
+          ...current,
+          errorMessage: `Project pre-warm failed: ${message}`,
+        }), project.root);
+      });
+    }
+  }, [projectStateSynced, savedProjects, updateRun, warmProjectCache]);
+
+  const reorderProjects = useCallback((fromIndex: number, toIndex: number) => {
+    setSavedProjects((previous) => reorderSavedCodingProjects(previous, fromIndex, toIndex));
+  }, []);
+
+  const moveProject = useCallback((projectIdOrRoot: string, direction: 'up' | 'down') => {
+    setSavedProjects((previous) => moveSavedCodingProject(previous, projectIdOrRoot, direction));
+  }, []);
 
   const taskStatus = proposal?.runtime?.taskState?.toLowerCase()
     || proposal?.state
@@ -3231,19 +5089,20 @@ export function useCodingAgentController({
     if (!autoRepairActive || busy || streaming || !proposal?.id) return;
     if (proposal.state === 'approved' && proposal.autoRepairEnabled) {
       const action = `apply:${proposal.id}`;
-      if (autoRepairActionRef.current === action) return;
-      autoRepairActionRef.current = action;
+      if (activeRun.autoRepairAction === action) return;
+      updateFocusedRun((curr) => ({ ...curr, autoRepairAction: action }));
       void applyProposalRef.current(proposal);
       return;
     }
     if (proposal.state === 'failed' && proposal.verification?.status === 'CODE_FAILURE'
       && proposal.repairAvailable) {
       const action = `repair:${proposal.id}`;
-      if (autoRepairActionRef.current === action) return;
-      autoRepairActionRef.current = action;
+      if (activeRun.autoRepairAction === action) return;
+      updateFocusedRun((curr) => ({ ...curr, autoRepairAction: action }));
       void requestVerificationRepairRef.current();
     }
   }, [
+    activeRun.autoRepairAction,
     autoRepairActive,
     busy,
     streaming,
@@ -3253,6 +5112,7 @@ export function useCodingAgentController({
     proposal?.autoRepairEnabled,
     proposal?.repairAvailable,
     proposal?.verification?.status,
+    updateFocusedRun,
   ]);
 
   const executeWorkflow = async (userRequest: string, options?: { autoRepairEnabled?: boolean; maxRepairAttempts?: number }) => {
@@ -3260,7 +5120,7 @@ export function useCodingAgentController({
     return sendMessage(userRequest);
   };
   const continueWorkflow = () => {
-    const continuation = workflowContinuationRef.current;
+    const continuation = runsByProjectRef.current[focusedRunKeyRef.current]?.workflowContinuation;
     if (!continuation || busy || streaming) return;
     void sendMessage(continuation.request, 0, undefined, continuation.token);
   };
@@ -3284,18 +5144,211 @@ export function useCodingAgentController({
     void sendMessage(request, 0, undefined, undefined, false, resolution);
   };
 
+  const approveTeamworkRun = useCallback((runId: string, integrityMode: TeamworkIntegrityMode) => {
+    const sent = transportRef.current?.sendTeamworkDecision({ runId, approved: true, integrityMode });
+    if (!sent) {
+      onError('Could not approve teamwork run because the Coding Agent transport is disconnected.');
+    }
+  }, [onError]);
+
+  const cancelTeamworkRun = useCallback((runId: string) => {
+    const sent = transportRef.current?.sendTeamworkDecision({ runId, approved: false });
+    if (!sent) {
+      onError('Could not cancel teamwork run because the Coding Agent transport is disconnected.');
+    }
+  }, [onError]);
+
+  const dismissTeamworkRun = useCallback(() => {
+    setTeamworkState(null);
+  }, [setTeamworkState]);
+
+  const projectRunStates = useMemo<Record<string, CodingProjectRunStatus>>(() => {
+    const attachedSet = new Set(attachedProjects.map((item) => projectRunKey(item)));
+    const result: Record<string, CodingProjectRunStatus> = {};
+    for (const [key, entry] of Object.entries(runsByProject)) {
+      const proposalAwaitingApproval = entry.proposal?.state === 'awaiting_approval'
+        || entry.proposal?.lifecycleState === 'AWAITING_APPROVAL'
+        || entry.proposal?.lifecycleState === 'WAITING_FOR_APPROVAL';
+      const teamworkAwaitingApproval = entry.teamworkState?.status === 'awaiting_approval';
+      const teamworkRunning = entry.teamworkState?.status === 'running' || entry.teamworkState?.status === 'executing';
+      result[key] = {
+        projectRoot: entry.projectRoot,
+        conversationId: entry.conversationId,
+        streaming: Boolean(entry.streaming || teamworkRunning),
+        busy: Boolean(entry.busy),
+        activeRunId: entry.activeRunId,
+        needsApproval: Boolean(entry.pendingPermissionPrompt || proposalAwaitingApproval || teamworkAwaitingApproval),
+        attached: attachedSet.has(key) || (Boolean(entry.projectRoot) && sameProjectRoot(entry.projectRoot, projectRoot)),
+        statusMessage: entry.statusMessage,
+        errorMessage: entry.errorMessage,
+      };
+    }
+    for (const attachedRoot of attachedProjects) {
+      const key = projectRunKey(attachedRoot);
+      if (!result[key]) {
+        result[key] = {
+          projectRoot: attachedRoot,
+          conversationId: '',
+          streaming: false,
+          busy: false,
+          activeRunId: null,
+          needsApproval: false,
+          attached: true,
+          statusMessage: '',
+          errorMessage: '',
+        };
+      }
+    }
+    return result;
+  }, [attachedProjects, projectRoot, runsByProject]);
+
+  const inboxTasks = useMemo<CodingInboxTaskItem[]>(() => {
+    const byConversationId = new Map<string, CodingInboxTaskItem>();
+
+    const deriveRunStatus = (run: ProjectRunEntry): CodingTaskLifecycleStatus => {
+      if (run.pendingPermissionPrompt || run.browserBrokerApproval || Boolean(run.clarificationAction)) {
+        return 'needs_approval';
+      }
+      if (run.proposal?.state === 'awaiting_approval' || run.proposal?.state === 'approved') {
+        return 'ready_for_review';
+      }
+      if (run.streaming || run.busy || run.workflowExecutionInProgress) {
+        return 'running';
+      }
+      if (run.errorMessage || run.proposal?.state === 'failed') {
+        return 'failed';
+      }
+      return 'completed';
+    };
+
+    const projectNameFor = (root: string): string => {
+      if (!root) return 'General';
+      const saved = savedProjects.find((p) => sameProjectRoot(p.root, root));
+      if (saved?.name) return saved.name;
+      const parts = root.replace(/\\/g, '/').split('/').filter(Boolean);
+      return parts[parts.length - 1] || root;
+    };
+
+    for (const [runKey, run] of Object.entries(runsByProject)) {
+      const hasContent = run.messages.length > 0 || run.streaming || run.busy || Boolean(run.proposal);
+      if (!hasContent) continue;
+      const matchedConv = conversationStates.find((c) => c.id === run.conversationId);
+      const firstUserMsg = run.messages.find((m) => m.role === 'user')?.content || '';
+      const title = matchedConv?.title || (firstUserMsg ? formatAntigravityTaskTitle(firstUserMsg) : 'Active Coding Task');
+      const changedFiles = run.proposal?.files?.length
+        ? run.proposal.files.map(summarizeDiffFileChanges)
+        : ([...run.messages].reverse().find((m) => Array.isArray(m.changedFiles) && m.changedFiles.length > 0)?.changedFiles || []);
+      const diffTotals = changedFiles.reduce(
+        (acc, item) => ({ additions: acc.additions + (item.additions || 0), deletions: acc.deletions + (item.deletions || 0) }),
+        { additions: 0, deletions: 0 },
+      );
+      const latestAct = run.activity.length > 0 ? run.activity[run.activity.length - 1] : null;
+      const latestActivityLabel = run.errorMessage
+        || (latestAct && 'action' in latestAct ? `${latestAct.action.tool}: ${latestAct.action.target || ''}`.trim() : '')
+        || run.statusMessage
+        || (run.streaming ? 'Running…' : 'Updated');
+      const lastMsgTime = run.messages[run.messages.length - 1]?.createdAt || matchedConv?.updatedAt || new Date().toISOString();
+
+      byConversationId.set(run.conversationId, {
+        id: run.conversationId,
+        conversationId: run.conversationId,
+        runKey,
+        projectRoot: run.projectRoot || '',
+        projectName: projectNameFor(run.projectRoot || ''),
+        title,
+        status: deriveRunStatus(run),
+        worktreePath: run.worktreePath,
+        worktreeBranch: run.worktreeBranch,
+        diffTotals,
+        latestActivityLabel,
+        updatedAt: lastMsgTime,
+        isLiveRun: true,
+      });
+    }
+
+    for (const conv of conversationStates) {
+      if (byConversationId.has(conv.id) || conv.messages.length === 0) continue;
+      const root = conv.projectRoot || '';
+      const changedFiles = [...conv.messages].reverse().find((m) => Array.isArray(m.changedFiles) && m.changedFiles.length > 0)?.changedFiles || [];
+      const diffTotals = conv.diffTotals || changedFiles.reduce(
+        (acc, item) => ({ additions: acc.additions + (item.additions || 0), deletions: acc.deletions + (item.deletions || 0) }),
+        { additions: 0, deletions: 0 },
+      );
+      byConversationId.set(conv.id, {
+        id: conv.id,
+        conversationId: conv.id,
+        runKey: root ? projectRunKey(root) : UNASSIGNED_PROJECT_KEY,
+        projectRoot: root,
+        projectName: projectNameFor(root),
+        title: conv.title || 'Coding Task',
+        status: conv.lifecycleStatus || 'completed',
+        worktreePath: conv.worktreePath,
+        worktreeBranch: conv.worktreeBranch,
+        diffTotals,
+        latestActivityLabel: conv.latestActivityLabel || (conv.appliedPatchLog?.length ? `Applied ${conv.appliedPatchLog.length} patch(es)` : 'Completed'),
+        updatedAt: conv.updatedAt,
+        isLiveRun: false,
+      });
+    }
+
+    const orderWeight: Record<CodingTaskLifecycleStatus, number> = {
+      needs_approval: 0,
+      running: 1,
+      ready_for_review: 2,
+      failed: 3,
+      completed: 4,
+    };
+    return Array.from(byConversationId.values()).sort((a, b) => {
+      const wDiff = orderWeight[a.status] - orderWeight[b.status];
+      if (wDiff !== 0) return wDiff;
+      return b.updatedAt.localeCompare(a.updatedAt);
+    });
+  }, [conversationStates, runsByProject, savedProjects]);
+
+  const inboxUnreadCount = useMemo(
+    () => inboxTasks.filter((t) => t.status === 'needs_approval' || t.status === 'ready_for_review').length,
+    [inboxTasks],
+  );
+
+  const focusInboxTask = useCallback(async (task: CodingInboxTaskItem) => {
+    if (task.projectRoot && !sameProjectRoot(projectRootRef.current, task.projectRoot)) {
+      await switchProject(task.projectRoot);
+    }
+    const existingConv = conversationStatesRef.current.find((c) => c.id === task.conversationId);
+    if (existingConv) {
+      restoreHistory(existingConv);
+    }
+  }, [restoreHistory, switchProject]);
+
   return {
     workspace: {
       messages, input, projectRoot, projectStatus: projectLifecycleState, projectCandidates,
+      attachedProjects, projectRunStates,
       clarificationAction,
       onChooseWorkspaceResolution: chooseWorkspaceResolution,
+      teamworkState,
+      onApproveTeamwork: approveTeamworkRun,
+      onCancelTeamwork: cancelTeamworkRun,
+      onDismissTeamwork: dismissTeamworkRun,
+      pendingPermissionPrompt: pendingPermissionPrompt
+        ? {
+            requestId: pendingPermissionPrompt.requestId,
+            command: pendingPermissionPrompt.command,
+            commandPrefix: pendingPermissionPrompt.commandPrefix,
+            tier: pendingPermissionPrompt.tier,
+            sandboxMode: pendingPermissionPrompt.sandboxMode || 'APPCONTAINER_JOB_CONTAINED',
+            reason: pendingPermissionPrompt.reason,
+            permissionRequest: pendingPermissionPrompt.permissionRequest || null,
+          }
+        : null,
+      onRespondPermissionPrompt: respondToPermissionPrompt,
       executionSettings, brokerStatus,
       onExecutionSettingsChange: updateExecutionSettings,
       onSynchronizeBroker: () => void synchronizeBrokerProject(),
       onSelectCandidate: (candidate: string) => void attachProjectByPath(candidate),
       onAttachProjectByPath: (targetPath: string) => void attachProjectByPath(targetPath),
       directory, path, filePath, fileContent, searchQuery, searchResults,
-      proposal, streamingDiffPreview, autoRepairChoice, deleteConfirmed, activity, busy, streaming, errorMessage, statusMessage, taskStatus,
+      proposal, streamingDiffPreview, autoRepairChoice, deleteConfirmed, activity, busy, attachingProjectRoot, streaming, errorMessage, statusMessage, taskStatus,
       workflowCanResume,
       providerRecovery,
       onResumeProviderTask: continueAfterProviderRecovery,
@@ -3315,16 +5368,41 @@ export function useCodingAgentController({
       onSubmitInlineDiffProposal: (targetFilePath: string, rawDiff: string, summary?: string) =>
         submitInlineDiffProposal(targetFilePath, rawDiff, summary),
       onUndoProposal: () => void undoProposal(),
+      onAcceptHunk: (targetFilePath: string, hunkIndex: number) => acceptProposalHunk(targetFilePath, hunkIndex),
+      onRejectHunk: rejectProposalHunk,
       onRequestRepair: requestVerificationRepair,
       onCancelRepair: cancelVerificationRepairChain,
       onCancelRequest: cancelActiveRequest,
-      onSendMessage: () => void sendMessage(), onClearMessages: clearMessages,
+      onSendMessage: (attachments?: CodingImageAttachment[]) => void sendMessage(undefined, 0, undefined, undefined, false, undefined, attachments), onClearMessages: clearMessages,
       onCompactConversation: () => void compactConversation(),
       onRestoreCheckpointTurn: restoreCheckpointTurn,
+      onUndoToMessage: (messageIndex: number, promptContent: string) => { void undoToMessage(messageIndex, promptContent); },
+      onRateMessage: (messageIndex: number, rating: 'up' | 'down') => { void rateMessage(messageIndex, rating); },
       onExecuteWorkflow: (userRequest: string, options?: { autoRepairEnabled?: boolean; maxRepairAttempts?: number }) => executeWorkflow(userRequest, options),
       onContinueWorkflow: continueWorkflow,
       conversations: conversationStates, activeConversationId: conversationId, appliedPatchLog,
+      savedProjects,
+      authorizedBrowserRoots,
+      devBrowserAccess,
+      onAddProject: (targetPath: string) => addProject(targetPath),
+      onSwitchProject: (targetRoot: string) => { void switchProject(targetRoot); },
+      onRemoveSavedProject: (targetRoot: string) => { void removeSavedProject(targetRoot); },
+      onReorderProjects: reorderProjects,
+      onMoveProject: moveProject,
+      onStartNewConversationInProject: (targetRoot?: string) => { void startNewConversationInProject(targetRoot); },
       onRestoreConversation: restoreHistory, onDeleteConversation: deleteConversation,
+      onRenameConversation: renameConversation,
+      isGitRepo: Boolean(projectRoot && isGitRepoByRoot[projectRunKey(projectRoot)]),
+      executionMode: activeRun.executionMode,
+      worktreePath: activeRun.worktreePath,
+      worktreeBranch: activeRun.worktreeBranch,
+      onSetExecutionMode: setExecutionMode,
+      onRemoveWorktree: () => { void removeActiveWorktree(); },
+      onMergeWorktree: mergeActiveWorktree,
+      inboxTasks,
+      inboxUnreadCount,
+      onFocusInboxTask: (task: CodingInboxTaskItem) => { void focusInboxTask(task); },
+      onCancelRunByProjectKey: cancelRunByProjectKey,
       codingPreferences: preferences, onToggleCodingPreference: togglePreference,
       onResetCodingPreferences: clearPreferences,
     },

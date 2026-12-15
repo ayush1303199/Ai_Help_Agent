@@ -93,6 +93,11 @@ const {
 } = require('./coding-pipeline/projectProcessIsolation.cjs');
 const { verifyLiveSupervisorProcessIsolation, executeWithSupervisor } = require('./coding-pipeline/windowsSandboxProviderAdapter.cjs');
 const {
+  TEAMWORK_INTEGRITY_MODES,
+  createTeamworkFileOwnershipGuard,
+  evaluateTeamworkAuditorGate,
+} = require('./coding-pipeline/teamworkContract.cjs');
+const {
   INTENT_CATEGORIES,
   PROCESSING_LEVELS,
   classifyTaskIntent,
@@ -5075,12 +5080,22 @@ async function executeAutonomousCodingWorkflowStage({
   genericIntent: inputGenericIntent = null,
   executionGrant = null,
   autoAuthorizeAttachedProject = false,
+  sandboxPreset = 'DEFAULT',
+  permissionPolicy = null,
+  teamworkMode = false,
+  teamworkWorkerId = null,
+  teamworkOwnedFiles = null,
+  teamworkIntegrityMode = 'strict',
+  teamworkOwnershipGuard = null,
 }, continuation = null) {
   if (!sessionId || ownerWebContentsId === undefined) {
     throw new Error('Developer session ownership is required.');
   }
   const root = await fs.realpath(inputRoot);
   const owner = { sessionId, ownerWebContentsId };
+  if (teamworkMode && teamworkOwnershipGuard && teamworkWorkerId && Array.isArray(teamworkOwnedFiles)) {
+    teamworkOwnershipGuard.claim(teamworkWorkerId, teamworkOwnedFiles);
+  }
   if (isCancelled()) {
     return {
       outcome: 'CANCELLED',
@@ -7166,6 +7181,46 @@ function generateConversationalResponse(userRequest, contextMessages = []) {
     ) {
       try {
         const { verifyLiveSupervisorProcessIsolation, executeWithSupervisor } = require('./coding-pipeline/windowsSandboxProviderAdapter.cjs');
+const {
+  TEAMWORK_INTEGRITY_MODES,
+  createTeamworkFileOwnershipGuard,
+  evaluateTeamworkAuditorGate,
+} = require('./coding-pipeline/teamworkContract.cjs');
+        const { evaluatePermission, isSensitivePath } = require('./coding-pipeline/permissionEngine.cjs');
+        const cmd = String(plan?.fullCommandString || '').trim();
+        const cmdTokens = cmd.split(/\s+/).map((t) => t.replace(/^["']|["']$/g, '')).filter(Boolean);
+        const sensitiveTokens = cmdTokens.filter((token) => isSensitivePath(token));
+        const perm = evaluatePermission({
+          command: cmd,
+          requestedReadPaths: [
+            ...sensitiveTokens,
+            ...(Array.isArray(permissionPolicy?.requestedReadPaths) ? permissionPolicy.requestedReadPaths : []),
+          ],
+          requestedWritePaths: Array.isArray(permissionPolicy?.requestedWritePaths) ? permissionPolicy.requestedWritePaths : [],
+          requestedNetworkDestinations: Array.isArray(permissionPolicy?.requestedNetworkDestinations)
+            ? permissionPolicy.requestedNetworkDestinations
+            : [],
+          executionMode: permissionPolicy?.executionMode || (typeof sandboxPreset === 'string' && sandboxPreset ? sandboxPreset : 'DEFAULT'),
+          policy: {
+            workspaceRoot: root,
+            ...(permissionPolicy?.policy && typeof permissionPolicy.policy === 'object' ? permissionPolicy.policy : {}),
+          },
+          denyRules: Array.isArray(permissionPolicy?.denyRules) ? permissionPolicy.denyRules : [],
+          allowRules: Array.isArray(permissionPolicy?.allowRules) ? permissionPolicy.allowRules : [],
+          askRules: Array.isArray(permissionPolicy?.askRules) ? permissionPolicy.askRules : [],
+        });
+        if (perm.decision === 'DENY' || (perm.decision === 'ASK' && !hasExecutionApproval)) {
+          execResult = {
+            ...execResult,
+            ok: false,
+            executionBlocked: true,
+            gate: 'PERMISSION_POLICY_GATE',
+            decision: perm.decision,
+            permissionRequest: perm.permissionRequest || null,
+            reason: `Sandbox permission policy blocked execution (${perm.reason}).`,
+            hostFallback: 'ZERO',
+          };
+        } else {
         const isolation = await verifyLiveSupervisorProcessIsolation({
           workspaceRoot: root,
           timeoutMs: 3000,
@@ -7173,7 +7228,6 @@ function generateConversationalResponse(userRequest, contextMessages = []) {
           userApproved: hasExecutionApproval,
         });
         if (isolation?.verified && isolation.client) {
-          const cmd = String(plan?.fullCommandString || '').trim();
           const isPersistent = operation === BUILD_OPERATIONS.START;
           execResult = await executeWithSupervisor({
             supervisor: isolation.client,
@@ -7195,6 +7249,7 @@ function generateConversationalResponse(userRequest, contextMessages = []) {
             ...execResult,
             reason: `Windows supervisor unavailable: ${isolation.reason}`,
           };
+        }
         }
       } catch (winErr) {
         if (winErr && winErr.message) {
@@ -7251,10 +7306,14 @@ function generateConversationalResponse(userRequest, contextMessages = []) {
         blockers: [execResult.reason || 'Process isolation is unverified.'],
       });
       taskPlan.engineeringReport = report;
-      advanceConversationTurn(turn.turnId, 'failed', owner, { phase: 'build_execution_blocked', reason: execResult.reason });
+      const isPermissionAsk = execResult.gate === 'PERMISSION_POLICY_GATE' && execResult.decision === 'ASK';
+      advanceConversationTurn(turn.turnId, isPermissionAsk ? 'awaiting_approval' : 'failed', owner, {
+        phase: isPermissionAsk ? 'permission_approval_required' : 'build_execution_blocked',
+        reason: execResult.reason,
+      });
       return {
-        outcome: 'BLOCKED',
-        phase: 'BUILD_EXECUTION_GATE',
+        outcome: isPermissionAsk ? 'AWAITING_APPROVAL' : 'BLOCKED',
+        phase: isPermissionAsk ? 'PERMISSION_POLICY_GATE' : 'BUILD_EXECUTION_GATE',
         turnId: turn.turnId,
         taskPlan,
         buildPlan: plan,
@@ -7262,13 +7321,17 @@ function generateConversationalResponse(userRequest, contextMessages = []) {
         diagnosis,
         engineeringReport: report,
         executionBlocked: true,
+        permissionApprovalRequired: isPermissionAsk,
+        permissionRequest: execResult.permissionRequest || null,
+        command: plan.fullCommandString,
+        hostFallback: 'ZERO',
         reason: execResult.reason,
         message: execResult.reason || 'Process isolation is unverified.',
         filesModified: [],
         codeApplied: false,
         codeVerified: false,
         workflowReceipt: buildWorkflowReceipt({
-          outcome: 'BLOCKED',
+          outcome: isPermissionAsk ? 'AWAITING_APPROVAL' : 'BLOCKED',
           stagesCompleted: ['UNDERSTAND', 'DISCOVER', 'BUILD_PLAN'],
         }),
       };
@@ -11780,4 +11843,7 @@ module.exports = {
   evaluateProjectTestReadiness,
   evaluateApplicationRuntimeEvidence,
   projectProcessSupervisorStatus,
+  TEAMWORK_INTEGRITY_MODES,
+  createTeamworkFileOwnershipGuard,
+  evaluateTeamworkAuditorGate,
 };

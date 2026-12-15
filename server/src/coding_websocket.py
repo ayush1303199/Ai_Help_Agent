@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import difflib
 import errno
 import hashlib
 import hmac
@@ -13,9 +14,11 @@ import os
 import re
 import secrets
 import stat
+import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -28,6 +31,7 @@ from coding_provider import (
     classify_coding_provider_exception,
     clear_coding_provider_quota_block,
     complete_coding_model,
+    pop_coding_failover_note,
 )
 from backend_config import (
     CODING_CONVERSATION_CHARS,
@@ -39,6 +43,18 @@ from backend_config import (
     CODING_TOOL_RESULT_CHARS,
     CODING_TOOL_ROUNDS,
     CODING_TOOL_WAIT_TIMEOUT_SECONDS,
+)
+from browser_verifier import verify_in_browser as _verify_in_browser_impl
+from symbol_index import build_codebase_context as _build_codebase_context
+from mcp_runtime import (
+    load_mcp_config as _load_mcp_config,
+    list_enabled_mcp_tools as _list_enabled_mcp_tools,
+    build_mcp_tools_context as _build_mcp_tools_context,
+    call_mcp_tool as _call_mcp_tool_impl,
+)
+from project_memory import (
+    load_project_memory_context as _load_project_memory_context,
+    append_project_memory_fact as _append_project_memory_fact,
 )
 PROJECT_ARCHITECTURE_QUESTION_PATTERN = re.compile(
     r"\b(?:which|what|identify|tell\s+me|show\s+me)\b.{0,60}\b"
@@ -55,6 +71,7 @@ from coding_intelligence import (
     UNIVERSAL_SEARCH_ROUTER,
     UNIVERSAL_DB_ENGINE,
     UNIVERSAL_EVENT_STREAM,
+    AgentSkillsManager,
     ScopedRulesManager,
     SecretProtector,
     DatabaseTargetRegistry,
@@ -87,6 +104,11 @@ from coding_intelligence import (
     SubagentCoordinator,
     UNIVERSAL_SUBAGENT_COORDINATOR,
 )
+from teamwork_orchestrator import (
+    is_teamwork_command,
+    start_teamwork_phase1,
+    execute_teamwork_phase2,
+)
 
 _MAX_DATABASE_WORKERS = 4
 _database_workers: Dict[str, Dict[str, Any]] = {}
@@ -108,7 +130,7 @@ def _proposal_prompt_instruction(retry: bool = False) -> str:
         "'copy these snippets into a new project'. When the attached workspace is empty or a new project/feature "
         "is requested, you MUST emit a Git unified diff creating the structured modular files using '--- /dev/null' "
         "and '+++ b/<repo-relative-path>'. "
-        "if a safe change cannot be supported. Use the exact repo-relative path and original lines from the "
+        "Use the exact repo-relative path and original lines from the "
         "read evidence. For an addition request, return NO_CHANGES only when the inspected source already "
         "implements the requested behavior or the evidence shows why adding it would be unsafe; do not use "
         "NO_CHANGES merely because the feature is small, generic, or has no current call sites. "
@@ -758,14 +780,98 @@ CODING_TOOLS = [
         "type": "function",
         "function": {
             "name": "edit_file",
-            "description": "Propose an atomic edit or replacement to a file in the project. Stages the proposed diff for proposal contract validation and user approval before application.",
+            "description": "Apply a targeted edit to an existing file in the attached project root using exact target text replacement.",
             "parameters": {
                 "type": "object",
                 "required": ["relativePath"],
                 "properties": {
                     "relativePath": {"type": "string", "description": "Project-relative file path to edit."},
-                    "target": {"type": "string", "description": "Exact text or block to replace."},
+                    "target": {"type": "string", "description": "Exact existing text or block to replace (omit or pass empty string to prepend)."},
                     "replacement": {"type": "string", "description": "New replacement content."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Write or update a file within the attached project root.",
+            "parameters": {
+                "type": "object",
+                "required": ["relativePath", "content"],
+                "properties": {
+                    "relativePath": {"type": "string", "description": "Project-relative file path to write."},
+                    "content": {"type": "string", "description": "Full file content to write."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "load_skill",
+            "description": "Load the full SKILL.md instructions for an available workspace or global skill by name.",
+            "parameters": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": {"type": "string", "description": "Exact skill name from the available skills list."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "verify_in_browser",
+            "description": "Verify a localhost web UI (http://localhost:* or http://127.0.0.1:*) in headless Chromium, capturing console errors, HTTP >= 400 responses, visible text excerpt, and optional screenshot.",
+            "parameters": {
+                "type": "object",
+                "required": ["url"],
+                "properties": {
+                    "url": {"type": "string", "description": "Localhost URL to verify (http://localhost:* or http://127.0.0.1:*)."},
+                    "actions": {
+                        "type": "array",
+                        "description": "Optional UI steps (click, fill, wait_for_selector, press) to run after navigation.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {"type": "string", "enum": ["click", "fill", "wait_for_selector", "press"]},
+                                "selector": {"type": "string"},
+                                "value": {"type": "string"},
+                                "key": {"type": "string"},
+                            },
+                            "required": ["type", "selector"],
+                        },
+                    },
+                    "capture_screenshot": {"type": "boolean", "description": "Whether to save a temporary PNG screenshot artifact."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_project_memory",
+            "description": "Save a concise 1-line verified project fact (dev/test command, port number, convention, or gotcha) to .agents/memory.md without secrets.",
+            "parameters": {
+                "type": "object",
+                "required": ["section", "fact"],
+                "properties": {
+                    "section": {
+                        "type": "string",
+                        "enum": ["Commands & Ports", "Architecture & Conventions", "Known Gotchas"],
+                        "description": "Target memory section.",
+                    },
+                    "fact": {
+                        "type": "string",
+                        "description": "Concise 1-line fact (no API keys, tokens, or secrets).",
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -1207,6 +1313,8 @@ TOOL_ALIASES: Dict[str, str] = {
     "type_info": "get_type_info",
     "edit_file": "edit_file",
     "propose_edit": "edit_file",
+    "write_file": "write_file",
+    "create_file": "write_file",
     "delegate_subagent": "delegate_subagent",
     "subagent": "delegate_subagent",
     "delegate": "delegate_subagent",
@@ -1215,6 +1323,8 @@ TOOL_ALIASES: Dict[str, str] = {
     "swarm": "parallel_swarm",
     "run_swarm": "parallel_swarm",
     "verify_browser_route": "verify_browser_route",
+    "verify_in_browser": "verify_in_browser",
+    "save_project_memory": "save_project_memory",
     "browser_verify": "verify_browser_route",
     "check_route": "verify_browser_route",
     "inspect_browser": "verify_browser_route",
@@ -2091,6 +2201,126 @@ def understand_human_request(
     }
 
 
+def _classify_coding_loop_mode(
+    raw_request: str,
+    selected_intent: str,
+    proposal_required: bool,
+    force_workspace_command_tool: bool = False,
+) -> str:
+    req = str(raw_request or "").strip()
+    intent_upper = str(selected_intent or "").upper()
+    explicit_read_only = bool(re.search(
+        r"\b(?:describe|explain|summarize|summary|overview|review|audit|find\s+bugs|how\s+does|what\s+(?:is|does|are)|list\s+(?:the\s+)?files|analyze|analyse|inspect|tell\s+me\s+about|walk\s+through)\b",
+        req,
+        re.I,
+    ))
+    explicit_run = bool(re.search(
+        r"\b(?:run|start|launch|boot|serve|install|build|test|pytest|npm\s+(?:install|start|run|test)|pip\s+install|chalao|chalu)\b",
+        req,
+        re.I,
+    ))
+    explicit_edit = bool(re.search(
+        r"\b(?:fix|add|update|refactor|implement|create|edit|modify|write|change|remove|delete|rename|patch)\b",
+        req,
+        re.I,
+    ))
+    if explicit_read_only and not explicit_run and not explicit_edit and not proposal_required:
+        return "READ_ONLY"
+    if force_workspace_command_tool or intent_upper in {
+        "RUN_PROJECT",
+        "ENVIRONMENT_SETUP",
+        "DEPENDENCY_MANAGEMENT",
+        "TEST_FAILURE",
+        "BUILD_FAILURE",
+    }:
+        return "RUN_COMMAND"
+    if explicit_run and not explicit_read_only:
+        return "RUN_COMMAND"
+    if proposal_required or intent_upper in {"BUG_FIX", "PERFORMANCE_FIX", "REFACTOR", "FEATURE_REQUEST"}:
+        return "EDIT_AND_VERIFY"
+    if explicit_edit and not explicit_read_only:
+        return "EDIT_AND_VERIFY"
+    return "READ_ONLY"
+
+
+def _normalized_tool_cache_key(name: str, arguments: Any) -> str:
+    canonical = TOOL_ALIASES.get(str(name or ""), str(name or ""))
+    args = arguments if isinstance(arguments, dict) else {}
+    if canonical == "list_directory":
+        raw_dir = str(args.get("relativePath") or args.get("path") or args.get("directory") or args.get("dir") or ".").strip()
+        norm_dir = raw_dir.lstrip("./\\").rstrip("/\\") or "."
+        norm_args: Any = {"relativePath": norm_dir}
+    elif canonical == "read_file":
+        raw_file = str(args.get("relativePath") or args.get("filePath") or args.get("path") or args.get("file") or "").strip().lstrip("./\\")
+        norm_args = {"relativePath": raw_file}
+        if args.get("startLine") is not None:
+            norm_args["startLine"] = args.get("startLine")
+        if args.get("endLine") is not None:
+            norm_args["endLine"] = args.get("endLine")
+    elif canonical == "search_code":
+        raw_query = " ".join(str(args.get("query") or args.get("pattern") or args.get("q") or args.get("term") or "").strip().lower().split())
+        norm_args = {"query": raw_query}
+    else:
+        norm_args = args
+    return json.dumps(
+        {"name": canonical, "arguments": norm_args},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _format_round_activity_message(calls: List[Any], thought_text: str) -> str:
+    clean_thought = str(thought_text or "").strip()
+    generic_thoughts = {
+        "inspecting project evidence.",
+        "inspecting workspace files.",
+        "exploring repository.",
+        "exploring directory.",
+    }
+    labels: List[str] = []
+    for call in calls[:3]:
+        fn = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        raw_name = str(fn.get("name") or "")
+        canonical = TOOL_ALIASES.get(raw_name, raw_name)
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            args = {}
+        if not isinstance(args, dict):
+            args = {}
+        target = str(
+            args.get("relativePath")
+            or args.get("filePath")
+            or args.get("path")
+            or args.get("file_path")
+            or args.get("directory")
+            or args.get("dir")
+            or args.get("file")
+            or ""
+        ).strip()
+        if canonical == "list_directory":
+            labels.append(f"Listed directory ({target or '.'})")
+        elif canonical in ("read_file", "repo_browser.read_file", "repo_browser.open_file"):
+            labels.append(f"Read {target or 'file'}")
+        elif canonical in ("search_code", "grep_search"):
+            q = str(args.get("query") or args.get("pattern") or args.get("q") or args.get("term") or "").strip()
+            labels.append(f'Searched for "{q}"' if q else "Searched codebase")
+        elif canonical in ("edit_file", "write_file"):
+            labels.append(f"Edited {target or 'file'}")
+        elif canonical == "execute_workspace_commands":
+            labels.append("Running workspace commands")
+        else:
+            labels.append(f"Running {canonical or 'tool'}")
+    if labels:
+        return ", ".join(labels)
+    if clean_thought and clean_thought.lower() not in generic_thoughts:
+        return clean_thought[:2000]
+    return "Inspecting workspace files."
+
+
 def classify_task_intent(request: str, history: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     req = EngineeringCommandNormalizer.normalize(request.strip())
     understanding = understand_human_request(req, history)
@@ -2194,7 +2424,7 @@ def classify_task_intent(request: str, history: Optional[List[Dict[str, Any]]] =
     elif re.search(r"\b(?:500|404|error|exception|buge?s?|issue|kabhi\s+kabhi|fail|crash(?:es|ed|ing)?|wrong|incorrect)\b", req, re.I) and not re.search(r"\b(?:fix|repair|resolve|banao)\b", req, re.I):
         intent = TaskIntent.BUG_INVESTIGATION
         proposal_required = False
-    elif re.search(r"\b(?:samjhao|samjha\s+do|kaise\s+kaam\s+karta\s+hai|kya\s+karta\s+hai|explain|describe|what\s+(?:does|do|is|are)|how\s+(?:does|do|is|can\s+i)|why\s+(?:does|do|is)|where\s+(?:does|do|is|are)|overview|walkthrough)\b", req, re.I):
+    elif re.search(r"\b(?:samjhao|samjha\s+do|kaise\s+kaam\s+karta\s+hai|kya\s+karta\s+hai|explain|describe|what\s+(?:does|do|is|are)|how\s+(?:does|do|is|can\s+i)|why\s+(?:does|do|is)|where\s+(?:does|do|is|are)|overview|walkthrough)\b", req, re.I) and not _requires_proposal(req):
         intent = TaskIntent.QUESTION
         proposal_required = False
     elif re.search(r"\b(?:che[ck]{1,2}(?:\s+karo)?|inspect(?:\s+karo)?|dekh\s+ke\s+batao|batao\s+kya)\b", req, re.I):
@@ -3724,18 +3954,69 @@ def detect_evidence_contradictions(session_data: Dict[str, Any]) -> List[Dict[st
 
 CODING_TASK_STORE = TaskSessionStore()
 
-_backend_project_state_path = Path(
-    os.getenv(
-        "AI_CODING_PROJECT_STATE_PATH",
-        Path.home() / ".ai-help-agent" / "coding-project-state.json",
+_configured_project_state_path = os.getenv("AI_CODING_PROJECT_STATE_PATH", "").strip()
+if _configured_project_state_path:
+    _backend_project_state_path = Path(_configured_project_state_path)
+else:
+    _local_app_data = os.getenv("LOCALAPPDATA", "").strip()
+    _coding_state_dir = (
+        Path(_local_app_data) / "AiHelpAgent" / "coding-state"
+        if _local_app_data
+        else Path.home() / ".ai-help-agent" / "coding-state"
     )
-)
+    _backend_project_state_path = _coding_state_dir / "coding-project-state.json"
 
 _active_backend_project: Dict[str, Any] = {
     "projectRoot": None,
     "status": "PROJECT_NOT_ATTACHED",
     "updatedAt": 0,
 }
+
+_attached_backend_projects: Dict[str, Dict[str, Any]] = {}
+_attached_backend_projects_lock = threading.RLock()
+_backend_project_state_lock = threading.RLock()
+_GLOBAL_PROJECT_STATE_CACHE: Dict[str, Dict[str, Any]] = {}
+_GLOBAL_PROJECT_STATE_CACHE_LOCK = threading.RLock()
+
+
+def _normalize_backend_project_key(project_root: str) -> str:
+    return os.path.normcase(os.path.abspath(os.path.normpath(str(project_root))))
+
+
+def get_cached_project_state(project_root: str) -> Optional[Dict[str, Any]]:
+    if not project_root:
+        return None
+    key = _normalize_backend_project_key(project_root).casefold()
+    with _GLOBAL_PROJECT_STATE_CACHE_LOCK:
+        cached = _GLOBAL_PROJECT_STATE_CACHE.get(key)
+        return copy.deepcopy(cached) if isinstance(cached, dict) else None
+
+
+def cache_project_state(project_root: str, state: Dict[str, Any]) -> None:
+    if not project_root:
+        return
+    key = _normalize_backend_project_key(project_root).casefold()
+    with _GLOBAL_PROJECT_STATE_CACHE_LOCK:
+        current = _GLOBAL_PROJECT_STATE_CACHE.get(key, {})
+        updated = copy.deepcopy(current)
+        updated.update(copy.deepcopy(state))
+        _GLOBAL_PROJECT_STATE_CACHE[key] = updated
+
+
+def get_attached_backend_projects() -> List[str]:
+    roots: List[str] = []
+    with _attached_backend_projects_lock:
+        entries = list(_attached_backend_projects.items())
+    for key, entry in entries:
+        root = entry.get("projectRoot")
+        if not isinstance(root, str) or not root.strip():
+            continue
+        try:
+            if os.path.isdir(root):
+                roots.append(root)
+        except OSError:
+            continue
+    return roots
 
 
 def _restore_backend_project_state() -> None:
@@ -3760,29 +4041,80 @@ def _restore_backend_project_state() -> None:
             _active_backend_project["status"] = (
                 "PROJECT_ATTACHED" if stat.S_ISDIR(project_stat.st_mode) else "PROJECT_MISSING"
             )
+            if _active_backend_project["status"] == "PROJECT_ATTACHED":
+                with _attached_backend_projects_lock:
+                    _attached_backend_projects[_normalize_backend_project_key(root)] = {
+                        "projectRoot": root,
+                        "status": "PROJECT_ATTACHED",
+                        "updatedAt": _active_backend_project["updatedAt"],
+                    }
+                cache_project_state(root, {
+                    "projectRoot": root,
+                    "status": "PROJECT_ATTACHED",
+                    "attached": True,
+                    "updatedAt": _active_backend_project["updatedAt"],
+                })
     except FileNotFoundError:
         return
     except (OSError, json.JSONDecodeError, TypeError, ValueError) as error:
         logger.warning("Persisted Coding project state could not be restored: %s", type(error).__name__)
 
 
-def _persist_backend_project_state() -> None:
+def _clear_windows_readonly_hidden_attributes(path: Path) -> None:
+    if not path.exists():
+        return
     try:
-        _backend_project_state_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = _backend_project_state_path.with_name(
-            f"{_backend_project_state_path.name}.{os.getpid()}.tmp"
-        )
-        temporary_path.write_text(
-            json.dumps({
-                "projectRoot": _active_backend_project.get("projectRoot"),
-                "updatedAt": _active_backend_project.get("updatedAt", 0),
-                "authorizationSource": "trusted_local_application",
-            }),
-            encoding="utf-8",
-        )
-        os.replace(temporary_path, _backend_project_state_path)
-    except OSError as error:
-        logger.warning("Coding project state could not be persisted: %s", type(error).__name__)
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            FILE_ATTRIBUTE_READONLY = 0x01
+            FILE_ATTRIBUTE_HIDDEN = 0x02
+            attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))
+            if attrs != -1 and (attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN)):
+                ctypes.windll.kernel32.SetFileAttributesW(
+                    str(path),
+                    attrs & ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN),
+                )
+        except Exception:
+            pass
+
+
+def _persist_backend_project_state() -> None:
+    payload = {
+        "projectRoot": _active_backend_project.get("projectRoot"),
+        "updatedAt": _active_backend_project.get("updatedAt", 0),
+        "authorizationSource": "trusted_local_application",
+    }
+    with _backend_project_state_lock:
+        try:
+            _backend_project_state_path.parent.mkdir(parents=True, exist_ok=True)
+            serialized = json.dumps(payload, ensure_ascii=False)
+            try:
+                existing_text = _backend_project_state_path.read_text(encoding="utf-8")
+                if existing_text == serialized:
+                    return
+                existing_payload = json.loads(existing_text)
+                if (
+                    isinstance(existing_payload, dict)
+                    and existing_payload.get("projectRoot") == payload.get("projectRoot")
+                    and existing_payload.get("authorizationSource") == payload.get("authorizationSource")
+                ):
+                    return
+            except (FileNotFoundError, json.JSONDecodeError, OSError):
+                pass
+            temporary_path = _backend_project_state_path.with_name(
+                f".tmp.{os.getpid()}.{uuid.uuid4().hex}"
+            )
+            temporary_path.write_text(serialized, encoding="utf-8")
+            _clear_windows_readonly_hidden_attributes(_backend_project_state_path)
+            _clear_windows_readonly_hidden_attributes(temporary_path)
+            os.replace(temporary_path, _backend_project_state_path)
+        except OSError as error:
+            logger.warning("Coding project state could not be persisted: %s", type(error).__name__)
 
 
 _restore_backend_project_state()
@@ -3822,34 +4154,56 @@ def clear_coding_request_context(request_id: str) -> None:
 
 
 def get_backend_project_state() -> Dict[str, Any]:
-    root = _active_backend_project.get("projectRoot")
-    status = _active_backend_project.get("status", "PROJECT_NOT_ATTACHED")
-    if root:
-        try:
-            project_stat = os.stat(root)
-        except OSError as error:
-            status = (
-                "PROJECT_MISSING"
-                if error.errno in {errno.ENOENT, errno.ENOTDIR}
-                else "PROJECT_INACCESSIBLE"
-            )
-            _active_backend_project["status"] = status
-        else:
-            if not stat.S_ISDIR(project_stat.st_mode):
-                status = "PROJECT_MISSING"
+    with _backend_project_state_lock:
+        root = _active_backend_project.get("projectRoot")
+        status = _active_backend_project.get("status", "PROJECT_NOT_ATTACHED")
+        if root:
+            try:
+                project_stat = os.stat(root)
+            except OSError as error:
+                status = (
+                    "PROJECT_MISSING"
+                    if error.errno in {errno.ENOENT, errno.ENOTDIR}
+                    else "PROJECT_INACCESSIBLE"
+                )
                 _active_backend_project["status"] = status
-    return {
-        "projectRoot": root,
-        "status": status,
-        "attached": status == "PROJECT_ATTACHED",
-        "updatedAt": _active_backend_project.get("updatedAt", 0),
-    }
+            else:
+                if not stat.S_ISDIR(project_stat.st_mode):
+                    status = "PROJECT_MISSING"
+                    _active_backend_project["status"] = status
+        return {
+            "projectRoot": root,
+            "status": status,
+            "attached": status == "PROJECT_ATTACHED",
+            "updatedAt": _active_backend_project.get("updatedAt", 0),
+            "attachedProjects": get_attached_backend_projects(),
+        }
 
 
 def set_backend_project_state(project_root: Any) -> Dict[str, Any]:
+    with _backend_project_state_lock:
+        return _set_backend_project_state_unlocked(project_root)
+
+
+def _set_backend_project_state_unlocked(project_root: Any) -> Dict[str, Any]:
     if isinstance(project_root, dict):
         project_root = project_root.get("projectRoot")
     if project_root and isinstance(project_root, str):
+        cached = get_cached_project_state(project_root)
+        if cached and cached.get("status") == "PROJECT_ATTACHED" and cached.get("projectRoot"):
+            _active_backend_project["projectRoot"] = cached["projectRoot"]
+            _active_backend_project["status"] = "PROJECT_ATTACHED"
+            _active_backend_project["updatedAt"] = cached.get(
+                "updatedAt", _active_backend_project.get("updatedAt", 0)
+            )
+            with _attached_backend_projects_lock:
+                _attached_backend_projects[_normalize_backend_project_key(cached["projectRoot"])] = {
+                    "projectRoot": cached["projectRoot"],
+                    "status": "PROJECT_ATTACHED",
+                    "updatedAt": _active_backend_project["updatedAt"],
+                }
+            _persist_backend_project_state()
+            return get_backend_project_state()
         try:
             project_stat = os.stat(project_root)
         except OSError as error:
@@ -3863,6 +4217,12 @@ def set_backend_project_state(project_root: Any) -> Dict[str, Any]:
             if stat.S_ISDIR(project_stat.st_mode):
                 _active_backend_project["projectRoot"] = project_root
                 _active_backend_project["status"] = "PROJECT_ATTACHED"
+                with _attached_backend_projects_lock:
+                    _attached_backend_projects[_normalize_backend_project_key(project_root)] = {
+                        "projectRoot": project_root,
+                        "status": "PROJECT_ATTACHED",
+                        "updatedAt": time.time(),
+                    }
             else:
                 _active_backend_project["projectRoot"] = project_root
                 _active_backend_project["status"] = "PROJECT_MISSING"
@@ -3874,15 +4234,113 @@ def set_backend_project_state(project_root: Any) -> Dict[str, Any]:
     else:
         _active_backend_project["projectRoot"] = None
         _active_backend_project["status"] = "PROJECT_DETACHED"
+        with _attached_backend_projects_lock:
+            _attached_backend_projects.clear()
+        with _GLOBAL_PROJECT_STATE_CACHE_LOCK:
+            _GLOBAL_PROJECT_STATE_CACHE.clear()
     _active_backend_project["updatedAt"] = time.time()
     if _active_backend_project.get("projectRoot"):
         _persist_backend_project_state()
     else:
         try:
+            _clear_windows_readonly_hidden_attributes(_backend_project_state_path)
             _backend_project_state_path.unlink(missing_ok=True)
         except OSError as error:
             logger.warning("Cleared Coding project state could not be removed: %s", type(error).__name__)
-    return get_backend_project_state()
+    state = get_backend_project_state()
+    if state.get("attached") and state.get("projectRoot"):
+        cache_project_state(str(state["projectRoot"]), state)
+    return state
+
+
+def remove_backend_project_state(project_root: str) -> Dict[str, Any]:
+    target_key = _normalize_backend_project_key(project_root).casefold()
+    with _backend_project_state_lock:
+        with _GLOBAL_PROJECT_STATE_CACHE_LOCK:
+            _GLOBAL_PROJECT_STATE_CACHE.pop(target_key, None)
+
+        with _attached_backend_projects_lock:
+            for key, entry in list(_attached_backend_projects.items()):
+                root = entry.get("projectRoot")
+                if isinstance(root, str) and _normalize_backend_project_key(root).casefold() == target_key:
+                    _attached_backend_projects.pop(key, None)
+            remaining = [
+                entry.get("projectRoot")
+                for entry in _attached_backend_projects.values()
+                if isinstance(entry.get("projectRoot"), str) and os.path.isdir(entry["projectRoot"])
+            ]
+
+        active_root = _active_backend_project.get("projectRoot")
+        active_was_removed = (
+            isinstance(active_root, str)
+            and _normalize_backend_project_key(active_root).casefold() == target_key
+        )
+        if active_was_removed:
+            active_root = remaining[-1] if remaining else None
+            _active_backend_project["projectRoot"] = active_root
+            _active_backend_project["status"] = "PROJECT_ATTACHED" if active_root else "PROJECT_DETACHED"
+            _active_backend_project["updatedAt"] = time.time()
+            if active_root:
+                cache_project_state(active_root, {
+                    "projectRoot": active_root,
+                    "status": "PROJECT_ATTACHED",
+                    "attached": True,
+                    "updatedAt": _active_backend_project["updatedAt"],
+                })
+
+        persisted_root = None
+        try:
+            stored = json.loads(_backend_project_state_path.read_text(encoding="utf-8"))
+            if isinstance(stored, dict):
+                persisted_root = stored.get("projectRoot")
+        except FileNotFoundError:
+            pass
+        except (OSError, json.JSONDecodeError):
+            logger.warning("Persisted Coding project state could not be read during removal.")
+
+        persisted_was_removed = (
+            isinstance(persisted_root, str)
+            and _normalize_backend_project_key(persisted_root).casefold() == target_key
+        )
+        if active_was_removed or persisted_was_removed:
+            if active_root:
+                _persist_backend_project_state()
+                try:
+                    stored = json.loads(_backend_project_state_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as error:
+                    raise OSError("The remaining Coding project state could not be persisted.") from error
+                if not isinstance(stored, dict) or stored.get("projectRoot") != active_root:
+                    raise OSError("The remaining Coding project state could not be persisted.")
+            else:
+                try:
+                    _clear_windows_readonly_hidden_attributes(_backend_project_state_path)
+                    _backend_project_state_path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as error:
+                    raise OSError("The removed Coding project state could not be cleared.") from error
+        return get_backend_project_state()
+
+
+def detach_backend_project(project_root: Optional[str] = None) -> Dict[str, Any]:
+    if not project_root or not isinstance(project_root, str):
+        return set_backend_project_state(None)
+    target_key = _normalize_backend_project_key(project_root)
+    with _backend_project_state_lock:
+        with _attached_backend_projects_lock:
+            for key, entry in list(_attached_backend_projects.items()):
+                root = entry.get("projectRoot")
+                if isinstance(root, str) and _normalize_backend_project_key(root) == target_key:
+                    _attached_backend_projects.pop(key, None)
+            remaining = [
+                entry.get("projectRoot")
+                for entry in _attached_backend_projects.values()
+                if isinstance(entry.get("projectRoot"), str) and os.path.isdir(entry["projectRoot"])
+            ]
+        current_active = _active_backend_project.get("projectRoot")
+        if current_active and _normalize_backend_project_key(current_active) == target_key:
+            return _set_backend_project_state_unlocked(remaining[-1] if remaining else None)
+        return get_backend_project_state()
 
 
 
@@ -5480,6 +5938,10 @@ def _resume_semantic_task(
         "messageCount": (current_task.get("conversationContext") or {}).get("messageCount", 0),
     }
     resumed.setdefault("workingMemory", {})["currentRequest"] = resumed["currentRequest"]
+    if prior_task.get("turnIntent"):
+        resumed["turnIntent"] = prior_task["turnIntent"]
+    if prior_task.get("originalObjective"):
+        resumed["originalObjective"] = prior_task["originalObjective"]
     resumed["status"] = "UNDERSTANDING"
     resumed.setdefault("timestamps", {})["completedAt"] = None
     resumed["timestamps"]["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -6817,11 +7279,168 @@ def _proposal_response_shape(content: str) -> Dict[str, Any]:
     }
 
 
+def _reconcile_unified_diff_with_disk(
+    diff_text: str,
+    files_read: List[Dict[str, Any]],
+    project_root: Optional[str],
+) -> str:
+    sources: Dict[str, str] = {
+        str(item.get("path") or "").lstrip("./\\"): str(item.get("content") or "")
+        for item in files_read
+        if isinstance(item, dict) and item.get("path")
+    }
+    lines = diff_text.splitlines()
+    rebuilt_sections: List[str] = []
+    i = 0
+    while i < len(lines):
+        if lines[i].startswith("--- ") and i + 1 < len(lines) and lines[i + 1].startswith("+++ "):
+            from_header = lines[i][4:].strip()
+            to_header = lines[i + 1][4:].strip()
+            rel = (to_header[2:] if to_header.startswith("b/") else to_header).lstrip("./\\")
+            if rel == "/dev/null":
+                rel = (from_header[2:] if from_header.startswith("a/") else from_header).lstrip("./\\")
+            i += 2
+            hunks: List[List[str]] = []
+            loose_body: List[str] = []
+            while i < len(lines) and not (lines[i].startswith("--- ") and i + 1 < len(lines) and lines[i + 1].startswith("+++ ")):
+                if lines[i].startswith("@@"):
+                    cur_hunk: List[str] = [lines[i]]
+                    i += 1
+                    while i < len(lines) and not lines[i].startswith("@@") and not (lines[i].startswith("--- ") and i + 1 < len(lines) and lines[i + 1].startswith("+++ ")):
+                        cur_hunk.append(lines[i])
+                        i += 1
+                    hunks.append(cur_hunk)
+                else:
+                    if lines[i].startswith(("+", "-", " ")):
+                        loose_body.append(lines[i])
+                    i += 1
+            if not hunks and loose_body:
+                hunks.append(["@@ -1,0 +1,1 @@", *loose_body])
+            src_text = sources.get(rel)
+            if src_text is None and project_root:
+                try:
+                    p = (Path(project_root).resolve() / rel).resolve()
+                    if (p == Path(project_root).resolve() or Path(project_root).resolve() in p.parents) and p.is_file():
+                        src_text = p.read_text(encoding="utf-8", errors="replace")
+                except Exception:
+                    src_text = None
+            if src_text is None or from_header == "/dev/null" or to_header == "/dev/null" or not hunks:
+                rebuilt_sections.append(f"--- {from_header}\n+++ {to_header}\n" + "\n".join("\n".join(h) for h in hunks))
+                continue
+            old_lines = src_text.replace("\r\n", "\n").splitlines(keepends=True)
+            working = list(old_lines)
+            offset = 0
+            for hunk in hunks:
+                m = re.match(r"^@@\s+-(\d+)(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@", hunk[0])
+                hint_idx = max(0, (int(m.group(1)) - 1) + offset) if m else 0
+                body = [l for l in hunk[1:] if not l.startswith("\\")]
+                old_nonempty = [l[1:] for l in body if l.startswith((" ", "-")) and l[1:].strip()]
+                new_body_lines = [l for l in body if l.startswith((" ", "+"))]
+                anchor_idx = None
+                if old_nonempty:
+                    first_anchor = old_nonempty[0]
+                    for probe in range(max(0, hint_idx - 5), len(working)):
+                        if working[probe].rstrip("\n") == first_anchor:
+                            anchor_idx = probe
+                            break
+                elif not [l for l in body if l.startswith("-")]:
+                    anchor_idx = max(0, min(hint_idx, len(working)))
+                if anchor_idx is None:
+                    return diff_text
+                removed_texts = [l[1:] for l in body if l.startswith("-")]
+                span_end = anchor_idx
+                if old_nonempty:
+                    matched = 0
+                    while span_end < len(working) and matched < len(old_nonempty):
+                        if working[span_end].rstrip("\n") == old_nonempty[matched]:
+                            matched += 1
+                        span_end += 1
+                repl: List[str] = []
+                w_pos = anchor_idx
+                for b_line in body:
+                    tag, txt = b_line[:1], b_line[1:]
+                    if tag == "+":
+                        repl.append(txt + "\n")
+                    elif tag == " ":
+                        while w_pos < span_end and working[w_pos].rstrip("\n") != txt and working[w_pos].strip() == "":
+                            repl.append(working[w_pos])
+                            w_pos += 1
+                        if w_pos < span_end and working[w_pos].rstrip("\n") == txt:
+                            repl.append(working[w_pos])
+                            w_pos += 1
+                        else:
+                            repl.append(txt + "\n")
+                    elif tag == "-":
+                        while w_pos < span_end and working[w_pos].rstrip("\n") != txt and working[w_pos].strip() == "":
+                            repl.append(working[w_pos])
+                            w_pos += 1
+                        if w_pos < span_end and working[w_pos].rstrip("\n") == txt:
+                            w_pos += 1
+                if not old_nonempty and not removed_texts and body:
+                    repl = [l[1:] + "\n" for l in new_body_lines]
+                    span_end = anchor_idx
+                working = working[:anchor_idx] + repl + working[span_end:]
+                offset += len(repl) - (span_end - anchor_idx)
+            reconciled = "".join(difflib.unified_diff(
+                old_lines,
+                working,
+                fromfile=f"a/{rel}",
+                tofile=f"b/{rel}",
+            ))
+            rebuilt_sections.append(reconciled.rstrip("\n") if reconciled.strip() else f"--- {from_header}\n+++ {to_header}\n" + "\n".join("\n".join(h) for h in hunks))
+        else:
+            i += 1
+    return "\n".join(rebuilt_sections).strip() if rebuilt_sections else diff_text
+
+
 def _is_unified_diff_response(content: str) -> bool:
     if re.fullmatch(r"\s*NO_CHANGES\s*", content, re.IGNORECASE):
         return True
     shape = _proposal_response_shape(content)
     return shape["validDiffShape"]
+
+
+def _slim_tool_result_for_model(name: str, result: Any) -> Any:
+    if not isinstance(result, dict):
+        return result
+    data = result.get("data")
+    if name in ("list_directory", "repo_browser.list_directory") and isinstance(data, list):
+        slim_entries = []
+        for entry in data:
+            if isinstance(entry, dict):
+                slim_entries.append({
+                    "name": entry.get("name"),
+                    "type": "dir" if entry.get("type") == "directory" else "file",
+                })
+            else:
+                slim_entries.append(entry)
+        return {**result, "data": slim_entries}
+    if name in ("read_file", "repo_browser.read_file", "repo_browser.open_file") and isinstance(data, dict):
+        slim_data = {
+            "path": data.get("path"),
+            "lineRange": data.get("lineRange"),
+            "content": data.get("content"),
+        }
+        return {**result, "data": slim_data}
+    return result
+
+
+def _prune_superseded_tool_messages(
+    conversation: List[Dict[str, Any]],
+    tool_name: str,
+    target_path: str,
+) -> None:
+    if tool_name not in ("list_directory", "repo_browser.list_directory", "read_file", "repo_browser.read_file", "repo_browser.open_file"):
+        return
+    norm_target = str(target_path or "").strip().lstrip("./\\")
+    for msg in conversation:
+        if not isinstance(msg, dict) or msg.get("role") != "tool" or msg.get("name") != tool_name:
+            continue
+        raw_content = str(msg.get("content") or "")
+        if len(raw_content) <= 120:
+            continue
+        if norm_target and norm_target in raw_content:
+            msg["content"] = '{"superseded":true}'
 
 
 def _serialize_coding_tool_result(result: Any, terms: Optional[Set[str]] = None) -> str:
@@ -6831,6 +7450,13 @@ def _serialize_coding_tool_result(result: Any, terms: Optional[Set[str]] = None)
         return serialized
 
     data = safe_result.get("data") if isinstance(safe_result, dict) else None
+    if (
+        isinstance(data, dict)
+        and isinstance(data.get("content"), str)
+        and len(data["content"].splitlines()) <= 300
+        and len(serialized) <= 24000
+    ):
+        return serialized
     if isinstance(data, dict):
         content = data.get("content")
         if isinstance(content, str):
@@ -7472,6 +8098,9 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
             normalized_args["target"] = arguments["target"][:50000]
         if isinstance(arguments.get("replacement"), str):
             normalized_args["replacement"] = arguments["replacement"][:50000]
+    elif canonical_name == "load_skill":
+        raw_skill = arguments.get("name") or arguments.get("skill") or ""
+        normalized_args["name"] = str(raw_skill).strip()[:120]
     elif canonical_name == "get_file_outline":
         raw_path = arguments.get("filePath") or arguments.get("relativePath") or arguments.get("path") or ""
         normalized_args["filePath"] = str(raw_path).strip()[:CODING_MAX_PATH_CHARS]
@@ -7496,6 +8125,15 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
             "tasks": normalized_tasks,
             **({"goal": str(arguments.get("goal") or "").strip()[:400]} if arguments.get("goal") else {}),
         }
+    elif canonical_name == "save_project_memory":
+        normalized_args["section"] = str(arguments.get("section") or "Commands & Ports").strip()[:80]
+        normalized_args["fact"] = str(arguments.get("fact") or "").strip()[:300]
+    elif canonical_name == "verify_in_browser":
+        normalized_args["url"] = str(arguments.get("url") or "").strip()[:CODING_MAX_PATH_CHARS]
+        if isinstance(arguments.get("actions"), list):
+            normalized_args["actions"] = arguments["actions"][:12]
+        if isinstance(arguments.get("capture_screenshot"), bool):
+            normalized_args["capture_screenshot"] = arguments["capture_screenshot"]
     elif canonical_name in ("verify_browser_route", "browser_interact"):
         if isinstance(arguments.get("port"), int) and not isinstance(arguments.get("port"), bool):
             normalized_args["port"] = arguments["port"]
@@ -7600,6 +8238,41 @@ async def _send(send_json, payload: Dict[str, Any]) -> None:
     await send_json(payload)
 
 
+async def _with_coding_heartbeat(
+    send_json: Any,
+    request_id: str,
+    awaitable: Any,
+    status: str = "generating",
+    interval: float = 3.0,
+) -> Any:
+    if send_json is None or not request_id:
+        return await awaitable
+    stop_event = asyncio.Event()
+
+    async def _pulse() -> None:
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval)
+                break
+            except asyncio.TimeoutError:
+                await _send(send_json, {
+                    "type": "heartbeat",
+                    "requestId": request_id,
+                    "status": status,
+                })
+
+    hb_task = asyncio.create_task(_pulse())
+    try:
+        return await awaitable
+    finally:
+        stop_event.set()
+        hb_task.cancel()
+        try:
+            await hb_task
+        except asyncio.CancelledError:
+            pass
+
+
 async def _complete_coding_model_streaming(
     send_json,
     registry: Any,
@@ -7686,7 +8359,12 @@ async def _complete_coding_model_streaming(
         finally:
             loop.call_soon_threadsafe(token_queue.put_nowait, None)
 
-    (final_msg, provider), _ = await asyncio.gather(_run_model(), _drain_tokens())
+    (final_msg, provider), _ = await _with_coding_heartbeat(
+        send_json,
+        request_id,
+        asyncio.gather(_run_model(), _drain_tokens()),
+        status="generating",
+    )
     return final_msg, provider, bool(emitted_chunks)
 
 
@@ -7741,6 +8419,7 @@ def _activity_type_for_tool(tool: str) -> str:
         "swarm": "TOOL",
         "run_swarm": "TOOL",
         "verify_browser_route": "VERIFYING",
+        "verify_in_browser": "VERIFYING",
         "browser_verify": "VERIFYING",
         "browser_interact": "VERIFYING",
         "list_mcp_tools": "TOOL",
@@ -7754,6 +8433,7 @@ def _activity_type_for_tool(tool: str) -> str:
         "search_docs": "SEARCHING",
         "fetch_web_docs": "SEARCHING",
         "save_memory": "TOOL",
+        "save_project_memory": "TOOL",
         "write_scratchpad": "TOOL",
         "read_memory": "TOOL",
         "read_scratchpad": "TOOL",
@@ -7939,13 +8619,15 @@ def _activity_target_for_tool(tool: str, arguments: Dict[str, Any]) -> str:
         if goal:
             summary = f"{summary} - {goal}"
         return _redact_activity_text(summary, 300)
-    if tool in ("verify_browser_route", "browser_verify", "check_route", "inspect_browser", "browser_interact"):
+    if tool in ("verify_in_browser", "verify_browser_route", "browser_verify", "check_route", "inspect_browser", "browser_interact"):
         target = arguments.get("url") or arguments.get("route") or (f"port {arguments['port']}" if arguments.get("port") else "localhost route")
         return _redact_activity_text(target, 300)
     if tool in ("list_mcp_tools", "mcp_tools"):
         return "external MCP registry"
     if tool in ("call_mcp_tool", "mcp_call"):
-        return _redact_activity_text(f"{arguments.get('server', 'mcp')}:{arguments.get('tool', 'tool')}", 300)
+        srv = arguments.get("server") or arguments.get("serverName") or "mcp"
+        tl = arguments.get("tool") or arguments.get("toolName") or "tool"
+        return _redact_activity_text(f"{srv}/{tl}", 300)
     if tool in ("debug_inspect", "dap_inspect"):
         return _redact_activity_text(arguments.get("filePath") or "debugger", 300)
     if tool == "worktree_swarm_run":
@@ -8123,6 +8805,14 @@ def _activity_event_payload(
             if isinstance(data, dict) and data.get("sourceContextTruncated") is True:
                 safe_result["sourceContextTruncated"] = True
             path = data.get("path") if isinstance(data, dict) else None
+            if isinstance(path, str) and path:
+                safe_result["paths"] = [_redact_activity_text(path, 300)]
+        elif tool in ("edit_file", "write_file") and isinstance(data, dict):
+            if isinstance(data.get("additions"), int) and not isinstance(data.get("additions"), bool):
+                safe_result["additions"] = data["additions"]
+            if isinstance(data.get("deletions"), int) and not isinstance(data.get("deletions"), bool):
+                safe_result["deletions"] = data["deletions"]
+            path = data.get("path")
             if isinstance(path, str) and path:
                 safe_result["paths"] = [_redact_activity_text(path, 300)]
         evidence_ids = action.get("resultEvidenceIds")
@@ -8934,6 +9624,52 @@ async def handle_coding_payload(raw: str, send_json, state: Dict[str, Any], regi
             "authorizationGranted": False,
         })
         return
+    if notification_type in {"teamwork_approve", "teamwork_cancel"}:
+        run_id = str(payload.get("runId") or "")
+        approved = notification_type == "teamwork_approve" and bool(payload.get("approved", True))
+        integrity_override = payload.get("integrityMode")
+        sandbox_executor = None
+        try:
+            _main_mod = sys.modules.get("__main__")
+            if _main_mod is not None and hasattr(_main_mod, "execute_isolated_command_sync"):
+                sandbox_executor = _main_mod.execute_isolated_command_sync
+            else:
+                import index as _index_mod
+                if hasattr(_index_mod, "execute_isolated_command_sync"):
+                    sandbox_executor = _index_mod.execute_isolated_command_sync
+        except Exception:
+            sandbox_executor = None
+
+        async def _send_teamwork_json(msg: Dict[str, Any]) -> None:
+            await _send(send_json, msg)
+
+        task = asyncio.create_task(
+            execute_teamwork_phase2(
+                run_id=run_id,
+                approved=approved,
+                send_json=_send_teamwork_json,
+                integrity_mode_override=integrity_override if isinstance(integrity_override, str) else None,
+                sandbox_executor=sandbox_executor,
+            )
+        )
+        teamwork_tasks = state.setdefault("teamwork_tasks", {})
+        teamwork_tasks[run_id] = task
+
+        def _on_teamwork_done(done_task: asyncio.Task[Any]) -> None:
+            teamwork_tasks.pop(run_id, None)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                logging.getLogger(__name__).warning(
+                    "Teamwork task %s failed: %s",
+                    run_id,
+                    exc,
+                    exc_info=(type(exc), exc, exc.__traceback__),
+                )
+
+        task.add_done_callback(_on_teamwork_done)
+        return
     request_id = str(payload.get("requestId") or "")
     if payload.get("type") == "cancel":
         if not request_id or len(request_id) > 128:
@@ -9208,6 +9944,57 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         or state.get("project_attached")
         or _active_backend_project.get("status") == "PROJECT_ATTACHED"
     )
+    if is_teamwork_command(raw_request):
+        workspace_root = str(
+            payload.get("projectRoot")
+            or state.get("project_root")
+            or _active_backend_project.get("projectRoot")
+            or get_backend_project_state().get("projectRoot")
+            or ""
+        )
+        integrity_mode = str(payload.get("integrityMode") or "strict").lower()
+        if integrity_mode not in {"strict", "standard", "exploratory"}:
+            integrity_mode = "strict"
+
+        async def _send_teamwork_json(msg: Dict[str, Any]) -> None:
+            await _send(send_json, msg)
+
+        run_state = await start_teamwork_phase1(
+            request_id=request_id,
+            raw_request=raw_request,
+            workspace_root=workspace_root,
+            send_json=_send_teamwork_json,
+            integrity_mode=integrity_mode,
+        )
+        prompt_artifact = run_state["promptArtifact"]
+        summary_lines = [
+            f"### `/teamwork` Phase 1 — Scoping Prompt Ready (`{run_state['runId']}`)",
+            "",
+            f"- **Goal:** {prompt_artifact['goal']}",
+            f"- **Integrity Mode:** `{prompt_artifact['integrityMode']}`",
+            f"- **Process Isolation:** `{prompt_artifact.get('processIsolationGate', 'APPCONTAINER_JOB_CONTAINED')}` (`hostFallback: {prompt_artifact.get('hostFallback', 'ZERO')}`)",
+            "",
+            "Review the scoping prompt artifact in the Teamwork panel and click **Approve & Start Teamwork** to launch Phase 2 (`Sentinel` -> `ProjectOrchestrator` -> `Explorer` / `Worker` -> `Critic` / `Challenger` / `Auditor` -> `SuccessAuditor`).",
+        ]
+        content = "\n".join(summary_lines)
+        await _send(send_json, {
+            "type": "token",
+            "requestId": request_id,
+            "content": content,
+        })
+        await _send(send_json, {
+            "type": "done",
+            "requestId": request_id,
+            "content": content,
+            "status": "AWAITING_APPROVAL",
+            "readOnly": True,
+            "writeRequired": False,
+            "proposalRequired": False,
+            "applyRequired": False,
+            "approvalRequired": True,
+            "teamworkRunId": run_state["runId"],
+        })
+        return
     request_understanding = understand_human_request(request, supplied)
     force_workspace_command_tool = False
     underspecified_file_creation = _is_underspecified_file_creation_request(request)
@@ -9298,6 +10085,29 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         backend_root=backend_project_state.get("projectRoot") if isinstance(backend_project_state, dict) else None,
         explicit_root=payload.get("projectRoot"),
     )
+    raw_worktree_path = payload.get("worktreePath")
+    if project_root and isinstance(raw_worktree_path, str) and raw_worktree_path.strip():
+        try:
+            wt_candidate = Path(raw_worktree_path.strip().strip("\"'")).resolve()
+            if wt_candidate.is_dir():
+                wt_list_res = await asyncio.to_thread(
+                    subprocess.run,
+                    ["git", "worktree", "list", "--porcelain"],
+                    cwd=str(Path(project_root).resolve()),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if wt_list_res.returncode == 0:
+                    active_wts = {
+                        str(Path(line[len("worktree "):].strip()).resolve()).casefold()
+                        for line in wt_list_res.stdout.splitlines()
+                        if line.startswith("worktree ")
+                    }
+                    if str(wt_candidate).casefold() in active_wts:
+                        project_root = str(wt_candidate)
+        except Exception:
+            pass
 
     if not project_root:
         if not proposal_required and _is_standalone_code_generation_request(request):
@@ -10088,16 +10898,16 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         request_understanding["action"] = selected_intent or "CODE_QUESTION"
     resolved_by_model = bool(db_det.get("resolved_by_model"))
     if selected_semantics and resolved_by_model:
-        if selected_intent != "SOURCE_CHANGE":
-            proposal_required = False
-            proposal_goal = None
-        else:
+        if selected_intent in ("SOURCE_CHANGE", "FEATURE_REQUEST", "REFACTOR", "BUG_FIX", "PERFORMANCE_FIX") or _requires_proposal(request):
             proposal_required = True
             proposal_goal = _proposal_goal([
                 str(message.get("content") or "")
                 for message in supplied
                 if message.get("role") == "user"
             ]) or request
+        else:
+            proposal_required = False
+            proposal_goal = None
         intent_info["proposal_required"] = proposal_required
     if selected_semantics:
         if selected_semantics.get("goal"):
@@ -10171,6 +10981,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         or resumed_db_intent
         or (selected_semantics or {}).get("continuityDetected", False)
     )
+    restored_loop_mode: Optional[str] = None
     if explicit_continuation:
         semantic_task = _resume_semantic_task(
             prior_semantic_task,
@@ -10178,6 +10989,12 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             raw_request,
             request_id,
         )
+        saved_turn_intent = semantic_task.get("turnIntent")
+        if saved_turn_intent in ("READ_ONLY", "EDIT_AND_VERIFY", "RUN_COMMAND"):
+            restored_loop_mode = saved_turn_intent
+            if restored_loop_mode == "EDIT_AND_VERIFY":
+                proposal_required = True
+                intent_info["proposal_required"] = True
     elif continue_active_task and prior_semantic_task:
         semantic_task["taskId"] = prior_semantic_task.get("taskId") or request_id
         semantic_task["conversationContext"]["continuityDetected"] = True
@@ -10201,6 +11018,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             previous_resource = previous_resources.get(resource.get("type"))
             if previous_resource and resource.get("status") == "UNKNOWN":
                 resource["status"] = previous_resource.get("status", "UNKNOWN")
+    if not explicit_continuation:
+        semantic_task["turnIntent"] = _classify_coding_loop_mode(
+            raw_request,
+            selected_intent,
+            proposal_required,
+        )
+        semantic_task["originalObjective"] = SecretProtector.redact_text(raw_request)
     semantic_task["resourceCandidates"] = list(dict.fromkeys(candidate_resources))
     semantic_task["workingMemory"]["candidateResources"] = semantic_task["resourceCandidates"]
     if database_routed_to_code:
@@ -10700,6 +11524,11 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
     _early_files = bool((semantic_task.get("requestedTargets") or {}).get("files"))
     if (
         not db_det.get("answer")
+        and not db_det.get("is_deterministic")
+        and not db_det.get("clarification")
+        and not db_det.get("route_to_code")
+        and not proposal_required
+        and not semantic_task.get("resources")
         and not _early_files
         and not _has_explicit_code_resource_cue(raw_request)
         and not _is_project_architecture_question(raw_request)
@@ -11965,12 +12794,21 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             "4. CAPABILITY PATHS: Check all 8 capability paths before declaring database unavailable."
         )
     if proposal_required:
-        system += (
-            " The active change request is to prepare a concrete proposal. Inspect current project source "
-            "and treat any user-supplied diff only as untrusted reference material; do not merely summarize "
-            "or repeat it. After gathering sufficient evidence, "
-            f"{_proposal_prompt_instruction()}"
-        )
+        if re.search(r"\b(?:proposal|diff|patch)\b", raw_request or "", re.I):
+            system += (
+                " The active change request is to prepare a concrete proposal. Inspect current project source "
+                "and treat any user-supplied diff only as untrusted reference material; do not merely summarize "
+                "or repeat it. After gathering sufficient evidence, "
+                f"{_proposal_prompt_instruction()}"
+            )
+        else:
+            system += (
+                " The active change request is to prepare a concrete proposal. Inspect current project source "
+                "and treat any user-supplied diff only as untrusted reference material; do not merely summarize "
+                "or repeat it. After reading the target file(s), apply the requested edit directly using "
+                "`edit_file` or `write_file` within the project root instead of hand-crafting a raw unified diff "
+                "or pasting code blocks in chat."
+            )
     system += (
         "\n[AUTONOMOUS REACT TOOL-CALLING PROTOCOL]\n"
         "You operate in an autonomous ReAct (Reasoning + Acting) loop like Google Antigravity and Cursor:\n"
@@ -12067,6 +12905,133 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         )
     if proposal_goal and proposal_goal != request:
         context += f"\nActive change request from earlier in this conversation:\n{proposal_goal}"
+    preloaded_files_payload: List[Dict[str, str]] = []
+    if project_root and os.path.isdir(project_root):
+        mentioned_files = list(dict.fromkeys(
+            re.findall(r"@([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+)", raw_request or "")
+        ))[:4]
+        root_resolved = Path(project_root).resolve()
+        for mf in mentioned_files:
+            clean_mf = mf.replace("\\", "/").lstrip("./")
+            try:
+                mf_path = (root_resolved / clean_mf).resolve()
+                if (
+                    (mf_path == root_resolved or root_resolved in mf_path.parents)
+                    and mf_path.is_file()
+                    and not SecretProtector.is_sensitive_path(str(mf_path))
+                ):
+                    raw_mf_text = mf_path.read_text(encoding="utf-8", errors="replace")
+                    mf_lines = raw_mf_text.splitlines()
+                    excerpt = "\n".join(mf_lines[:300])
+                    rel_mf = str(mf_path.relative_to(root_resolved)).replace("\\", "/")
+                    context += f"\n[PRIORITY FILE CONTEXT: @{rel_mf} (lines 1-{min(len(mf_lines), 300)} of {len(mf_lines)})]\n{excerpt}"
+                    preloaded_files_payload.append({"path": rel_mf, "content": raw_mf_text})
+                    CODING_TASK_STORE.record_source_evidence(
+                        session_id,
+                        path=rel_mf,
+                        snippet=excerpt[:2000],
+                        start_line=1,
+                        end_line=max(1, min(len(mf_lines), 300)),
+                        role="examined",
+                    )
+            except Exception:
+                pass
+        # Load scoped workspace & global rules (AGENTS.md, GEMINI.md, .agents/rules/*.md) capped at 3000 chars
+        discovered_skills: List[Dict[str, str]] = []
+        try:
+            active_hint_files = [
+                m.group(1).strip().lstrip("./\\")
+                for m in re.finditer(r"(?:^|\s)@([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+)", raw_request or "")
+            ]
+            matched_rules = ScopedRulesManager.match_applicable_rules(
+                str(root_resolved),
+                active_files=active_hint_files,
+                prompt_text=raw_request or "",
+            )
+            loaded_rule_chars = 0
+            for rule in matched_rules:
+                if loaded_rule_chars >= 3000:
+                    break
+                remaining = 3000 - loaded_rule_chars
+                snippet = str(rule.get("content") or "")[:remaining]
+                if snippet:
+                    loaded_rule_chars += len(snippet)
+                    context += f"\n[RULE: {rule.get('source', 'rule')}]\n{snippet}"
+        except Exception:
+            pass
+        # Progressive-disclosure skill discovery: inject only name + description (~1 line per skill)
+        try:
+            discovered_skills = AgentSkillsManager.discover_skills(str(root_resolved))
+            if discovered_skills:
+                skill_lines = "\n".join(
+                    f"- {s['name']}: {s['description']}" for s in discovered_skills[:20]
+                )
+                context += f"\n[AVAILABLE SKILLS — call load_skill(name) when needed]\n{skill_lines}"
+        except Exception:
+            discovered_skills = []
+        # Support @git / @diff context in composer
+        if re.search(r"(?:^|\s)@(?:git|diff)\b", raw_request or "", re.I):
+            try:
+                st_res = await asyncio.to_thread(
+                    subprocess.run,
+                    ["git", "status", "--short"],
+                    cwd=str(root_resolved),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                df_res = await asyncio.to_thread(
+                    subprocess.run,
+                    ["git", "diff", "--no-color"],
+                    cwd=str(root_resolved),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                git_out = (st_res.stdout or "").strip()
+                diff_out = (df_res.stdout or "").strip()[:3072]
+                if git_out or diff_out:
+                    context += f"\n[GIT WORKSPACE CONTEXT]\nStatus:\n{git_out[:1024]}\nDiff:\n{diff_out}"
+            except Exception:
+                pass
+        # Auto-load <projectRoot>/.agents/memory.md (capped at 1500 chars)
+        try:
+            proj_mem_ctx = _load_project_memory_context(str(root_resolved), max_chars=1500)
+            if proj_mem_ctx:
+                context += f"\n{proj_mem_ctx}"
+        except Exception:
+            pass
+        # Support @terminal context from composer
+        terminal_ctx = payload.get("terminalContext")
+        if isinstance(terminal_ctx, str) and terminal_ctx.strip():
+            context += f"\n[TERMINAL CONTEXT (recent output)]\n{terminal_ctx.strip()[:6000]}"
+        # Support @codebase context from composer
+        if re.search(r"(?:^|\s)@codebase\b", raw_request or "", re.I):
+            try:
+                cb_ctx = await asyncio.to_thread(_build_codebase_context, str(root_resolved), raw_request or "", 2500)
+                if cb_ctx:
+                    context += f"\n{cb_ctx}"
+            except Exception:
+                pass
+    mcp_config_runtime: Dict[str, Any] = {"mcpServers": {}}
+    discovered_mcp_tools: List[Dict[str, Any]] = []
+    if root_resolved:
+        try:
+            mcp_config_runtime = _load_mcp_config(str(root_resolved))
+            mcp_servers_map = mcp_config_runtime.get("mcpServers") if isinstance(mcp_config_runtime, dict) else {}
+            if isinstance(mcp_servers_map, dict) and any(
+                isinstance(v, dict) and v.get("enabled", True) is not False for v in mcp_servers_map.values()
+            ):
+                discovered_mcp_tools = await asyncio.to_thread(
+                    _list_enabled_mcp_tools,
+                    mcp_config_runtime,
+                    str(root_resolved),
+                )
+                mcp_ctx = _build_mcp_tools_context(discovered_mcp_tools, max_chars=1500)
+                if mcp_ctx:
+                    context += f"\n{mcp_ctx}"
+        except Exception:
+            discovered_mcp_tools = []
     task_state_context_message = {
         "role": "system",
         "content": (
@@ -12074,6 +13039,30 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             + json.dumps(_compile_agent_task_context(semantic_task), ensure_ascii=False)
         ),
     }
+    raw_attachments = payload.get("attachments")
+    if isinstance(raw_attachments, list) and raw_attachments and task_conversation_messages:
+        image_parts: List[Dict[str, Any]] = []
+        for att in raw_attachments[:3]:
+            if not isinstance(att, dict):
+                continue
+            mime = str(att.get("mimeType") or "").strip().lower()
+            b64 = str(att.get("dataBase64") or "").strip()
+            if mime not in ("image/png", "image/jpeg", "image/webp") or not b64 or len(b64) > 6_000_000:
+                continue
+            image_parts.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime};base64,{b64}"},
+            })
+        if image_parts:
+            for idx in range(len(task_conversation_messages) - 1, -1, -1):
+                if task_conversation_messages[idx].get("role") == "user":
+                    orig_text = str(task_conversation_messages[idx].get("content") or "").strip() or "Analyze the attached image(s)."
+                    task_conversation_messages[idx] = {
+                        **task_conversation_messages[idx],
+                        "content": [{"type": "text", "text": orig_text}, *image_parts],
+                    }
+                    break
+
     conversation = [
         {"role": "system", "content": system},
         {"role": "system", "content": context},
@@ -12087,6 +13076,9 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
     active_provider = registry.get_active_provider() if (registry and hasattr(registry, "get_active_provider")) else None
     configured_provider_id = getattr(active_provider, "id", None)
     consecutive_no_progress = 0
+    applied_file_changes: List[Dict[str, Any]] = []
+    edit_followup_sent = False
+    self_heal_attempts = 0
     max_coding_rounds = _adaptive_coding_round_limit(raw_request, semantic_task)
     try:
         round_number = -1
@@ -12143,17 +13135,44 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 )
             )
             is_project_attached = bool(project_root) or _active_backend_project.get("status") == "PROJECT_ATTACHED"
-            can_execute_commands = is_project_attached or sandbox_verified
+            loop_mode = (
+                "RUN_COMMAND"
+                if force_workspace_command_tool
+                else restored_loop_mode
+                if (explicit_continuation and restored_loop_mode)
+                else _classify_coding_loop_mode(
+                    raw_request,
+                    selected_intent,
+                    proposal_required,
+                    force_workspace_command_tool=force_workspace_command_tool,
+                )
+            )
+            can_execute_commands = (
+                (is_project_attached or sandbox_verified)
+                and loop_mode == "RUN_COMMAND"
+            )
             primary_intent = str((semantic_task.get("intent") or {}).get("primary") or "").upper()
             selected_action = str(semantic_task.get("action") or semantic_task.get("operation") or "").upper()
             has_resources = bool(semantic_task.get("resources"))
             has_target_files = bool((semantic_task.get("requestedTargets") or {}).get("files"))
             next_action_tool = str((semantic_task.get("nextAction") or {}).get("tool") or "").strip().lower()
+            mentions_project_context = bool(re.search(
+                r"\b(?:my\s+project|this\s+project|the\s+project|repo|repository|codebase|workspace|files?|folder|package\.json)\b",
+                raw_request or "",
+                re.I,
+            ))
             is_non_project_intent = (
-                primary_intent in ("CONVERSATIONAL", "GENERAL_QA")
-                or selected_action == "ANSWER"
-                or (primary_intent in ("EXPLANATION", "CODE_QUESTION", "QUESTION") and not has_target_files)
-                or (selected_action == "ROUTE_TO_CODE" and not has_resources and not has_target_files and next_action_tool in ("", "none"))
+                not mentions_project_context
+                and (
+                    primary_intent in ("CONVERSATIONAL", "GENERAL_QA")
+                    or selected_action == "ANSWER"
+                    or (
+                        primary_intent in ("EXPLANATION", "CODE_QUESTION", "QUESTION")
+                        and not has_resources
+                        and not has_target_files
+                    )
+                    or (selected_action == "ROUTE_TO_CODE" and not has_resources and not has_target_files and next_action_tool in ("", "none"))
+                )
             )
             if is_non_project_intent:
                 direct_messages = [
@@ -12190,10 +13209,91 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     "applyRequired": False,
                 })
                 return
+            read_only_tool_names = {
+                "list_directory",
+                "repo_browser.list_directory",
+                "read_file",
+                "repo_browser.read_file",
+                "repo_browser.open_file",
+                "search_code",
+                "grep_search",
+                "semantic_search",
+                "search_symbols",
+                "find_references",
+                "get_file_outline",
+                "find_callers",
+                "find_callees",
+                "get_call_graph",
+                "goto_definition",
+                "get_type_info",
+                "fast_diagnostics",
+                "get_diagnostics",
+                "lsp_diagnostics",
+                "get_repository_map",
+                "get_context",
+                "read_memory",
+                "research_docs",
+                "web_search",
+                "load_skill",
+                "verify_in_browser",
+            }
+            include_browser_verifier = bool(
+                re.search(r"\b(?:browser|ui|frontend|verify|playwright|localhost|page|render)\b", raw_request or "", re.I)
+            )
+            compact_core_tools = {
+                "list_directory",
+                "read_file",
+                "search_code",
+                "edit_file",
+                "write_file",
+                "save_project_memory",
+                *(["load_skill"] if discovered_skills else []),
+                *(["verify_in_browser"] if include_browser_verifier else []),
+                *(["call_mcp_tool"] if discovered_mcp_tools else []),
+            } if (loop_mode == "EDIT_AND_VERIFY" and not can_execute_commands) else {
+                "list_directory",
+                "read_file",
+                "search_code",
+                "get_repository_map",
+                "fast_diagnostics",
+                "edit_file",
+                "write_file",
+                "save_project_memory",
+                "execute_workspace_commands",
+                *(["load_skill"] if discovered_skills else []),
+                *(["verify_in_browser"] if include_browser_verifier else []),
+                *(["call_mcp_tool"] if discovered_mcp_tools else []),
+            }
+            use_compact_toolset = (
+                not database_routed_to_code
+                and "DATABASE" not in primary_intent
+                and not bool(re.search(r"\b(?:browser|playwright|mcp|swarm|subagent|web\s+search|docs)\b", raw_request or "", re.I))
+            )
             inspection_tools = [] if is_non_project_intent else [
                 tool for tool in CODING_TOOLS
-                if can_execute_commands or tool.get("function", {}).get("name") != "execute_workspace_commands"
+                if (
+                    (not use_compact_toolset or (tool.get("function", {}).get("name") in compact_core_tools))
+                    and (loop_mode != "READ_ONLY" or (tool.get("function", {}).get("name") in read_only_tool_names))
+                    and (can_execute_commands or tool.get("function", {}).get("name") != "execute_workspace_commands")
+                )
             ]
+            if round_number == 0 and loop_mode == "READ_ONLY" and mentions_project_context:
+                conversation.append({
+                    "role": "system",
+                    "content": (
+                        "Read-only project discovery mode: use `list_directory` and `read_file` on root manifests "
+                        "(`package.json`, `requirements.txt`, `pyproject.toml`, `composer.json`, `README.md`) and main entry files. "
+                        "Do NOT run workspace commands or `npm install`/`npm start`. Summarize tech stack, folder structure, entry points, and scripts."
+                    ),
+                })
+            elif round_number == 0 and loop_mode == "EDIT_AND_VERIFY":
+                conversation.append({
+                    "role": "system",
+                    "content": (
+                        "Edit-and-verify mode: inspect the target file(s) with `read_file` first, then apply the requested change "
+                        "directly on disk using `edit_file` or `write_file` within the project root instead of pasting raw code blocks in chat."
+                    ),
+                })
             user_wants_run = bool(re.search(r"\b(?:run|start|launch|boot|serve|chalao|chalu)\b", raw_request or "", re.I))
 
             def _is_start_workspace_command(cmd_val: Any) -> bool:
@@ -12248,9 +13348,27 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     or (is_operational_cmd_intent and has_inspected_package_or_root)
                 )
             )
+            has_file_read_evidence = any(
+                action.get("tool") in ("read_file", "repo_browser.read_file", "repo_browser.open_file")
+                and action.get("status") == "SUCCESS"
+                for action in semantic_task.get("actions", [])
+            )
             if evidence_sufficiency["sufficient"] and (
-                (proposal_required and has_relevant_source_evidence)
-                or (not proposal_required and has_read_evidence and (not is_operational_cmd_intent or has_executed_workspace_commands or round_number >= 4))
+                (
+                    proposal_required
+                    and has_relevant_source_evidence
+                    and (
+                        bool(re.search(r"\b(?:proposal|diff|patch)\b", raw_request or "", re.I))
+                        or bool(applied_file_changes)
+                        or round_number >= 4
+                    )
+                )
+                or (
+                    not proposal_required
+                    and has_read_evidence
+                    and (not (loop_mode == "READ_ONLY" and mentions_project_context) or has_file_read_evidence or round_number >= 4)
+                    and (not is_operational_cmd_intent or has_executed_workspace_commands or round_number >= 4)
+                )
             ):
                 final_message = None
                 break
@@ -12298,6 +13416,10 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     allowed_tool_names.add("execute_workspace_commands")
                 if "DATABASE" in semantic_task.get("resolvedResources", []):
                     allowed_tool_names.add("execute_sql")
+                if use_compact_toolset:
+                    allowed_tool_names = allowed_tool_names & compact_core_tools
+                if loop_mode == "READ_ONLY":
+                    allowed_tool_names = allowed_tool_names & read_only_tool_names
                 inspection_tools = [
                     tool for tool in CODING_TOOLS
                     if tool["function"]["name"] in allowed_tool_names
@@ -12543,14 +13665,19 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             t for t in CODING_TOOLS
                             if (t.get("function") or {}).get("name") in ("execute_workspace_commands", "read_file")
                         ] if (should_force_workspace_commands and can_execute_commands) else inspection_tools
-                        message, selected_provider = await asyncio.to_thread(
-                            complete_coding_model, registry, config_path,
-                            _compact_coding_conversation(conversation),
-                            active_tools,
-                            selected_provider_id,
-                            require_tool,
+                        message, selected_provider = await _with_coding_heartbeat(
+                            send_json,
                             request_id,
-                            session_id,
+                            asyncio.to_thread(
+                                complete_coding_model, registry, config_path,
+                                _compact_coding_conversation(conversation),
+                                active_tools,
+                                selected_provider_id,
+                                require_tool,
+                                request_id,
+                                session_id,
+                            ),
+                            status="generating",
                         )
             else:
                 active_tools = [
@@ -12560,14 +13687,19 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 _mc_t0 = time.monotonic()
                 _mc_outcome = "ok"
                 try:
-                    message, selected_provider = await asyncio.to_thread(
-                        complete_coding_model, registry, config_path,
-                        _compact_coding_conversation(conversation),
-                        active_tools,
-                        selected_provider_id,
-                        require_tool,
+                    message, selected_provider = await _with_coding_heartbeat(
+                        send_json,
                         request_id,
-                        session_id,
+                        asyncio.to_thread(
+                            complete_coding_model, registry, config_path,
+                            _compact_coding_conversation(conversation),
+                            active_tools,
+                            selected_provider_id,
+                            require_tool,
+                            request_id,
+                            session_id,
+                        ),
+                        status="generating",
                     )
                 except Exception as _mc_err:
                     _mc_outcome = f"error:{type(_mc_err).__name__}"
@@ -12582,6 +13714,20 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         _mc_outcome,
                     )
             selected_provider_id = getattr(selected_provider, "id", None) or selected_provider_id
+            failover_note = pop_coding_failover_note(request_id)
+            if failover_note:
+                try:
+                    await _send(send_json, {
+                        "type": "activity",
+                        "requestId": request_id,
+                        "executionId": request_id,
+                        "sessionId": session_id,
+                        "phase": "provider_failover",
+                        "message": failover_note,
+                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    })
+                except Exception:
+                    pass
             CODING_TASK_STORE.emit_lifecycle_event(session_id, "REASONING_CYCLE_COMPLETED", {
                 "taskId": semantic_task.get("taskId"),
                 "cycle": round_number + 1,
@@ -12605,15 +13751,24 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             if calls:
                 force_workspace_command_tool = False
                 thought_text = str(message.get("content") or "").strip()
-                if thought_text:
+                def _is_cached_call(c: Any) -> bool:
+                    try:
+                        canon_n, parsed_a = _validate_tool_call(c)
+                    except ValueError:
+                        return False
+                    ckey = _normalized_tool_cache_key(canon_n, parsed_a)
+                    return ckey in tool_result_cache
+                all_cached_calls = all(_is_cached_call(c) for c in calls)
+                if not all_cached_calls:
                     try:
                         await _send(send_json, {
                             "type": "activity",
                             "requestId": request_id,
                             "executionId": request_id,
                             "sessionId": session_id,
-                            "phase": "reasoning",
-                            "message": thought_text[:2000],
+                            "phase": "understanding",
+                            "message": _format_round_activity_message(calls, thought_text),
+                            "plan": plan,
                             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                         })
                     except Exception:
@@ -12937,6 +14092,27 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         final_message = message
                         break
                 else:
+                    content_text = str(message.get("content") or "")
+                    if (
+                        loop_mode == "EDIT_AND_VERIFY"
+                        and has_file_read_evidence
+                        and ("```" in content_text or "--- " in content_text or "@@" in content_text)
+                        and not _is_unified_diff_response(content_text)
+                        and not re.search(r"\b(?:proposal|diff|patch)\b", raw_request or "", re.I)
+                        and not applied_file_changes
+                        and not edit_followup_sent
+                        and round_number < max_coding_rounds - 1
+                        and not _is_clarification_response(content_text)
+                    ):
+                        edit_followup_sent = True
+                        conversation.append({
+                            "role": "system",
+                            "content": (
+                                "You have not applied any file edits on disk yet. Do NOT paste raw code snippets in chat as a substitute for editing. "
+                                "Call `edit_file` or `write_file` now on the target file within the project root."
+                            ),
+                        })
+                        continue
                     if can_execute_commands and not has_executed_workspace_commands and round_number < max_coding_rounds - 1:
                         content_text = str(message.get("content") or "")
                         has_command_guidance = bool(re.search(r"\b(?:npm|node|yarn|pnpm|cargo|pip|python|dotnet|mvn|gradle)\s+[a-z0-9_\-\.:]+", content_text, re.IGNORECASE)) or any(
@@ -13027,7 +14203,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     )
                     if pre_repeated:
                         continue
-                    pre_cache_key = json.dumps({"name": pre_name, "arguments": pre_args}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                    pre_cache_key = _normalized_tool_cache_key(pre_name, pre_args)
                     if pre_cache_key in tool_result_cache:
                         continue
                     pre_action_id = f"{semantic_task.get('taskId')}:{semantic_task.get('turnId')}:{round_number + 1}:{pre_idx + 1}"
@@ -13139,7 +14315,11 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         else "UNKNOWN_MODEL_TOOL"
                     )
                     recovery_instruction = (
-                        "Use read_file to inspect package.json, then call execute_workspace_commands with ['npm install', 'npm start']."
+                        (
+                            "This is a read-only query. Use list_directory, read_file, or search_code to inspect the codebase and answer directly without running workspace commands."
+                            if loop_mode == "READ_ONLY"
+                            else "Use read_file to inspect package.json, then call execute_workspace_commands with ['npm install', 'npm start']."
+                        )
                         if is_readonly_rejection
                         else (
                             "Do not ask the user to choose a tool. Select an exact capability from the "
@@ -13322,12 +14502,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     _persist_agent_task_state(session, semantic_task, session_id)
                     continue
                 tool_calls.append({"name": name, "arguments": arguments, "round": round_number + 1, "role": role})
-                cache_key = json.dumps(
-                    {"name": name, "arguments": arguments},
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                )
+                cache_key = _normalized_tool_cache_key(name, arguments)
                 cached_result = tool_result_cache.get(cache_key)
                 if cached_result is not None:
                     action["status"] = "REUSED"
@@ -13353,21 +14528,34 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         "SKIPPED",
                         result={"ok": True, "data": {"evidenceIds": action["resultEvidenceIds"]}},
                     )
-                    semantic_task["status"] = "REASONING"
-                    semantic_task["timestamps"]["lastActionAt"] = time.strftime(
-                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
-                    )
-                    semantic_task["nextAction"] = None
-                    semantic_task["nextActionName"] = None
                     _persist_agent_task_state(session, semantic_task, session_id, "ACTION_EXECUTED")
+                    steered_cached_content = cached_result
+                    try:
+                        parsed_cached = json.loads(cached_result) if isinstance(cached_result, str) else cached_result
+                        steered_cached_content = json.dumps({
+                            "cachedFromEarlierInTurn": True,
+                            "hint": "You already ran this exact tool call. Read a specific file or answer the user directly.",
+                            "result": parsed_cached,
+                        }, ensure_ascii=False)
+                    except (TypeError, ValueError):
+                        pass
                     conversation.append({
                         "role": "tool",
                         "tool_call_id": tool_call_id,
                         "name": name,
-                        "content": cached_result,
+                        "content": steered_cached_content,
                     })
                     reused_tool_result_this_round = True
                     consecutive_no_progress += 1
+                    if not has_file_read_evidence:
+                        candidate_files = [
+                            c for c in _proposal_source_candidates_from_directory(semantic_task)[:5]
+                        ]
+                        files_hint = f" Available files: {', '.join(candidate_files)}." if candidate_files else ""
+                        conversation.append({
+                            "role": "system",
+                            "content": f"Do not repeat {name} with the same arguments. Call `read_file` on a concrete file now.{files_hint}",
+                        })
                     continue
 
                 is_verification_action = name in ("run_verification", "terminal.run_command")
@@ -13399,6 +14587,65 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         result = prefetched_val
                         if semantic_task.get("swarmUsed"):
                             max_coding_rounds = max(max_coding_rounds, LONG_HORIZON_TOOL_ROUNDS)
+                    elif name == "load_skill":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        loaded_skill = AgentSkillsManager.load_skill(project_root or "", str(arguments.get("name") or ""))
+                        result = (
+                            {"ok": True, "data": loaded_skill}
+                            if loaded_skill
+                            else {"ok": False, "error": f"Skill '{arguments.get('name')}' not found."}
+                        )
+                    elif name == "save_project_memory":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        try:
+                            mem_res = _append_project_memory_fact(
+                                project_root=project_root or "",
+                                section=str(arguments.get("section") or "Commands & Ports"),
+                                fact=str(arguments.get("fact") or ""),
+                            )
+                            result = {"ok": True, "data": mem_res}
+                        except Exception as mem_exc:
+                            result = {"ok": False, "error": str(mem_exc)}
+                    elif name == "list_mcp_tools":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        tools_list = await asyncio.to_thread(
+                            _list_enabled_mcp_tools,
+                            mcp_config_runtime,
+                            project_root,
+                        )
+                        result = {"ok": True, "data": {"tools": tools_list, "count": len(tools_list)}}
+                    elif name == "call_mcp_tool":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        mcp_srv = str(arguments.get("server") or arguments.get("serverName") or "").strip()
+                        mcp_tl = str(arguments.get("tool") or arguments.get("toolName") or "").strip()
+                        mcp_args = arguments.get("arguments") if isinstance(arguments.get("arguments"), dict) else {}
+                        mcp_res = await asyncio.to_thread(
+                            _call_mcp_tool_impl,
+                            mcp_config_runtime,
+                            mcp_srv,
+                            mcp_tl,
+                            mcp_args,
+                        )
+                        result = {
+                            "ok": bool(mcp_res.get("ok")),
+                            "data": mcp_res,
+                            **({"error": str(mcp_res.get("error"))} if mcp_res.get("error") else {}),
+                        }
+                    elif name == "verify_in_browser":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        try:
+                            bv_data = await _verify_in_browser_impl(
+                                url=str(arguments.get("url") or ""),
+                                actions=arguments.get("actions") if isinstance(arguments.get("actions"), list) else None,
+                                capture_screenshot=bool(arguments.get("capture_screenshot", False)),
+                            )
+                            result = {
+                                "ok": bool(bv_data.get("ok")),
+                                "data": bv_data,
+                                **({"error": str(bv_data.get("error"))} if bv_data.get("error") else {}),
+                            }
+                        except Exception as bv_exc:
+                            result = {"ok": False, "error": str(bv_exc), "data": {"url": str(arguments.get("url") or "")}}
                     elif name == "delegate_subagent":
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         result = await _execute_subagent_delegation(
@@ -13471,10 +14718,18 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         "UNVERIFIED",
                         error=tool_error,
                     )
+                    await _publish_activity_event(
+                        send_json,
+                        action,
+                        request_id,
+                        session_id,
+                        "SKIPPED",
+                        result={"ok": True, "data": {"evidenceIds": action["resultEvidenceIds"]}},
+                    )
                     _persist_agent_task_state(session, semantic_task, session_id, "ACTION_EXECUTED")
                     raise
                 active_activities.pop(active_activity_key, None)
-                result_for_model = result
+                result_for_model = _slim_tool_result_for_model(name, result)
                 if (
                     isinstance(result, dict)
                     and isinstance(result.get("data"), dict)
@@ -13526,20 +14781,68 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     result=activity_result,
                 )
                 if (
-                    name == "edit_file"
+                    name in ("edit_file", "write_file")
                     and isinstance(result, dict)
                     and result.get("ok") is True
                     and isinstance(result.get("data"), dict)
-                    and isinstance(result["data"].get("stagedDiff"), str)
-                    and result["data"]["stagedDiff"].strip()
                 ):
-                    await _send(send_json, {
-                        "type": "diff_preview",
-                        "requestId": request_id,
-                        "filePath": str(result["data"].get("filePath") or target_summary),
-                        "diff": result["data"]["stagedDiff"],
-                        "isFinal": False,
-                    })
+                    edit_data = result["data"]
+                    if edit_data.get("applied") is True:
+                        applied_path = str(edit_data.get("filePath") or target_summary)
+                        add_count = int(edit_data.get("additions") or 0)
+                        del_count = int(edit_data.get("deletions") or 0)
+                        existing_entry = next((c for c in applied_file_changes if c.get("path") == applied_path), None)
+                        if existing_entry is not None:
+                            existing_entry["additions"] += add_count
+                            existing_entry["deletions"] += del_count
+                        else:
+                            applied_file_changes.append({
+                                "path": applied_path,
+                                "additions": add_count,
+                                "deletions": del_count,
+                            })
+                    if isinstance(edit_data.get("stagedDiff"), str) and edit_data["stagedDiff"].strip():
+                        await _send(send_json, {
+                            "type": "diff_preview",
+                            "requestId": request_id,
+                            "filePath": str(edit_data.get("filePath") or target_summary),
+                            "diff": edit_data["stagedDiff"],
+                            "isFinal": False,
+                        })
+                    verif = edit_data.get("verification")
+                    if isinstance(verif, dict) and verif.get("ok") is False and self_heal_attempts < 2 and round_number < max_coding_rounds - 1:
+                        self_heal_attempts += 1
+                        err_out = SecretProtector.redact_text(str(verif.get("output") or ""))[:800]
+                        conversation.append({
+                            "role": "system",
+                            "content": (
+                                f"Post-edit verification failed ({verif.get('check')}, exitCode={verif.get('exitCode')}):\n"
+                                f"{err_out}\n"
+                                f"Self-heal attempt {self_heal_attempts}/2: fix the syntax or type error in '{edit_data.get('filePath') or target_summary}' using `edit_file` or `write_file`."
+                            ),
+                        })
+                if (
+                    name == "verify_in_browser"
+                    and loop_mode == "EDIT_AND_VERIFY"
+                    and isinstance(result, dict)
+                    and isinstance(result.get("data"), dict)
+                    and result["data"].get("available") is True
+                ):
+                    bv_res = result["data"]
+                    c_errs = bv_res.get("consoleErrors") or []
+                    h_errs = bv_res.get("httpErrors") or []
+                    if (c_errs or h_errs) and self_heal_attempts < 2 and round_number < max_coding_rounds - 1:
+                        self_heal_attempts += 1
+                        conversation.append({
+                            "role": "system",
+                            "content": (
+                                f"Browser verification on {bv_res.get('finalUrl') or bv_res.get('url')} detected "
+                                f"{len(c_errs)} console error(s) and {len(h_errs)} HTTP >= 400 error(s):\n"
+                                f"Console errors: {json.dumps(c_errs[:10], ensure_ascii=False)}\n"
+                                f"HTTP errors: {json.dumps(h_errs[:10], ensure_ascii=False)}\n"
+                                f"Self-heal attempt {self_heal_attempts}/2: inspect the failing file and fix the issue using `edit_file` or `write_file`."
+                            ),
+                        })
                 action["signature"] = action_signature
                 if action["status"] == "FAILED":
                     action["failureKnowledgeRevision"] = semantic_task.get("knowledgeRevision", 0)
@@ -13869,6 +15172,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             CODING_TASK_STORE.emit_lifecycle_event(session_id, "EVIDENCE_CAPTURED", {"target": extracted_table or "database", "type": "database"})
 
                 executed_tool_this_round = True
+                _prune_superseded_tool_messages(conversation, name, target_summary)
                 conversation.append({
                     "role": "tool",
                     "tool_call_id": tool_call_id,
@@ -14104,6 +15408,20 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     session_id,
                 )
                 selected_provider_id = getattr(selected_provider, "id", None) or selected_provider_id
+            failover_note = pop_coding_failover_note(request_id)
+            if failover_note:
+                try:
+                    await _send(send_json, {
+                        "type": "activity",
+                        "requestId": request_id,
+                        "executionId": request_id,
+                        "sessionId": session_id,
+                        "phase": "provider_failover",
+                        "message": failover_note,
+                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    })
+                except Exception:
+                    pass
         content = str(final_message.get("content") or "").strip()
         if not content:
             content = _format_investigation_observation_fallback(semantic_task)
@@ -14140,7 +15458,23 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 )
                 final_message = {"role": "assistant", "content": content}
                 final_streamed_live = False
-        if proposal_required and not proposal_evidence_incomplete and not _is_clarification_response(content):
+        if proposal_required and not applied_file_changes and not proposal_evidence_incomplete and not _is_clarification_response(content):
+            repaired_content = content.strip()
+            if repaired_content.startswith("```"):
+                lines_f = repaired_content.splitlines()
+                if len(lines_f) >= 2 and lines_f[-1].strip() == "```":
+                    repaired_content = "\n".join(lines_f[1:-1]).strip()
+            if "@@" in repaired_content and "--- " not in repaired_content and "+++ " not in repaired_content:
+                read_paths_in_task = [
+                    str(ev.get("path") or "").strip()
+                    for ev in (semantic_task.get("evidence") or [])
+                    if isinstance(ev, dict) and ev.get("path")
+                ]
+                if len(set(read_paths_in_task)) == 1:
+                    only_p = read_paths_in_task[0].lstrip("./\\")
+                    repaired_content = f"--- a/{only_p}\n+++ b/{only_p}\n{repaired_content}"
+            if _is_unified_diff_response(repaired_content):
+                content = repaired_content
             diagnostics = [_proposal_response_shape(content)]
             if not _is_unified_diff_response(content):
                 final_message, selected_provider, final_streamed_live = await _complete_coding_model_streaming(
@@ -14160,6 +15494,20 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     session_id,
                 )
                 selected_provider_id = getattr(selected_provider, "id", None) or selected_provider_id
+                failover_note = pop_coding_failover_note(request_id)
+                if failover_note:
+                    try:
+                        await _send(send_json, {
+                            "type": "activity",
+                            "requestId": request_id,
+                            "executionId": request_id,
+                            "sessionId": session_id,
+                            "phase": "provider_failover",
+                            "message": failover_note,
+                            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        })
+                    except Exception:
+                        pass
                 content = str(final_message.get("content") or "").strip()
                 diagnostics.append(_proposal_response_shape(content))
             print(json.dumps({
@@ -14170,7 +15518,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             }, ensure_ascii=False))
             if not content:
                 raise RuntimeError("Coding Agent provider returned no final response.")
-            if not _is_unified_diff_response(content):
+            if not _is_unified_diff_response(content) and re.search(r"\b(?:proposal|diff|patch)\b", raw_request or "", re.I):
                 raise RuntimeError(
                     "Coding Agent could not produce a valid unified diff proposal after retry."
                 )
@@ -14200,6 +15548,10 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             if sub_path not in seen_read_paths:
                 seen_read_paths.add(sub_path)
                 files_read_payload.append({"path": sub_path, "content": sub_content})
+        for pre_item in preloaded_files_payload:
+            if pre_item["path"] not in seen_read_paths:
+                seen_read_paths.add(pre_item["path"])
+                files_read_payload.append(pre_item)
         if proposal_required and _has_relevant_proposal_source_evidence(semantic_task):
             CODING_TASK_STORE.emit_lifecycle_event(session_id, "CHANGE_PROPOSED", {"files": [f["path"] for f in files_read_payload]})
         unresolved_required_evidence = any(
@@ -14317,13 +15669,15 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 )
                 semantic_task["nextAction"] = None
                 semantic_task["nextActionName"] = None
-        if content and _is_unified_diff_response(content):
-            await _send(send_json, {
-                "type": "diff_preview",
-                "requestId": request_id,
-                "diff": content,
-                "isFinal": True,
-            })
+        if content and (_is_unified_diff_response(content) or ("--- " in content and "+++ " in content)):
+            content = _reconcile_unified_diff_with_disk(content, files_read_payload, project_root)
+            if _is_unified_diff_response(content):
+                await _send(send_json, {
+                    "type": "diff_preview",
+                    "requestId": request_id,
+                    "diff": content,
+                    "isFinal": True,
+                })
         if not final_streamed_live:
             await _send(send_json, {
                 "type": "token",
@@ -14356,19 +15710,24 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             "requestId": request_id,
             "content": content,
             "verificationAttempt": attempt_display,
+            **({"changedFiles": applied_file_changes} if applied_file_changes else {}),
             "status": (
-                "NEEDS_CLARIFICATION"
-                if proposal_evidence_clarification
+                "COMPLETED"
+                if applied_file_changes
                 else (
-                    "INVESTIGATION_INCOMPLETE"
-                    if proposal_evidence_incomplete or credential_task_blocked or investigation_gate_blocked
+                    "NEEDS_CLARIFICATION"
+                    if proposal_evidence_clarification
                     else (
-                        "INVESTIGATION_COMPLETE"
-                        if (is_perf_inv or is_db_inv or (not proposal_required and _has_read_file_evidence(conversation)))
+                        "INVESTIGATION_INCOMPLETE"
+                        if proposal_evidence_incomplete or credential_task_blocked or investigation_gate_blocked
                         else (
-                            semantic_task.get("status")
-                            if semantic_task.get("status") in ("NO_DEFECT_FOUND", "INSUFFICIENT_EVIDENCE", "BLOCKED")
-                            else ("PROPOSAL_READY" if proposal_required else "COMPLETED")
+                            "INVESTIGATION_COMPLETE"
+                            if (is_perf_inv or is_db_inv or (not proposal_required and _has_read_file_evidence(conversation)))
+                            else (
+                                semantic_task.get("status")
+                                if semantic_task.get("status") in ("NO_DEFECT_FOUND", "INSUFFICIENT_EVIDENCE", "BLOCKED")
+                                else ("PROPOSAL_READY" if proposal_required else "COMPLETED")
+                            )
                         )
                     )
                 )
@@ -14567,10 +15926,14 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
 
 
 async def close_coding_connection(state: Dict[str, Any]) -> None:
-    for task in list(state["tasks"]):
+    teamwork_tasks = list(state.get("teamwork_tasks", {}).values())
+    all_tasks = list(state["tasks"]) + teamwork_tasks
+    for task in all_tasks:
         task.cancel()
-    if state["tasks"]:
-        await asyncio.gather(*state["tasks"], return_exceptions=True)
+    if all_tasks:
+        await asyncio.gather(*all_tasks, return_exceptions=True)
+    if "teamwork_tasks" in state:
+        state["teamwork_tasks"].clear()
     for future in state["pending"].values():
         if not future.done():
             future.cancel()

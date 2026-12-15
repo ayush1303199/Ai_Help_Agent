@@ -9,7 +9,12 @@ const codingRuntimeEnvironment = {
   AI_CODING_AUTH_TOKEN: process.env.AI_CODING_AUTH_TOKEN || randomBytes(32).toString('base64url'),
   AI_CODING_MUTATION_HANDSHAKE_SECRET: process.env.AI_CODING_MUTATION_HANDSHAKE_SECRET
     || randomBytes(32).toString('base64url'),
-  AI_CODING_BROWSER_ACCESS: '1',
+  AI_CODING_BROWSER_ACCESS: process.env.AI_CODING_BROWSER_ACCESS === '0'
+    ? '0'
+    : (process.env.AI_CODING_BROWSER_ACCESS || '1'),
+  AI_CODING_DEV_BROWSER_ATTACH: process.env.AI_CODING_BROWSER_ACCESS === '0'
+    ? '0'
+    : (process.env.AI_CODING_DEV_BROWSER_ATTACH || '1'),
 };
 const childEnvironment = { ...process.env, ...codingRuntimeEnvironment };
 const server = spawn(process.env.PYTHON || 'python', ['src/index.py'], {

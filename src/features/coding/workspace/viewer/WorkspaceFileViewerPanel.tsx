@@ -13,6 +13,7 @@ export interface WorkspaceFileViewerPanelProps {
   openTabs: WorkspaceViewerTab[];
   activeTab: WorkspaceViewerTab | null;
   projectRoot?: string | null;
+  worktreePath?: string | null;
   targetLine?: number | null;
   onSelectTab: (path: string) => void;
   onCloseTab: (path: string) => void;
@@ -22,8 +23,16 @@ export interface WorkspaceFileViewerPanelProps {
   onRequestFileEdit?: (filePath: string) => void;
   onOpenFileAtLine?: (filePath: string, line?: number) => void | Promise<void>;
   onSubmitInlineDiffProposal?: (filePath: string, rawDiff: string, summary?: string) => Promise<void> | void;
+  onFileSaved?: (filePath: string, nextContent: string) => void;
   diffFiles?: DeveloperDiffFile[];
   isStreamingDiff?: boolean;
+  proposalState?: string | null;
+  proposalBusy?: boolean;
+  canUndoProposal?: boolean;
+  onApproveProposal?: () => void;
+  onUndoProposal?: () => void;
+  onAcceptHunk?: (filePath: string, hunkIndex: number) => Promise<void> | void;
+  onRejectHunk?: (filePath: string, hunkIndex: number) => void;
 }
 
 function normalizeViewerPath(value: string): string {
@@ -53,6 +62,7 @@ export function WorkspaceFileViewerPanel({
   openTabs,
   activeTab,
   projectRoot = null,
+  worktreePath = null,
   targetLine = null,
   onSelectTab,
   onCloseTab,
@@ -62,8 +72,16 @@ export function WorkspaceFileViewerPanel({
   onRequestFileEdit,
   onOpenFileAtLine,
   onSubmitInlineDiffProposal,
+  onFileSaved,
   diffFiles,
   isStreamingDiff = false,
+  proposalState = null,
+  proposalBusy = false,
+  canUndoProposal = false,
+  onApproveProposal,
+  onUndoProposal,
+  onAcceptHunk,
+  onRejectHunk,
 }: WorkspaceFileViewerPanelProps) {
   const [copied, setCopied] = useState<boolean>(false);
   const [wrapLines, setWrapLines] = useState<boolean>(true);
@@ -85,6 +103,8 @@ export function WorkspaceFileViewerPanel({
   const [streamingInlineDiff, setStreamingInlineDiff] = useState<string>('');
   const [inlineBusy, setInlineBusy] = useState<boolean>(false);
   const [inlineError, setInlineError] = useState<string | null>(null);
+  const [savingFile, setSavingFile] = useState<boolean>(false);
+  const [saveBadge, setSaveBadge] = useState<{ ok: boolean; label: string } | null>(null);
   const fimTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -98,11 +118,18 @@ export function WorkspaceFileViewerPanel({
     setRenameOpen(false);
     setRenamePreviewSummary(null);
     setInlineError(null);
+    setSaveBadge(null);
     if (fimTimerRef.current !== null) {
       window.clearTimeout(fimTimerRef.current);
       fimTimerRef.current = null;
     }
-  }, [activeTab?.path, activeTab?.content]);
+  }, [activeTab?.path]);
+
+  useEffect(() => {
+    if (!editableDraft) {
+      setDraftContent(activeTab?.content || '');
+    }
+  }, [activeTab?.content, editableDraft]);
 
   useEffect(() => {
     if (!projectRoot || !activeTab?.path || activeTab.loading || activeTab.error || activeTab.isBinary) {
@@ -384,6 +411,51 @@ export function WorkspaceFileViewerPanel({
 
   const draftHasChanges = Boolean(editableDraft && activeTab && draftContent !== activeTab.content);
 
+  const handleSaveDraft = useCallback(async (contentOverride?: string) => {
+    if (!activeTab?.path || !editableDraft || savingFile) return;
+    const textToSave = typeof contentOverride === 'string' ? contentOverride : draftContent;
+    if (textToSave === activeTab.content) return;
+    setSavingFile(true);
+    setInlineError(null);
+    setSaveBadge(null);
+    try {
+      const response = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/write-file`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectRoot: projectRoot || undefined,
+          worktreePath: worktreePath || undefined,
+          path: activeTab.path,
+          content: textToSave,
+        }),
+      });
+      const data = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        detail?: string;
+        verification?: { ok?: boolean; check?: string; exitCode?: number | null } | null;
+      };
+      if (!response.ok || !data.ok) {
+        throw new Error(data.detail || `Save failed (HTTP ${response.status}).`);
+      }
+      setDraftContent(textToSave);
+      onFileSaved?.(activeTab.path, textToSave);
+      if (data.verification) {
+        setSaveBadge({
+          ok: Boolean(data.verification.ok),
+          label: data.verification.ok
+            ? `Saved · ${data.verification.check || 'Verified'} (exit ${data.verification.exitCode ?? 0})`
+            : `Saved · ${data.verification.check || 'Syntax warning'} (exit ${data.verification.exitCode ?? 1})`,
+        });
+      } else {
+        setSaveBadge({ ok: true, label: 'Saved' });
+      }
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingFile(false);
+    }
+  }, [activeTab?.content, activeTab?.path, draftContent, editableDraft, onFileSaved, projectRoot, savingFile, worktreePath]);
+
   const handleProposeDraftChanges = useCallback(async () => {
     if (!activeTab?.path || !draftHasChanges || !onSubmitInlineDiffProposal) return;
     const rawDiff = createUnifiedDiffFromStrings(activeTab.path, activeTab.content, draftContent);
@@ -463,9 +535,12 @@ export function WorkspaceFileViewerPanel({
                   type="button"
                   onClick={() => onSelectTab(tab.path)}
                   title={tab.path}
-                  className="truncate max-w-[140px] text-left outline-none"
+                  className="truncate max-w-[140px] text-left outline-none inline-flex items-center gap-1"
                 >
-                  {tab.name}
+                  <span className="truncate">{tab.name}</span>
+                  {tab.path === activeTab.path && draftHasChanges && (
+                    <span className="text-amber-400 font-bold" title="Unsaved changes">•</span>
+                  )}
                 </button>
                 <button
                   type="button"
@@ -509,8 +584,19 @@ export function WorkspaceFileViewerPanel({
                 : 'bg-sky-500/10 border-sky-500/30 text-sky-300'
             }`}
           >
-            {editableDraft ? 'DRAFT BUFFER' : 'READ ONLY'}
+            {editableDraft ? (draftHasChanges ? 'EDITING •' : 'EDITING') : 'READ ONLY'}
           </span>
+          {saveBadge && (
+            <span
+              className={`rounded border px-1.5 py-0.2 text-[9px] font-mono ${
+                saveBadge.ok
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                  : 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+              }`}
+            >
+              {saveBadge.label}
+            </span>
+          )}
           {!activeTab.loading && !activeTab.error && !activeTab.isBinary && (
             <span className="text-[10px] text-slate-500 font-mono">
               {activeTab.lines.length} lines
@@ -519,6 +605,44 @@ export function WorkspaceFileViewerPanel({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {!activeTab.loading && !activeTab.error && !activeTab.isBinary && (
+            <>
+              <button
+                type="button"
+                data-testid="viewer-edit-toggle"
+                onClick={() => {
+                  setInlineError(null);
+                  setSaveBadge(null);
+                  setGhostSuggestion(null);
+                  setEditableDraft((prev) => {
+                    const next = !prev;
+                    setDraftContent(activeTab.content);
+                    return next;
+                  });
+                }}
+                title={editableDraft ? 'Switch back to Read-Only mode' : 'Switch to Edit mode (Ctrl+S to save directly)'}
+                className={`rounded border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                  editableDraft
+                    ? 'border-amber-400/60 bg-amber-500/20 text-amber-200'
+                    : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:border-amber-500/40'
+                }`}
+              >
+                {editableDraft ? 'Read-Only' : 'Edit'}
+              </button>
+              {editableDraft && (
+                <button
+                  type="button"
+                  data-testid="viewer-save-button"
+                  disabled={!draftHasChanges || savingFile}
+                  onClick={() => void handleSaveDraft()}
+                  title="Save changes to disk (Ctrl+S)"
+                  className="rounded border border-emerald-500/50 bg-emerald-600/80 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                >
+                  {savingFile ? 'Saving…' : 'Save (Ctrl+S)'}
+                </button>
+              )}
+            </>
+          )}
           {!activeTab.loading && !activeTab.error && !activeTab.isBinary && onSubmitInlineDiffProposal && (
             <>
               <button
@@ -567,34 +691,14 @@ export function WorkspaceFileViewerPanel({
                   ⚡ Quick Fix ({activeFileProblems.length})
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => {
-                  setInlineError(null);
-                  setGhostSuggestion(null);
-                  setEditableDraft((prev) => {
-                    const next = !prev;
-                    setDraftContent(activeTab.content);
-                    return next;
-                  });
-                }}
-                title="Edit an in-memory draft with Ghost-Text (Tab) completion; writes require Proposal Approval"
-                className={`rounded border px-2 py-0.5 text-[10px] font-medium transition-colors ${
-                  editableDraft
-                    ? 'border-amber-400/60 bg-amber-500/20 text-amber-200'
-                    : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:border-amber-500/40'
-                }`}
-              >
-                {editableDraft ? 'Discard Draft' : 'Draft Edit'}
-              </button>
               {draftHasChanges && (
                 <button
                   type="button"
                   disabled={inlineBusy}
                   onClick={() => void handleProposeDraftChanges()}
-                  className="rounded border border-emerald-500/50 bg-emerald-600/80 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                  className="rounded border border-sky-500/40 bg-sky-600/30 px-2 py-0.5 text-[10px] font-medium text-sky-200 hover:bg-sky-600/45 disabled:opacity-40"
                 >
-                  {inlineBusy ? 'Proposing…' : 'Propose Draft'}
+                  {inlineBusy ? 'Proposing…' : 'Propose Diff'}
                 </button>
               )}
             </>
@@ -621,6 +725,26 @@ export function WorkspaceFileViewerPanel({
               }`}
             >
               {isStreamingDiff ? 'Live Diff' : 'Inline Diff'} ({activeFileHunks.length})
+            </button>
+          )}
+          {activeFileHunks.length > 0 && proposalState === 'awaiting_approval' && onApproveProposal && (
+            <button
+              type="button"
+              disabled={proposalBusy}
+              onClick={onApproveProposal}
+              className="rounded border border-emerald-500/50 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/30 transition-colors disabled:opacity-40"
+            >
+              Apply Changes
+            </button>
+          )}
+          {canUndoProposal && onUndoProposal && (
+            <button
+              type="button"
+              disabled={proposalBusy}
+              onClick={onUndoProposal}
+              className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-500/25 transition-colors disabled:opacity-40"
+            >
+              Undo
             </button>
           )}
           <button
@@ -774,14 +898,15 @@ export function WorkspaceFileViewerPanel({
           </div>
         </div>
       )}
-      {showInlineDiff && activeFileHunks.length > 0 && onSubmitInlineDiffProposal && (
-        <div className="flex flex-wrap items-center gap-1.5 border-b border-emerald-500/20 bg-emerald-950/20 px-3 py-1.5 text-[11px] shrink-0">
+      {showInlineDiff && activeFileHunks.length > 0 && (onAcceptHunk || onSubmitInlineDiffProposal) && (
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-emerald-500/20 bg-emerald-950/20 px-3 py-1.5 text-[11px] shrink-0" data-testid="viewer-inline-hunks">
           <span className="text-[10px] font-semibold text-emerald-300 mr-1">
             Inline Hunks:
           </span>
           {activeFileHunks.map((hunk, hIdx) => {
             const hunkKey = `${activeTab.path}:${hunk.header}:${hIdx}`;
             if (dismissedHunkKeys[hunkKey]) return null;
+            const usePerHunkReview = proposalState === 'awaiting_approval' && onAcceptHunk && onRejectHunk;
             return (
               <div
                 key={hunkKey}
@@ -790,8 +915,13 @@ export function WorkspaceFileViewerPanel({
                 <span className="font-mono text-slate-300">{hunk.header}</span>
                 <button
                   type="button"
-                  disabled={inlineBusy}
+                  disabled={proposalBusy || inlineBusy}
                   onClick={() => {
+                    if (usePerHunkReview) {
+                      void onAcceptHunk(activeTab.path, hunk.hunkIndex);
+                      return;
+                    }
+                    if (!onSubmitInlineDiffProposal) return;
                     const rawHunkDiff = [
                       `--- a/${activeTab.path}`,
                       `+++ b/${activeTab.path}`,
@@ -806,14 +936,21 @@ export function WorkspaceFileViewerPanel({
                   }}
                   className="rounded bg-emerald-600/80 px-1.5 py-0.2 text-white hover:bg-emerald-500 disabled:opacity-40"
                 >
-                  ✓ Accept
+                  ✓ Accept Hunk
                 </button>
                 <button
                   type="button"
-                  onClick={() => setDismissedHunkKeys((prev) => ({ ...prev, [hunkKey]: true }))}
-                  className="rounded border border-slate-700 px-1 py-0.2 text-slate-400 hover:text-slate-200"
+                  disabled={proposalBusy || inlineBusy}
+                  onClick={() => {
+                    if (usePerHunkReview) {
+                      onRejectHunk(activeTab.path, hunk.hunkIndex);
+                    } else {
+                      setDismissedHunkKeys((prev) => ({ ...prev, [hunkKey]: true }));
+                    }
+                  }}
+                  className="rounded border border-rose-500/40 px-1.5 py-0.2 text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
                 >
-                  ✕
+                  ✕ Reject Hunk
                 </button>
               </div>
             );
@@ -900,6 +1037,7 @@ export function WorkspaceFileViewerPanel({
               }}
               ghostSuggestion={ghostSuggestion}
               onDraftChange={handleDraftChange}
+              onSaveDraft={(nextText) => void handleSaveDraft(nextText)}
               onRequestInlineComplete={(ctx) => void requestInlineFim(ctx)}
               onAcceptGhostSuggestion={() => setGhostSuggestion(null)}
               onDismissGhostSuggestion={() => setGhostSuggestion(null)}

@@ -3,7 +3,9 @@ import http.server
 import hashlib
 import json
 import os
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -303,6 +305,98 @@ class TrustedDesktopBrokerBackendTests(unittest.IsolatedAsyncioTestCase):
         synchronization_server.shutdown()
         synchronization_server.server_close()
         synchronization_thread.join(timeout=2)
+
+    async def test_multi_project_switch_and_revocation(self):
+        project_a = self.project_root
+        project_b = Path(tempfile.mkdtemp(prefix="trusted-broker-b-"))
+        project_c = Path(tempfile.mkdtemp(prefix="trusted-broker-c-"))
+        try:
+            def root_hash_for(p: Path) -> str:
+                norm = str(p.resolve()).replace("\\", "/")
+                if sys.platform == "win32":
+                    norm = norm.lower()
+                return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+            id_a = str(uuid.uuid4())
+            id_b = str(uuid.uuid4())
+            hash_a = root_hash_for(project_a)
+            hash_b = root_hash_for(project_b)
+            synchronization_server, synchronization_thread = start_synchronization_server()
+            endpoint = f"http://127.0.0.1:{synchronization_server.server_address[1]}"
+            try:
+                # Desktop registers both A and B
+                reg = await self.client.post(
+                    "/api/coding/broker/register",
+                    headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+                    json={
+                        "endpoint": endpoint,
+                        "projects": [
+                            {"projectId": id_a, "rootHash": hash_a},
+                            {"projectId": id_b, "rootHash": hash_b},
+                        ],
+                    },
+                )
+                self.assertEqual(reg.status_code, 200, reg.text)
+                self.assertEqual(reg.json()["projectCount"], 2)
+
+                browser_headers = {
+                    "Origin": self.origin,
+                    "X-Coding-Browser-Session": self.browser_session_id,
+                }
+                # Browser attaches B, then switches back to A
+                attach_b = await self.client.post(
+                    "/api/coding/project-attach",
+                    headers=browser_headers,
+                    json={"projectRoot": str(project_b)},
+                )
+                self.assertEqual(attach_b.status_code, 200, attach_b.text)
+                attach_a = await self.client.post(
+                    "/api/coding/project-attach",
+                    headers=browser_headers,
+                    json={"projectRoot": str(project_a)},
+                )
+                self.assertEqual(attach_a.status_code, 200, attach_a.text)
+
+                # Unauthorized C remains rejected with 403 BROKER_PROJECT_UNAUTHORIZED
+                attach_c = await self.client.post(
+                    "/api/coding/project-attach",
+                    headers=browser_headers,
+                    json={"projectRoot": str(project_c)},
+                )
+                self.assertEqual(attach_c.status_code, 403)
+                self.assertEqual(attach_c.json()["detail"]["code"], "BROKER_PROJECT_UNAUTHORIZED")
+
+                # Explicit revocation of A (only B published) rejects A and keeps B
+                revoked = await self.client.post(
+                    "/api/coding/broker/register",
+                    headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+                    json={
+                        "endpoint": endpoint,
+                        "projects": [{"projectId": id_b, "rootHash": hash_b}],
+                    },
+                )
+                self.assertEqual(revoked.status_code, 200, revoked.text)
+                attach_a_revoked = await self.client.post(
+                    "/api/coding/project-attach",
+                    headers=browser_headers,
+                    json={"projectRoot": str(project_a)},
+                )
+                self.assertEqual(attach_a_revoked.status_code, 403)
+                self.assertEqual(attach_a_revoked.json()["detail"]["code"], "BROKER_PROJECT_UNAUTHORIZED")
+                refreshed_state = await self.client.get(
+                    "/api/coding/project-state",
+                    headers=browser_headers,
+                )
+                self.assertEqual(refreshed_state.status_code, 200, refreshed_state.text)
+                self.assertEqual(refreshed_state.json()["status"], "PROJECT_NOT_ATTACHED")
+                self.assertEqual(refreshed_state.json()["registeredProjects"], [str(project_b)])
+            finally:
+                synchronization_server.shutdown()
+                synchronization_server.server_close()
+                synchronization_thread.join(timeout=2)
+        finally:
+            shutil.rmtree(project_b, ignore_errors=True)
+            shutil.rmtree(project_c, ignore_errors=True)
 
     async def test_discovery_rejects_untrusted_renderer_and_non_loopback_endpoint(self):
         project_id = str(uuid.uuid4())
@@ -1381,6 +1475,240 @@ class TrustedDesktopBrokerBackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res_stale_release.json()["status"], "IGNORED")
         with index._trusted_desktop_broker_lock:
             self.assertEqual(index._trusted_desktop_broker_state.get("activePublisherId"), pub_b)
+
+    async def test_trusted_app_token_resolves_project_without_browser_session_409(self):
+        # Trusted desktop renderer (Origin in TRUSTED_RENDERER_ORIGINS + valid X-Coding-Auth)
+        # must not hit 409 BROKER_PROJECT_UNAUTHORIZED when browserSessions is empty.
+        workflows_resp = await self.client.get(
+            "/api/coding/workflows",
+            params={"projectRoot": str(self.project_root)},
+            headers={
+                "Origin": self.origin,
+                "X-Coding-Auth": index.CODING_AUTH_TOKEN,
+                "X-Coding-Browser-Session": self.browser_session_id,
+            },
+        )
+        self.assertEqual(workflows_resp.status_code, 200, workflows_resp.text)
+
+        budget_resp = await self.client.post(
+            "/api/coding/context-budget",
+            headers={
+                "Origin": self.origin,
+                "X-Coding-Auth": index.CODING_AUTH_TOKEN,
+                "X-Coding-Browser-Session": self.browser_session_id,
+            },
+            json={"projectRoot": str(self.project_root), "messages": [], "activeFiles": [], "prompt": ""},
+        )
+        self.assertEqual(budget_resp.status_code, 200, budget_resp.text)
+
+        # Unauthenticated browser session without attachment still fails closed for explicit projectRoot
+        unbound_browser_resp = await self.client.get(
+            "/api/coding/workflows",
+            params={"projectRoot": str(self.project_root)},
+            headers={
+                "Origin": self.origin,
+                "X-Coding-Browser-Session": self.browser_session_id,
+            },
+        )
+        self.assertEqual(unbound_browser_resp.status_code, 409, unbound_browser_resp.text)
+
+        # Omitting projectRoot on unbound browser session succeeds gracefully without 409
+        empty_browser_resp = await self.client.get(
+            "/api/coding/workflows",
+            headers={
+                "Origin": self.origin,
+                "X-Coding-Browser-Session": self.browser_session_id,
+            },
+        )
+        self.assertEqual(empty_browser_resp.status_code, 200, empty_browser_resp.text)
+
+    async def test_broker_epoch_reclaims_dead_pid_and_same_session_retry(self):
+        # 1. Live publisher with distinct session still blocks concurrent publisher with 409 STANDBY
+        pub_live = f"pub-live-{uuid.uuid4()}"
+        pub_rival = f"pub-rival-{uuid.uuid4()}"
+        live_pid = os.getpid()
+        res_live = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={
+                "publisherId": pub_live,
+                "mode": "acquire",
+                "leaseDurationSeconds": 10.0,
+                "publisherPid": live_pid,
+                "publisherSession": "session-alpha",
+            },
+        )
+        self.assertEqual(res_live.status_code, 200, res_live.text)
+        epoch_live = res_live.json()["epoch"]
+
+        res_rival = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={
+                "publisherId": pub_rival,
+                "mode": "acquire",
+                "leaseDurationSeconds": 10.0,
+                "publisherPid": live_pid + 1,
+                "publisherSession": "session-beta",
+            },
+        )
+        self.assertEqual(res_rival.status_code, 409, res_rival.text)
+        self.assertEqual(res_rival.json()["status"], "STANDBY")
+
+        # 2. Same-session retry from a different PID reclaims cleanly with 200 ACTIVE
+        pub_retry = f"pub-retry-{uuid.uuid4()}"
+        res_retry = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={
+                "publisherId": pub_retry,
+                "mode": "acquire",
+                "leaseDurationSeconds": 10.0,
+                "publisherPid": live_pid + 2,
+                "publisherSession": "session-alpha",
+            },
+        )
+        self.assertEqual(res_retry.status_code, 200, res_retry.text)
+        self.assertEqual(res_retry.json()["status"], "ACTIVE")
+        self.assertEqual(res_retry.json()["activePublisherId"], pub_retry)
+        self.assertGreater(res_retry.json()["epoch"], epoch_live)
+
+        # 3. Dead previous publisher PID allows new publisher (even without matching session) to reclaim 200 ACTIVE
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_proc.wait(timeout=10)
+        res_rel = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_retry, "mode": "release", "epoch": res_retry.json()["epoch"]},
+        )
+        self.assertEqual(res_rel.status_code, 200, res_rel.text)
+
+        pub_dead = f"pub-dead-{uuid.uuid4()}"
+        res_dead_owner = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={
+                "publisherId": pub_dead,
+                "mode": "acquire",
+                "leaseDurationSeconds": 10.0,
+                "publisherPid": dead_proc.pid,
+                "publisherSession": "session-dead",
+            },
+        )
+        self.assertEqual(res_dead_owner.status_code, 200, res_dead_owner.text)
+
+        pub_reclaimer = f"pub-reclaimer-{uuid.uuid4()}"
+        res_reclaim = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={
+                "publisherId": pub_reclaimer,
+                "mode": "acquire",
+                "leaseDurationSeconds": 10.0,
+                "publisherPid": live_pid,
+            },
+        )
+        self.assertEqual(res_reclaim.status_code, 200, res_reclaim.text)
+        self.assertEqual(res_reclaim.json()["status"], "ACTIVE")
+        self.assertEqual(res_reclaim.json()["activePublisherId"], pub_reclaimer)
+
+    async def test_broker_register_reclaims_dead_pid_and_same_session_retry(self):
+        endpoint = f"http://127.0.0.1:{reserve_port()}"
+        proj = {"projectId": str(uuid.uuid4()), "rootHash": hashlib.sha256(b"proj-reclaim-reg").hexdigest()}
+        live_pid = os.getpid()
+        pub_live = f"reg-live-{uuid.uuid4()}"
+        pub_rival = f"reg-rival-{uuid.uuid4()}"
+
+        res_live = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={
+                "publisherId": pub_live,
+                "mode": "acquire",
+                "leaseDurationSeconds": 10.0,
+                "publisherPid": live_pid,
+                "publisherSession": "reg-session-alpha",
+            },
+        )
+        self.assertEqual(res_live.status_code, 200, res_live.text)
+        epoch_live = res_live.json()["epoch"]
+
+        # Distinct session from live publisher still blocked with 409
+        res_rival_reg = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={
+                "endpoint": endpoint,
+                "projects": [proj],
+                "epoch": epoch_live,
+                "sequence": 1,
+                "publisherId": pub_rival,
+                "publisherPid": live_pid + 1,
+                "publisherSession": "reg-session-beta",
+            },
+        )
+        self.assertEqual(res_rival_reg.status_code, 409, res_rival_reg.text)
+
+        # Same-session retry reclaims cleanly via /api/coding/broker/register with 200
+        pub_retry = f"reg-retry-{uuid.uuid4()}"
+        res_retry_reg = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={
+                "endpoint": endpoint,
+                "projects": [proj],
+                "epoch": epoch_live,
+                "sequence": 1,
+                "publisherId": pub_retry,
+                "publisherPid": live_pid + 2,
+                "publisherSession": "reg-session-alpha",
+            },
+        )
+        self.assertEqual(res_retry_reg.status_code, 200, res_retry_reg.text)
+        self.assertTrue(res_retry_reg.json().get("reclaimed"))
+        self.assertGreater(res_retry_reg.json()["epoch"], epoch_live)
+
+        # Dead previous PID also allows /api/coding/broker/register reclaim
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_proc.wait(timeout=10)
+        res_rel = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={"publisherId": pub_retry, "mode": "release", "epoch": res_retry_reg.json()["epoch"]},
+        )
+        self.assertEqual(res_rel.status_code, 200, res_rel.text)
+
+        pub_dead = f"reg-dead-{uuid.uuid4()}"
+        res_dead = await self.client.post(
+            "/api/coding/broker/epoch",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={
+                "publisherId": pub_dead,
+                "mode": "acquire",
+                "leaseDurationSeconds": 10.0,
+                "publisherPid": dead_proc.pid,
+                "publisherSession": "reg-session-dead",
+            },
+        )
+        self.assertEqual(res_dead.status_code, 200, res_dead.text)
+        epoch_dead = res_dead.json()["epoch"]
+
+        pub_reclaimer = f"reg-reclaimer-{uuid.uuid4()}"
+        res_reclaim_reg = await self.client.post(
+            "/api/coding/broker/register",
+            headers={"X-Coding-Auth": index.CODING_AUTH_TOKEN},
+            json={
+                "endpoint": endpoint,
+                "projects": [proj],
+                "epoch": epoch_dead,
+                "sequence": 1,
+                "publisherId": pub_reclaimer,
+                "publisherPid": live_pid,
+            },
+        )
+        self.assertEqual(res_reclaim_reg.status_code, 200, res_reclaim_reg.text)
+        self.assertTrue(res_reclaim_reg.json().get("reclaimed"))
+        self.assertGreater(res_reclaim_reg.json()["epoch"], epoch_dead)
 
 
 if __name__ == "__main__":

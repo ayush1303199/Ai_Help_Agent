@@ -153,8 +153,10 @@ export function AssistantAgentPage({
   }, [activeChatId, messages, onHistoryEntries]);
 
   return (
-    <section hidden={!active} className={`${active ? 'flex' : 'hidden'} mx-auto min-h-[calc(100dvh-73px)] w-full max-w-4xl min-w-0 flex-col px-3 py-4 sm:px-4 sm:py-6`}>
-      <AgentProviderSelect agentId="assistant" providers={providers} value={providerId} onChange={setProviderId} />
+    <section hidden={!active} className={`${active ? 'flex' : 'hidden'} mx-auto h-[calc(100dvh-73px)] min-h-0 w-full max-w-4xl min-w-0 flex-col px-3 py-3 sm:px-4 sm:py-4`}>
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <AgentProviderSelect agentId="assistant" providers={providers} value={providerId} onChange={setProviderId} />
+      </div>
       <AssistantAgentWorkspace
         {...workspace}
         messages={messages}

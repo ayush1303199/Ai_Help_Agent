@@ -49,6 +49,36 @@ assert.match(
 const codingWorkspace = await readFile(new URL('../src/features/coding/CodingAgentWorkspace.tsx', import.meta.url), 'utf8');
 assert.match(codingWorkspace, /Engineering Analysis & Inspected Files/);
 assert.match(codingWorkspace, /open=\{hasEngineeringEvidence \|\| Boolean/);
+assert.match(
+  codingWorkspace,
+  /const isAuthorizedForBrowser = isTrustedDesktop\s*\|\|\s*Boolean\(authorizedBrowserRoots\?\.some\(\(r\) => sameProjectRoot\(r, project\.root\)\)\);/,
+  'Browser project switching must require an explicit trusted-desktop authorization entry.',
+);
+assert.match(
+  codingController,
+  /setAuthorizedBrowserRoots\(incomingRoots\);/,
+  'An empty broker registry must replace stale browser authorization state rather than leaving it permissive.',
+);
+assert.match(
+  codingController,
+  /if \(projectRootRef\.current\) \{\s*void refreshBrowserAuthorization\(\);\s*\} else \{\s*void syncInitialProjectState\(\);\s*\}/,
+  'Returning to an already attached browser workspace must refresh projects newly authorized by the desktop app.',
+);
+assert.match(
+  codingController,
+  /if \(window\.electronAPI\?\.attachDeveloperProject\) \{[\s\S]*?attached\.brokerSyncStatus !== 'SYNCED'[\s\S]*?return;\s*\} else \{/,
+  'Electron must use trusted IPC registration status instead of browser-session broker discovery.',
+);
+assert.match(
+  codingWorkspace,
+  /if \(!isAuthorizedForBrowser\) return;\s*setShowAllMessages\(false\);\s*onRestoreConversation\(conversation\);/,
+  'Restoring a saved conversation must not attempt to attach an unauthorized project.',
+);
+assert.doesNotMatch(
+  codingController,
+  /catch \(error\) \{\s*if \(active\) \{\s*setAuthorizedBrowserRoots\(\[\]\);/,
+  'A temporary authorization refresh failure must preserve the last-known project list.',
+);
 const browser = new JSDOM('', {
   url: `http://localhost:${runtimeSettings.services.devServer.port}/`,
 });
@@ -474,7 +504,7 @@ assert.ok(zeroChangeActivities.some((item) => 'event' in item
   && item.activityType === 'READING_FILE'
   && item.action.target === 'tests/order.test.js'
   && item.result.lineCount === 12));
-assert.match(codingController, /inspectionActivities\.length\)[\s\S]*?setActivity\(\(previous\) => inspectionActivities\.reduce/);
+assert.match(codingController, /inspectionActivities\.length\)[\s\S]*?(?:setActivity\(\(previous\) =>|nextActivity =|curr\.activity\b[\s\S]*?) inspectionActivities\.reduce/);
 assert.match(codingWorkspace, /case 'READING_FILE': return 'Read file'/);
 assert.match(codingWorkspace, /case 'DISCOVERING_REPOSITORY': return 'Explored directory'/);
 const auditOnlyRuntimeTestWorkflow = normalizeProjectRuntimeTestWorkflowResult(expectedWorkflowRequest, {

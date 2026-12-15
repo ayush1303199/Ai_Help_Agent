@@ -26,6 +26,7 @@ const {
 } = require('./executionEvidenceContract.cjs');
 const { redactSensitiveData } = require('./diagnosticEngine.cjs');
 const { validateCommandSafety } = require('./buildOrchestrator.cjs');
+const { evaluatePermission, isSensitivePath } = require('./permissionEngine.cjs');
 
 const UNTRUSTED_PROVENANCE_SOURCES = new Set([
   'mock',
@@ -185,6 +186,7 @@ async function executeInVerifiedSandbox({
   sessionId,
   isolationEvidence = null,
   supervisorRunner = null,
+  permissionPolicy = {},
   timeoutMs = DEFAULT_EXECUTION_TIMEOUT_MS,
   maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
   signal = null,
@@ -221,6 +223,47 @@ async function executeInVerifiedSandbox({
       gate: 'COMMAND_SAFETY_GATE',
       executionBlocked: true,
       reason: `Command safety violation: ${safety.error}`,
+      planDigest: plan.planDigest,
+      elapsedMs: Date.now() - startTime,
+    };
+  }
+
+  // 2b. Permission Policy & Sensitive Path Gate (fail-closed, hostFallback: ZERO)
+  const argSensitivePaths = (Array.isArray(plan.args) ? plan.args : [])
+    .filter((arg) => typeof arg === 'string' && isSensitivePath(arg));
+  const permissionResult = evaluatePermission({
+    command: `${plan.binary} ${(Array.isArray(plan.args) ? plan.args : []).join(' ')}`.trim(),
+    requestedReadPaths: [
+      ...(Array.isArray(permissionPolicy?.requestedReadPaths) ? permissionPolicy.requestedReadPaths : []),
+      ...argSensitivePaths,
+    ],
+    requestedWritePaths: Array.isArray(permissionPolicy?.requestedWritePaths)
+      ? permissionPolicy.requestedWritePaths
+      : [],
+    requestedNetworkDestinations: Array.isArray(permissionPolicy?.requestedNetworkDestinations)
+      ? permissionPolicy.requestedNetworkDestinations
+      : [],
+    executionMode: permissionPolicy?.executionMode || 'DEFAULT',
+    policy: {
+      workspaceRoot: plan.projectRoot,
+      ...(permissionPolicy?.policy && typeof permissionPolicy.policy === 'object' ? permissionPolicy.policy : {}),
+    },
+    denyRules: Array.isArray(permissionPolicy?.denyRules) ? permissionPolicy.denyRules : [],
+    allowRules: Array.isArray(permissionPolicy?.allowRules) ? permissionPolicy.allowRules : [],
+    askRules: Array.isArray(permissionPolicy?.askRules) ? permissionPolicy.askRules : [],
+  });
+  if (permissionResult.decision === 'DENY'
+    || (permissionResult.decision === 'ASK' && permissionPolicy?.approved !== true)) {
+    return {
+      ok: false,
+      executionId,
+      status: ADAPTER_STATUSES.BLOCKED,
+      gate: 'PERMISSION_POLICY_GATE',
+      executionBlocked: true,
+      decision: permissionResult.decision,
+      reason: `Permission policy blocked execution (${permissionResult.reason}).`,
+      permissionRequest: permissionResult.permissionRequest || null,
+      hostFallback: 'ZERO',
       planDigest: plan.planDigest,
       elapsedMs: Date.now() - startTime,
     };

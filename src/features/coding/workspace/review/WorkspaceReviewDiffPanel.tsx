@@ -9,9 +9,13 @@ import {
   calculateDiffStats,
   type GitInspectionResult,
 } from './workspaceGitService';
+import { runtimeConfig } from '../../../../config/runtimeConfig';
+import { codingFetch } from '../../codingTransport';
 
 export interface WorkspaceReviewDiffPanelProps {
   projectRoot?: string | null;
+  worktreePath?: string | null;
+  isGitRepo?: boolean;
   proposal?: {
     id?: string;
     state?: string;
@@ -33,6 +37,13 @@ export interface WorkspaceReviewDiffPanelProps {
   applyBusy?: boolean;
   onCommit?: () => void;
   onRefresh?: () => void;
+  onAddComment?: (comment: {
+    targetKind: 'diff';
+    targetLabel: string;
+    lineNumber?: number;
+    lineText?: string;
+    comment: string;
+  }) => void;
 }
 
 export interface ReviewChangedFile {
@@ -79,13 +90,19 @@ function getFileBadgeColor(ext: string): { bg: string; text: string; border: str
 
 export function WorkspaceReviewDiffPanel({
   projectRoot,
+  worktreePath = null,
+  isGitRepo = false,
   proposal,
   streamingDiffPreview = null,
   onApplySelectedHunks,
   applyBusy = false,
   onRefresh,
+  onAddComment,
 }: WorkspaceReviewDiffPanelProps) {
   const [scope, setScope] = useState<'uncommitted' | 'staged'>('uncommitted');
+  const [viewSource, setViewSource] = useState<'agent' | 'uncommitted'>('agent');
+  const [layoutMode, setLayoutMode] = useState<'stacked' | 'split'>('stacked');
+  const [hideWhitespace, setHideWhitespace] = useState<boolean>(false);
   const [rejectedHunkIds, setRejectedHunkIds] = useState<Set<string>>(() => new Set());
   const [diffResult, setDiffResult] = useState<GitInspectionResult>({
     source: 'empty',
@@ -98,6 +115,7 @@ export function WorkspaceReviewDiffPanel({
   const [commitOpen, setCommitOpen] = useState<boolean>(false);
   const [commitMessage, setCommitMessage] = useState<string>('');
   const [commitBusy, setCommitBusy] = useState<boolean>(false);
+  const [generatingCommitMsg, setGeneratingCommitMsg] = useState<boolean>(false);
   const [commitNotice, setCommitNotice] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
 
   // Request generation ref to prevent stale async responses and race conditions across project switching
@@ -173,11 +191,16 @@ export function WorkspaceReviewDiffPanel({
   );
 
   const activeSourceFiles = useMemo<DeveloperDiffFile[]>(() => {
-    if (isStreamingPreview && streamingDiffPreview) {
-      return streamingDiffPreview.files;
+    if (viewSource === 'agent') {
+      if (isStreamingPreview && streamingDiffPreview) {
+        return streamingDiffPreview.files;
+      }
+      if (proposal?.files && proposal.files.length > 0) {
+        return proposal.files;
+      }
     }
     return diffResult.files;
-  }, [diffResult.files, isStreamingPreview, streamingDiffPreview]);
+  }, [diffResult.files, isStreamingPreview, proposal?.files, streamingDiffPreview, viewSource]);
 
   useEffect(() => {
     setRejectedHunkIds(new Set());
@@ -342,22 +365,54 @@ export function WorkspaceReviewDiffPanel({
       className="h-full flex flex-col min-h-0 bg-[#0d0f12] text-slate-200 select-none outline-none focus-visible:ring-1 focus-visible:ring-sky-500/40"
     >
       {/* 1. Header Toolbar matching Antigravity Review dock */}
-      <div className="flex items-center justify-between px-3 py-2 border-b border-slate-800/80 bg-[#0a0c10] shrink-0 gap-2">
-        <div className="flex items-center gap-2.5">
-          {/* Branch / Status Selector */}
-          <div className="relative">
-            <select
-              value={scope}
-              onChange={(e) => setScope(e.target.value as 'uncommitted' | 'staged')}
-              className="appearance-none bg-slate-900 border border-slate-700/80 hover:border-slate-600 text-xs font-medium text-slate-200 rounded px-2.5 py-1 pr-6 cursor-pointer focus:outline-none focus:ring-1 focus:ring-sky-500/50"
+      <div className="flex flex-wrap items-center justify-between px-3 py-2 border-b border-slate-800/80 bg-[#0a0c10] shrink-0 gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Agent Edits vs Uncommitted Switcher */}
+          <div className="inline-flex rounded border border-slate-700/80 bg-slate-900 p-0.5 text-[10px]">
+            <button
+              type="button"
+              onClick={() => setViewSource('agent')}
+              className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                viewSource === 'agent' ? 'bg-slate-800 text-sky-300' : 'text-slate-400 hover:text-slate-200'
+              }`}
             >
-              <option value="uncommitted">Uncommitted</option>
-              <option value="staged">Staged Changes (Disabled)</option>
-            </select>
-            <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-slate-400">
-              ▼
-            </span>
+              Agent Edits
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setViewSource('uncommitted');
+                setScope('uncommitted');
+              }}
+              className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                viewSource === 'uncommitted' ? 'bg-slate-800 text-sky-300' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Uncommitted
+            </button>
           </div>
+
+          {/* Stacked vs Split Diff Toggle */}
+          <button
+            type="button"
+            onClick={() => setLayoutMode((prev) => (prev === 'stacked' ? 'split' : 'stacked'))}
+            className="rounded border border-slate-700/80 bg-slate-900 px-2 py-0.5 text-[10px] font-medium text-slate-300 hover:border-sky-500/50 hover:text-sky-200"
+          >
+            {layoutMode === 'stacked' ? 'Stacked Diff' : 'Split Diff'}
+          </button>
+
+          {/* Hide Whitespace Toggle */}
+          <button
+            type="button"
+            onClick={() => setHideWhitespace((prev) => !prev)}
+            className={`rounded border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+              hideWhitespace
+                ? 'border-sky-500/50 bg-sky-500/15 text-sky-200'
+                : 'border-slate-700/80 bg-slate-900 text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            Hide Whitespace
+          </button>
 
           {/* Aggregate Diff Badge (+additions -deletions) */}
           <div className="flex items-center gap-1.5 text-xs font-mono font-medium">
@@ -459,6 +514,96 @@ export function WorkspaceReviewDiffPanel({
         </div>
       </div>
 
+      {viewSource === 'uncommitted' && isGitRepo && projectRoot && (
+        <form
+          data-testid="review-git-commit-bar"
+          onSubmit={async (event) => {
+            event.preventDefault();
+            const clean = commitMessage.trim();
+            if (!clean || commitBusy || !projectRoot) return;
+            setCommitBusy(true);
+            setCommitNotice(null);
+            try {
+              const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/commit`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  projectRoot,
+                  worktreePath: worktreePath || undefined,
+                  message: clean,
+                  stageAll: true,
+                }),
+              });
+              const data = (await res.json().catch(() => ({}))) as {
+                ok?: boolean;
+                sha?: string;
+                detail?: string;
+              };
+              if (!res.ok || !data.ok) {
+                throw new Error(data.detail || `Commit failed (HTTP ${res.status}).`);
+              }
+              setCommitMessage('');
+              setCommitNotice({ kind: 'success', text: `Committed ${data.sha || ''}: ${clean}`.trim() });
+              await loadDiff();
+              onRefresh?.();
+            } catch (err) {
+              setCommitNotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+            } finally {
+              setCommitBusy(false);
+            }
+          }}
+          className="flex flex-wrap items-center gap-1.5 border-b border-slate-800/80 bg-[#121620] px-3 py-1.5 text-xs shrink-0"
+        >
+          <input
+            type="text"
+            value={commitMessage}
+            onChange={(event) => setCommitMessage(event.target.value)}
+            placeholder="Commit message (e.g. feat(ui): add ...)"
+            disabled={commitBusy || generatingCommitMsg}
+            className="flex-1 min-w-[180px] rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-500"
+          />
+          <button
+            type="button"
+            data-testid="review-git-generate-btn"
+            disabled={commitBusy || generatingCommitMsg}
+            onClick={async () => {
+              if (!projectRoot) return;
+              setGeneratingCommitMsg(true);
+              setCommitNotice(null);
+              try {
+                const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/generate-commit-message`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    projectRoot,
+                    worktreePath: worktreePath || undefined,
+                  }),
+                });
+                const data = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string; detail?: string };
+                if (!res.ok || !data.ok || !data.message) {
+                  throw new Error(data.detail || `Could not generate commit message (HTTP ${res.status}).`);
+                }
+                setCommitMessage(data.message);
+              } catch (err) {
+                setCommitNotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+              } finally {
+                setGeneratingCommitMsg(false);
+              }
+            }}
+            className="rounded border border-violet-500/40 bg-violet-500/15 px-2 py-1 text-[10px] font-medium text-violet-200 hover:bg-violet-500/25 disabled:opacity-40"
+          >
+            {generatingCommitMsg ? 'Generating…' : '✨ Generate'}
+          </button>
+          <button
+            type="submit"
+            data-testid="review-git-commit-btn"
+            disabled={!commitMessage.trim() || commitBusy}
+            className="rounded bg-emerald-600 px-2.5 py-1 text-[10px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+          >
+            {commitBusy ? 'Committing…' : 'Commit'}
+          </button>
+        </form>
+      )}
       {commitOpen && (
         <form
           onSubmit={async (event) => {
@@ -563,6 +708,12 @@ export function WorkspaceReviewDiffPanel({
                     >
                       {file.extension}
                     </span>
+                    <span
+                      className="rounded border border-slate-700 bg-slate-900 px-1 py-0.5 font-mono text-[9px] font-bold text-slate-300 shrink-0"
+                      title={file.operation}
+                    >
+                      {file.operation === 'create' ? 'A' : file.operation === 'delete' || file.operation === 'delete_directory' ? 'D' : file.operation === 'rename' ? 'R' : 'M'}
+                    </span>
 
                     {/* File Name & Directory */}
                     <div className="flex items-baseline gap-1.5 truncate text-xs">
@@ -614,7 +765,7 @@ export function WorkspaceReviewDiffPanel({
                           },
                         ]);
                         if (fileHunks.length === 0) {
-                          return <DiffHunkLines lines={file.lines} />;
+                          return <DiffHunkLines lines={file.lines} layoutMode={layoutMode} hideWhitespace={hideWhitespace} filePath={file.path} onAddComment={onAddComment} />;
                         }
                         return fileHunks.map((hunk) => {
                           const isSkipped = rejectedHunkIds.has(hunk.id);
@@ -661,13 +812,13 @@ export function WorkspaceReviewDiffPanel({
                                   </button>
                                 </div>
                               </div>
-                              <DiffHunkLines lines={[hunk.header, ...hunk.lines]} />
+                              <DiffHunkLines lines={[hunk.header, ...hunk.lines]} layoutMode={layoutMode} hideWhitespace={hideWhitespace} filePath={file.path} onAddComment={onAddComment} />
                             </div>
                           );
                         });
                       })()
                     ) : (
-                      <DiffHunkLines lines={file.lines} />
+                      <DiffHunkLines lines={file.lines} layoutMode={layoutMode} hideWhitespace={hideWhitespace} filePath={file.path} onAddComment={onAddComment} />
                     )}
                   </div>
                 )}
@@ -684,14 +835,98 @@ export function WorkspaceReviewDiffPanel({
  * Renders unified diff lines with calculated line numbers, red deletion backgrounds,
  * green addition backgrounds, and clean code font styling.
  */
-function DiffHunkLines({ lines }: { lines: string[] }) {
+function DiffHunkLines({
+  lines,
+  layoutMode = 'stacked',
+  hideWhitespace = false,
+  filePath = '',
+  onAddComment,
+}: {
+  lines: string[];
+  layoutMode?: 'stacked' | 'split';
+  hideWhitespace?: boolean;
+  filePath?: string;
+  onAddComment?: (comment: {
+    targetKind: 'diff';
+    targetLabel: string;
+    lineNumber?: number;
+    lineText?: string;
+    comment: string;
+  }) => void;
+}) {
+  const [commentIdx, setCommentIdx] = useState<number | null>(null);
+  const [commentDraft, setCommentDraft] = useState<string>('');
   let oldLine = 1;
   let newLine = 1;
 
+  const filteredLines = hideWhitespace
+    ? lines.filter((line) => {
+        if (line.startsWith('@@') || line.startsWith(' ') || (!line.startsWith('+') && !line.startsWith('-'))) return true;
+        return line.slice(1).trim().length > 0;
+      })
+    : lines;
+
+  if (layoutMode === 'split') {
+    const leftRows: Array<{ num: number | null; text: string; kind: 'del' | 'ctx' | 'empty' }> = [];
+    const rightRows: Array<{ num: number | null; text: string; kind: 'add' | 'ctx' | 'empty' }> = [];
+    let oLine = 1;
+    let nLine = 1;
+    for (const line of filteredLines) {
+      if (line.startsWith('@@')) {
+        const match = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+        if (match) {
+          oLine = parseInt(match[1], 10);
+          nLine = parseInt(match[2], 10);
+        }
+        continue;
+      }
+      if (line.startsWith('-') && !line.startsWith('---')) {
+        leftRows.push({ num: oLine++, text: line.slice(1), kind: 'del' });
+        rightRows.push({ num: null, text: '', kind: 'empty' });
+      } else if (line.startsWith('+') && !line.startsWith('+++')) {
+        leftRows.push({ num: null, text: '', kind: 'empty' });
+        rightRows.push({ num: nLine++, text: line.slice(1), kind: 'add' });
+      } else {
+        const txt = line.startsWith(' ') ? line.slice(1) : line;
+        leftRows.push({ num: oLine++, text: txt, kind: 'ctx' });
+        rightRows.push({ num: nLine++, text: txt, kind: 'ctx' });
+      }
+    }
+    return (
+      <div className="grid grid-cols-2 divide-x divide-slate-800 font-mono text-[11px]">
+        <div>
+          {leftRows.map((row, idx) => (
+            <div
+              key={`L-${idx}`}
+              className={`flex gap-2 px-2 py-0.5 ${
+                row.kind === 'del' ? 'bg-rose-500/15 text-rose-200' : row.kind === 'empty' ? 'bg-slate-950/60 text-transparent' : 'text-slate-400'
+              }`}
+            >
+              <span className="w-7 shrink-0 text-right text-[10px] text-slate-600">{row.num ?? ''}</span>
+              <span className="min-w-0 flex-1 whitespace-pre-wrap">{row.text || ' '}</span>
+            </div>
+          ))}
+        </div>
+        <div>
+          {rightRows.map((row, idx) => (
+            <div
+              key={`R-${idx}`}
+              className={`flex gap-2 px-2 py-0.5 ${
+                row.kind === 'add' ? 'bg-emerald-500/15 text-emerald-200' : row.kind === 'empty' ? 'bg-slate-950/60 text-transparent' : 'text-slate-300'
+              }`}
+            >
+              <span className="w-7 shrink-0 text-right text-[10px] text-slate-600">{row.num ?? ''}</span>
+              <span className="min-w-0 flex-1 whitespace-pre-wrap">{row.text || ' '}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="table w-full border-collapse">
-      {lines.map((line, idx) => {
-        // Hunk Header: @@ -oldStart,oldCount +newStart,newCount @@
+      {filteredLines.map((line, idx) => {
         if (line.startsWith('@@')) {
           const match = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
           if (match) {
@@ -712,81 +947,98 @@ function DiffHunkLines({ lines }: { lines: string[] }) {
           );
         }
 
-        // Deletion Line: -
-        if (line.startsWith('-') && !line.startsWith('---')) {
-          const currentOld = oldLine;
-          oldLine += 1;
+        const isDel = line.startsWith('-') && !line.startsWith('---');
+        const isAdd = line.startsWith('+') && !line.startsWith('+++');
+        const isCtx = line.startsWith(' ');
+        if (!isDel && !isAdd && !isCtx) {
           return (
-            <div
-              key={idx}
-              className="table-row bg-rose-500/15 hover:bg-rose-500/25 transition-colors text-rose-200"
-            >
-              <div className="table-cell px-2 text-right text-[10px] text-rose-400/60 w-10 select-none border-r border-rose-500/20">
-                {currentOld}
-              </div>
-              <div className="table-cell px-2 text-right text-[10px] text-transparent w-10 select-none border-r border-rose-500/20">
-                &nbsp;
-              </div>
-              <div className="table-cell px-3 py-0.5 whitespace-pre font-mono">
-                {line}
-              </div>
+            <div key={idx} className="table-row text-slate-500 select-none">
+              <div className="table-cell px-2 text-right text-[10px] text-transparent w-10">&nbsp;</div>
+              <div className="table-cell px-2 text-right text-[10px] text-transparent w-10">&nbsp;</div>
+              <div className="table-cell px-3 py-0.5 whitespace-pre font-mono">{line}</div>
             </div>
           );
         }
+        const currentOld = isAdd ? null : oldLine++;
+        const currentNew = isDel ? null : newLine++;
+        const displayLineNum = currentNew ?? currentOld ?? undefined;
+        const isCommenting = commentIdx === idx;
 
-        // Addition Line: +
-        if (line.startsWith('+') && !line.startsWith('+++')) {
-          const currentNew = newLine;
-          newLine += 1;
-          return (
-            <div
-              key={idx}
-              className="table-row bg-emerald-500/15 hover:bg-emerald-500/25 transition-colors text-emerald-200"
-            >
-              <div className="table-cell px-2 text-right text-[10px] text-transparent w-10 select-none border-r border-emerald-500/20">
-                &nbsp;
-              </div>
-              <div className="table-cell px-2 text-right text-[10px] text-emerald-400/60 w-10 select-none border-r border-emerald-500/20">
-                {currentNew}
-              </div>
-              <div className="table-cell px-3 py-0.5 whitespace-pre font-mono">
-                {line}
-              </div>
-            </div>
-          );
-        }
-
-        // Context Line: " " or header
-        if (line.startsWith(' ')) {
-          const currentOld = oldLine;
-          const currentNew = newLine;
-          oldLine += 1;
-          newLine += 1;
-          return (
-            <div
-              key={idx}
-              className="table-row hover:bg-slate-800/30 transition-colors text-slate-300"
-            >
-              <div className="table-cell px-2 text-right text-[10px] text-slate-600 w-10 select-none border-r border-slate-800">
-                {currentOld}
-              </div>
-              <div className="table-cell px-2 text-right text-[10px] text-slate-600 w-10 select-none border-r border-slate-800">
-                {currentNew}
-              </div>
-              <div className="table-cell px-3 py-0.5 whitespace-pre font-mono">
-                {line}
-              </div>
-            </div>
-          );
-        }
-
-        // Other metadata line
         return (
-          <div key={idx} className="table-row text-slate-500 select-none">
-            <div className="table-cell px-2 text-right text-[10px] text-transparent w-10">&nbsp;</div>
-            <div className="table-cell px-2 text-right text-[10px] text-transparent w-10">&nbsp;</div>
-            <div className="table-cell px-3 py-0.5 whitespace-pre font-mono">{line}</div>
-          </div>
+          <React.Fragment key={idx}>
+            <div
+              className={`group table-row transition-colors ${
+                isDel
+                  ? 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-200'
+                  : isAdd
+                    ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200'
+                    : 'hover:bg-slate-800/30 text-slate-300'
+              }`}
+            >
+              <div className="table-cell px-2 text-right text-[10px] text-slate-500 w-10 select-none border-r border-slate-800/60">
+                {currentOld ?? '\u00a0'}
+              </div>
+              <div className="table-cell px-2 text-right text-[10px] text-slate-500 w-10 select-none border-r border-slate-800/60">
+                {currentNew ?? '\u00a0'}
+              </div>
+              <div className="table-cell px-3 py-0.5 whitespace-pre font-mono">
+                <div className="flex items-center justify-between gap-2">
+                  <span>{line}</span>
+                  {onAddComment && filePath && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCommentIdx(isCommenting ? null : idx);
+                        setCommentDraft('');
+                      }}
+                      className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-sans text-[9px] text-slate-300 opacity-0 transition-opacity hover:border-sky-400/60 group-hover:opacity-100"
+                    >
+                      Comment
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+            {isCommenting && onAddComment && filePath && (
+              <div className="table-row bg-slate-900/90">
+                <div className="table-cell" />
+                <div className="table-cell" />
+                <div className="table-cell px-3 py-1.5 font-sans">
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!commentDraft.trim()) return;
+                      onAddComment({
+                        targetKind: 'diff',
+                        targetLabel: filePath,
+                        lineNumber: displayLineNum,
+                        lineText: line.slice(0, 120),
+                        comment: commentDraft.trim(),
+                      });
+                      setCommentDraft('');
+                      setCommentIdx(null);
+                    }}
+                    className="flex items-center gap-1.5"
+                  >
+                    <input
+                      type="text"
+                      autoFocus
+                      value={commentDraft}
+                      onChange={(e) => setCommentDraft(e.target.value)}
+                      placeholder={`Comment on ${filePath}${displayLineNum ? `:${displayLineNum}` : ''}...`}
+                      className="min-w-0 flex-1 rounded border border-sky-500/50 bg-slate-950 px-2 py-1 text-xs text-white outline-none"
+                    />
+                    <button type="submit" className="rounded bg-sky-400 px-2.5 py-1 text-[11px] font-semibold text-slate-950">
+                      Save
+                    </button>
+                    <button type="button" onClick={() => setCommentIdx(null)} className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300">
+                      Cancel
+                    </button>
+                  </form>
+                </div>
+              </div>
+            )}
+          </React.Fragment>
         );
       })}
     </div>

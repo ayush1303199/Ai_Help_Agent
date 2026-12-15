@@ -51,6 +51,21 @@ const HCS_CAPABILITY_STATES = Object.freeze({
   HCS_VM_EXECUTION_AVAILABLE: 'BLOCKED',
 });
 
+function hasVerifiedAppContainerJobProofs(evidence, workerId) {
+  return Boolean(
+    evidence &&
+    evidence.workerId === workerId &&
+    evidence.processIsolationGate === 'APPCONTAINER_JOB_CONTAINED' &&
+    evidence.effectiveIsolationVerified === true &&
+    evidence.appContainerTokenVerified === true &&
+    evidence.jobMembershipVerified === true &&
+    evidence.jobKillOnCloseVerified === true &&
+    evidence.workspaceAceApplied === true &&
+    evidence.capabilityCountZero === true &&
+    evidence.vmBoundaryEnforced === false
+  );
+}
+
 function normalizeCommandString(cmd) {
   if (typeof cmd === 'string') return cmd;
   if (cmd && typeof cmd === 'object') {
@@ -729,13 +744,25 @@ async function executeWithSupervisor({
   }
 
   const isolationObservation = await op.observeEffectiveIsolation({ worker, grant });
-  const isIsolated = Boolean(
-    isolationObservation?.effectiveIsolationVerified === true ||
-    (isolationObservation?.isolated === true && isolationObservation?.processIsolationGate === 'ALLOWED') ||
-    isolationObservation?.processIsolationGate === 'JOB_OBJECT_CONTAINED' ||
-    isolationObservation?.processIsolationGate === 'VERIFIED_JOB_OBJECT' ||
-    isolationObservation?.processIsolationGate === 'ALLOWED'
+  const observationVerified = hasVerifiedAppContainerJobProofs(isolationObservation, worker.workerId);
+  const runtimeProofPending = Boolean(
+    !isSyntheticTest &&
+    isolationObservation?.workerId === worker.workerId &&
+    isolationObservation?.runtimeProofPending === true &&
+    isolationObservation?.effectiveIsolationVerified === false &&
+    isolationObservation?.processIsolationGate === 'BLOCKED' &&
+    isolationObservation?.jobHandleValid === true &&
+    isolationObservation?.hostFallback === 'ZERO' &&
+    isolationObservation?.vmBoundaryEnforced === false
   );
+  const syntheticIsolationVerified = Boolean(
+    isSyntheticTest &&
+    (isolationObservation?.processIsolationGate === 'SYNTHETIC_ALLOW' ||
+      isolationObservation?.effectiveIsolationVerified === true ||
+      (isolationObservation?.isolated === true &&
+        ['ALLOWED', 'JOB_OBJECT_CONTAINED', 'VERIFIED_JOB_OBJECT'].includes(isolationObservation?.processIsolationGate)))
+  );
+  const isIsolated = observationVerified || runtimeProofPending || syntheticIsolationVerified;
   if (!isolationObservation || !isIsolated) {
     let termRes = null;
     try {
@@ -776,12 +803,19 @@ async function executeWithSupervisor({
         workspaceRoot: resolvedWorkspace,
         sessionId: grant.sessionId || effectiveSessionId,
         grant,
+        timeoutMs: effectiveStartupTimeoutMs,
         isSyntheticTest: Boolean(isSyntheticTest),
       });
 
       startupResult = await Promise.race([runPromise, deadlinePromise]);
     } catch (err) {
       startupError = err;
+    }
+
+    if (!startupError && !isSyntheticTest &&
+        !hasVerifiedAppContainerJobProofs(startupResult, worker.workerId)) {
+      startupError = new Error('Native supervisor did not return complete, worker-bound AppContainer runtime proofs.');
+      startupError.code = 'APPCONTAINER_RUNTIME_PROOF_MISSING';
     }
 
     let queryStatus = null;
@@ -860,6 +894,10 @@ async function executeWithSupervisor({
       runId,
       sessionId: grant.sessionId || effectiveSessionId,
       containedByJobObject: true,
+      loopbackExemptionApplied: Boolean(startupResult?.loopbackExemptionApplied),
+      loopbackExemptionRevoked: Boolean(startupResult?.loopbackExemptionRevoked),
+      loopbackExemptionStatus: startupResult?.loopbackExemptionStatus || '',
+      loopbackExemptionWin32Error: Number(startupResult?.loopbackExemptionWin32Error || 0),
       hostEvidence,
       retainedWorker: worker,
     };
@@ -890,6 +928,12 @@ async function executeWithSupervisor({
     executionResult = await Promise.race([runPromise, deadlinePromise]);
   } catch (err) {
     executionError = err;
+  }
+
+  if (!executionError && !isSyntheticTest &&
+      !hasVerifiedAppContainerJobProofs(executionResult, worker.workerId)) {
+    executionError = new Error('Native supervisor did not return complete, worker-bound AppContainer runtime proofs.');
+    executionError.code = 'APPCONTAINER_RUNTIME_PROOF_MISSING';
   }
 
   const hostEvidence = await op.collectHostEvidence({
@@ -1114,8 +1158,10 @@ async function sendNativeSupervisorRequest(request, options = {}) {
       if (!resolved) {
         resolved = true;
         socket.destroy();
-        const err = new Error('Native supervisor request timed out.');
+        const operation = typeof outbound?.operation === 'string' ? outbound.operation : 'unknown';
+        const err = new Error(`Native supervisor request timed out (${operation}).`);
         err.code = 'SUPERVISOR_IPC_TIMEOUT';
+        err.operation = operation;
         reject(err);
       }
     }, options.timeoutMs || 10000);
@@ -1135,7 +1181,9 @@ async function sendNativeSupervisorRequest(request, options = {}) {
             knownGrantSessions.set(parsed.grantId, parsed.sessionId || outbound.sessionId);
           }
           if (parsed && typeof parsed === 'object') {
-            if (parsed.vmBoundaryEnforced === false) {
+            if (parsed.vmBoundaryEnforced === false &&
+                parsed.processIsolationGate !== 'SYNTHETIC_ALLOW' &&
+                !hasVerifiedAppContainerJobProofs(parsed, parsed.workerId)) {
               parsed.processIsolationGate = 'BLOCKED';
             }
           }
@@ -1446,22 +1494,40 @@ function createNativeSupervisorClient(options = {}) {
     },
     async executeApprovedOperation(req) {
       const cmdStr = normalizeCommandString(req?.commandLine || req?.command);
+      const executionKind = req?.executionKind || req?.grant?.executionKind || 'TRANSIENT_TASK';
+      const defaultIpcTimeoutMs = Number.isFinite(req?.timeoutMs)
+        ? req.timeoutMs + 10000
+        : 10000;
+      const ipcTimeoutMs = executionKind === 'PERSISTENT_SERVICE'
+        ? Math.max(defaultIpcTimeoutMs, 30000)
+        : defaultIpcTimeoutMs;
       return sendNativeSupervisorRequest({
         operation: 'EXECUTE_APPROVED_OPERATION',
         workerId: req?.worker?.workerId,
         command: cmdStr,
         commandLine: cmdStr,
         commandDigest: req?.commandDigest,
-        executionKind: req?.executionKind || req?.grant?.executionKind || 'TRANSIENT_TASK',
+        executionKind,
         serviceId: req?.serviceId || req?.grant?.serviceId,
         workspaceRoot: req?.workspaceRoot,
         sessionId: req?.sessionId || req?.grant?.sessionId || defaultSessionId,
         isSyntheticTest: req?.isSyntheticTest !== undefined ? Boolean(req?.isSyntheticTest) : Boolean(options.isSyntheticTest),
-      }, { pipePath });
+        timeoutMs: req?.timeoutMs,
+      }, { pipePath, timeoutMs: ipcTimeoutMs });
     },
     async queryWorkerStatus(req) {
       return sendNativeSupervisorRequest({
         operation: 'QUERY_WORKER_STATUS',
+        workerId: req?.workerId || req?.worker?.workerId,
+        sessionId: req?.sessionId || req?.worker?.sessionId || req?.grant?.sessionId || defaultSessionId,
+        workspaceRoot: req?.workspaceRoot || req?.worker?.workspaceRoot,
+        runId: req?.runId || req?.worker?.runId,
+        isSyntheticTest: req?.isSyntheticTest !== undefined ? Boolean(req?.isSyntheticTest) : Boolean(options.isSyntheticTest),
+      }, { pipePath });
+    },
+    async readWorkerOutput(req) {
+      return sendNativeSupervisorRequest({
+        operation: 'READ_WORKER_OUTPUT',
         workerId: req?.workerId || req?.worker?.workerId,
         sessionId: req?.sessionId || req?.worker?.sessionId || req?.grant?.sessionId || defaultSessionId,
         workspaceRoot: req?.workspaceRoot || req?.worker?.workspaceRoot,
@@ -1519,13 +1585,23 @@ function createNativeSupervisorClient(options = {}) {
         operation: 'TERMINATE_WORKER',
         workerId: req?.worker?.workerId,
         reason: req?.reason,
-      }, { pipePath });
+      }, {
+        pipePath,
+        timeoutMs: Number.isFinite(req?.timeoutMs) && req.timeoutMs > 0
+          ? req.timeoutMs
+          : 120000,
+      });
     },
     async verifyWorkerTerminationAndResourceRelease(req) {
       return sendNativeSupervisorRequest({
         operation: 'VERIFY_RESOURCE_RELEASE',
         workerId: req?.worker?.workerId,
-      }, { pipePath });
+      }, {
+        pipePath,
+        timeoutMs: Number.isFinite(req?.timeoutMs) && req.timeoutMs > 0
+          ? req.timeoutMs
+          : 120000,
+      });
     },
     async persistLifecycleState(state) {
       return { persisted: true, state };
@@ -1730,12 +1806,28 @@ function queryWindowsOperatingSystemIdentity() {
       '-NoProfile',
       '-Command',
       "Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion' | Select-Object ProductName, EditionID, DisplayVersion, CurrentBuild, CurrentBuildNumber, UBR, InstallationType | ConvertTo-Json -Compress",
-    ], { windowsHide: true, timeout: 3000, encoding: 'utf8' });
+    ], { windowsHide: true, timeout: 10000, encoding: 'utf8' });
     if (res.status === 0 && res.stdout) {
       regInfo = JSON.parse(res.stdout);
       inspectionSucceeded = true;
     }
   } catch {}
+
+  if (!inspectionSucceeded || (!regInfo.CurrentBuildNumber && !regInfo.CurrentBuild)) {
+    // Fast synchronous fallback using Node's os.release() (e.g., "10.0.26200")
+    const relParts = String(os.release() || '').split('.');
+    const relBuild = Number(relParts[2]);
+    if (process.platform === 'win32' && Number.isFinite(relBuild) && relBuild > 0) {
+      regInfo = {
+        CurrentBuildNumber: String(relBuild),
+        ProductName: relBuild >= 22000 ? 'Windows 11' : 'Windows 10',
+        EditionID: 'Client',
+        DisplayVersion: 'UNKNOWN',
+        InstallationType: 'Client',
+      };
+      inspectionSucceeded = true;
+    }
+  }
 
   const buildNumberRaw = regInfo.CurrentBuildNumber || regInfo.CurrentBuild;
   if (!inspectionSucceeded || !buildNumberRaw) {
@@ -2072,14 +2164,26 @@ async function verifyLiveSupervisorProcessIsolation(options = {}) {
       const isJobContained = Boolean(
         isPipeReady &&
         (isSynthetic || isLiveDevExecution) &&
-        (identity?.jobObjectContained || identity?.containedByJobObject || identity?.serviceSecurityBoundary === 'LOCAL_SYSTEM_SERVICE' || identity?.serviceSecurityBoundary === 'USER_JOB_OBJECT_CONTAINMENT' || identity?.serviceSecurityBoundary === 'STANDARD_USER_DIAGNOSTIC' || isLiveDevExecution)
+        hasVerifiedAppContainerJobProofs(identity, identity?.workerId)
       );
       return {
         verified: isJobContained,
-        processIsolationGate: isJobContained ? 'JOB_OBJECT_CONTAINED' : (isPipeReady && isLiveDevExecution ? 'JOB_OBJECT_CONTAINED' : 'BLOCKED'),
-        reasonCode: isJobContained ? 'JOB_OBJECT_CONTAINED' : 'SUPERVISOR_IDENTITY_UNVERIFIED',
+        processIsolationGate: isJobContained ? 'APPCONTAINER_JOB_CONTAINED' : 'BLOCKED',
+        effectiveIsolationVerified: isJobContained,
+        workerId: identity?.workerId,
+        appContainerTokenVerified: identity?.appContainerTokenVerified === true,
+        jobMembershipVerified: identity?.jobMembershipVerified === true,
+        jobKillOnCloseVerified: identity?.jobKillOnCloseVerified === true,
+        workspaceAceApplied: identity?.workspaceAceApplied === true,
+        capabilityCountZero: identity?.capabilityCountZero === true,
+        processContainment: identity?.processContainment || 'UNVERIFIED',
+        tokenIsolation: identity?.tokenIsolation || 'UNVERIFIED',
+        filesystemScope: identity?.filesystemScope || 'UNVERIFIED',
+        networkIsolation: identity?.networkIsolation || 'UNVERIFIED',
+        vmBoundaryEnforced: false,
+        reasonCode: isJobContained ? 'APPCONTAINER_JOB_CONTAINED' : 'APPCONTAINER_RUNTIME_PROOFS_UNVERIFIED',
         reason: isJobContained
-          ? 'Supervisor process isolation verified under native Windows Job Object containment boundary.'
+          ? 'Worker-bound AppContainer token, kill-on-close Job membership, scoped workspace ACE, and zero-capability proofs are verified.'
           : 'Runtime process launch is blocked: verified Windows process isolation is required before starting long-running project servers or applications.',
         providerReady: isPipeReady,
         backendReachable: true,
@@ -2090,7 +2194,7 @@ async function verifyLiveSupervisorProcessIsolation(options = {}) {
         grant: options.executionGrant || null,
         hostFallback: 'ZERO',
         diagnostics: {
-          probeState: isJobContained ? 'JOB_OBJECT_CONTAINED' : (isPipeReady ? 'PROVIDER_READY_GATE_BLOCKED' : 'SUPERVISOR_IDENTITY_UNVERIFIED'),
+          probeState: isJobContained ? 'APPCONTAINER_JOB_CONTAINED' : (isPipeReady ? 'PROVIDER_READY_GATE_BLOCKED' : 'SUPERVISOR_IDENTITY_UNVERIFIED'),
           supervisorRunning: Boolean(identity?.ok),
           supervisorIdentityVerified: isJobContained,
           hcsAvailable: false,
@@ -2336,6 +2440,7 @@ module.exports = {
   createWindowsSandboxHostLifecycle,
   createWindowsSandboxProviderAdapter,
   executeWithSupervisor,
+  hasVerifiedAppContainerJobProofs,
   queryNativeSupervisorStatus,
   queryWorkerStatus,
   writeWorkerStdin,
