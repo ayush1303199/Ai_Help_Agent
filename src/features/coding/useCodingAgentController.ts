@@ -882,6 +882,8 @@ export function useCodingAgentController({
   const applyProposalRef = useRef<(targetProposal?: CodingProposal | null) => Promise<void>>(async () => {});
   const requestVerificationRepairRef = useRef<() => Promise<void>>(async () => {});
   const turnIdsRef = useRef(new Map<string, string>());
+  const tokenQueueRef = useRef(new Map<string, string>());
+  const tokenRafRef = useRef(new Map<string, number>());
   const attachmentSequenceRef = useRef(0);
   const lastAttachmentErrorRef = useRef('');
   const switchingProjectRef = useRef(false);
@@ -2625,18 +2627,42 @@ export function useCodingAgentController({
         },
         onToken: (chunk: string) => {
           if (!chunk) return;
-          updateTargetRun((curr) => ({
-            ...curr,
-            messages: curr.messages.map((message) => (
-              message.requestId === requestId
-                ? {
-                    ...message,
-                    content: `${message.content || ''}${chunk}`,
-                    streaming: true,
-                  }
-                : message
-            )),
-          }));
+          const prevQueue = tokenQueueRef.current.get(requestId) || '';
+          tokenQueueRef.current.set(requestId, prevQueue + chunk);
+          if (tokenRafRef.current.has(requestId)) return;
+          const drainFrame = () => {
+            const pending = tokenQueueRef.current.get(requestId) || '';
+            if (!pending) {
+              tokenRafRef.current.delete(requestId);
+              return;
+            }
+            const stepSize = pending.length > 360 ? pending.length : Math.min(pending.length, 24);
+            const slice = pending.slice(0, stepSize);
+            const rest = pending.slice(stepSize);
+            if (rest) {
+              tokenQueueRef.current.set(requestId, rest);
+            } else {
+              tokenQueueRef.current.delete(requestId);
+            }
+            updateTargetRun((curr) => ({
+              ...curr,
+              messages: curr.messages.map((message) => (
+                message.requestId === requestId
+                  ? {
+                      ...message,
+                      content: `${message.content || ''}${slice}`,
+                      streaming: true,
+                    }
+                  : message
+              )),
+            }));
+            if (rest) {
+              tokenRafRef.current.set(requestId, window.requestAnimationFrame(drainFrame));
+            } else {
+              tokenRafRef.current.delete(requestId);
+            }
+          };
+          tokenRafRef.current.set(requestId, window.requestAnimationFrame(drainFrame));
         },
         onDiffPreview: (preview: CodingDiffPreviewEvent) => {
           updateTargetRun((curr) => {
@@ -2662,10 +2688,26 @@ export function useCodingAgentController({
           });
         },
         onDone: (result: CodingTransportResult) => {
+          const rafId = tokenRafRef.current.get(requestId);
+          if (rafId !== undefined) {
+            window.cancelAnimationFrame(rafId);
+            tokenRafRef.current.delete(requestId);
+          }
+          const remainingTokens = tokenQueueRef.current.get(requestId) || '';
+          tokenQueueRef.current.delete(requestId);
           updateTargetRun((curr) => ({
             ...curr,
             activity: finalizeCodingActivities(curr.activity, requestId, 'UNVERIFIED'),
             providerRecovery: null,
+            ...(remainingTokens
+              ? {
+                  messages: curr.messages.map((message) => (
+                    message.requestId === requestId
+                      ? { ...message, content: `${message.content || ''}${remainingTokens}` }
+                      : message
+                  )),
+                }
+              : {}),
           }));
           void (async () => {
             const latestRunEntry = runsByProjectRef.current[runKey];
@@ -2949,6 +2991,12 @@ export function useCodingAgentController({
           })();
         },
         onError: (error) => {
+          const rafId = tokenRafRef.current.get(requestId);
+          if (rafId !== undefined) {
+            window.cancelAnimationFrame(rafId);
+            tokenRafRef.current.delete(requestId);
+          }
+          tokenQueueRef.current.delete(requestId);
           const currentProposal = runsByProjectRef.current[runKey]?.proposal;
           const recoveryUpdate = error instanceof CodingTransportError && error.providerRecovery
             ? error.providerRecovery

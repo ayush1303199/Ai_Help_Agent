@@ -2283,7 +2283,7 @@ class CodingConversationBudgetTests(unittest.TestCase):
                 },
             }]
 
-            with patch("coding_provider.CODING_CONTEXT_BUDGET_TOKENS", 2048), patch(
+            with patch("coding_provider.CODING_CONTEXT_BUDGET_TOKENS", 6000), patch(
                 "coding_provider.OpenAI", return_value=client
             ), self.assertLogs("coding_provider", level="INFO") as captured:
                 complete_coding_model(
@@ -2659,7 +2659,7 @@ class CodingConversationBudgetTests(unittest.TestCase):
                     ),
                 },
             ]
-            with patch("coding_provider.CODING_CONTEXT_BUDGET_TOKENS", 2048), patch(
+            with patch("coding_provider.CODING_CONTEXT_BUDGET_TOKENS", 6000), patch(
                 "coding_provider.OpenAI", return_value=client
             ):
                 with self.assertRaisesRegex(RuntimeError, "HTTP 400 invalid request") as raised:
@@ -11010,9 +11010,12 @@ class CodingTaskIntegrityRegressionTests(unittest.TestCase):
             {"role": "system", "content": "Required instructions."},
             {"role": "user", "content": "x" * (MAX_CODING_CONVERSATION_CHARS + 1)},
         ]
-        with self.assertRaises(CodingContextTooLargeError) as raised:
-            _compact_coding_conversation(messages)
-        self.assertIn("Shorten the request", str(raised.exception))
+        compacted = _compact_coding_conversation(messages)
+        self.assertLessEqual(
+            len(json.dumps(compacted, ensure_ascii=False, default=str)),
+            MAX_CODING_CONVERSATION_CHARS,
+        )
+        self.assertIn("[...middle truncated to fit context window...]", str(compacted[-1]["content"]))
 
 
 class DatabaseEvidenceIntegrityTests(unittest.TestCase):
@@ -13402,6 +13405,170 @@ class ProjectMemoryTests(unittest.TestCase):
                 self.assertEqual(r_clear.status_code, 200)
                 self.assertFalse(r_clear.json()["exists"])
                 self.assertEqual(r_clear.json()["entriesCount"], 0)
+
+
+class SmallContextRunCommandBudgetTests(unittest.TestCase):
+    def test_run_project_fits_tight_gpt_oss_20b_budget_without_compaction_error(self):
+        import coding_provider
+        import coding_websocket
+
+        provider = SimpleNamespace(
+            id="groq-oss-20b",
+            type="groq",
+            model="openai/gpt-oss-20b",
+        )
+        run_tools = [
+            tool for tool in coding_websocket.CODING_TOOLS
+            if (tool.get("function") or {}).get("name") in {"list_directory", "read_file", "execute_workspace_commands"}
+        ]
+        self.assertEqual(
+            {t["function"]["name"] for t in run_tools},
+            {"list_directory", "read_file", "execute_workspace_commands"},
+        )
+
+        # Simulate heavy optional context + prior conversation turns under tight budget
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a coding assistant.\n"
+                    "<project_memory>\n" + ("- Note about project setup\n" * 40) + "</project_memory>\n"
+                    "<mcp_tools>\n" + ("- server/tool: description\n" * 30) + "</mcp_tools>\n"
+                    "\n[SCOPED WORKSPACE RULES]\n" + ("- Rule line\n" * 40)
+                ),
+            },
+            {"role": "user", "content": "describe my project"},
+            {"role": "assistant", "content": "Here is the overview " + ("details " * 200)},
+            {"role": "user", "content": "run the project"},
+        ]
+
+        compiled_msgs, compiled_tools, metrics = coding_provider.compile_coding_context(
+            messages,
+            run_tools,
+            provider,
+            strict=False,
+            compaction_pass=4,
+        )
+        self.assertLessEqual(
+            metrics["estimatedInputTokens"],
+            metrics["contextBudgetTokens"],
+            f"Exceeded budget: {metrics}",
+        )
+        self.assertTrue(any(m.get("role") == "user" and "run the project" in str(m.get("content")) for m in compiled_msgs))
+        self.assertEqual(len(compiled_tools or []), 3)
+
+    def test_describe_project_guaranteed_fit_and_reactive_413_recovery(self):
+        import coding_provider
+        import coding_websocket
+
+        provider = SimpleNamespace(
+            id="groq-oss-20b",
+            type="groq",
+            model="openai/gpt-oss-20b",
+            api_key_env="GROQ_API_KEY",
+            api_key="test-key",
+            base_url="https://api.groq.com/openai/v1",
+            provider="groq",
+        )
+        registry = SimpleNamespace(
+            get_active_provider=lambda: provider,
+            get_providers=lambda: [provider],
+        )
+        explain_tools = [
+            tool for tool in coding_websocket.CODING_TOOLS
+            if (tool.get("function") or {}).get("name") in {"list_directory", "read_file", "search_code"}
+        ]
+        huge_messages = [
+            {"role": "system", "content": "System prompt.\n<mcp_tools>\n" + ("tool line\n" * 40) + "</mcp_tools>"},
+            {"role": "user", "content": "previous question " + ("abc " * 400)},
+            {"role": "assistant", "content": "previous answer " + ("def " * 400)},
+            {"role": "user", "content": "describe my project " + ("context " * 800)},
+        ]
+        too_large = RuntimeError("Error code: 413 - Request too large for model")
+        too_large.status_code = 413
+        success_resp = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(
+                content="Hello is a Node.js server.",
+                tool_calls=None,
+                model_dump=lambda **kw: {"role": "assistant", "content": "Hello is a Node.js server."},
+            ))],
+        )
+        completion = Mock(side_effect=[too_large, success_resp])
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=completion)))
+
+        with patch("coding_provider.CODING_CONTEXT_BUDGET_TOKENS", 6000), patch(
+            "coding_provider._api_key", return_value="test-key"
+        ), patch("coding_provider.OpenAI", return_value=client):
+            msg, used_prov = coding_provider.complete_coding_model(
+                registry,
+                Path("unused-provider-config.json"),
+                huge_messages,
+                explain_tools,
+            )
+
+        self.assertEqual(used_prov.id, "groq-oss-20b")
+        self.assertIn("Node.js server", msg["content"])
+        self.assertEqual(completion.call_count, 2)
+
+
+class ToolLoopChunkStreamingTests(unittest.TestCase):
+    def test_tool_loop_emits_multiple_incremental_chunk_frames_before_done(self):
+        import coding_websocket
+
+        sent: list[dict] = []
+        async def send_json(payload):
+            sent.append(payload)
+
+        runtime_provider = SimpleNamespace(id="groq-oss", type="groq", model="openai/gpt-oss-20b")
+        call_counter = {"n": 0}
+
+        def fake_complete(*args, on_token=None, **kwargs):
+            call_counter["n"] += 1
+            if call_counter["n"] == 1:
+                return ({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "tc-1",
+                        "type": "function",
+                        "function": {"name": "list_directory", "arguments": '{"relativePath":"."}'},
+                    }],
+                }, runtime_provider)
+            # Final answer round: emit incremental deltas via on_token
+            if callable(on_token):
+                for piece in ["Here is ", "a clean ", "summary of ", "your Node.js ", "project."]:
+                    on_token(piece)
+            return ({
+                "role": "assistant",
+                "content": "Here is a clean summary of your Node.js project.",
+            }, runtime_provider)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text('{"name":"demo","version":"1.0.0"}', encoding="utf-8")
+            with patch("coding_websocket.complete_coding_model", new=fake_complete), patch(
+                "coding_websocket._wait_for_tool",
+                new=AsyncMock(return_value={"ok": True, "data": {"entries": ["package.json"]}}),
+            ):
+                asyncio.run(coding_websocket._run_coding_turn(
+                    {
+                        "requestId": "stream-chunks-test",
+                        "projectRoot": str(root),
+                        "scope": ".",
+                        "messages": [{"role": "user", "content": "describe my project"}],
+                    },
+                    send_json,
+                    {"pending": {}, "completed": {}, "tasks": set()},
+                    SimpleNamespace(get_active_provider=lambda: runtime_provider, get_providers=lambda: [runtime_provider]),
+                    Path("provider-config.json"),
+                ))
+
+        chunk_events = [m for m in sent if m.get("type") == "chunk"]
+        done_idx = next(i for i, m in enumerate(sent) if m.get("type") == "done")
+        first_chunk_idx = next(i for i, m in enumerate(sent) if m.get("type") == "chunk")
+        self.assertGreaterEqual(len(chunk_events), 5)
+        self.assertLess(first_chunk_idx, done_idx)
+        self.assertEqual("".join(m.get("delta") or "" for m in chunk_events), "Here is a clean summary of your Node.js project.")
 
 
 if __name__ == "__main__":

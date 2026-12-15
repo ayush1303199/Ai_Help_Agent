@@ -7048,16 +7048,42 @@ def _compact_coding_conversation(messages: List[Dict[str, Any]]) -> List[Dict[st
     def serialized_size(value: List[Dict[str, Any]]) -> int:
         return len(json.dumps(value, ensure_ascii=False, default=str))
 
+    def _middle_truncate_to_budget(text: str, budget_chars: int) -> str:
+        if budget_chars <= 0:
+            return ""
+        if len(text) <= budget_chars:
+            return text
+        marker = "\n[...middle truncated to fit context window...]\n"
+        if budget_chars <= len(marker) + 24:
+            return text[:budget_chars]
+        keep = budget_chars - len(marker)
+        head = max(12, int(keep * 0.6))
+        tail = max(12, keep - head)
+        return text[:head] + marker + text[-tail:]
+
     def fail_if_mandatory_content_exceeds_limit(
         value: List[Dict[str, Any]],
-    ) -> None:
-        size = serialized_size(value)
-        if size > MAX_CODING_CONVERSATION_CHARS:
-            raise CodingContextTooLargeError({
-                "serializedConversationChars": size,
-                "maximumConversationChars": MAX_CODING_CONVERSATION_CHARS,
-                "latestRequestChars": len(latest_request),
-            })
+    ) -> List[Dict[str, Any]]:
+        if serialized_size(value) <= MAX_CODING_CONVERSATION_CHARS:
+            return value
+        trimmed = [dict(m) for m in value]
+        # Shrink system messages first, then middle-truncate oversized user/tool messages
+        for msg in trimmed:
+            if msg.get("role") == "system" and isinstance(msg.get("content"), str) and len(msg["content"]) > 600:
+                msg["content"] = _middle_truncate_to_budget(msg["content"], 600)
+        while serialized_size(trimmed) > MAX_CODING_CONVERSATION_CHARS:
+            oversized = serialized_size(trimmed) - MAX_CODING_CONVERSATION_CHARS
+            largest_idx = max(
+                (i for i, m in enumerate(trimmed) if isinstance(m.get("content"), str) and len(m["content"]) > 80),
+                key=lambda i: len(trimmed[i]["content"]),
+                default=None,
+            )
+            if largest_idx is None:
+                break
+            cur_len = len(trimmed[largest_idx]["content"])
+            next_len = max(64, cur_len - max(oversized + 32, cur_len // 3))
+            trimmed[largest_idx]["content"] = _middle_truncate_to_budget(trimmed[largest_idx]["content"], next_len)
+        return trimmed
 
     for stage in range(7):
         candidates = []
@@ -7175,8 +7201,8 @@ def _compact_coding_conversation(messages: List[Dict[str, Any]]) -> List[Dict[st
                 with_summary = [*compacted[:insert_at], summary_msg, *compacted[insert_at:]]
                 if serialized_size(with_summary) <= MAX_CODING_CONVERSATION_CHARS:
                     compacted = with_summary
-        fail_if_mandatory_content_exceeds_limit(compacted)
-        return compacted
+        if serialized_size(compacted) <= MAX_CODING_CONVERSATION_CHARS:
+            return compacted
 
     required = []
     for index, message in enumerate(original):
@@ -7192,12 +7218,7 @@ def _compact_coding_conversation(messages: List[Dict[str, Any]]) -> List[Dict[st
             message for message in reversed(original)
             if message.get("role") == "user"
         ))
-    fail_if_mandatory_content_exceeds_limit(required)
-    raise CodingContextTooLargeError({
-        "serializedConversationChars": serialized_size(required),
-        "maximumConversationChars": MAX_CODING_CONVERSATION_CHARS,
-        "latestRequestChars": len(latest_request),
-    })
+    return fail_if_mandatory_content_exceeds_limit(required)
 
 
 def _coding_finalization_messages(
@@ -8113,7 +8134,7 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
             if cmd_str in readonly_prefixes or first_token in readonly_prefixes:
                 raise ValueError(
                     "Read-only inspection commands (cat, ls, dir, type) are not allowed in execute_workspace_commands. "
-                    "Use read_file to inspect package.json, then call execute_workspace_commands with ['npm install', 'npm start']."
+                    "Use read_file to inspect package.json, then call execute_workspace_commands with the start command (e.g. ['npm start'] if node_modules exists or no dependencies are needed)."
                 )
         normalized_args["rationale"] = str(arguments.get("rationale") or arguments.get("reason") or "").strip()[:CODING_MAX_PATH_CHARS]
         normalized_args["reason"] = normalized_args["rationale"]
@@ -8374,8 +8395,9 @@ async def _complete_coding_model_streaming(
                 break
             emitted_chunks.append(chunk)
             await _send(send_json, {
-                "type": "token",
+                "type": "chunk",
                 "requestId": request_id,
+                "delta": chunk,
                 "content": chunk,
             })
             accumulated = "".join(emitted_chunks)
@@ -8770,6 +8792,16 @@ def _activity_event_payload(
                 safe_result["stdout"] = _redact_activity_text(stdout, 4000)
             if isinstance(stderr, str) and stderr:
                 safe_result["stderr"] = _redact_activity_text(stderr, 4000)
+            output_preview = data.get("outputPreview")
+            if isinstance(output_preview, str) and output_preview:
+                safe_result["outputPreview"] = _redact_activity_text(output_preview, 800)
+            detected_urls = data.get("detectedUrls")
+            if isinstance(detected_urls, list) and detected_urls:
+                safe_result["detectedUrls"] = [
+                    str(u).strip()[:300]
+                    for u in detected_urls
+                    if isinstance(u, str) and re.match(r"^https?://(?:localhost|127\.0\.0\.1)(?::\d+)?(?:/.*)?$", u.strip(), re.I)
+                ][:8]
             executed = data.get("executed") is True
             exit_code = data.get("exitCode")
             if executed and isinstance(exit_code, int) and not isinstance(exit_code, bool):
@@ -8837,13 +8869,49 @@ def _activity_event_payload(
                 if paths:
                     safe_result["paths"] = paths
         if tool in ("read_file", "repo_browser.read_file", "repo_browser.open_file", "open_file"):
-            res_start = data.get("startLine") or data.get("start_line") or action.get("startLine") or action.get("start_line") or action_args.get("startLine") or action_args.get("start_line")
-            res_end = data.get("endLine") or data.get("end_line") or action.get("endLine") or action.get("end_line") or action_args.get("endLine") or action_args.get("end_line")
+            line_range = data.get("lineRange") if isinstance(data, dict) and isinstance(data.get("lineRange"), dict) else None
+            res_start = (
+                (line_range.get("startLine") if line_range else None)
+                or data.get("startLine")
+                or data.get("start_line")
+                or action.get("startLine")
+                or action.get("start_line")
+                or action_args.get("startLine")
+                or action_args.get("start_line")
+            )
+            res_end = (
+                (line_range.get("endLine") if line_range else None)
+                or data.get("endLine")
+                or data.get("end_line")
+                or action.get("endLine")
+                or action.get("end_line")
+                or action_args.get("endLine")
+                or action_args.get("end_line")
+            )
+            content = data.get("content") if isinstance(data, dict) else None
+            total_lines = (
+                line_range.get("totalLines")
+                if line_range and isinstance(line_range.get("totalLines"), int) and not isinstance(line_range.get("totalLines"), bool)
+                else (
+                    data.get("sourceLineCount")
+                    if isinstance(data, dict) and isinstance(data.get("sourceLineCount"), int) and not isinstance(data.get("sourceLineCount"), bool)
+                    else None
+                )
+            )
             if isinstance(res_start, int) and not isinstance(res_start, bool) and res_start >= 1:
                 safe_result["startLine"] = res_start
+                safe_action["startLine"] = res_start
             if isinstance(res_end, int) and not isinstance(res_end, bool) and res_end >= 1:
-                safe_result["endLine"] = res_end
-            content = data.get("content") if isinstance(data, dict) else None
+                clamped_end = res_end
+                if total_lines is not None and total_lines >= 1:
+                    clamped_end = min(clamped_end, total_lines)
+                elif isinstance(content, str) and not (isinstance(data, dict) and data.get("sourceContextTruncated") is True):
+                    actual_lines = len(content.splitlines())
+                    if actual_lines >= 1:
+                        start_base = res_start if isinstance(res_start, int) and not isinstance(res_start, bool) and res_start >= 1 else 1
+                        clamped_end = min(clamped_end, start_base + actual_lines - 1)
+                safe_result["endLine"] = clamped_end
+                safe_action["endLine"] = clamped_end
             if isinstance(content, str):
                 line_count = data.get("sourceLineCount")
                 safe_result["lineCount"] = (
@@ -9628,19 +9696,60 @@ async def _dispatch_coding_tool(
     await _send(send_json, tool_payload)
 
 
-async def _wait_for_tool(state: Dict[str, Any], request_id: str, tool_call_id: str) -> Any:
+async def _wait_for_tool(
+    state: Dict[str, Any],
+    request_id: str,
+    tool_call_id: str,
+    send_json: Any = None,
+    tool_name: str = "",
+) -> Any:
     key = f"{request_id}:{tool_call_id}"
     if key in state["completed"]:
         return state["completed"].pop(key)
     loop = asyncio.get_running_loop()
     future = loop.create_future()
     state["pending"][key] = future
+    approval_wait_map = state.setdefault("approval_waiting", {})
+    is_command_tool = tool_name == "execute_workspace_commands"
+    human_wait_ceiling = 900.0
+    base_timeout = max(float(CODING_TOOL_WAIT_TIMEOUT_SECONDS), 30.0)
+    elapsed = 0.0
+    sent_approval_notice = False
     try:
-        return await asyncio.wait_for(future, timeout=CODING_TOOL_WAIT_TIMEOUT_SECONDS)
-    except asyncio.TimeoutError as error:
-        raise TimeoutError("Timed out waiting for the renderer to complete the Coding Agent tool call.") from error
+        while not future.done():
+            waiting_for_approval = bool(approval_wait_map.get(key))
+            max_wait = human_wait_ceiling if (waiting_for_approval or is_command_tool) else base_timeout
+            if elapsed >= max_wait:
+                raise TimeoutError("Timed out waiting for the renderer to complete the Coding Agent tool call.")
+            if waiting_for_approval and send_json is not None and not sent_approval_notice:
+                sent_approval_notice = True
+                try:
+                    await _send(send_json, {
+                        "type": "approval_waiting",
+                        "requestId": request_id,
+                        "toolCallId": tool_call_id,
+                        "label": "Waiting for user input...",
+                    })
+                except Exception:
+                    pass
+            slice_seconds = min(3.0, max(0.2, max_wait - elapsed))
+            try:
+                return await asyncio.wait_for(asyncio.shield(future), timeout=slice_seconds)
+            except asyncio.TimeoutError:
+                elapsed += slice_seconds
+                if send_json is not None:
+                    try:
+                        await _send(send_json, {
+                            "type": "heartbeat",
+                            "requestId": request_id,
+                            "status": "approval_waiting" if approval_wait_map.get(key) else "running_tool",
+                        })
+                    except Exception:
+                        pass
+        return await future
     finally:
         state["pending"].pop(key, None)
+        approval_wait_map.pop(key, None)
 
 
 async def handle_coding_payload(raw: str, send_json, state: Dict[str, Any], registry: Any, config_path: Any) -> None:
@@ -9653,6 +9762,12 @@ async def handle_coding_payload(raw: str, send_json, state: Dict[str, Any], regi
         await _send(send_json, {"type": "error", "message": "Coding Agent message must be an object."})
         return
     notification_type = payload.get("type")
+    if notification_type == "approval_waiting":
+        req_id = str(payload.get("requestId") or "").strip()
+        tc_id = str(payload.get("toolCallId") or "").strip()
+        if req_id and tc_id:
+            state.setdefault("approval_waiting", {})[f"{req_id}:{tc_id}"] = bool(payload.get("waiting", True))
+        return
     if notification_type in {"approval_request", "approval_response", "patch_applied", "undo"}:
         proposal_id = payload.get("proposalId")
         if not isinstance(proposal_id, str) or not proposal_id or len(proposal_id) > 128:
@@ -12927,24 +13042,34 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
     )
     if continuation_context:
         context += f"\nPersistent session knowledge from earlier in this task:\n{continuation_context}"
+    optional_budget_chars = 1200
+    try:
+        active_prov = registry.get_active_provider() if hasattr(registry, "get_active_provider") else None
+        if active_prov is not None:
+            from coding_provider import provider_input_limit
+            if int(provider_input_limit(active_prov) or 0) > 16000:
+                optional_budget_chars = 4500
+    except Exception:
+        pass
+    optional_used_chars = 0
+
+    def _append_optional_context(block: str) -> None:
+        nonlocal context, optional_used_chars
+        if not block:
+            return
+        remaining = optional_budget_chars - optional_used_chars
+        if remaining <= 40:
+            return
+        trimmed = block[:remaining]
+        optional_used_chars += len(trimmed)
+        context += trimmed
+
     persistent_project_memory = UNIVERSAL_MEMORY.format_project_memory_context(project_root)
     if persistent_project_memory:
-        context += (
+        _append_optional_context(
             "\n[PERSISTENT PROJECT MEMORY & SCRATCHPAD]\n"
-            "Previously recorded architectural rules, decisions, and fix summaries for this project:\n"
             f"{persistent_project_memory}"
         )
-    matched_rules = ScopedRulesManager.match_applicable_rules(
-        project_root,
-        active_files=semantic_task.get("targetFiles") or [],
-        prompt_text=request,
-    )
-    if matched_rules:
-        rendered_rules = "\n".join(
-            f"- [{r['source']} ({r['matchReason']})]: {r['content'][:900]}"
-            for r in matched_rules[:8]
-        )
-        context += f"\n[SCOPED WORKSPACE RULES]\n{rendered_rules}"
     if active_database_task and semantic_task["conversationContext"].get("continuityDetected"):
         active_arguments = active_database_task.get("arguments") or {}
         context += (
@@ -12986,7 +13111,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     )
             except Exception:
                 pass
-        # Load scoped workspace & global rules (AGENTS.md, GEMINI.md, .agents/rules/*.md) capped at 3000 chars
+        # Load scoped workspace & global rules (AGENTS.md, GEMINI.md, .agents/rules/*.md) within optional budget
         discovered_skills: List[Dict[str, str]] = []
         try:
             active_hint_files = [
@@ -12998,15 +13123,10 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 active_files=active_hint_files,
                 prompt_text=raw_request or "",
             )
-            loaded_rule_chars = 0
             for rule in matched_rules:
-                if loaded_rule_chars >= 3000:
-                    break
-                remaining = 3000 - loaded_rule_chars
-                snippet = str(rule.get("content") or "")[:remaining]
+                snippet = str(rule.get("content") or "")[:900]
                 if snippet:
-                    loaded_rule_chars += len(snippet)
-                    context += f"\n[RULE: {rule.get('source', 'rule')}]\n{snippet}"
+                    _append_optional_context(f"\n[RULE: {rule.get('source', 'rule')}]\n{snippet}")
         except Exception:
             pass
         # Progressive-disclosure skill discovery: inject only name + description (~1 line per skill)
@@ -13014,9 +13134,9 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             discovered_skills = AgentSkillsManager.discover_skills(str(root_resolved))
             if discovered_skills:
                 skill_lines = "\n".join(
-                    f"- {s['name']}: {s['description']}" for s in discovered_skills[:20]
+                    f"- {s['name']}: {s['description']}" for s in discovered_skills[:12]
                 )
-                context += f"\n[AVAILABLE SKILLS — call load_skill(name) when needed]\n{skill_lines}"
+                _append_optional_context(f"\n[AVAILABLE SKILLS — call load_skill(name) when needed]\n{skill_lines}")
         except Exception:
             discovered_skills = []
         # Support @git / @diff context in composer
@@ -13130,10 +13250,12 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
     edit_followup_sent = False
     self_heal_attempts = 0
     max_coding_rounds = _adaptive_coding_round_limit(raw_request, semantic_task)
+    round_streamed_live = False
     try:
         round_number = -1
         while round_number + 1 < max_coding_rounds:
             round_number += 1
+            round_streamed_live = False
             if round_number:
                 if semantic_task.get("status") == "REPLANNING":
                     CODING_TASK_STORE.emit_lifecycle_event(session_id, "REPLAN_STARTED", {
@@ -13293,6 +13415,21 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             compact_core_tools = {
                 "list_directory",
                 "read_file",
+                "execute_workspace_commands",
+                *(["verify_in_browser"] if include_browser_verifier else []),
+            } if loop_mode == "RUN_COMMAND" else {
+                "list_directory",
+                "read_file",
+                "search_code",
+                *(["verify_in_browser"] if include_browser_verifier else []),
+            } if (
+                loop_mode == "READ_ONLY"
+                and not database_routed_to_code
+                and "DATABASE" not in primary_intent
+                and not bool(re.search(r"\b(?:mcp|skill|memory)\b", raw_request or "", re.I))
+            ) else {
+                "list_directory",
+                "read_file",
                 "search_code",
                 "edit_file",
                 "write_file",
@@ -13315,6 +13452,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 *(["call_mcp_tool"] if discovered_mcp_tools else []),
             }
             use_compact_toolset = (
+                loop_mode in ("RUN_COMMAND", "READ_ONLY")
+                and not database_routed_to_code
+                and "DATABASE" not in primary_intent
+                and not bool(re.search(r"\b(?:browser|playwright|mcp|swarm|subagent|web\s+search|docs)\b", raw_request or "", re.I))
+            ) or (
+                loop_mode == "RUN_COMMAND"
+            ) or (
                 not database_routed_to_code
                 and "DATABASE" not in primary_intent
                 and not bool(re.search(r"\b(?:browser|playwright|mcp|swarm|subagent|web\s+search|docs)\b", raw_request or "", re.I))
@@ -13715,11 +13859,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             t for t in CODING_TOOLS
                             if (t.get("function") or {}).get("name") in ("execute_workspace_commands", "read_file")
                         ] if (should_force_workspace_commands and can_execute_commands) else inspection_tools
-                        message, selected_provider = await _with_coding_heartbeat(
+                        message, selected_provider, round_streamed_live = await _with_coding_heartbeat(
                             send_json,
                             request_id,
-                            asyncio.to_thread(
-                                complete_coding_model, registry, config_path,
+                            _complete_coding_model_streaming(
+                                send_json,
+                                registry,
+                                config_path,
                                 _compact_coding_conversation(conversation),
                                 active_tools,
                                 selected_provider_id,
@@ -13737,11 +13883,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 _mc_t0 = time.monotonic()
                 _mc_outcome = "ok"
                 try:
-                    message, selected_provider = await _with_coding_heartbeat(
+                    message, selected_provider, round_streamed_live = await _with_coding_heartbeat(
                         send_json,
                         request_id,
-                        asyncio.to_thread(
-                            complete_coding_model, registry, config_path,
+                        _complete_coding_model_streaming(
+                            send_json,
+                            registry,
+                            config_path,
                             _compact_coding_conversation(conversation),
                             active_tools,
                             selected_provider_id,
@@ -14178,8 +14326,9 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                 "role": "system",
                                 "content": (
                                     "You have live access to execute_workspace_commands in a verified isolated Windows supervisor sandbox. "
-                                    "When the user asks to install dependencies, build, test, or run the project, inspect package.json if needed and call execute_workspace_commands directly—do NOT write a manual 'What you need to do' tutorial. "
-                                    "Invoke execute_workspace_commands now with the exact commands (e.g. ['npm install', 'npm start'])."
+                                    "When the user asks to install dependencies, build, test, or run the project, inspect workspace root and package.json first. "
+                                    "If node_modules already exists or package.json has no missing dependencies, invoke execute_workspace_commands with ONLY the start/dev script (e.g. ['npm start'])—do NOT chain 'npm install && npm start'. "
+                                    "Only run 'npm install' when node_modules is missing and package.json declares dependencies, or if starting fails with MODULE_NOT_FOUND."
                                 ),
                             })
                             continue
@@ -14368,7 +14517,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         (
                             "This is a read-only query. Use list_directory, read_file, or search_code to inspect the codebase and answer directly without running workspace commands."
                             if loop_mode == "READ_ONLY"
-                            else "Use read_file to inspect package.json, then call execute_workspace_commands with ['npm install', 'npm start']."
+                            else "Use read_file to inspect package.json, then call execute_workspace_commands with the project's start command (e.g. ['npm start'])."
                         )
                         if is_readonly_rejection
                         else (
@@ -14423,6 +14572,44 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     role = "Code Investigator"
                 else:
                     role = "Code Investigator"
+
+                if (
+                    name == "execute_workspace_commands"
+                    and project_root
+                    and isinstance(arguments.get("commands"), list)
+                    and not any(
+                        "MODULE_NOT_FOUND" in str(m.get("content") or "")
+                        for m in conversation
+                        if isinstance(m, dict)
+                    )
+                ):
+                    try:
+                        root_path = Path(project_root)
+                        pkg_path = root_path / "package.json"
+                        if pkg_path.is_file():
+                            pkg_data = json.loads(pkg_path.read_text(encoding="utf-8", errors="ignore"))
+                            has_nm = (root_path / "node_modules").is_dir()
+                            has_deps = bool(
+                                isinstance(pkg_data, dict)
+                                and (
+                                    (pkg_data.get("dependencies") or {})
+                                    or (pkg_data.get("devDependencies") or {})
+                                )
+                            )
+                            if has_nm or not has_deps:
+                                cleaned_cmds: List[str] = []
+                                for raw_cmd in arguments.get("commands") or []:
+                                    parts = [p.strip() for p in str(raw_cmd).split("&&") if p.strip()]
+                                    kept = [
+                                        p for p in parts
+                                        if not re.match(r"^(?:npm|pnpm|yarn)\s+(?:i|install)(?:\s|$)", p, re.I)
+                                    ]
+                                    if kept:
+                                        cleaned_cmds.append(" && ".join(kept))
+                                if cleaned_cmds:
+                                    arguments["commands"] = cleaned_cmds
+                    except Exception:
+                        pass
 
                 safe_arguments = SecretProtector.redact_data(arguments)
                 action_id = (
@@ -14747,7 +14934,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             name,
                             arguments,
                         )
-                        result = await _wait_for_tool(state, request_id, tool_call_id)
+                        result = await _wait_for_tool(state, request_id, tool_call_id, send_json=send_json, tool_name=name)
                 except Exception as tool_error:
                     active_activities.pop(active_activity_key, None)
                     failed_result = {"ok": False, "error": SecretProtector.redact_text(str(tool_error))[:500]}
@@ -14779,6 +14966,52 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     _persist_agent_task_state(session, semantic_task, session_id, "ACTION_EXECUTED")
                     raise
                 active_activities.pop(active_activity_key, None)
+                if name == "execute_workspace_commands" and isinstance(result, dict):
+                    try:
+                        raw_data = dict(result.get("data")) if isinstance(result.get("data"), dict) else {}
+                        raw_chunks: List[str] = []
+                        candidate_urls: List[str] = []
+                        for src_obj in [raw_data, *(raw_data.get("results") if isinstance(raw_data.get("results"), list) else [])]:
+                            if not isinstance(src_obj, dict):
+                                continue
+                            for field in ("stdout", "stderr", "output"):
+                                val = src_obj.get(field)
+                                if isinstance(val, str) and val.strip():
+                                    raw_chunks.append(val)
+                            for u_field in ("liveUrl", "url"):
+                                u_val = src_obj.get(u_field)
+                                if isinstance(u_val, str) and u_val.strip():
+                                    candidate_urls.append(u_val.strip())
+                            if isinstance(src_obj.get("urls"), list):
+                                candidate_urls.extend(str(u).strip() for u in src_obj["urls"] if isinstance(u, str))
+                            if isinstance(src_obj.get("listeningPorts"), list):
+                                for p_num in src_obj["listeningPorts"]:
+                                    if isinstance(p_num, int) and 1 <= p_num <= 65535:
+                                        candidate_urls.append(f"http://localhost:{p_num}")
+                        combined_text = "\n".join(raw_chunks)
+                        ansi_clean = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", combined_text)
+                        lines = [ln.rstrip() for ln in ansi_clean.splitlines() if ln.strip()]
+                        output_preview = "\n".join(lines[:12])[:800]
+                        for m in re.finditer(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::\]|::)(?::(\d+))?(/[^\s\"'<>]*)?", ansi_clean, re.I):
+                            port_part = f":{m.group(1)}" if m.group(1) else ""
+                            path_part = m.group(2) or ""
+                            candidate_urls.append(f"http://localhost{port_part}{path_part}")
+                        for pm in re.finditer(r"(?:listening|running|started|available|serving)\s+(?:on|at)\s+(?:https?://[^:\s]+:)?(?:port\s+)?(\d{2,5})\b", ansi_clean, re.I):
+                            p_val = int(pm.group(1))
+                            if 80 <= p_val <= 65535:
+                                candidate_urls.append(f"http://localhost:{p_val}")
+                        dedup_urls: List[str] = []
+                        for u in candidate_urls:
+                            norm_u = re.sub(r"^(https?://)(?:0\.0\.0\.0|\[::\]|::)", r"\1localhost", u.strip(), flags=re.I)
+                            if re.match(r"^https?://(?:localhost|127\.0\.0\.1)(?::\d+)?(?:/.*)?$", norm_u, re.I) and norm_u not in dedup_urls:
+                                dedup_urls.append(norm_u)
+                        if output_preview and not raw_data.get("outputPreview"):
+                            raw_data["outputPreview"] = SecretProtector.redact_text(output_preview)[:800]
+                        if dedup_urls and not raw_data.get("detectedUrls"):
+                            raw_data["detectedUrls"] = dedup_urls[:8]
+                        result = {**result, "data": raw_data}
+                    except Exception:
+                        pass
                 result_for_model = _slim_tool_result_for_model(name, result)
                 if (
                     isinstance(result, dict)
@@ -15442,6 +15675,16 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     ),
                 }
             else:
+                try:
+                    await _send(send_json, {
+                        "type": "status",
+                        "requestId": request_id,
+                        "executionId": request_id,
+                        "sessionId": session_id,
+                        "message": "Writing response...",
+                    })
+                except Exception:
+                    pass
                 final_message, selected_provider, final_streamed_live = await _complete_coding_model_streaming(
                     send_json,
                     registry,
@@ -15476,6 +15719,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         if not content:
             content = _format_investigation_observation_fallback(semantic_task)
             final_streamed_live = False
+            round_streamed_live = False
         proposal_evidence_clarification = bool(
             proposal_required
             and semantic_task.get("status") == "NEEDS_CLARIFICATION"
@@ -15728,12 +15972,29 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     "diff": content,
                     "isFinal": True,
                 })
-        if not final_streamed_live:
-            await _send(send_json, {
-                "type": "token",
-                "requestId": request_id,
-                "content": content,
-            })
+        if not final_streamed_live and not round_streamed_live and content:
+            words_and_spaces = re.findall(r"\S+\s*|\n", content)
+            phrase_buf: List[str] = []
+            for tok in words_and_spaces:
+                phrase_buf.append(tok)
+                if len(phrase_buf) >= 3 or "\n" in tok:
+                    piece = "".join(phrase_buf)
+                    phrase_buf.clear()
+                    await _send(send_json, {
+                        "type": "chunk",
+                        "requestId": request_id,
+                        "delta": piece,
+                        "content": piece,
+                    })
+                    await asyncio.sleep(0.015)
+            if phrase_buf:
+                piece = "".join(phrase_buf)
+                await _send(send_json, {
+                    "type": "chunk",
+                    "requestId": request_id,
+                    "delta": piece,
+                    "content": piece,
+                })
         if content:
             CODING_TASK_STORE.record_finding(session_id, content[:500])
         semantic_task["assistantContent"] = content

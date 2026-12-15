@@ -350,6 +350,38 @@ function CodingActivityEntry({
           </pre>
         </details>
       )}
+      {['execute_workspace_commands', 'run_verification', 'terminal.run_command'].includes(item.action.tool)
+        && item.status !== 'STARTED'
+        && ((result?.detectedUrls && result.detectedUrls.length > 0) || result?.outputPreview || (result?.exitCode === 0 && result?.stdout)) && (
+        <div className="mt-1 flex flex-wrap items-center gap-2 pl-2 text-[10px]">
+          {(result?.detectedUrls || [])
+            .filter((u) => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/.*)?$/i.test(u))
+            .map((url) => (
+              <a
+                key={url}
+                data-testid="timeline-detected-url"
+                href={url}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => e.stopPropagation()}
+                className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/25"
+              >
+                <span>↗</span>
+                <span>{url}</span>
+              </a>
+            ))}
+          {(result?.outputPreview || result?.stdout) && (
+            <details className="w-full">
+              <summary className="cursor-pointer text-slate-400 hover:text-slate-200">
+                Output
+              </summary>
+              <pre className="mt-1 max-h-36 overflow-auto rounded border border-slate-800 bg-slate-950/90 p-2 font-mono text-[10px] text-slate-300">
+                {result.outputPreview || result.stdout}
+              </pre>
+            </details>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -358,8 +390,8 @@ function isBoilerplateNarration(item: CodingActivityMessage): boolean {
   const msg = String(item.message || '').trim();
   if (!msg) return true;
   if (/^\d+\.\s+(?:Identify|Read|Prepare|Inspect|Verify)\b/i.test(msg)) return true;
-  if (/^(?:Starting the Coding Agent task|Inspecting project evidence|Thinking|Understanding|Planning|Listed directory|Read\s+)/i.test(msg)) return true;
-  if (['reading', 'understanding', 'planning'].includes(String(item.phase || '').toLowerCase())) return true;
+  if (/^(?:Starting the Coding Agent task|Inspecting project evidence|Thinking|Understanding|Planning|Writing response\.{0,3}|Listed directory|Read\s+)/i.test(msg)) return true;
+  if (['reading', 'understanding', 'planning', 'writing'].includes(String(item.phase || '').toLowerCase())) return true;
   return false;
 }
 
@@ -368,16 +400,32 @@ function CodingActivityTimeline({
   busy,
   streaming,
   content,
+  isWaitingForApproval = false,
   onOpenFileAtLine,
 }: {
   activity: CodingActivity[];
   busy: boolean;
   streaming: boolean;
   content?: string;
+  isWaitingForApproval?: boolean;
   onOpenFileAtLine?: (filePath: string, line?: number) => void | Promise<void>;
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const isTurnActive = Boolean(busy || streaming);
+  const isRunning = Boolean(isTurnActive && !content?.trim());
+  const [isExpanded, setIsExpanded] = useState<boolean>(isRunning);
+  const userToggledRef = useRef(false);
+  const prevRunningRef = useRef(isRunning);
+
+  useEffect(() => {
+    if (isRunning && !prevRunningRef.current) {
+      userToggledRef.current = false;
+      setIsExpanded(true);
+    } else if (!isRunning && prevRunningRef.current && !userToggledRef.current) {
+      setIsExpanded(false);
+    }
+    prevRunningRef.current = isRunning;
+  }, [isRunning]);
 
   useEffect(() => {
     if (!isTurnActive) return undefined;
@@ -386,13 +434,6 @@ function CodingActivityTimeline({
   }, [isTurnActive]);
 
   const narrationItems = activity.filter(isCodingNarration).filter((item) => !isBoilerplateNarration(item));
-  const hasEngineeringEvidence = narrationItems.some((item) => (
-    item.phase === 'Workspace topology'
-    || item.phase === 'Cross-file contract'
-    || item.phase === 'Environment and drift'
-    || item.phase === 'Verification plan'
-    || item.phase === 'Live verification'
-  ));
   const toolItems = activity.filter((item, idx, arr) => {
     if (!('event' in item)) return false;
     if (item.status === 'SKIPPED') {
@@ -414,14 +455,41 @@ function CodingActivityTimeline({
   const maxTs = isTurnActive ? nowMs : (timestamps.length > 0 ? Math.max(...timestamps) : minTs);
   const durationLabel = formatWorkedDuration(Math.max(1000, maxTs - minTs));
 
+  const latestTool = toolItems[toolItems.length - 1];
+  const latestToolLabel = latestTool && 'event' in latestTool && latestTool.status === 'STARTED'
+    ? (
+        latestTool.action.tool === 'read_file'
+          ? `Reading ${latestTool.action.target || 'file'}`
+          : latestTool.action.tool === 'list_directory'
+            ? `Listing ${latestTool.action.target || '.'}`
+            : latestTool.action.tool === 'execute_workspace_commands'
+              ? `Running ${latestTool.action.target || 'command'}`
+              : `Running ${latestTool.action.tool}`
+      )
+    : '';
+  const liveHeaderLabel = (isTurnActive && !content?.trim())
+    ? (isWaitingForApproval
+        ? `Waiting for user input... · ${durationLabel}`
+        : latestToolLabel
+          ? `${latestToolLabel} · ${durationLabel}`
+          : `Working for ${durationLabel}`)
+    : `Worked for ${durationLabel}`;
+
   return (
     <div className="mt-2.5">
       <details
         className="group"
-        open={hasEngineeringEvidence || Boolean(isTurnActive && !content)}
+        open={isExpanded}
       >
-        <summary className="inline-flex cursor-pointer select-none items-center gap-1.5 py-1 text-xs font-medium text-slate-400 hover:text-slate-200">
-          <span>{isTurnActive ? `Working for ${durationLabel}` : `Worked for ${durationLabel}`}</span>
+        <summary
+          onClick={(event) => {
+            event.preventDefault();
+            userToggledRef.current = true;
+            setIsExpanded((prev) => !prev);
+          }}
+          className="inline-flex cursor-pointer select-none items-center gap-1.5 rounded py-1 text-xs font-medium text-slate-400 hover:text-slate-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-slate-500/40"
+        >
+          <span>{liveHeaderLabel}</span>
           <span className="text-[11px] text-slate-500 transition-transform group-open:rotate-90" aria-hidden="true">&gt;</span>
           <span className="text-[10px] text-slate-600">({totalItems} {totalItems === 1 ? 'step' : 'steps'})</span>
         </summary>
@@ -955,6 +1023,27 @@ export function CodingAgentWorkspace({
 
   const fileViewer = useWorkspaceFileViewer(projectRoot);
   const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const userScrolledUpRef = useRef(false);
+  const handleChatScroll = useCallback(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom > 80) {
+      userScrolledUpRef.current = true;
+    } else if (distanceFromBottom <= 48) {
+      userScrolledUpRef.current = false;
+    }
+  }, []);
+  useEffect(() => {
+    if (userScrolledUpRef.current) return;
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const raf = window.requestAnimationFrame(() => {
+      el.scrollTop = el.scrollHeight;
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [messages, activity, streaming]);
   const [indexedFileHints, setIndexedFileHints] = useState<string[]>([]);
   const [loadedMapRoot, setLoadedMapRoot] = useState<string>('');
   const [symbolHints, setSymbolHints] = useState<Array<{ name: string; kind?: string; path?: string; line?: number }>>([]);
@@ -2237,39 +2326,149 @@ export function CodingAgentWorkspace({
   const olderConversationStates = conversations
     .filter((conversation) => conversation.id !== activeConversationId && conversation.messages.length > 0)
     .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+  const [approvalOptionIndex, setApprovalOptionIndex] = useState<number>(0);
+  const [approvalSteerText, setApprovalSteerText] = useState('');
+  useEffect(() => {
+    setApprovalOptionIndex(0);
+    setApprovalSteerText('');
+  }, [pendingPermissionPrompt?.requestId, pendingPermissionPrompt?.command]);
+
+  const submitPermissionChoice = (idx: number) => {
+    if (!pendingPermissionPrompt || !onRespondPermissionPrompt) return;
+    if (idx === 0) {
+      onRespondPermissionPrompt('allow_once');
+    } else if (idx === 1) {
+      onRespondPermissionPrompt('allow_conversation');
+    } else if (idx === 2) {
+      onRespondPermissionPrompt('allow_workspace');
+    } else {
+      onRespondPermissionPrompt('deny');
+      const steer = approvalSteerText.trim();
+      if (steer) {
+        onInputChange(steer);
+        setApprovalSteerText('');
+      }
+      window.setTimeout(() => chatInputRef.current?.focus(), 0);
+    }
+  };
+
   const visibleMessages = showAllMessages || messages.length <= 10 ? messages : messages.slice(-10);
   const hiddenMessageCount = messages.length - visibleMessages.length;
-  const hasMatchingAssistantForPermission = Boolean(
-    pendingPermissionPrompt
-    && visibleMessages.some((m) => m.role === 'assistant' && m.requestId === pendingPermissionPrompt.requestId),
-  );
+
   const renderPermissionApprovalCard = () => {
     if (!pendingPermissionPrompt || !onRespondPermissionPrompt) return null;
+    const cmdLabel = pendingPermissionPrompt.commandPrefix || pendingPermissionPrompt.command;
+    const options = [
+      { id: 'allow_once', label: 'Yes, allow this time' },
+      { id: 'allow_conversation', label: `Yes, and always allow '${cmdLabel}' in this conversation` },
+      { id: 'allow_workspace', label: `Yes, and always allow '${cmdLabel}' for this workspace` },
+      { id: 'deny', label: 'No (tell the agent what to do instead)' },
+    ];
     return (
-      <div role="region" aria-label="Sandbox permission approval" className="mt-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-slate-200">
+      <div
+        data-testid="docked-command-approval"
+        role="region"
+        aria-label="Sandbox permission approval"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              submitPermissionChoice(3);
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              onRespondPermissionPrompt('deny');
+            }
+            return;
+          }
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            setApprovalOptionIndex((prev) => (prev + 1) % options.length);
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            setApprovalOptionIndex((prev) => (prev - 1 + options.length) % options.length);
+          } else if (e.key >= '1' && e.key <= '4') {
+            e.preventDefault();
+            setApprovalOptionIndex(Number(e.key) - 1);
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            submitPermissionChoice(approvalOptionIndex);
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            onRespondPermissionPrompt('deny');
+          }
+        }}
+        className="mx-auto mb-2 w-full max-w-3xl rounded-xl border border-amber-500/45 bg-slate-900/95 p-3 text-xs text-slate-200 shadow-lg outline-none focus:border-sky-400/70"
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className="font-semibold text-amber-200">Command approval required</p>
-          <span className="rounded border border-emerald-500/40 bg-emerald-950/50 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+          <p className="font-semibold text-amber-200">
+            Allow {pendingPermissionPrompt.commandPrefix ? `${pendingPermissionPrompt.commandPrefix} command` : 'command execution'}?
+          </p>
+          <span className="rounded border border-emerald-500/40 bg-emerald-950/60 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
             {pendingPermissionPrompt.sandboxMode || 'APPCONTAINER_JOB_CONTAINED'}
           </span>
         </div>
-        <p className="mt-1.5 rounded bg-slate-950/70 px-2 py-1 font-mono text-[11px] text-slate-100 break-all">
+        <p className="mt-1.5 rounded border border-slate-800 bg-slate-950/90 px-2.5 py-1.5 font-mono text-[11px] text-slate-100 break-all">
           {pendingPermissionPrompt.command}
         </p>
-        <p className="mt-1 text-[11px] text-slate-400">
+        <p className="mt-1 text-[10px] text-slate-400">
           Policy: {pendingPermissionPrompt.tier || 'REQUIRES_APPROVAL'} ({pendingPermissionPrompt.reason}) · hostFallback: ZERO
         </p>
-        <div className="mt-2.5 flex flex-wrap gap-2">
-          <button type="button" onClick={() => onRespondPermissionPrompt('allow_once')} className="rounded-md bg-sky-500 px-2.5 py-1 text-[11px] font-medium text-slate-950 hover:bg-sky-400 cursor-pointer">Approve</button>
-          <button
-            type="button"
-            onClick={() => onRespondPermissionPrompt('allow_workspace')}
-            title={pendingPermissionPrompt.commandPrefix ? `Persist "${pendingPermissionPrompt.commandPrefix}" for this workspace` : 'Allow always for this workspace'}
-            className="rounded-md border border-emerald-400/50 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25 cursor-pointer"
-          >
-            Allow for Workspace{pendingPermissionPrompt.commandPrefix ? ` (${pendingPermissionPrompt.commandPrefix})` : ''}
-          </button>
-          <button type="button" onClick={() => onRespondPermissionPrompt('deny')} className="rounded-md border border-rose-500/50 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25 cursor-pointer">Deny</button>
+        <div className="mt-2 space-y-1">
+          {options.map((opt, idx) => {
+            const selected = approvalOptionIndex === idx;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                data-testid={`approval-option-${idx + 1}`}
+                onClick={() => setApprovalOptionIndex(idx)}
+                onDoubleClick={() => submitPermissionChoice(idx)}
+                className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] transition-colors cursor-pointer ${
+                  selected
+                    ? 'border border-sky-500/50 bg-sky-500/15 text-sky-100'
+                    : 'border border-transparent text-slate-300 hover:bg-slate-800/70'
+                }`}
+              >
+                <span className={`font-mono text-[10px] ${selected ? 'text-sky-300' : 'text-slate-500'}`}>
+                  {idx + 1}.
+                </span>
+                <span className="flex-1">{opt.label}</span>
+              </button>
+            );
+          })}
+        </div>
+        {approvalOptionIndex === 3 && (
+          <input
+            type="text"
+            value={approvalSteerText}
+            onChange={(e) => setApprovalSteerText(e.target.value)}
+            placeholder="Tell the agent what to do instead..."
+            aria-label="Alternative instruction for agent"
+            autoFocus
+            className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+          />
+        )}
+        <div className="mt-2.5 flex items-center justify-between gap-2">
+          <span className="text-[10px] text-slate-500">Use ↑/↓ or 1–4, Enter to submit</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              data-testid="approval-skip-button"
+              onClick={() => onRespondPermissionPrompt('deny')}
+              className="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-700 cursor-pointer"
+            >
+              Skip
+            </button>
+            <button
+              type="button"
+              data-testid="approval-submit-button"
+              onClick={() => submitPermissionChoice(approvalOptionIndex)}
+              className="rounded-md bg-sky-500 px-3 py-1 text-[11px] font-semibold text-slate-950 hover:bg-sky-400 cursor-pointer"
+            >
+              Submit ↵
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -3558,7 +3757,7 @@ export function CodingAgentWorkspace({
         </div>
       )}
 
-      <div className="flex-1 overflow-y-auto px-4 py-4">
+      <div ref={chatScrollRef} onScroll={handleChatScroll} className="flex-1 overflow-y-auto px-4 py-4">
         <div className="mx-auto w-full max-w-3xl space-y-6">
         {messages.length === 0 && <p className="rounded-[var(--radius-md)] border border-dashed border-[var(--color-border)] p-5 text-center text-sm text-[var(--color-muted)]">Describe a coding task and name its project.</p>}
         {hiddenMessageCount > 0 && (
@@ -3599,6 +3798,13 @@ export function CodingAgentWorkspace({
                     </div>
                   )}
                   {message.content ? <CodingMarkdown content={message.content} /> : null}
+              {message.streaming && (
+                <span
+                  data-testid="streaming-cursor"
+                  aria-hidden="true"
+                  className="inline-block ml-1 h-3.5 w-1.5 animate-pulse rounded-sm bg-sky-400 align-middle"
+                />
+              )}
                 </article>
                 {message.content && (
                   <div className="flex items-center gap-1 pr-1 text-slate-500">
@@ -3645,11 +3851,19 @@ export function CodingAgentWorkspace({
                   activity={activity}
                   busy={busy}
                   streaming={streaming}
+                  isWaitingForApproval={Boolean(pendingPermissionPrompt)}
                   content={message.content}
                   onOpenFileAtLine={handleOpenFileAtLine}
                 />
               )}
               {message.content ? <CodingMarkdown content={message.content} /> : null}
+              {message.streaming && (
+                <span
+                  data-testid="streaming-cursor"
+                  aria-hidden="true"
+                  className="inline-block ml-1 h-3.5 w-1.5 animate-pulse rounded-sm bg-sky-400 align-middle"
+                />
+              )}
               {message.changedFiles && message.changedFiles.length > 0 && (
                 <div
                   data-testid="changed-files-summary"
@@ -3749,7 +3963,6 @@ export function CodingAgentWorkspace({
                   onChoose={onChooseWorkspaceResolution}
                 />
               )}
-              {pendingPermissionPrompt && pendingPermissionPrompt.requestId === message.requestId && renderPermissionApprovalCard()}
             </article>
           );
         })}
@@ -3763,11 +3976,11 @@ export function CodingAgentWorkspace({
               activity={activity}
               busy={busy}
               streaming={streaming}
+              isWaitingForApproval={Boolean(pendingPermissionPrompt)}
               onOpenFileAtLine={handleOpenFileAtLine}
             />
           </article>
         )}
-        {pendingPermissionPrompt && !hasMatchingAssistantForPermission && renderPermissionApprovalCard()}
         {showAllMessages && messages.length > 10 && (
           <button type="button" onClick={() => setShowAllMessages(false)} className="mx-auto block rounded-md border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:text-sky-200">
             Collapse older messages
@@ -3961,6 +4174,7 @@ export function CodingAgentWorkspace({
           </div>
         );
       })()}
+      {renderPermissionApprovalCard()}
       {reviewComments.length > 0 && (
         <div className="relative mx-auto mb-1 flex w-full max-w-3xl items-center gap-2 px-1">
           <button

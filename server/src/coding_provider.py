@@ -255,6 +255,76 @@ class CodingContextTooLargeError(RuntimeError):
         )
 
 
+def _middle_truncate_text(text: str, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    marker = "\n[...middle truncated to fit context window...]\n"
+    if max_chars <= len(marker) + 24:
+        return text[:max_chars]
+    keep = max_chars - len(marker)
+    head = max(12, int(keep * 0.6))
+    tail = max(12, keep - head)
+    return text[:head] + marker + text[-tail:]
+
+
+def _hard_floor_fit_payload(
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]],
+    target_tokens: int,
+) -> tuple[List[Dict[str, Any]], Optional[List[Dict[str, Any]]]]:
+    """Stage 5 guaranteed-fit compaction: shed non-essential tools/history and middle-truncate oversized text."""
+    fitted_tools = _compact_tool_schema(tools, 6)
+    fitted_msgs = [dict(m) for m in messages if isinstance(m, dict)]
+
+    def _current_tokens() -> int:
+        payload_obj: Dict[str, Any] = {"messages": fitted_msgs}
+        if fitted_tools:
+            payload_obj["tools"] = fitted_tools
+        return _estimate_tokens(_serialized_size(payload_obj))
+
+    if _current_tokens() <= target_tokens:
+        return fitted_msgs, fitted_tools
+
+    # Shed older turns keeping system + latest user + latest 1 tool turn
+    latest_user_idx = next((i for i in range(len(fitted_msgs) - 1, -1, -1) if fitted_msgs[i].get("role") == "user"), None)
+    latest_tool_idx = next((i for i in range(len(fitted_msgs) - 1, -1, -1) if fitted_msgs[i].get("role") == "tool"), None)
+    keep_indices = {
+        i for i, m in enumerate(fitted_msgs)
+        if m.get("role") == "system" or i == latest_user_idx or i == latest_tool_idx
+    }
+    if latest_tool_idx is not None and latest_tool_idx > 0 and fitted_msgs[latest_tool_idx - 1].get("role") == "assistant":
+        keep_indices.add(latest_tool_idx - 1)
+    if len(keep_indices) < len(fitted_msgs):
+        fitted_msgs = [fitted_msgs[i] for i in sorted(keep_indices)]
+
+    # Shrink system prompts to core <= 600 chars
+    for m in fitted_msgs:
+        if m.get("role") == "system" and isinstance(m.get("content"), str) and len(m["content"]) > 600:
+            m["content"] = _middle_truncate_text(m["content"], 600)
+
+    # Iteratively middle-truncate largest string content until payload fits target_tokens
+    for _ in range(16):
+        cur_tok = _current_tokens()
+        if cur_tok <= target_tokens:
+            break
+        largest_idx = max(
+            (i for i, m in enumerate(fitted_msgs) if isinstance(m.get("content"), str) and len(m["content"]) > 96),
+            key=lambda i: len(fitted_msgs[i]["content"]),
+            default=None,
+        )
+        if largest_idx is None:
+            break
+        cur_len = len(fitted_msgs[largest_idx]["content"])
+        ratio = max(0.25, min(0.75, (target_tokens / max(1, cur_tok)) * 0.85))
+        next_len = max(64, int(cur_len * ratio))
+        if next_len >= cur_len:
+            next_len = max(64, cur_len - 128)
+        fitted_msgs[largest_idx]["content"] = _middle_truncate_text(fitted_msgs[largest_idx]["content"], next_len)
+    return fitted_msgs, fitted_tools
+
+
 def _serialized_size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, default=str, separators=(",", ":")).encode("utf-8"))
 
@@ -437,6 +507,12 @@ def _compact_system_context(message: Dict[str, Any], terms: set[str], stage: int
     if not isinstance(message, dict):
         return message
     content = str(message.get("content") or "")
+    if stage >= 4:
+        content = re.sub(r"<mcp_tools>[\s\S]*?</mcp_tools>", "", content)
+        content = re.sub(r"<project_memory>[\s\S]*?</project_memory>", "", content)
+        content = re.sub(r"\n\[AVAILABLE SKILLS[^\]]*\][\s\S]*?(?=\n\[|\Z)", "", content)
+        content = re.sub(r"\n\[(?:SCOPED WORKSPACE RULES|RULE:[^\]]*|PERSISTENT PROJECT MEMORY[^\]]*)\][\s\S]*?(?=\n\[|\Z)", "", content)
+        content = content.strip()
     limit = (3600, 1800, 1200, 900, 700, 500, 280)[min(stage, 6)]
     if len(content) <= limit:
         return {**message, "content": content}
@@ -693,6 +769,15 @@ def _compact_tool_schema(tools: Optional[List[Dict[str, Any]]], stage: int) -> O
             return [trim_schema(item) for item in value]
         return value
 
+    optional_tools_at_high_stage = {
+        "save_project_memory",
+        "search_symbols",
+        "verify_in_browser",
+        "load_skill",
+        "call_mcp_tool",
+        "get_repository_map",
+        "fast_diagnostics",
+    }
     compacted = []
     for tool in tools:
         if not isinstance(tool, dict):
@@ -701,7 +786,10 @@ def _compact_tool_schema(tools: Optional[List[Dict[str, Any]]], stage: int) -> O
         if not isinstance(function, dict):
             compacted.append(tool)
             continue
-        description = str(function.get("description") or "")[:180] if stage == 0 else ""
+        fn_name = str(function.get("name") or "")
+        if stage >= 5 and fn_name in optional_tools_at_high_stage and len(tools) > 3:
+            continue
+        description = str(function.get("description") or "")[:180] if stage == 0 else (str(function.get("description") or "").splitlines()[0][:80] if stage == 1 else "")
         compacted.append({
             **{key: value for key, value in tool.items() if key != "function"},
             "function": {
@@ -1446,8 +1534,9 @@ def _request_provider_completion(
         base_url=provider.base_url or None,
         timeout=_CODING_ATTEMPT_TIMEOUT_SECONDS,
     )
-    if on_token is not None and not tools:
+    if on_token is not None:
         streamed_parts: List[str] = []
+        tool_calls_by_index: Dict[int, Dict[str, Any]] = {}
         emitted_any = False
         try:
             _record_provider_dispatch(context_metrics)
@@ -1457,19 +1546,53 @@ def _request_provider_completion(
                 if not choices:
                     continue
                 delta = getattr(choices[0], "delta", None)
-                delta_text = getattr(delta, "content", None) if delta is not None else None
+                if delta is None:
+                    continue
+                delta_text = getattr(delta, "content", None)
                 if isinstance(delta_text, str) and delta_text:
                     streamed_parts.append(delta_text)
-                    emitted_any = True
-                    try:
-                        on_token(delta_text)
-                    except Exception:
-                        pass
+                    # Do not leak raw tool-call JSON fragments into user-facing chat stream
+                    if not (not emitted_any and delta_text.lstrip().startswith('{"tool_calls"')):
+                        emitted_any = True
+                        try:
+                            on_token(delta_text)
+                        except Exception:
+                            pass
+                delta_tcs = getattr(delta, "tool_calls", None) or []
+                for tc in delta_tcs:
+                    idx = int(getattr(tc, "index", 0) or 0)
+                    entry = tool_calls_by_index.setdefault(
+                        idx,
+                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                    )
+                    tc_id = getattr(tc, "id", None)
+                    if isinstance(tc_id, str) and tc_id:
+                        entry["id"] = tc_id
+                    fn = getattr(tc, "function", None)
+                    if fn is not None:
+                        fn_name = getattr(fn, "name", None)
+                        fn_args = getattr(fn, "arguments", None)
+                        if isinstance(fn_name, str) and fn_name:
+                            entry["function"]["name"] += fn_name
+                        if isinstance(fn_args, str) and fn_args:
+                            entry["function"]["arguments"] += fn_args
             joined = "".join(streamed_parts)
+            if tool_calls_by_index:
+                ordered_calls = [
+                    {
+                        "id": entry["id"] or f"call_{idx + 1}",
+                        "type": "function",
+                        "function": entry["function"],
+                    }
+                    for idx, entry in sorted(tool_calls_by_index.items())
+                    if entry["function"]["name"]
+                ]
+                if ordered_calls:
+                    return _normalize({"role": "assistant", "content": joined, "tool_calls": ordered_calls})
             if joined.strip():
                 return _normalize({"role": "assistant", "content": joined})
         except Exception:
-            if emitted_any and streamed_parts:
+            if emitted_any and streamed_parts and not tool_calls_by_index:
                 return _normalize({"role": "assistant", "content": "".join(streamed_parts)})
     json_text_retry = False
     try:
@@ -2033,8 +2156,9 @@ def _gemini_request(
     if context_metrics is not None:
         _enforce_provider_payload_budget(body, context_metrics)
     _record_provider_dispatch(context_metrics)
-    if on_token is not None and not tools:
+    if on_token is not None:
         stream_parts: List[str] = []
+        stream_tool_calls: List[Dict[str, Any]] = []
         emitted_any = False
         try:
             with httpx.stream(
@@ -2056,7 +2180,7 @@ def _gemini_request(
                     except json.JSONDecodeError:
                         continue
                     parts = (chunk_payload.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
-                    for part in parts:
+                    for idx_p, part in enumerate(parts):
                         txt = part.get("text")
                         if isinstance(txt, str) and txt:
                             stream_parts.append(txt)
@@ -2065,10 +2189,22 @@ def _gemini_request(
                                 on_token(txt)
                             except Exception:
                                 pass
+                        fn = part.get("functionCall") or {}
+                        if fn.get("name"):
+                            stream_tool_calls.append({
+                                "id": str(fn.get("id") or f"coding-gemini-{len(stream_tool_calls) + idx_p + 1}"),
+                                "type": "function",
+                                "function": {
+                                    "name": str(fn["name"]),
+                                    "arguments": json.dumps(fn.get("args") or {}),
+                                },
+                            })
+            if stream_tool_calls:
+                return {"role": "assistant", "content": "".join(stream_parts), "tool_calls": stream_tool_calls}
             if stream_parts:
                 return {"role": "assistant", "content": "".join(stream_parts)}
         except Exception:
-            if emitted_any and stream_parts:
+            if emitted_any and stream_parts and not stream_tool_calls:
                 return {"role": "assistant", "content": "".join(stream_parts)}
     response = httpx.post(
         f"{provider.base_url.rstrip('/')}/models/{provider.model}:generateContent",
@@ -2225,10 +2361,23 @@ def complete_coding_model(
                 **metrics,
             }, ensure_ascii=False))
             if metrics["estimatedInputTokens"] > metrics["contextBudgetTokens"]:
-                error = CodingContextTooLargeError(metrics)
-                context_failure = error
-                retry_reason = "preflight_budget"
-                continue
+                if compaction_stage < 4:
+                    error = CodingContextTooLargeError(metrics)
+                    context_failure = error
+                    retry_reason = "preflight_budget"
+                    continue
+                target_fit_tokens = max(512, int(metrics["contextBudgetTokens"]) - 128)
+                compiled_messages, compiled_tools = _hard_floor_fit_payload(
+                    compiled_messages,
+                    compiled_tools,
+                    target_fit_tokens,
+                )
+                metrics["estimatedInputTokens"] = _estimate_tokens(
+                    _serialized_size({"messages": compiled_messages, **({"tools": compiled_tools} if compiled_tools else {})})
+                )
+                if request_id:
+                    with _last_failover_notes_lock:
+                        _last_failover_notes[request_id] = "Compacted context to fit model window"
             try:
                 message = _request_provider_completion(
                     provider,
@@ -2253,6 +2402,30 @@ def complete_coding_model(
                         )
                 return message, provider
             except CodingContextTooLargeError as error:
+                if compaction_stage == 6 and int(metrics.get("contextBudgetTokens") or 0) >= 256:
+                    target_fit_tokens = max(128, int(metrics["contextBudgetTokens"]) - 128)
+                    fit_msgs, fit_tools = _hard_floor_fit_payload(compiled_messages, compiled_tools, target_fit_tokens)
+                    metrics["previousProviderPayloadBytes"] = None
+                    try:
+                        message = _request_provider_completion(
+                            provider,
+                            api_key,
+                            fit_msgs,
+                            fit_tools,
+                            require_tool_call,
+                            metrics,
+                            on_token=on_token,
+                        )
+                        return normalize_model_output(
+                            message,
+                            provider=provider_type,
+                            model=provider.model,
+                            request_id=request_id,
+                            session_id=session_id,
+                        ), provider
+                    except Exception as retry_err:
+                        context_failure = CodingContextTooLargeError(dict(metrics)) if _is_context_size_error(retry_err) else retry_err
+                        break
                 context_failure = error
                 retry_reason = "complete_payload_preflight"
                 continue
@@ -2264,6 +2437,12 @@ def complete_coding_model(
                     strict = True
                     retry_count = max(retry_count, int(metrics.get("retryCount", 0))) + 1
                     retry_reason = "provider_413"
+                    if request_id:
+                        with _last_failover_notes_lock:
+                            _last_failover_notes[request_id] = "Compacting context and retrying..."
+                    if compaction_stage >= 5 and isinstance(previous_provider_payload_bytes, int) and previous_provider_payload_bytes > 0:
+                        emergency_tokens = max(512, int(_estimate_tokens(previous_provider_payload_bytes) * 0.45))
+                        active_messages, tools = _hard_floor_fit_payload(active_messages, tools, emergency_tokens)
                     _logger.warning(
                         "CODING_CONTEXT_RETRY_REJECTED %s",
                         json.dumps({
@@ -2335,6 +2514,11 @@ def complete_coding_model(
                         else "gateway error (502/503)" if ("502" in err_lower or "503" in err_lower)
                         else "timeout (25s)"
                     )
+                    if request_id:
+                        with _last_failover_notes_lock:
+                            _last_failover_notes[request_id] = (
+                                f"Model busy ({failover_reason}), retrying on next provider..."
+                            )
                 last_provider_error = error
                 last_provider_id = provider_id
                 errors.append(f"{provider.type}: {str(error)[:240]}")

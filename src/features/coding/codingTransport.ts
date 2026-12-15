@@ -267,6 +267,7 @@ interface CodingRequestState {
   cancellationTimer: number | null;
   cancellationRequested: boolean;
   cancellationReported: boolean;
+  approvalWaiting?: boolean;
   operation: 'model' | 'tool';
 }
 
@@ -1597,7 +1598,7 @@ export class CodingAgentTransport {
       return;
     }
     this.resetIdleDeadline(request);
-    if (message.type === 'heartbeat' || message.type === 'progress') {
+    if (message.type === 'heartbeat' || message.type === 'progress' || message.type === 'approval_waiting' || message.type === 'status') {
       return;
     }
     if (message.type === 'done' && request.cancellationRequested) {
@@ -1663,8 +1664,8 @@ export class CodingAgentTransport {
       }
       return;
     }
-    if (message.type === 'token') {
-      const chunk = String(message.content || '');
+    if (message.type === 'token' || message.type === 'chunk') {
+      const chunk = String((message as { delta?: unknown; content?: unknown }).delta ?? message.content ?? '');
       request.chunks.push(chunk);
       request.handlers.onToken(chunk);
       const accumulated = request.chunks.join('');
@@ -1807,15 +1808,48 @@ export class CodingAgentTransport {
         } else {
           let userApprovedNow = policyEval.decision === 'ALLOW';
           if (policyEval.decision === 'ASK' && request.handlers.onPermissionApprovalRequired) {
-            const decision = await request.handlers.onPermissionApprovalRequired({
-              requestId: request.requestId,
-              command: cmdText,
-              commandPrefix: policyEval.commandPrefix,
-              tier: policyEval.tier,
-              sandboxMode: 'APPCONTAINER_JOB_CONTAINED',
-              reason: policyEval.reason,
-              permissionRequest: policyEval.permissionRequest || null,
-            });
+            request.approvalWaiting = true;
+            if (request.idleTimer !== null) {
+              window.clearTimeout(request.idleTimer);
+              request.idleTimer = null;
+            }
+            if (request.maxDurationTimer !== null) {
+              window.clearTimeout(request.maxDurationTimer);
+              request.maxDurationTimer = null;
+            }
+            if (socket.readyState === WebSocket.OPEN) {
+              socket.send(JSON.stringify({
+                type: 'approval_waiting',
+                requestId,
+                toolCallId,
+                waiting: true,
+              }));
+            }
+            let decision: 'allow_once' | 'allow_conversation' | 'allow_workspace' | 'save_rule' | 'deny' = 'deny';
+            try {
+              decision = await request.handlers.onPermissionApprovalRequired({
+                requestId: request.requestId,
+                command: cmdText,
+                commandPrefix: policyEval.commandPrefix,
+                tier: policyEval.tier,
+                sandboxMode: 'APPCONTAINER_JOB_CONTAINED',
+                reason: policyEval.reason,
+                permissionRequest: policyEval.permissionRequest || null,
+              });
+            } finally {
+              request.approvalWaiting = false;
+              if (socket.readyState === WebSocket.OPEN) {
+                socket.send(JSON.stringify({
+                  type: 'approval_waiting',
+                  requestId,
+                  toolCallId,
+                  waiting: false,
+                }));
+              }
+              if (!request.cancellationRequested && this.requests.has(request.requestId)) {
+                this.armRequestDeadlines(request);
+              }
+            }
             if (decision === 'deny') {
               policyBlockedResult = {
                 ok: false,
@@ -2213,7 +2247,7 @@ export class CodingAgentTransport {
   }
 
   private resetIdleDeadline(request: CodingRequestState) {
-    if (request.cancellationRequested || !this.requests.has(request.requestId)) return;
+    if (request.cancellationRequested || request.approvalWaiting || !this.requests.has(request.requestId)) return;
     if (request.idleTimer !== null) window.clearTimeout(request.idleTimer);
     const operationTimeout = request.operation === 'tool'
       ? runtimeConfig.limits.codingToolTimeoutMs

@@ -36,6 +36,8 @@ export interface CodingActivityResult {
   command?: string;
   stdout?: string;
   stderr?: string;
+  outputPreview?: string;
+  detectedUrls?: string[];
   executed?: boolean;
   startLine?: number;
   endLine?: number;
@@ -199,6 +201,12 @@ export function parseCodingActivityEvent(value: unknown): CodingActivityEvent | 
     result.executionStatus = boundedString(rawResult.executionStatus, 80);
     result.stdout = boundedString(rawResult.stdout, 4000);
     result.stderr = boundedString(rawResult.stderr, 4000);
+    const outputPreview = boundedString(rawResult.outputPreview, 800);
+    if (outputPreview) result.outputPreview = outputPreview;
+    const detectedUrls = boundedStringArray(rawResult.detectedUrls, 8, 300)?.filter(
+      (u) => /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?(?:\/.*)?$/i.test(u),
+    );
+    if (detectedUrls && detectedUrls.length > 0) result.detectedUrls = detectedUrls;
     if (['BLOCKED', 'UNCERTAIN', 'NOT_ESTABLISHED'].includes(String(rawResult.evidenceState))) {
       result.evidenceState = rawResult.evidenceState as CodingActivityResult['evidenceState'];
     }
