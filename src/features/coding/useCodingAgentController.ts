@@ -1714,16 +1714,7 @@ export function useCodingAgentController({
     const classification = classifyCodingRequestIntent(question, conversationContext);
     const isTeamworkRequest = /^\s*\/teamwork(?:\s+|$)/i.test(question);
     const isRuntimeProjectTest = isActionableProjectWorkflowRequest(question);
-    const requiresBrowserBrokerWorkflow = !isTeamworkRequest
-      && !window.electronAPI?.executeDeveloperWorkflow
-      && shouldRequireDeveloperWorkflowForAttachedProject({
-        intent: classification.intent,
-        requestText: question,
-        hasAttachedProject: Boolean(currentProjectRoot),
-        hasDeveloperWorkflowBridge: false,
-        isResumingProviderTask: Boolean(resumeProviderTask),
-        hasRepairContext: Boolean(repairContext),
-      });
+    const requiresBrowserBrokerWorkflow = false;
     let implementationHandoffRequestId: string | null = null;
     let implementationHandoffPlan: WorkflowHandoffPlan | null = null;
 
@@ -2238,7 +2229,9 @@ export function useCodingAgentController({
       }
     }
 
-    if (!isTeamworkRequest && shouldRequireDeveloperWorkflowForAttachedProject({
+    if (!isTeamworkRequest
+      && !currentProjectRoot
+      && shouldRequireDeveloperWorkflowForAttachedProject({
       intent: classification.intent,
       requestText: question,
       hasAttachedProject: Boolean(currentProjectRoot),
@@ -2970,9 +2963,19 @@ export function useCodingAgentController({
             ...curr,
             providerRecovery: recoveryUpdate !== undefined ? recoveryUpdate : curr.providerRecovery,
             activity: finalizeCodingActivities(curr.activity, requestId, 'UNVERIFIED'),
-            messages: curr.messages.map((message) => message.requestId === requestId
-              ? { ...message, content: `I could not complete this request: ${error.message}`, streaming: false }
-              : message),
+            messages: curr.messages.map((message) => {
+              if (message.requestId !== requestId) return message;
+              const rawErr = String(error.message || '').trim();
+              const content = /^(?:I|Coding Agent) could not complete this request:/i.test(rawErr)
+                ? rawErr
+                : `I could not complete this request: ${rawErr}`;
+              return {
+                ...message,
+                content,
+                streaming: false,
+                createdAt: message.createdAt || new Date().toISOString(),
+              };
+            }),
             streaming: false,
             busy: false,
             streamingDiffMap: {},

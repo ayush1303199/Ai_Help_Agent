@@ -1631,10 +1631,59 @@ def _is_standalone_code_generation_request(request: str) -> bool:
     return bool(
         re.search(
             r"\b(?:in|using)\s+(?:rust|go|golang|java|python|c\+\+|cpp|c#|csharp|ruby|swift|kotlin|scala|php|typescript|javascript|bash|powershell|sql)\b|"
-            r"\b(?:example\s+of|sample|snippet|template|boilerplate|demonstration|illustration)\b|"
+            r"\b(?:example\s+of|sample|snippet|template|boilerplate|demonstration|illustration|program(?:me)?|script|algorithm|calculator)\b|"
             r"\b(?:binary\s+search|lru\s+cache|palindrome|sorting\s+function|fibonacci|factorial|linked\s+list|bubble\s+sort|quick\s+sort|merge\s+sort)\b|"
             r"\b(?:sql\s+query\s+to|regex\s+to|regular\s+expression\s+to)\b|"
             r"\bfunction\s+to\s+(?:check|find|calculate|convert|parse|validate|reverse|format|sort|filter|add)\b",
+            clean,
+            re.I,
+        )
+    )
+
+
+def _is_chat_direct_request(request: str) -> bool:
+    clean = str(request or "").strip()
+    if not clean:
+        return False
+    if DatabaseSessionManager.resolve_database_intent(clean).get("is_deterministic"):
+        return False
+    # Never fast-path if prompt references @mentions, slash commands, files, paths, or project/workspace nouns.
+    if re.search(r"(?:^|\s)@[a-zA-Z0-9_./\\-]+|^\s*/[a-zA-Z0-9_-]+", clean):
+        return False
+    if re.search(r"\b[\w-]+\.[a-z0-9]{1,8}\b", clean, re.I) or re.search(
+        r"(?:^|\s)(?:\.{0,2}/|~/|[a-zA-Z]:\\|[\w.-]+/[\w.-]+)", clean
+    ):
+        return False
+    if re.search(
+        r"\b(?:project|repo|repository|codebase|workspace|folder|directory|attached|package\.json|"
+        r"database|db|schema|table|migration|endpoint|route|controller|service|middleware|"
+        r"server\.js|index\.py|git\s+status|git\s+diff|worktree|terminal|logs?|stack\s*trace)\b",
+        clean,
+        re.I,
+    ):
+        return False
+    if re.search(
+        r"\b(?:explain|describe)\s+the\s+(?:target\s+|existing\s+|current\s+)?(?:function|method|class|module|component|hook|handler|script|file|code|implementation|logic)\b",
+        clean,
+        re.I,
+    ):
+        return False
+    if _is_standalone_code_generation_request(clean):
+        return True
+    if re.match(
+        r"^\s*(?:fix|debug|repair|patch|refactor|modify|change|edit|update|upgrade|migrate|"
+        r"remove|delete|replace|install|scaffold|bootstrap|setup|set\s+up|deploy|integrate|"
+        r"run|start|launch|boot|execute|test|verify|investigate|diagnose|audit|inspect|"
+        r"examine|trace|review|describe|analyze|analyse|list|search|find|read|open|check)\b",
+        clean,
+        re.I,
+    ):
+        return False
+    return bool(
+        re.match(
+            r"^\s*(?:what\s+(?:is|are)|who\s+is|why\s+(?:is|do|does|are)|how\s+(?:does|do|to|is|are)|"
+            r"define|explain|difference\s+between|compare|meaning\s+of|tell\s+me\s+about|"
+            r"hi|hello|hey|good\s+(?:morning|afternoon|evening)|thanks|thank\s+you)\b",
             clean,
             re.I,
         )
@@ -6315,7 +6364,7 @@ def _update_task_from_tool_result(
                     {
                         "path": SecretProtector.redact_text(str(hit.get("path") or ""))[:300],
                         "line": hit.get("line"),
-                        "text": SecretProtector.redact_text(str(hit.get("text") or ""))[:240],
+                        "text": re.sub(r"[\r\n]+", " ", SecretProtector.redact_text(str(hit.get("text") or ""))).replace("|", "\\|")[:240],
                         "matchType": hit.get("matchType"),
                     }
                     for hit in hits[:12]
@@ -10109,94 +10158,95 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         except Exception:
             pass
 
-    if not project_root:
-        if not proposal_required and _is_standalone_code_generation_request(request):
-            standalone_system = (
-                "You are a helpful AI coding assistant. Answer the user's programming request or generate "
-                "complete, idiomatic, runnable code directly in chat. When writing a program that operates "
-                "on inputs, accept input dynamically from the user or arguments rather than hardcoding static "
-                "values as the only solution. Do not output a git unified diff or claim to modify repository files."
+    if not proposal_required and not payload.get("attachments") and _is_chat_direct_request(request):
+        standalone_system = (
+            "You are a helpful AI coding assistant. Answer the user's programming or conceptual question "
+            "clearly and concisely directly in chat. When writing a standalone program, provide complete, "
+            "idiomatic, runnable code directly in chat without claiming to modify repository files or "
+            "emitting a git unified diff."
+        )
+        standalone_messages = [
+            {"role": "system", "content": standalone_system},
+            *supplied[-CODING_MAX_HISTORY_MESSAGES:],
+        ]
+        standalone_streamed = False
+        try:
+            final_msg, _prov, standalone_streamed = await _complete_coding_model_streaming(
+                send_json,
+                registry,
+                config_path,
+                _compact_coding_conversation(standalone_messages),
+                None,
+                selected_provider_id,
+                False,
+                request_id,
+                session_id,
             )
-            standalone_messages = [
-                {"role": "system", "content": standalone_system},
-                *supplied[-CODING_MAX_HISTORY_MESSAGES:],
-            ]
-            standalone_streamed = False
-            try:
-                final_msg, _prov, standalone_streamed = await _complete_coding_model_streaming(
-                    send_json,
-                    registry,
-                    config_path,
-                    _compact_coding_conversation(standalone_messages),
-                    None,
-                    selected_provider_id,
-                    False,
-                    request_id,
-                    session_id,
-                )
-            except Exception as err:
-                await _send(send_json, {
-                    "type": "error",
-                    "requestId": request_id,
-                    "classification": "PROVIDER_FAILURE",
-                    "message": SecretProtector.redact_text(str(err))[:400],
-                })
-                return
-            content = SecretProtector.redact_text(str((final_msg or {}).get("content") or ""))[:12000]
-            if not content.strip():
-                await _send(send_json, {
-                    "type": "error",
-                    "requestId": request_id,
-                    "classification": "PROVIDER_FAILURE",
-                    "category": "PROVIDER_EMPTY_RESPONSE",
-                    "message": "The configured provider returned an empty response for the standalone coding request.",
-                })
-                return
-            task_state = _build_semantic_task(
-                request_id=request_id,
-                user_message=raw_request,
-                intent=TaskIntent.QUESTION,
-                resources=[],
-                target=None,
-                project_root="",
-                scope=scope,
-                architecture={},
-                required_evidence=[],
-                conversation_message_count=len(supplied),
-                session_id=session_id,
-                conversation_messages=supplied,
-            )
-            task_state.update({
-                "status": "COMPLETED",
-                "assistantContent": content,
-                "understanding": request_understanding,
-                "selectedAction": "ANSWER_STANDALONE_CODE",
-                "nextAction": None,
-                "nextActionName": None,
-                "proposalRequired": False,
-                "objectiveSatisfied": True,
-                "requiredEvidenceSatisfied": True,
-            })
-            task_state["intent"]["primary"] = TaskIntent.QUESTION
-            if not standalone_streamed:
-                await _send(send_json, {"type": "token", "requestId": request_id, "content": content})
+        except Exception as err:
             await _send(send_json, {
-                "type": "done",
+                "type": "error",
                 "requestId": request_id,
-                "content": content,
-                "status": "COMPLETED",
-                "readOnly": True,
-                "writeRequired": False,
-                "proposalRequired": False,
-                "applyRequired": False,
-                "approvalRequired": False,
-                "intent": TaskIntent.QUESTION,
-                "toolCalls": [],
-                "filesRead": [],
-                "semanticTask": task_state,
-                "agentTaskState": task_state,
+                "classification": "PROVIDER_FAILURE",
+                "message": SecretProtector.redact_text(str(err))[:400],
             })
             return
+        content = SecretProtector.redact_text(str((final_msg or {}).get("content") or ""))[:12000]
+        if not content.strip():
+            await _send(send_json, {
+                "type": "error",
+                "requestId": request_id,
+                "classification": "PROVIDER_FAILURE",
+                "category": "PROVIDER_EMPTY_RESPONSE",
+                "message": "The configured provider returned an empty response for the direct chat request.",
+            })
+            return
+        task_state = _build_semantic_task(
+            request_id=request_id,
+            user_message=raw_request,
+            intent=TaskIntent.QUESTION,
+            resources=[],
+            target=None,
+            project_root=str(project_root or ""),
+            scope=scope,
+            architecture={},
+            required_evidence=[],
+            conversation_message_count=len(supplied),
+            session_id=session_id,
+            conversation_messages=supplied,
+        )
+        task_state.update({
+            "status": "COMPLETED",
+            "assistantContent": content,
+            "understanding": request_understanding,
+            "selectedAction": "CHAT_DIRECT",
+            "nextAction": None,
+            "nextActionName": None,
+            "proposalRequired": False,
+            "objectiveSatisfied": True,
+            "requiredEvidenceSatisfied": True,
+        })
+        task_state["intent"]["primary"] = TaskIntent.QUESTION
+        if not standalone_streamed:
+            await _send(send_json, {"type": "token", "requestId": request_id, "content": content})
+        await _send(send_json, {
+            "type": "done",
+            "requestId": request_id,
+            "content": content,
+            "status": "COMPLETED",
+            "readOnly": True,
+            "writeRequired": False,
+            "proposalRequired": False,
+            "applyRequired": False,
+            "approvalRequired": False,
+            "intent": TaskIntent.QUESTION,
+            "toolCalls": [],
+            "filesRead": [],
+            "semanticTask": task_state,
+            "agentTaskState": task_state,
+        })
+        return
+
+    if not project_root:
         await _send(send_json, {
             "type": "error",
             "requestId": request_id,
@@ -15919,7 +15969,11 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         "PROVIDER_FAILURE",
                         "EXTERNAL_RESOURCE_FAILURE",
                     }
-                    else f"Coding Agent could not complete this request: {str(error)[:500]}"
+                    else (
+                        str(error)[:500]
+                        if re.match(r"^(?:I|Coding Agent) could not complete this request:", str(error).strip(), re.I)
+                        else f"Coding Agent could not complete this request: {str(error)[:500]}"
+                    )
                 )
             ),
         })

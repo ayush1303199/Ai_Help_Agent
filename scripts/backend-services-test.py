@@ -13363,7 +13363,7 @@ class ProjectMemoryTests(unittest.TestCase):
 
             with patch.object(index, "_resolve_coding_project_root", return_value=root):
                 # Initially missing
-                r_empty = client.get("/api/coding/memory", params={"projectRoot": str(root)}, headers=auth_headers)
+                r_empty = client.get("/api/coding/project-memory", params={"projectRoot": str(root)}, headers=auth_headers)
                 self.assertEqual(r_empty.status_code, 200)
                 data_empty = r_empty.json()
                 self.assertFalse(data_empty["exists"])
@@ -13371,7 +13371,7 @@ class ProjectMemoryTests(unittest.TestCase):
 
                 # Reject secret with 422
                 r_secret = client.post(
-                    "/api/coding/memory",
+                    "/api/coding/project-memory",
                     headers=auth_headers,
                     json={"projectRoot": str(root), "content": "- API_KEY=sk-abcdefghijklmnop1234567890\n"},
                 )
@@ -13379,7 +13379,7 @@ class ProjectMemoryTests(unittest.TestCase):
 
                 # Save valid memory
                 r_save = client.post(
-                    "/api/coding/memory",
+                    "/api/coding/project-memory",
                     headers=auth_headers,
                     json={"projectRoot": str(root), "content": "## Commands & Ports\n- Dev port: 5000\n"},
                 )
@@ -13389,13 +13389,13 @@ class ProjectMemoryTests(unittest.TestCase):
                 self.assertEqual(data_save["entriesCount"], 1)
 
                 # Read back
-                r_read = client.get("/api/coding/memory", params={"projectRoot": str(root)}, headers=auth_headers)
+                r_read = client.get("/api/coding/project-memory", params={"projectRoot": str(root)}, headers=auth_headers)
                 self.assertEqual(r_read.status_code, 200)
                 self.assertIn("Dev port: 5000", r_read.json()["content"])
 
                 # Clear memory
                 r_clear = client.post(
-                    "/api/coding/memory",
+                    "/api/coding/project-memory",
                     headers=auth_headers,
                     json={"projectRoot": str(root), "content": ""},
                 )

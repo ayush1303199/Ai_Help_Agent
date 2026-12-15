@@ -42,7 +42,7 @@ export function WorkspaceMemoryPanel({
     setLoading(true);
     setError(null);
     try {
-      const url = `${runtimeConfig.services.http.baseUrl}/api/coding/memory?projectRoot=${encodeURIComponent(projectRoot)}`;
+      const url = `${runtimeConfig.services.http.baseUrl}/api/coding/project-memory?projectRoot=${encodeURIComponent(projectRoot)}`;
       const res = await codingFetch(url);
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
@@ -76,7 +76,7 @@ export function WorkspaceMemoryPanel({
     setError(null);
     setStatusMessage(null);
     try {
-      const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/memory`, {
+      const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/project-memory`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

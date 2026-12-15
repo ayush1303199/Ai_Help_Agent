@@ -3811,7 +3811,8 @@ def _search_coding_code(
                     score = (
                         100 if norm_query in folded_line or query_normalized in normalized_line else 0
                     ) + 35 * len(terms) + 20 * (len(terms) == len(query_terms))
-                    matched_lines.append((score - path_priority, line_number, line.strip()[:240]))
+                    sanitized_line = re.sub(r"[\r\n]+", " ", line.strip()).replace("|", "\\|")[:240]
+                    matched_lines.append((score - path_priority, line_number, sanitized_line))
             for score, line_number, text in sorted(matched_lines, key=lambda item: (-item[0], item[1]))[:3]:
                 results.append((score, {
                     "path": relative_path,
@@ -8311,24 +8312,14 @@ def get_coding_memory_endpoint(
 ) -> Dict[str, Any]:
     root = _memory_project_root(request, projectRoot)
     if not root:
-        return {"ok": True, "entries": [], "count": 0, "projectRoot": None, "exists": False, "content": "", "entriesCount": 0}
+        return {"ok": True, "entries": [], "count": 0, "projectRoot": None}
     entries = UNIVERSAL_MEMORY.read_scratchpad_entries(
         project_root=root,
         category=category,
         query=query,
         limit=50,
     )
-    from project_memory import read_project_memory
-    md_mem = read_project_memory(root)
-    return {
-        "ok": True,
-        "entries": entries,
-        "count": len(entries),
-        "projectRoot": root,
-        "exists": md_mem["exists"],
-        "content": md_mem["content"],
-        "entriesCount": md_mem["entriesCount"],
-    }
+    return {"ok": True, "entries": entries, "count": len(entries), "projectRoot": root}
 
 
 @app.post("/api/coding/memory")
@@ -8336,13 +8327,6 @@ def save_coding_memory_endpoint(request: Request, payload: Dict[str, Any]) -> Di
     root = _memory_project_root(request, payload.get("projectRoot") if isinstance(payload, dict) else None)
     if not root:
         raise HTTPException(status_code=400, detail="Attach a project before saving project memory.")
-    if isinstance(payload, dict) and "content" in payload:
-        from project_memory import write_project_memory
-        try:
-            saved_md = write_project_memory(root, str(payload.get("content") or ""))
-        except ValueError as err:
-            raise HTTPException(status_code=422, detail=str(err)) from err
-        return {"ok": True, "projectRoot": root, **saved_md}
     key = str(payload.get("key") or "").strip()
     note = str(payload.get("note") or "").strip()
     category = str(payload.get("category") or "scratchpad").strip()
@@ -8360,6 +8344,33 @@ def save_coding_memory_endpoint(request: Request, payload: Dict[str, Any]) -> Di
         raise HTTPException(status_code=422, detail=str(err)) from err
     entries = UNIVERSAL_MEMORY.read_scratchpad_entries(project_root=root, limit=50)
     return {"ok": True, **saved, "entries": entries, "projectRoot": root}
+
+
+@app.get("/api/coding/project-memory")
+def get_coding_project_memory_endpoint(
+    request: Request,
+    projectRoot: Optional[str] = None,
+) -> Dict[str, Any]:
+    root = _memory_project_root(request, projectRoot)
+    if not root:
+        return {"ok": True, "exists": False, "content": "", "entriesCount": 0, "projectRoot": None}
+    from project_memory import read_project_memory
+    md_mem = read_project_memory(root)
+    return {"ok": True, "projectRoot": root, **md_mem}
+
+
+@app.post("/api/coding/project-memory")
+def save_coding_project_memory_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    root = _memory_project_root(request, payload.get("projectRoot") if isinstance(payload, dict) else None)
+    if not root:
+        raise HTTPException(status_code=400, detail="Attach a project before saving project memory.")
+    from project_memory import write_project_memory
+    content = str(payload.get("content") or "") if isinstance(payload, dict) else ""
+    try:
+        saved_md = write_project_memory(root, content)
+    except ValueError as err:
+        raise HTTPException(status_code=422, detail=str(err)) from err
+    return {"ok": True, "projectRoot": root, **saved_md}
 
 
 @app.delete("/api/coding/memory")

@@ -2201,9 +2201,8 @@ export function CodingAgentWorkspace({
     return `${months}mo`;
   };
   const formatMessageTime = (iso?: string) => {
-    const effectiveIso = iso || activeConversationUpdatedAt;
-    if (!effectiveIso) return 'just now';
-    const ms = nowTick - new Date(effectiveIso).getTime();
+    if (!iso) return 'just now';
+    const ms = nowTick - new Date(iso).getTime();
     if (!Number.isFinite(ms) || ms < 60_000) return 'just now';
     const mins = Math.floor(ms / 60_000);
     if (mins < 60) return `${mins}m ago`;
