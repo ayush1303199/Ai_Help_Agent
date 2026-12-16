@@ -153,6 +153,7 @@ function codingActivityStatus(item: Extract<CodingActivity, { event: 'activity_e
     case 'STARTED': return { icon: '●', label: 'Running', className: 'text-sky-300' };
     case 'PROGRESS': return { icon: '◌', label: 'In progress', className: 'text-sky-300' };
     case 'COMPLETED': return { icon: '✓', label: 'Completed', className: 'text-emerald-300' };
+    case 'PASSED': return { icon: '✓', label: 'Passed', className: 'text-emerald-400' };
     case 'FAILED': return { icon: '✕', label: 'Failed', className: 'text-rose-300' };
     case 'UNVERIFIED': return { icon: '⚠', label: 'Unverified', className: 'text-amber-300' };
     case 'SKIPPED': return { icon: '⊘', label: 'Skipped', className: 'text-slate-400' };
@@ -323,7 +324,7 @@ function CodingActivityEntry({
             const isZeroExitCommand = ['execute_workspace_commands', 'run_verification', 'terminal.run_command'].includes(item.action.tool)
               && item.status !== 'STARTED'
               && item.status !== 'FAILED'
-              && (result?.exitCode === 0 || Boolean(result?.detectedUrls?.length));
+              && (item.status === 'PASSED' || result?.exitCode === 0 || Boolean(result?.detectedUrls?.length));
             const effectiveLabel = isZeroExitCommand ? 'Passed' : status.label;
             return (
               <span

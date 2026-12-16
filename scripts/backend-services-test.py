@@ -1063,6 +1063,35 @@ class CodingActivityObserverTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private text", failed_payload)
         self.assertEqual(failed_command["error"]["message"], "The operation reported a failure.")
 
+    def test_execute_workspace_commands_flattens_nested_results_and_returns_passed(self):
+        nested_result = {
+            "ok": True,
+            "data": {
+                "results": [
+                    {
+                        "command": "npm start",
+                        "exitCode": 0,
+                        "stdout": "> hello@1.0.0 start\n> hello@1.0.0 start\nServer listening at http://localhost:5000\n",
+                    }
+                ]
+            },
+        }
+        status = _activity_status_for_result("execute_workspace_commands", nested_result)
+        self.assertEqual(status, "PASSED")
+        event = _activity_event_payload(
+            {**self._action("execute_workspace_commands"), "target": "npm start"},
+            "request-1",
+            "session-1",
+            status,
+            result=nested_result,
+        )
+        self.assertEqual(event["status"], "PASSED")
+        self.assertEqual(event["result"]["exitCode"], 0)
+        self.assertIn("http://localhost:5000", event["result"]["detectedUrls"])
+        self.assertEqual(event["result"]["detectedUrls"], ["http://localhost:5000"])
+        self.assertTrue(event["result"]["outputPreview"])
+        self.assertEqual(event["result"]["outputPreview"].count("> hello@1.0.0 start"), 1)
+
     async def test_observer_preserves_order_identity_and_isolates_publish_failures(self):
         sent = []
 

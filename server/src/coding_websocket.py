@@ -8636,6 +8636,41 @@ def _activity_status_for_result(tool: str, result: Any) -> str:
         return "SKIPPED"
     if reported_states.intersection({"FAILED", "FAILURE", "ERROR", "CODE_FAILURE"}):
         return "FAILED"
+    if is_verification:
+        results_list = [
+            item for item in (data.get("results") if isinstance(data.get("results"), list) else [])
+            if isinstance(item, dict)
+        ]
+        nested_exit_codes = [
+            item.get("exitCode")
+            for item in results_list
+            if isinstance(item.get("exitCode"), int) and not isinstance(item.get("exitCode"), bool)
+        ]
+        exit_code = data.get("exitCode")
+        has_top_exit = data.get("executed") is True and isinstance(exit_code, int) and not isinstance(exit_code, bool)
+        has_nested_exit = len(nested_exit_codes) > 0 and len(nested_exit_codes) == len(results_list)
+        if tool == "execute_workspace_commands" and result.get("ok") is True and (
+            (has_top_exit and exit_code == 0)
+            or (has_nested_exit and all(code == 0 for code in nested_exit_codes))
+            or bool(reported_states.intersection({"PASS", "PASSED"}))
+        ):
+            return "PASSED"
+        if reported_states.intersection({
+            "UNAVAILABLE",
+            "NOT_VERIFIED",
+            "NOT_CONFIGURED",
+            "NOT_STARTED",
+            "READY",
+            "UNVERIFIED",
+        }):
+            return "UNVERIFIED"
+        if has_top_exit:
+            return ("PASSED" if tool == "execute_workspace_commands" else "COMPLETED") if result.get("ok") is True and exit_code == 0 else "FAILED"
+        if has_nested_exit and result.get("ok") is True and all(code == 0 for code in nested_exit_codes):
+            return "PASSED" if tool == "execute_workspace_commands" else "COMPLETED"
+        if has_nested_exit and any(code != 0 for code in nested_exit_codes):
+            return "FAILED"
+        return "UNVERIFIED"
     if reported_states.intersection({
         "UNAVAILABLE",
         "NOT_VERIFIED",
@@ -8645,11 +8680,6 @@ def _activity_status_for_result(tool: str, result: Any) -> str:
         "UNVERIFIED",
     }):
         return "UNVERIFIED"
-    if is_verification:
-        exit_code = data.get("exitCode")
-        if data.get("executed") is not True or not isinstance(exit_code, int) or isinstance(exit_code, bool):
-            return "UNVERIFIED"
-        return "COMPLETED" if result.get("ok") is True and exit_code == 0 else "FAILED"
     return "COMPLETED" if result.get("ok") is True else "FAILED"
 
 
@@ -8792,28 +8822,100 @@ def _activity_event_payload(
         elif isinstance(data.get("executed"), bool):
             safe_result["executed"] = data["executed"]
         if tool in ("run_verification", "terminal.run_command", "execute_workspace_commands"):
-            cmd = data.get("command") or ", ".join(action_args.get("commands") or []) or action.get("command") or action_args.get("command")
+            results_list = [
+                item for item in (data.get("results") if isinstance(data.get("results"), list) else [])
+                if isinstance(item, dict)
+            ]
+            last_cmd_res = results_list[-1] if results_list else {}
+            cmd = (
+                data.get("command")
+                or ", ".join(str(r.get("command") or "").strip() for r in results_list if str(r.get("command") or "").strip())
+                or ", ".join(action_args.get("commands") or [])
+                or action.get("command")
+                or action_args.get("command")
+            )
             if isinstance(cmd, str) and cmd:
                 safe_result["command"] = _redact_activity_text(cmd, 300)
-            stdout = data.get("stdout")
-            stderr = data.get("stderr")
-            if isinstance(stdout, str) and stdout:
+            stdout_parts = [
+                str(src.get("stdout") or "")
+                for src in (data, *results_list)
+                if isinstance(src.get("stdout"), str) and str(src.get("stdout") or "").strip()
+            ]
+            stderr_parts = [
+                str(src.get("stderr") or "")
+                for src in (data, *results_list)
+                if isinstance(src.get("stderr"), str) and str(src.get("stderr") or "").strip()
+            ]
+            stdout = data.get("stdout") if isinstance(data.get("stdout"), str) and data.get("stdout") else "\n".join(stdout_parts)
+            stderr = data.get("stderr") if isinstance(data.get("stderr"), str) and data.get("stderr") else "\n".join(stderr_parts)
+            if isinstance(stdout, str) and stdout.strip():
                 safe_result["stdout"] = _redact_activity_text(stdout, 4000)
-            if isinstance(stderr, str) and stderr:
+            if isinstance(stderr, str) and stderr.strip():
                 safe_result["stderr"] = _redact_activity_text(stderr, 4000)
             output_preview = data.get("outputPreview")
-            if isinstance(output_preview, str) and output_preview:
+            if not (isinstance(output_preview, str) and output_preview.strip()):
+                raw_output_chunks = [
+                    str(src.get(field) or "")
+                    for src in (data, *results_list)
+                    for field in ("stdout", "stderr", "output")
+                    if isinstance(src.get(field), str) and str(src.get(field) or "").strip()
+                ]
+                if raw_output_chunks:
+                    ansi_clean = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", "\n".join(raw_output_chunks))
+                    dedup_lines: List[str] = []
+                    for raw_ln in ansi_clean.splitlines():
+                        clean_ln = raw_ln.rstrip()
+                        if clean_ln.strip() and (not dedup_lines or clean_ln != dedup_lines[-1]):
+                            dedup_lines.append(clean_ln)
+                    output_preview = "\n".join(dedup_lines[:12])[:800]
+            if isinstance(output_preview, str) and output_preview.strip():
                 safe_result["outputPreview"] = _redact_activity_text(output_preview, 800)
-            detected_urls = data.get("detectedUrls")
-            if isinstance(detected_urls, list) and detected_urls:
-                safe_result["detectedUrls"] = [
-                    str(u).strip()[:300]
-                    for u in detected_urls
-                    if isinstance(u, str) and re.match(r"^https?://(?:localhost|127\.0\.0\.1)(?::\d+)?(?:/.*)?$", u.strip(), re.I)
-                ][:8]
-            results_list = data.get("results") if isinstance(data.get("results"), list) else []
-            last_cmd_res = results_list[-1] if results_list and isinstance(results_list[-1], dict) else {}
+
+            candidate_urls: List[str] = []
+            for src in (data, *results_list):
+                if isinstance(src.get("detectedUrls"), list):
+                    candidate_urls.extend(str(u).strip() for u in src["detectedUrls"] if isinstance(u, str))
+                for u_field in ("liveUrl", "url"):
+                    u_val = src.get(u_field)
+                    if isinstance(u_val, str) and u_val.strip():
+                        candidate_urls.append(u_val.strip())
+                if isinstance(src.get("urls"), list):
+                    candidate_urls.extend(str(u).strip() for u in src["urls"] if isinstance(u, str))
+                if isinstance(src.get("listeningPorts"), list):
+                    for p_num in src["listeningPorts"]:
+                        if isinstance(p_num, int) and not isinstance(p_num, bool) and 1 <= p_num <= 65535:
+                            candidate_urls.append(f"http://localhost:{p_num}")
+                for p_field in ("port", "listeningPort"):
+                    p_val = src.get(p_field)
+                    if isinstance(p_val, int) and not isinstance(p_val, bool) and 1 <= p_val <= 65535:
+                        candidate_urls.append(f"http://localhost:{p_val}")
+                probe_obj = src.get("probe")
+                if isinstance(probe_obj, dict):
+                    if isinstance(probe_obj.get("url"), str) and probe_obj["url"].strip():
+                        candidate_urls.append(probe_obj["url"].strip())
+                    probe_port = probe_obj.get("port")
+                    if isinstance(probe_port, int) and not isinstance(probe_port, bool) and 1 <= probe_port <= 65535:
+                        candidate_urls.append(f"http://localhost:{probe_port}")
+            combined_out = f"{stdout}\n{stderr}"
+            for m in re.finditer(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::\]|::)(?::(\d+))?(/[^\s\"'<>]*)?", combined_out, re.I):
+                port_part = f":{m.group(1)}" if m.group(1) else ""
+                path_part = m.group(2) or ""
+                candidate_urls.append(f"http://localhost{port_part}{path_part}")
+            for pm in re.finditer(r"(?:listening|running|started|available|serving)\s+(?:on|at)\s+(?:https?://[^:\s]+:)?(?:port\s+)?(\d{2,5})\b", combined_out, re.I):
+                p_val = int(pm.group(1))
+                if 80 <= p_val <= 65535:
+                    candidate_urls.append(f"http://localhost:{p_val}")
+            dedup_urls: List[str] = []
+            for u in candidate_urls:
+                norm_u = re.sub(r"^(https?://)(?:0\.0\.0\.0|\[::\]|::)", r"\1localhost", u.strip(), flags=re.I)
+                if re.match(r"^https?://(?:localhost|127\.0\.0\.1)(?::\d+)?(?:/.*)?$", norm_u, re.I) and norm_u not in dedup_urls:
+                    dedup_urls.append(norm_u)
+            if dedup_urls:
+                safe_result["detectedUrls"] = dedup_urls[:8]
+
             executed = data.get("executed") is True or len(results_list) > 0
+            if executed and "executed" not in safe_result:
+                safe_result["executed"] = True
             raw_exit = data.get("exitCode")
             exit_code = (
                 raw_exit

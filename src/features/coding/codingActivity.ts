@@ -13,6 +13,7 @@ export type CodingActivityStatus =
   | 'STARTED'
   | 'PROGRESS'
   | 'COMPLETED'
+  | 'PASSED'
   | 'FAILED'
   | 'SKIPPED'
   | 'UNVERIFIED'
@@ -103,6 +104,7 @@ const activityStatuses = new Set<CodingActivityStatus>([
   'STARTED',
   'PROGRESS',
   'COMPLETED',
+  'PASSED',
   'FAILED',
   'SKIPPED',
   'UNVERIFIED',
@@ -260,6 +262,7 @@ export function parseCodingActivityEvent(value: unknown): CodingActivityEvent | 
 
 const terminalStatuses = new Set<CodingActivityStatus>([
   'COMPLETED',
+  'PASSED',
   'FAILED',
   'SKIPPED',
   'UNVERIFIED',
