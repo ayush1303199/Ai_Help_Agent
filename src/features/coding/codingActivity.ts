@@ -22,8 +22,17 @@ export type CodingActivityStatus =
   | 'UNCERTAIN'
   | 'NOT_ESTABLISHED';
 
+export interface CodingSearchMatchPreview {
+  file: string;
+  line?: number;
+  snippet?: string;
+}
+
 export interface CodingActivityResult {
   count?: number;
+  matchCount?: number;
+  fileCount?: number;
+  matchPreviews?: CodingSearchMatchPreview[];
   rowCount?: number;
   lineCount?: number;
   byteSize?: number;
@@ -221,6 +230,27 @@ export function parseCodingActivityEvent(value: unknown): CodingActivityEvent | 
     const resultDeletions = nonnegativeInteger(rawResult.deletions);
     if (resultAdditions !== undefined) result.additions = resultAdditions;
     if (resultDeletions !== undefined) result.deletions = resultDeletions;
+    const matchCount = nonnegativeInteger(rawResult.matchCount);
+    const fileCount = nonnegativeInteger(rawResult.fileCount);
+    if (matchCount !== undefined) result.matchCount = matchCount;
+    if (fileCount !== undefined) result.fileCount = fileCount;
+    if (Array.isArray(rawResult.matchPreviews)) {
+      const previews: CodingSearchMatchPreview[] = [];
+      for (const entry of rawResult.matchPreviews) {
+        if (!isRecord(entry)) continue;
+        const file = boundedString(entry.file, 200);
+        if (!file) continue;
+        const line = nonnegativeInteger(entry.line);
+        const snippet = boundedString(entry.snippet, 140);
+        previews.push({
+          file,
+          ...(line !== undefined && line >= 1 ? { line } : {}),
+          ...(snippet ? { snippet } : {}),
+        });
+        if (previews.length >= 5) break;
+      }
+      if (previews.length > 0) result.matchPreviews = previews;
+    }
   }
 
   const error = isRecord(value.error) ? {

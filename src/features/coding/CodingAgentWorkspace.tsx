@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Copy, Folder, FolderPlus, GripVertical, ListFilter, Loader2, MoreVertical, Paperclip, Pencil, Plus, Search, ThumbsDown, ThumbsUp, Trash2, Undo2, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Copy, Folder, FolderPlus, GripVertical, ListFilter, Loader2, MoreVertical, Paperclip, Pencil, Plus, Search, ShieldCheck, Terminal, ThumbsDown, ThumbsUp, Trash2, Undo2, X } from 'lucide-react';
 import { runtimeConfig } from '../../config/runtimeConfig';
 import {
   extractProjectName,
@@ -193,6 +193,28 @@ function getFileExtensionBadge(filePath?: string): string | null {
   return base.slice(dotIdx + 1).toUpperCase().slice(0, 5);
 }
 
+function getExtBadgeClass(ext: string | null): string {
+  switch (ext) {
+    case 'TSX':
+    case 'TS':
+      return 'border border-sky-500/30 bg-sky-500/15 text-sky-300';
+    case 'JS':
+    case 'JSX':
+      return 'border border-amber-500/30 bg-amber-500/15 text-amber-300';
+    case 'PY':
+      return 'border border-emerald-500/30 bg-emerald-500/15 text-emerald-300';
+    case 'JSON':
+      return 'border border-yellow-500/30 bg-yellow-500/15 text-yellow-300';
+    case 'MD':
+      return 'border border-violet-500/30 bg-violet-500/15 text-violet-300';
+    case 'CSS':
+    case 'SCSS':
+      return 'border border-pink-500/30 bg-pink-500/15 text-pink-300';
+    default:
+      return 'border border-slate-700/60 bg-slate-800 text-sky-300';
+  }
+}
+
 function formatWorkedDuration(ms: number): string {
   const totalSec = Math.max(1, Math.round(ms / 1000));
   if (totalSec < 60) return `${totalSec}s`;
@@ -201,17 +223,218 @@ function formatWorkedDuration(ms: number): string {
   return `${mins}m ${secs}s`;
 }
 
+const COMMAND_ANSI_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, 'g');
+
+function InlineCommandPanelCard({
+  item,
+  displayCommand,
+  projectName,
+  terminalEntry,
+  onOpenInTerminal,
+}: {
+  item: Extract<CodingActivity, { event: 'activity_event' }>;
+  displayCommand?: string;
+  projectName: string;
+  terminalEntry?: AgentTerminalEntry;
+  onOpenInTerminal?: () => void;
+}) {
+  const [expandedOutput, setExpandedOutput] = useState(false);
+  const [copiedOutput, setCopiedOutput] = useState(false);
+  const outputRef = useRef<HTMLPreElement | null>(null);
+  const result = item.result;
+  const isRunning = item.status === 'STARTED' || item.status === 'PROGRESS' || terminalEntry?.status === 'running';
+  const exitCode = result?.exitCode ?? terminalEntry?.exitCode;
+  const isFailed = item.status === 'FAILED' || terminalEntry?.status === 'failed' || (typeof exitCode === 'number' && exitCode !== 0);
+  const isPassed = !isRunning && !isFailed && (
+    item.status === 'PASSED'
+    || terminalEntry?.status === 'passed'
+    || exitCode === 0
+    || result?.executionStatus === 'PASS'
+    || Boolean(result?.detectedUrls?.length)
+  );
+  const commandText = displayCommand || terminalEntry?.commands.join(' && ') || 'workspace command';
+  const shortAction = commandText.length > 48 ? `${commandText.slice(0, 45)}...` : commandText;
+  const rawCombinedOutput = [
+    terminalEntry?.stdout || result?.outputPreview || result?.stdout || '',
+    terminalEntry?.stderr || result?.stderr || '',
+  ]
+    .filter((s) => s.trim().length > 0)
+    .join('\n');
+  const cleanOutput = rawCombinedOutput.replace(COMMAND_ANSI_RE, '').trim();
+  const outputLines = cleanOutput ? cleanOutput.split(/\r?\n/) : [];
+  const hasLongOutput = outputLines.length > 5;
+  const durationLabel = typeof terminalEntry?.durationMs === 'number'
+    ? formatWorkedDuration(terminalEntry.durationMs)
+    : null;
+  const detectedUrls = Array.from(
+    new Set([
+      ...(result?.detectedUrls || []),
+      ...(terminalEntry?.detectedUrls || []),
+    ]),
+  ).filter((u) => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/.*)?$/i.test(u));
+
+  useEffect(() => {
+    if (isRunning && outputRef.current) {
+      outputRef.current.scrollTop = outputRef.current.scrollHeight;
+    }
+  }, [isRunning, cleanOutput]);
+
+  return (
+    <div
+      data-testid="timeline-command-card"
+      className={`coding-step-enter overflow-hidden rounded-lg border text-[11px] transition-colors duration-150 ${
+        isRunning
+          ? 'border-sky-500/45 bg-slate-950/90 shadow-[0_0_12px_rgba(56,189,248,0.12)]'
+          : isFailed
+            ? 'border-rose-500/40 bg-slate-950/85'
+            : 'border-slate-800/90 bg-slate-950/85'
+      }`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-900/70 px-2.5 py-1.5">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className={`font-medium ${isRunning ? 'coding-live-shimmer text-sky-300' : 'text-slate-200'}`}>
+            {isRunning ? `Running ${shortAction}` : `Ran ${shortAction}`}
+          </span>
+          <span
+            title="APPCONTAINER_JOB_CONTAINED · hostFallback: ZERO"
+            aria-label="APPCONTAINER_JOB_CONTAINED · hostFallback: ZERO"
+            className="inline-flex items-center text-emerald-400/90"
+          >
+            <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          {isRunning ? (
+            <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-300 animate-pulse">
+              Running
+            </span>
+          ) : isFailed ? (
+            <span
+              aria-label="Failed"
+              className="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-rose-300"
+            >
+              {typeof exitCode === 'number' ? `exit ${exitCode} · Failed` : 'Failed'}
+            </span>
+          ) : isPassed ? (
+            <span
+              aria-label="Passed"
+              className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-300"
+            >
+              {typeof exitCode === 'number' ? `exit ${exitCode} · Passed` : 'exit 0 · Passed'}
+            </span>
+          ) : null}
+          {durationLabel && (
+            <span className="font-mono text-[10px] text-slate-500">{durationLabel}</span>
+          )}
+          {onOpenInTerminal && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenInTerminal();
+              }}
+              title="View in Terminal"
+              className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-sky-300 transition-colors hover:border-sky-500/50 hover:text-sky-200 cursor-pointer"
+            >
+              <Terminal className="h-3 w-3" aria-hidden="true" />
+              <span>View in Terminal</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="group/cmdbox relative px-2.5 py-2 font-mono text-[10.5px]">
+        <div className="flex items-baseline gap-1.5 break-all">
+          <span className="shrink-0 text-slate-500">..\{projectName} $</span>
+          <span className="text-amber-200">{commandText}</span>
+        </div>
+
+        {cleanOutput ? (
+          <div className="relative mt-1.5">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void navigator.clipboard?.writeText(cleanOutput);
+                setCopiedOutput(true);
+                window.setTimeout(() => setCopiedOutput(false), 1500);
+              }}
+              title="Copy output"
+              className="absolute right-1.5 top-1.5 z-10 inline-flex items-center gap-1 rounded border border-slate-700/80 bg-slate-900/90 px-1.5 py-0.5 text-[9px] text-slate-300 opacity-0 transition-opacity group-hover/cmdbox:opacity-100 hover:border-slate-500 hover:text-white cursor-pointer"
+            >
+              {copiedOutput ? <Check className="h-2.5 w-2.5 text-emerald-400" /> : <Copy className="h-2.5 w-2.5" />}
+              <span>{copiedOutput ? 'Copied' : 'Copy'}</span>
+            </button>
+            <pre
+              ref={outputRef}
+              className={`whitespace-pre-wrap break-words rounded border border-slate-800/80 bg-slate-950 p-2 text-[10px] leading-relaxed text-slate-300 ${
+                expandedOutput ? 'max-h-72 overflow-y-auto' : 'max-h-28 overflow-y-auto'
+              }`}
+            >
+              {cleanOutput}
+            </pre>
+            {hasLongOutput && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setExpandedOutput((prev) => !prev);
+                }}
+                className="mt-1 text-[10px] text-slate-400 hover:text-sky-300 cursor-pointer"
+              >
+                {expandedOutput ? 'Collapse' : `Expand (${outputLines.length} lines)`}
+              </button>
+            )}
+          </div>
+        ) : !isRunning && !isFailed ? (
+          <p data-testid="timeline-empty-stdout-note" className="mt-1.5 text-[10px] text-slate-500">
+            Started in isolated supervisor · no stdout captured
+          </p>
+        ) : null}
+
+        {item.status !== 'SKIPPED' && item.error?.message && (
+          <p className="mt-1.5 font-sans text-[10px] text-rose-300">{item.error.message}</p>
+        )}
+      </div>
+
+      {detectedUrls.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 border-t border-slate-800/70 bg-slate-900/40 px-2.5 py-1.5 text-[10px]">
+          {detectedUrls.map((url) => (
+            <a
+              key={url}
+              data-testid="timeline-detected-url"
+              href={url}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => e.stopPropagation()}
+              className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/25"
+            >
+              <span>↗</span>
+              <span>{url}</span>
+            </a>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function CodingActivityEntry({
   item,
+  projectName = 'workspace',
+  agentTerminalEntries = [],
   onOpenFileAtLine,
   onOpenInTerminal,
 }: {
   item: CodingActivity;
+  projectName?: string;
+  agentTerminalEntries?: AgentTerminalEntry[];
   onOpenFileAtLine?: (filePath: string, line?: number) => void | Promise<void>;
   onOpenInTerminal?: () => void;
 }) {
+  const [matchesExpanded, setMatchesExpanded] = useState(false);
   if (!('event' in item)) {
-    return <div className="flex items-start gap-2 py-1 pl-1 text-[11px] text-slate-400">
+    return <div className="coding-step-enter flex items-start gap-2 py-1 pl-1 text-[11px] text-slate-400">
       <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-slate-600" aria-hidden="true" />
       <div className="min-w-0 flex-1">
         <span className="mr-1.5 font-medium text-slate-300">{codingActivityLabel(item)}</span>
@@ -228,6 +451,8 @@ function CodingActivityEntry({
 
   const result = item.result;
   const isReadFileTool = ['read_file', 'repo_browser.read_file', 'repo_browser.open_file', 'open_file'].includes(item.action.tool);
+  const isListTool = ['list_directory', 'repo_browser.list_directory'].includes(item.action.tool);
+  const isSearchTool = ['search_code', 'repo_browser.search_code', 'grep_search', 'search_symbols', 'repo_browser.search_symbols'].includes(item.action.tool);
   const startLine = item.action.startLine ?? result?.startLine ?? (isReadFileTool && result?.lineCount ? 1 : undefined);
   const endLine = item.action.endLine ?? result?.endLine ?? (isReadFileTool && result?.lineCount ? result.lineCount : undefined);
   const lineTag = startLine && endLine ? `#L${startLine}-${endLine}` : startLine ? `#L${startLine}` : '';
@@ -239,6 +464,22 @@ function CodingActivityEntry({
     || result?.command
     || (Array.isArray(actionCommands) && actionCommands.length > 0 ? actionCommands.map(String).join(' && ') : undefined)
     || (isCommandTool && targetFile && targetFile !== 'workspace commands' ? targetFile : undefined);
+  if (isCommandTool) {
+    const matchedTerminalEntry = agentTerminalEntries.find((entry) => entry.runId === item.activityId)
+      || [...agentTerminalEntries].reverse().find((entry) => {
+        const joined = entry.commands.join(' && ');
+        return Boolean(displayCommand && (joined === displayCommand || joined.includes(displayCommand) || displayCommand.includes(joined)));
+      });
+    return (
+      <InlineCommandPanelCard
+        item={item}
+        displayCommand={displayCommand}
+        projectName={projectName}
+        terminalEntry={matchedTerminalEntry}
+        onOpenInTerminal={onOpenInTerminal}
+      />
+    );
+  }
   const isRunning = item.status === 'STARTED' || item.status === 'PROGRESS';
   const isFileTool = Boolean(
     targetFile
@@ -246,17 +487,22 @@ function CodingActivityEntry({
     && !targetFile.endsWith('/')
     && ['read_file', 'repo_browser.read_file', 'repo_browser.open_file', 'open_file', 'edit_file', 'write_file', 'proposal_create'].includes(item.action.tool),
   );
+  const matchCount = result?.matchCount ?? (isSearchTool ? result?.count : undefined);
+  const fileCount = result?.fileCount ?? (isSearchTool ? result?.paths?.length : undefined);
+  const matchPreviews = result?.matchPreviews;
+  const hasMatchPreviews = Boolean(isSearchTool && matchPreviews && matchPreviews.length > 0);
+  const listCount = isListTool && typeof result?.count === 'number' ? result.count : undefined;
   const additions = result?.additions;
   const deletions = result?.deletions;
   const hasDiffStats = typeof additions === 'number' || typeof deletions === 'number';
   const status = codingActivityStatus(item);
   const actionVerb = isRunning
     ? (isCommandTool ? 'Running' : `Running ${codingActivityLabel(item)}`)
-    : ['read_file', 'repo_browser.read_file', 'repo_browser.open_file', 'open_file'].includes(item.action.tool)
+    : isReadFileTool
       ? 'Analyzed'
-      : ['list_directory', 'repo_browser.list_directory'].includes(item.action.tool)
+      : isListTool
         ? 'Listed'
-        : ['search_code', 'repo_browser.search_code', 'grep_search'].includes(item.action.tool)
+        : isSearchTool
           ? 'Searched'
           : ['edit_file', 'write_file', 'proposal_create'].includes(item.action.tool)
             ? 'Edited'
@@ -267,7 +513,7 @@ function CodingActivityEntry({
                 : codingActivityLabel(item);
   const formattedTarget = isCommandTool
     ? ''
-    : ['search_code', 'repo_browser.search_code', 'grep_search'].includes(item.action.tool) && targetFile
+    : isSearchTool && targetFile
       ? `"${targetFile.replace(/^"+|"+$/g, '')}"`
       : targetFile;
 
@@ -282,9 +528,9 @@ function CodingActivityEntry({
           void onOpenFileAtLine(targetFile, typeof startLine === 'number' ? startLine : undefined);
         }
       } : undefined}
-      className={`rounded-md px-2.5 py-1.5 text-[11px] transition ${
+      className={`coding-step-enter rounded-md px-2.5 py-1.5 text-[11px] transition-colors duration-150 ${
         isRunning
-          ? 'border border-sky-400/70 bg-sky-950/25 shadow-[0_0_12px_rgba(56,189,248,0.18)]'
+          ? 'border border-sky-500/40 bg-sky-950/20'
           : isFileTool && onOpenFileAtLine
             ? 'cursor-pointer border border-transparent hover:border-slate-700/80 hover:bg-slate-900/60'
             : 'border border-transparent'
@@ -296,7 +542,7 @@ function CodingActivityEntry({
             {actionVerb}
           </span>
           {extBadge && (
-            <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-wider text-sky-300">
+            <span className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-wider ${getExtBadgeClass(extBadge)}`}>
               {extBadge}
             </span>
           )}
@@ -309,6 +555,29 @@ function CodingActivityEntry({
             <span className="font-mono text-[10px] text-slate-400">
               {lineTag}
             </span>
+          )}
+          {listCount !== undefined && !isRunning && (
+            <span className="text-[10px] text-slate-500">
+              ({listCount} {listCount === 1 ? 'item' : 'items'})
+            </span>
+          )}
+          {isSearchTool && !isRunning && typeof matchCount === 'number' && (
+            <button
+              type="button"
+              data-testid="timeline-search-matches-toggle"
+              aria-expanded={hasMatchPreviews ? matchesExpanded : undefined}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (hasMatchPreviews) setMatchesExpanded((prev) => !prev);
+              }}
+              className={`rounded-full border border-slate-700/80 bg-slate-900/80 px-2 py-0.5 text-[10px] text-slate-300 transition-colors ${
+                hasMatchPreviews ? 'cursor-pointer hover:border-sky-500/50 hover:text-sky-200' : 'cursor-default'
+              }`}
+            >
+              {matchCount} {matchCount === 1 ? 'match' : 'matches'}
+              {typeof fileCount === 'number' && fileCount > 0 ? ` · ${fileCount} ${fileCount === 1 ? 'file' : 'files'}` : ''}
+              {hasMatchPreviews ? (matchesExpanded ? ' ▾' : ' ▸') : ''}
+            </button>
           )}
           {hasDiffStats && (
             <span className="inline-flex items-center gap-1 font-mono text-[10px] font-semibold">
@@ -368,6 +637,25 @@ function CodingActivityEntry({
             {result.stderr || result.stdout}
           </pre>
         </details>
+      )}
+      {hasMatchPreviews && matchesExpanded && (
+        <div data-testid="timeline-search-match-chips" className="mt-1.5 flex flex-wrap gap-1.5 pl-2">
+          {matchPreviews!.map((match, idx) => (
+            <button
+              key={`${match.file}:${match.line ?? idx}`}
+              type="button"
+              data-testid="timeline-search-match-chip"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (onOpenFileAtLine) void onOpenFileAtLine(match.file, match.line);
+              }}
+              title={match.snippet || match.file}
+              className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-slate-900/90 px-2 py-0.5 font-mono text-[10px] text-sky-300 transition-colors hover:border-sky-500/50 hover:bg-slate-800 hover:text-sky-200 cursor-pointer"
+            >
+              <span>{match.file}{match.line ? `:${match.line}` : ''}</span>
+            </button>
+          ))}
+        </div>
       )}
       {['execute_workspace_commands', 'run_verification', 'terminal.run_command'].includes(item.action.tool)
         && item.status !== 'STARTED'
@@ -447,6 +735,8 @@ function CodingActivityTimeline({
   streaming,
   content,
   isWaitingForApproval = false,
+  projectName = 'workspace',
+  agentTerminalEntries = [],
   onOpenFileAtLine,
   onOpenInTerminal,
 }: {
@@ -455,6 +745,8 @@ function CodingActivityTimeline({
   streaming: boolean;
   content?: string;
   isWaitingForApproval?: boolean;
+  projectName?: string;
+  agentTerminalEntries?: AgentTerminalEntry[];
   onOpenFileAtLine?: (filePath: string, line?: number) => void | Promise<void>;
   onOpenInTerminal?: () => void;
 }) {
@@ -494,7 +786,7 @@ function CodingActivityTimeline({
   });
 
   const totalItems = narrationItems.length + toolItems.length;
-  if (totalItems === 0) return null;
+  if (!isRunning && totalItems === 0) return null;
 
   const timestamps = activity
     .map((item) => (item.timestamp ? Date.parse(item.timestamp) : NaN))
@@ -509,56 +801,75 @@ function CodingActivityTimeline({
         latestTool.action.tool === 'read_file'
           ? `Reading ${latestTool.action.target || 'file'}`
           : latestTool.action.tool === 'list_directory'
-            ? `Listing ${latestTool.action.target || '.'}`
-            : latestTool.action.tool === 'execute_workspace_commands'
-              ? `Running ${latestTool.action.target || 'command'}`
-              : `Running ${latestTool.action.tool}`
+            ? `Listing ${latestTool.action.target === '.' || !latestTool.action.target ? 'workspace' : latestTool.action.target}`
+            : ['search_code', 'repo_browser.search_code', 'grep_search', 'search_symbols', 'repo_browser.search_symbols'].includes(latestTool.action.tool)
+              ? `Searching "${String(latestTool.action.target || '').replace(/^"+|"+$/g, '')}"`
+              : latestTool.action.tool === 'execute_workspace_commands'
+                ? `Running ${latestTool.action.command || latestTool.action.target || 'command'}`
+                : `Running ${latestTool.action.tool}`
       )
     : '';
-  const liveHeaderLabel = (isTurnActive && !content?.trim())
+  const liveHeaderLabel = isRunning
     ? (isWaitingForApproval
         ? `Waiting for user input... · ${durationLabel}`
         : latestToolLabel
           ? `${latestToolLabel} · ${durationLabel}`
-          : `Working for ${durationLabel}`)
+          : `Thinking... · ${durationLabel}`)
     : `Worked for ${durationLabel}`;
 
   return (
-    <div className="mt-2.5">
-      <details
-        className="group"
-        open={isExpanded}
-      >
-        <summary
-          onClick={(event) => {
-            event.preventDefault();
+    <div className="mt-2.5" data-testid="coding-activity-timeline">
+      <div className="group">
+        <button
+          type="button"
+          data-testid="coding-timeline-header"
+          aria-expanded={isExpanded}
+          onClick={() => {
             userToggledRef.current = true;
             setIsExpanded((prev) => !prev);
           }}
-          className="inline-flex cursor-pointer select-none items-center gap-1.5 rounded py-1 text-xs font-medium text-slate-400 hover:text-slate-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-slate-500/40"
+          className="inline-flex cursor-pointer select-none items-center gap-2 rounded py-1 text-xs font-medium text-slate-400 transition-colors hover:text-slate-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-slate-500/40"
         >
-          <span>{liveHeaderLabel}</span>
-          <span className="text-[11px] text-slate-500 transition-transform group-open:rotate-90" aria-hidden="true">&gt;</span>
-          <span className="text-[10px] text-slate-600">({totalItems} {totalItems === 1 ? 'step' : 'steps'})</span>
-        </summary>
-        <div className="mt-1 space-y-1 border-l border-slate-800 pl-2.5">
-          {narrationItems.map((item, idx) => (
-            <CodingActivityEntry
-              key={`narration-${idx}`}
-              item={item}
-              onOpenFileAtLine={onOpenFileAtLine}
-            />
-          ))}
-          {toolItems.map((item) => (
-            <CodingActivityEntry
-              key={'event' in item ? `${item.executionId}:${item.activityId}` : item.id}
-              item={item}
-              onOpenFileAtLine={onOpenFileAtLine}
-              onOpenInTerminal={onOpenInTerminal}
-            />
-          ))}
-        </div>
-      </details>
+          {isRunning && (
+            <span className="relative inline-flex h-4 w-4 shrink-0 items-center justify-center">
+              <span aria-hidden="true" className="grid h-4 w-4 place-items-center rounded-full border border-sky-400/30 bg-sky-400/10 text-[8px] font-bold text-sky-200">AI</span>
+              <span aria-hidden="true" className="agent-thinking-ring" />
+            </span>
+          )}
+          <span className={isRunning ? 'coding-live-shimmer text-slate-200' : ''}>{liveHeaderLabel}</span>
+          {totalItems > 0 && (
+            <>
+              <span className={`text-[11px] text-slate-500 transition-transform duration-200 ${isExpanded ? 'rotate-90' : ''}`} aria-hidden="true">&gt;</span>
+              <span className="text-[10px] text-slate-600">({totalItems} {totalItems === 1 ? 'step' : 'steps'})</span>
+            </>
+          )}
+        </button>
+        {totalItems > 0 && (
+          <div className="coding-timeline-collapse" data-expanded={isExpanded ? 'true' : 'false'}>
+            <div>
+              <div className="mt-1 space-y-1 border-l border-slate-800 pl-2.5">
+                {narrationItems.map((item, idx) => (
+                  <CodingActivityEntry
+                    key={`narration-${idx}`}
+                    item={item}
+                    onOpenFileAtLine={onOpenFileAtLine}
+                  />
+                ))}
+                {toolItems.map((item) => (
+                  <CodingActivityEntry
+                    key={'event' in item ? `${item.executionId}:${item.activityId}` : item.id}
+                    item={item}
+                    projectName={projectName}
+                    agentTerminalEntries={agentTerminalEntries}
+                    onOpenFileAtLine={onOpenFileAtLine}
+                    onOpenInTerminal={onOpenInTerminal}
+                  />
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -2249,7 +2560,7 @@ export function CodingAgentWorkspace({
       const now = new Date().toISOString();
       list.unshift({
         root: projectRoot,
-        name: extractProjectName(projectRoot),
+        name: extractProjectName(projectRoot || ''),
         addedAt: now,
         lastUsedAt: now,
       });
@@ -2465,7 +2776,7 @@ export function CodingAgentWorkspace({
             onRespondPermissionPrompt('deny');
           }
         }}
-        className="mx-auto mb-2 w-full max-w-3xl rounded-xl border border-amber-500/45 bg-slate-900/95 p-3 text-xs text-slate-200 shadow-lg outline-none focus:border-sky-400/70"
+        className="coding-step-enter mx-auto mb-2 w-full max-w-3xl rounded-xl border border-amber-500/45 bg-slate-900/95 p-3 text-xs text-slate-200 shadow-lg outline-none focus:border-sky-400/70"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="font-semibold text-amber-200">
@@ -2476,7 +2787,8 @@ export function CodingAgentWorkspace({
           </span>
         </div>
         <p className="mt-1.5 rounded border border-slate-800 bg-slate-950/90 px-2.5 py-1.5 font-mono text-[11px] text-slate-100 break-all">
-          {pendingPermissionPrompt.command}
+          <span className="mr-1.5 text-slate-500">..\{extractProjectName(projectRoot || '') || 'workspace'} $</span>
+          <span className="text-amber-200">{pendingPermissionPrompt.command}</span>
         </p>
         <p className="mt-1 text-[10px] text-slate-400">
           Policy: {pendingPermissionPrompt.tier || 'REQUIRES_APPROVAL'} ({pendingPermissionPrompt.reason}) · hostFallback: ZERO
@@ -3918,7 +4230,7 @@ export function CodingAgentWorkspace({
           }
           return (
             <article key={message.requestId || `${message.role}-${messageIndex}`} data-message-index={messageIndex} className="group w-full py-1 space-y-2">
-              {isThinkingAvatar && (
+              {isThinkingAvatar && !(messageIndex === messages.length - 1 && (activity.length > 0 || busy || streaming)) && (
                 <div className="flex items-center gap-2">
                   <span className="relative inline-flex h-5 w-5 shrink-0 items-center justify-center">
                     <span aria-hidden="true" className="grid h-5 w-5 place-items-center rounded-full border border-sky-400/30 bg-sky-400/10 text-[9px] font-bold text-sky-200">AI</span>
@@ -3935,6 +4247,8 @@ export function CodingAgentWorkspace({
                   streaming={streaming}
                   isWaitingForApproval={Boolean(pendingPermissionPrompt)}
                   content={message.content}
+                  projectName={extractProjectName(projectRoot || '') || 'workspace'}
+                  agentTerminalEntries={agentTerminalEntries}
                   onOpenFileAtLine={handleOpenFileAtLine}
                   onOpenInTerminal={() => {
                     setForceAgentTabSignal((n) => n + 1);
@@ -4064,7 +4378,14 @@ export function CodingAgentWorkspace({
               busy={busy}
               streaming={streaming}
               isWaitingForApproval={Boolean(pendingPermissionPrompt)}
+              projectName={extractProjectName(projectRoot || '') || 'workspace'}
+              agentTerminalEntries={agentTerminalEntries}
               onOpenFileAtLine={handleOpenFileAtLine}
+              onOpenInTerminal={() => {
+                setForceAgentTabSignal((n) => n + 1);
+                workspaceLayout.setIsCollapsed(false);
+                workspaceLayout.setActiveTab('terminal');
+              }}
             />
           </article>
         )}

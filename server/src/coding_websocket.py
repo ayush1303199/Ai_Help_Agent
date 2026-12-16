@@ -8984,7 +8984,7 @@ def _activity_event_payload(
         collection_key = None
         if isinstance(data, dict):
             for key in (
-                "results", "symbols", "references", "entries", "directories",
+                "results", "symbols", "references", "entries", "items", "files", "directories",
                 "tables", "constraints", "indexes", "rows",
             ):
                 if isinstance(data.get(key), list):
@@ -9016,6 +9016,39 @@ def _activity_event_payload(
                         break
                 if paths:
                     safe_result["paths"] = paths
+            if tool in (
+                "search_code",
+                "repo_browser.search_code",
+                "grep_search",
+                "search_symbols",
+                "repo_browser.search_symbols",
+            ):
+                safe_result["matchCount"] = len(collection)
+                distinct_files = set()
+                previews: List[Dict[str, Any]] = []
+                for item in collection:
+                    if not isinstance(item, dict):
+                        continue
+                    f_val = item.get("relPath") or item.get("path") or item.get("file") or item.get("name")
+                    if isinstance(f_val, str) and f_val.strip():
+                        safe_file = _redact_activity_text(f_val.strip(), 200)
+                        distinct_files.add(safe_file)
+                    else:
+                        safe_file = ""
+                    if len(previews) < 5 and safe_file:
+                        raw_line = item.get("lineNumber") or item.get("line")
+                        line_num = raw_line if isinstance(raw_line, int) and not isinstance(raw_line, bool) and raw_line >= 1 else None
+                        raw_snippet = item.get("text") or item.get("lineText") or item.get("snippet") or item.get("preview") or item.get("name") or ""
+                        snippet_str = _redact_activity_text(str(raw_snippet).strip(), 140) if raw_snippet else ""
+                        preview_entry: Dict[str, Any] = {"file": safe_file}
+                        if line_num is not None:
+                            preview_entry["line"] = line_num
+                        if snippet_str:
+                            preview_entry["snippet"] = snippet_str
+                        previews.append(preview_entry)
+                safe_result["fileCount"] = len(distinct_files) if distinct_files else (len(safe_result.get("paths") or []))
+                if previews:
+                    safe_result["matchPreviews"] = previews
         if tool in ("read_file", "repo_browser.read_file", "repo_browser.open_file", "open_file"):
             line_range = data.get("lineRange") if isinstance(data, dict) and isinstance(data.get("lineRange"), dict) else None
             res_start = (
