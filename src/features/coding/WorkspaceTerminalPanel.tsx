@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import '@xterm/xterm/css/xterm.css';
-import type { CodingActivity } from './codingTransport';
+import type { AgentTerminalEntry, CodingActivity } from './codingTransport';
 import { projectRunKey } from './codingSessionStore';
 import { useWorkspaceTerminal } from './useWorkspaceTerminal';
 import { buildTerminalTranscript } from './terminalTranscript';
@@ -15,6 +15,10 @@ interface WorkspaceTerminalPanelProps {
   onSynchronizeBroker: () => void | Promise<void>;
   onPreviewReady?: (url: string) => void;
   onFixWithAi?: (promptText: string) => void;
+  agentTerminalEntries?: AgentTerminalEntry[];
+  agentTerminalRunSeq?: number;
+  onClearAgentTerminalEntries?: () => void;
+  forceAgentTabSignal?: number;
 }
 
 export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
@@ -37,6 +41,22 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
     props.projectRoot && typeof window !== 'undefined' && window.electronAPI?.spawnDeveloperPty,
   );
   const useXtermWebSocket = !terminal.isElectronTransport && Boolean(props.projectRoot);
+  const [agentTabSelected, setAgentTabSelected] = useState(false);
+  const agentEntries = props.agentTerminalEntries || [];
+  const hasRunningAgentCmd = agentEntries.some((entry) => entry.status === 'running');
+  const agentProjectName = (props.projectRoot || '').split(/[\\/]/).filter(Boolean).pop() || 'workspace';
+
+  useEffect(() => {
+    if ((props.agentTerminalRunSeq || 0) > 0) {
+      setAgentTabSelected(true);
+    }
+  }, [props.agentTerminalRunSeq]);
+
+  useEffect(() => {
+    if ((props.forceAgentTabSignal || 0) > 0) {
+      setAgentTabSelected(true);
+    }
+  }, [props.forceAgentTabSignal]);
 
   useEffect(() => {
     if (!ptyMode || !ptySessionId || typeof window === 'undefined') return undefined;
@@ -462,7 +482,7 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
           ) : (
             <div className="flex items-center gap-1.5 min-w-max" role="tablist" aria-label="Terminal tabs">
               {terminal.tabs.map((tab) => {
-                const isActive = tab.id === terminal.activeTabId;
+                const isActive = !agentTabSelected && tab.id === terminal.activeTabId;
                 const isHostTab = tab.mode === 'host';
                 return (
                   <div
@@ -479,7 +499,10 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
                       type="button"
                       role="tab"
                       aria-selected={isActive}
-                      onClick={() => terminal.switchTab(tab.id)}
+                      onClick={() => {
+                        setAgentTabSelected(false);
+                        terminal.switchTab(tab.id);
+                      }}
                       className="cursor-pointer focus:outline-none whitespace-nowrap inline-flex items-center gap-1.5"
                     >
                       <span>{tab.title}</span>
@@ -512,9 +535,33 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
               })}
               <button
                 type="button"
+                role="tab"
+                data-testid="terminal-tab-agent"
+                aria-selected={agentTabSelected}
+                onClick={() => setAgentTabSelected(true)}
+                className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors shrink-0 cursor-pointer whitespace-nowrap ${
+                  agentTabSelected
+                    ? 'border-sky-500/50 bg-slate-800/90 text-slate-100'
+                    : 'border-slate-800/80 bg-slate-900/60 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                }`}
+                title="Mirrored Coding Agent commands & output (AppContainer isolated)"
+              >
+                {hasRunningAgentCmd && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
+                )}
+                <span>Agent</span>
+                <span className="rounded px-1 py-0.5 leading-none text-[8px] font-semibold tracking-wider uppercase bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                  APPCONTAINER_JOB_CONTAINED
+                </span>
+              </button>
+              <button
+                type="button"
                 aria-label="New terminal tab"
                 title="New Sandbox Tab (AppContainer isolated)"
-                onClick={() => terminal.createTab('sandbox')}
+                onClick={() => {
+                  setAgentTabSelected(false);
+                  terminal.createTab('sandbox');
+                }}
                 className="inline-flex items-center gap-1 rounded border border-emerald-600/50 bg-emerald-950/40 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-300 hover:text-white hover:bg-emerald-800/50 cursor-pointer shrink-0 whitespace-nowrap"
               >
                 <span>+</span>
@@ -527,7 +574,10 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
                   type="button"
                   aria-label="New host terminal tab"
                   title="Unsandboxed local shell — manual use only"
-                  onClick={() => terminal.createTab('host')}
+                  onClick={() => {
+                    setAgentTabSelected(false);
+                    terminal.createTab('host');
+                  }}
                   className="inline-flex items-center gap-1 rounded border border-amber-500/50 bg-amber-950/40 px-1.5 py-0.5 text-[11px] font-semibold text-amber-300 hover:text-amber-100 hover:bg-amber-800/40 cursor-pointer shrink-0 whitespace-nowrap"
                 >
                   <span>+</span>
@@ -669,8 +719,91 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
         </div>
       </div>
 
+      {agentTabSelected && (
+        <div
+          data-testid="agent-terminal-view"
+          className="flex-1 min-h-0 min-w-0 bg-[#080a0f] flex flex-col overflow-hidden font-mono text-[12px]"
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 bg-[#0d1017] px-3 py-1.5 text-[10px] shrink-0">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold text-slate-200">Coding Agent Command Mirror</span>
+              <span className="rounded border border-sky-500/30 bg-sky-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-sky-300">
+                APPCONTAINER_JOB_CONTAINED
+              </span>
+            </div>
+            {agentEntries.length > 0 && props.onClearAgentTerminalEntries && (
+              <button
+                type="button"
+                onClick={props.onClearAgentTerminalEntries}
+                className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 terminal-scrollbar select-text">
+            {agentEntries.length === 0 ? (
+              <div className="rounded border border-dashed border-slate-800 p-4 text-center text-xs text-slate-500">
+                Approved Coding Agent commands and their AppContainer output will stream here automatically.
+              </div>
+            ) : (
+              agentEntries.map((entry) => {
+                const ansiRe = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, 'g');
+                const cleanOut = entry.stdout.replace(ansiRe, '');
+                const cleanErr = entry.stderr.replace(ansiRe, '');
+                return (
+                  <div key={entry.runId} className="space-y-1 border-b border-slate-800/60 pb-2.5 last:border-b-0">
+                    <div className="flex items-center gap-1.5 text-slate-100 font-semibold break-all">
+                      <span className="text-sky-300 shrink-0">PS {agentProjectName}&gt;</span>
+                      <span>{entry.commands.join(' && ') || 'workspace command'}</span>
+                    </div>
+                    {cleanOut && (
+                      <pre className="whitespace-pre-wrap break-words text-[11px] leading-relaxed text-slate-300 pl-2">
+                        {cleanOut}
+                      </pre>
+                    )}
+                    {cleanErr && (
+                      <pre className="whitespace-pre-wrap break-words text-[11px] leading-relaxed text-rose-300 pl-2">
+                        {cleanErr}
+                      </pre>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2 pl-2 text-[10px]">
+                      <span
+                        className={
+                          entry.status === 'running'
+                            ? 'text-sky-300'
+                            : entry.status === 'passed'
+                              ? 'text-emerald-400'
+                              : 'text-rose-400'
+                        }
+                      >
+                        [
+                        {entry.status === 'running'
+                          ? `running · ${entry.isolation}`
+                          : `exit ${entry.exitCode ?? 0} · ${entry.status === 'passed' ? 'Passed' : 'Failed'} · ${entry.isolation}`}
+                        ]
+                      </span>
+                      {(entry.detectedUrls || []).map((url) => (
+                        <a
+                          key={url}
+                          href={url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-emerald-300 underline hover:text-emerald-200"
+                        >
+                          {url}
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
       {ptyMode ? (
-        <div className="flex-1 min-h-0 min-w-0 bg-[#080a0f] flex flex-col relative">
+        <div className={agentTabSelected ? 'hidden' : 'flex-1 min-h-0 min-w-0 bg-[#080a0f] flex flex-col relative'}>
           <div
             ref={xtermContainerRef}
             data-testid="conpty-xterm-host"
@@ -709,7 +842,7 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
           )}
         </div>
       ) : useXtermWebSocket ? (
-        <div className="flex-1 min-h-0 min-w-0 bg-[#0c0e14] flex flex-col relative overflow-hidden">
+        <div className={agentTabSelected ? 'hidden' : 'flex-1 min-h-0 min-w-0 bg-[#0c0e14] flex flex-col relative overflow-hidden'}>
           {(terminal.allTabs || terminal.tabs).map((tab) => {
             const isActive = tab.id === terminal.activeTabId;
             return (
@@ -728,7 +861,7 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
         <div
           ref={outputRef}
           aria-live="polite"
-          className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden p-3 text-[12px] leading-relaxed text-slate-200 cursor-text selection:bg-sky-700/40 select-text terminal-scrollbar"
+          className={agentTabSelected ? 'hidden' : 'flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden p-3 text-[12px] leading-relaxed text-slate-200 cursor-text selection:bg-sky-700/40 select-text terminal-scrollbar'}
           onScroll={handleOutputScroll}
           onClick={(e) => {
             if ((e.target as HTMLElement).closest('button, a')) return;

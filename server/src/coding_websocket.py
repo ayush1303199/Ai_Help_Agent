@@ -15119,6 +15119,26 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         result = _execute_coding_memory_tool(name, arguments, project_root)
                     else:
+                        _cmd_started_at = time.monotonic()
+                        if name == "execute_workspace_commands":
+                            _term_cmds = [str(c).strip() for c in (arguments.get("commands") or []) if str(c).strip()]
+                            if not _term_cmds and isinstance(arguments.get("command"), str) and arguments["command"].strip():
+                                _term_cmds = [arguments["command"].strip()]
+                            try:
+                                await _send(send_json, {
+                                    "type": "agent_terminal_event",
+                                    "phase": "start",
+                                    "requestId": request_id,
+                                    "sessionId": session_id,
+                                    "runId": tool_call_id,
+                                    "projectRoot": project_root or "",
+                                    "commands": _term_cmds,
+                                    "cwd": str(arguments.get("cwd") or project_root or ""),
+                                    "isolation": "APPCONTAINER_JOB_CONTAINED",
+                                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                })
+                            except Exception:
+                                pass
                         await _dispatch_coding_tool(
                             send_json,
                             action,
@@ -15131,6 +15151,22 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         )
                         result = await _wait_for_tool(state, request_id, tool_call_id, send_json=send_json, tool_name=name)
                 except Exception as tool_error:
+                    if name == "execute_workspace_commands":
+                        try:
+                            await _send(send_json, {
+                                "type": "agent_terminal_event",
+                                "phase": "exit",
+                                "requestId": request_id,
+                                "sessionId": session_id,
+                                "runId": tool_call_id,
+                                "projectRoot": project_root or "",
+                                "exitCode": 1,
+                                "status": "FAILED",
+                                "durationMs": int((time.monotonic() - _cmd_started_at) * 1000) if "_cmd_started_at" in locals() else 0,
+                                "detectedUrls": [],
+                            })
+                        except Exception:
+                            pass
                     active_activities.pop(active_activity_key, None)
                     failed_result = {"ok": False, "error": SecretProtector.redact_text(str(tool_error))[:500]}
                     _update_task_from_tool_result(
@@ -15223,6 +15259,57 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         if dedup_urls and not raw_data.get("detectedUrls"):
                             raw_data["detectedUrls"] = dedup_urls[:8]
                         result = {**result, "data": raw_data}
+                        try:
+                            _out_stdout = "\n".join(
+                                str(s.get("stdout") or "")
+                                for s in [raw_data, *_extract_workspace_command_entries(raw_data)]
+                                if isinstance(s.get("stdout"), str) and str(s.get("stdout") or "").strip()
+                            ).strip()
+                            _out_stderr = "\n".join(
+                                str(s.get("stderr") or "")
+                                for s in [raw_data, *_extract_workspace_command_entries(raw_data)]
+                                if isinstance(s.get("stderr"), str) and str(s.get("stderr") or "").strip()
+                            ).strip()
+                            if _out_stdout:
+                                await _send(send_json, {
+                                    "type": "agent_terminal_event",
+                                    "phase": "output",
+                                    "requestId": request_id,
+                                    "sessionId": session_id,
+                                    "runId": tool_call_id,
+                                    "projectRoot": project_root or "",
+                                    "stream": "stdout",
+                                    "chunk": SecretProtector.redact_text(_out_stdout)[:8000],
+                                })
+                            if _out_stderr:
+                                await _send(send_json, {
+                                    "type": "agent_terminal_event",
+                                    "phase": "output",
+                                    "requestId": request_id,
+                                    "sessionId": session_id,
+                                    "runId": tool_call_id,
+                                    "projectRoot": project_root or "",
+                                    "stream": "stderr",
+                                    "chunk": SecretProtector.redact_text(_out_stderr)[:8000],
+                                })
+                            _term_status = _activity_status_for_result("execute_workspace_commands", result)
+                            _term_exit = raw_data.get("exitCode")
+                            if not isinstance(_term_exit, int) or isinstance(_term_exit, bool):
+                                _term_exit = 0 if _term_status == "PASSED" else 1
+                            await _send(send_json, {
+                                "type": "agent_terminal_event",
+                                "phase": "exit",
+                                "requestId": request_id,
+                                "sessionId": session_id,
+                                "runId": tool_call_id,
+                                "projectRoot": project_root or "",
+                                "exitCode": _term_exit,
+                                "status": _term_status,
+                                "durationMs": int((time.monotonic() - _cmd_started_at) * 1000) if "_cmd_started_at" in locals() else 0,
+                                "detectedUrls": dedup_urls[:8],
+                            })
+                        except Exception:
+                            pass
                     except Exception:
                         pass
                 result_for_model = _slim_tool_result_for_model(name, result)

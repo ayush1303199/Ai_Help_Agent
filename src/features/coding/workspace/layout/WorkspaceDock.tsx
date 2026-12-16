@@ -203,7 +203,7 @@ export function WorkspaceDock({
     <aside
       aria-label="Workspace Dock"
       style={isExpanded ? undefined : { width: `${width}px` }}
-      className={`relative flex max-w-full flex-col border-l border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-text)] select-text h-full overflow-hidden max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:shadow-2xl ${
+      className={`relative flex max-w-full flex-col border-l border-slate-800/80 bg-[var(--color-surface)] text-[var(--color-text)] select-text h-full overflow-hidden max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:shadow-2xl ${
         isExpanded ? 'flex-1 min-w-0' : 'shrink-0'
       }`}
     >
@@ -215,11 +215,9 @@ export function WorkspaceDock({
           aria-label="Resize Workspace Dock"
           tabIndex={0}
           onMouseDown={onStartResize}
-          className="absolute -left-1 top-0 bottom-0 w-2 cursor-col-resize hover:bg-sky-500/40 active:bg-sky-500/60 transition-colors z-20 group"
+          className="absolute left-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-sky-500/35 active:bg-sky-500/55 transition-colors z-20"
           title="Drag to resize dock"
-        >
-          <div className="h-full w-0.5 bg-transparent group-hover:bg-sky-400 group-active:bg-sky-400 mx-auto transition-colors" />
-        </div>
+        />
       )}
 
       {/* Dock Top Bar (Antigravity-style tabs & controls) */}

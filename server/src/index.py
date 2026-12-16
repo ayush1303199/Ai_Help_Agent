@@ -7345,6 +7345,8 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
 
                 res_stdout = res.get("stdout", "")
                 if is_server:
+                    if not res_stdout:
+                        time.sleep(0.4)
                     endpoint_info = _resolve_workspace_server_endpoint_info(root_str, cmd, res_stdout)
                     if endpoint_info:
                         res_stdout = f"{res_stdout}\n{endpoint_info}".strip() if res_stdout else endpoint_info
@@ -7352,6 +7354,8 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                 worker_id = res.get("workerId") or (res.get("isolationEvidence") or {}).get("workerId")
                 executed_results.append({
                     "command": cmd,
+                    "cwd": effective_dir,
+                    "isolation": "APPCONTAINER_JOB_CONTAINED",
                     "ok": res.get("ok"),
                     "exitCode": res.get("exitCode"),
                     "stdout": res_stdout,
@@ -7384,6 +7388,8 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                     "workerId": last_result.get("workerId"),
                     "serviceStarted": any(bool(r.get("pid")) for r in executed_results),
                     "commands": commands_list,
+                    "cwd": root_str,
+                    "isolation": "APPCONTAINER_JOB_CONTAINED",
                     "results": executed_results,
                     "isolated": True,
                     "processIsolationGate": "ALLOWED",

@@ -17,7 +17,7 @@ import {
   type CodingProjectRunStatus,
   type SavedCodingProject,
 } from './codingSessionStore';
-import { codingFetch, type CodingActivity, type CodingActivityMessage, type CodingProviderRecovery, type TeamworkIntegrityMode } from './codingTransport';
+import { codingFetch, type AgentTerminalEntry, type CodingActivity, type CodingActivityMessage, type CodingProviderRecovery, type TeamworkIntegrityMode } from './codingTransport';
 import type { DeveloperDiffFile } from './codingDiff';
 import { TeamworkProgressPanel, type TeamworkRunUiState } from './TeamworkProgressPanel';
 import { InlineProposalActionCard } from './InlineProposalActionCard';
@@ -204,9 +204,11 @@ function formatWorkedDuration(ms: number): string {
 function CodingActivityEntry({
   item,
   onOpenFileAtLine,
+  onOpenInTerminal,
 }: {
   item: CodingActivity;
   onOpenFileAtLine?: (filePath: string, line?: number) => void | Promise<void>;
+  onOpenInTerminal?: () => void;
 }) {
   if (!('event' in item)) {
     return <div className="flex items-start gap-2 py-1 pl-1 text-[11px] text-slate-400">
@@ -231,7 +233,12 @@ function CodingActivityEntry({
   const lineTag = startLine && endLine ? `#L${startLine}-${endLine}` : startLine ? `#L${startLine}` : '';
   const targetFile = item.action.target || (result?.paths && result.paths.length === 1 ? result.paths[0] : undefined);
   const extBadge = getFileExtensionBadge(targetFile);
-  const displayCommand = item.action.command || result?.command;
+  const isCommandTool = ['execute_workspace_commands', 'run_verification', 'terminal.run_command'].includes(item.action.tool);
+  const actionCommands = (item.action as { commands?: unknown }).commands;
+  const displayCommand = item.action.command
+    || result?.command
+    || (Array.isArray(actionCommands) && actionCommands.length > 0 ? actionCommands.map(String).join(' && ') : undefined)
+    || (isCommandTool && targetFile && targetFile !== 'workspace commands' ? targetFile : undefined);
   const isRunning = item.status === 'STARTED' || item.status === 'PROGRESS';
   const isFileTool = Boolean(
     targetFile
@@ -244,7 +251,7 @@ function CodingActivityEntry({
   const hasDiffStats = typeof additions === 'number' || typeof deletions === 'number';
   const status = codingActivityStatus(item);
   const actionVerb = isRunning
-    ? `Running ${displayCommand ? displayCommand.split(/\s+/)[0] : codingActivityLabel(item)}`
+    ? (isCommandTool ? 'Running' : `Running ${codingActivityLabel(item)}`)
     : ['read_file', 'repo_browser.read_file', 'repo_browser.open_file', 'open_file'].includes(item.action.tool)
       ? 'Analyzed'
       : ['list_directory', 'repo_browser.list_directory'].includes(item.action.tool)
@@ -253,14 +260,16 @@ function CodingActivityEntry({
           ? 'Searched'
           : ['edit_file', 'write_file', 'proposal_create'].includes(item.action.tool)
             ? 'Edited'
-            : ['execute_workspace_commands', 'run_verification', 'terminal.run_command'].includes(item.action.tool)
+            : isCommandTool
               ? 'Ran'
               : item.action.tool === 'call_mcp_tool'
                 ? 'MCP ·'
                 : codingActivityLabel(item);
-  const formattedTarget = ['search_code', 'repo_browser.search_code', 'grep_search'].includes(item.action.tool) && targetFile
-    ? `"${targetFile.replace(/^"+|"+$/g, '')}"`
-    : targetFile;
+  const formattedTarget = isCommandTool
+    ? ''
+    : ['search_code', 'repo_browser.search_code', 'grep_search'].includes(item.action.tool) && targetFile
+      ? `"${targetFile.replace(/^"+|"+$/g, '')}"`
+      : targetFile;
 
   return (
     <div
@@ -405,6 +414,20 @@ function CodingActivityEntry({
           Started in isolated supervisor (no stdout captured · use Host PS 1 terminal for live localhost preview)
         </p>
       )}
+      {isCommandTool && onOpenInTerminal && (
+        <div className="mt-1 flex items-center gap-2 pl-2">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenInTerminal();
+            }}
+            className="text-[10px] text-sky-400 hover:text-sky-300 hover:underline cursor-pointer"
+          >
+            View in Terminal
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -425,6 +448,7 @@ function CodingActivityTimeline({
   content,
   isWaitingForApproval = false,
   onOpenFileAtLine,
+  onOpenInTerminal,
 }: {
   activity: CodingActivity[];
   busy: boolean;
@@ -432,6 +456,7 @@ function CodingActivityTimeline({
   content?: string;
   isWaitingForApproval?: boolean;
   onOpenFileAtLine?: (filePath: string, line?: number) => void | Promise<void>;
+  onOpenInTerminal?: () => void;
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const isTurnActive = Boolean(busy || streaming);
@@ -529,6 +554,7 @@ function CodingActivityTimeline({
               key={'event' in item ? `${item.executionId}:${item.activityId}` : item.id}
               item={item}
               onOpenFileAtLine={onOpenFileAtLine}
+              onOpenInTerminal={onOpenInTerminal}
             />
           ))}
         </div>
@@ -754,6 +780,9 @@ interface CodingAgentWorkspaceProps {
   codingPreferences: CodingPreference[];
   onToggleCodingPreference: (id: string) => void;
   onResetCodingPreferences: () => void;
+  agentTerminalEntries?: AgentTerminalEntry[];
+  agentTerminalRunSeq?: number;
+  onClearAgentTerminalEntries?: () => void;
 }
 
 function renderInlineMarkdown(text: string) {
@@ -984,7 +1013,11 @@ export function CodingAgentWorkspace({
   onCopyMessages,
   copiedItem,
   onOpenMcpSettings,
+  agentTerminalEntries = [],
+  agentTerminalRunSeq = 0,
+  onClearAgentTerminalEntries,
 }: CodingAgentWorkspaceProps) {
+  const [forceAgentTabSignal, setForceAgentTabSignal] = useState(0);
   const isTrustedDesktop = Boolean(window.electronAPI);
   const canSelectProject = isTrustedDesktop || (
     window.location.protocol === 'http:'
@@ -992,6 +1025,15 @@ export function CodingAgentWorkspace({
     && window.location.port === String(runtimeConfig.services.devServer.port)
   );
   const workspaceLayout = useWorkspaceLayout({ initialCollapsed: true });
+  const setDockCollapsed = workspaceLayout.setIsCollapsed;
+  const setDockActiveTab = workspaceLayout.setActiveTab;
+
+  useEffect(() => {
+    if (agentTerminalRunSeq > 0) {
+      setDockCollapsed(false);
+      setDockActiveTab('terminal');
+    }
+  }, [agentTerminalRunSeq, setDockCollapsed, setDockActiveTab]);
   const { toggleCollapse } = workspaceLayout;
   const [showProjectBar, setShowProjectBar] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1024 : true));
   const [inboxOpen, setInboxOpen] = useState(false);
@@ -3838,7 +3880,7 @@ export function CodingAgentWorkspace({
                     </div>
                   )}
                   {message.content ? <CodingMarkdown content={message.content} /> : null}
-              {message.streaming && (
+              {message.streaming && message.content.trim().length > 0 && (
                 <span
                   data-testid="streaming-cursor"
                   aria-hidden="true"
@@ -3894,10 +3936,15 @@ export function CodingAgentWorkspace({
                   isWaitingForApproval={Boolean(pendingPermissionPrompt)}
                   content={message.content}
                   onOpenFileAtLine={handleOpenFileAtLine}
+                  onOpenInTerminal={() => {
+                    setForceAgentTabSignal((n) => n + 1);
+                    workspaceLayout.setIsCollapsed(false);
+                    workspaceLayout.setActiveTab('terminal');
+                  }}
                 />
               )}
               {message.content ? <CodingMarkdown content={message.content} /> : null}
-              {message.streaming && (
+              {message.streaming && message.content.trim().length > 0 && (
                 <span
                   data-testid="streaming-cursor"
                   aria-hidden="true"
@@ -4776,6 +4823,10 @@ export function CodingAgentWorkspace({
                           }
                           requestAnimationFrame(() => chatInputRef.current?.focus());
                         }}
+                        agentTerminalEntries={agentTerminalEntries}
+                        agentTerminalRunSeq={agentTerminalRunSeq}
+                        onClearAgentTerminalEntries={onClearAgentTerminalEntries}
+                        forceAgentTabSignal={forceAgentTabSignal}
                       />
                     </div>
                   ))}

@@ -228,9 +228,44 @@ export interface CodingDiffPreviewEvent {
   isFinal: boolean;
 }
 
+export interface AgentTerminalEvent {
+  type: 'agent_terminal_event';
+  phase: 'start' | 'output' | 'exit';
+  requestId?: string;
+  sessionId?: string;
+  runId: string;
+  projectRoot?: string;
+  commands?: string[];
+  cwd?: string;
+  isolation?: string;
+  timestamp?: string;
+  stream?: 'stdout' | 'stderr';
+  chunk?: string;
+  exitCode?: number | null;
+  status?: string;
+  durationMs?: number;
+  detectedUrls?: string[];
+}
+
+export interface AgentTerminalEntry {
+  runId: string;
+  projectRoot: string;
+  commands: string[];
+  cwd?: string;
+  isolation: string;
+  stdout: string;
+  stderr: string;
+  status: 'running' | 'passed' | 'failed';
+  exitCode?: number | null;
+  durationMs?: number;
+  detectedUrls?: string[];
+  startedAt: number;
+}
+
 interface CodingHandlers {
   onStart: (turnId: string, projectRoot: string, scope: string) => void;
   onActivity: (activity: CodingActivity) => void;
+  onAgentTerminalEvent?: (event: AgentTerminalEvent) => void;
   onToken: (content: string) => void;
   onDiffPreview?: (preview: CodingDiffPreviewEvent) => void;
   onDone: (result: CodingTransportResult) => void;
@@ -1601,6 +1636,30 @@ export class CodingAgentTransport {
     if (message.type === 'heartbeat' || message.type === 'progress' || message.type === 'approval_waiting' || message.type === 'status') {
       return;
     }
+    if (message.type === 'agent_terminal_event') {
+      const phaseRaw = String(message.phase || '').toLowerCase();
+      if (phaseRaw === 'start' || phaseRaw === 'output' || phaseRaw === 'exit') {
+        request.handlers.onAgentTerminalEvent?.({
+          type: 'agent_terminal_event',
+          phase: phaseRaw,
+          requestId,
+          sessionId: typeof message.sessionId === 'string' ? message.sessionId : undefined,
+          runId: String(message.runId || requestId),
+          projectRoot: typeof message.projectRoot === 'string' ? message.projectRoot : request.projectRoot,
+          commands: Array.isArray(message.commands) ? message.commands.map((c) => String(c)) : undefined,
+          cwd: typeof message.cwd === 'string' ? message.cwd : undefined,
+          isolation: typeof message.isolation === 'string' ? message.isolation : 'APPCONTAINER_JOB_CONTAINED',
+          timestamp: typeof message.timestamp === 'string' ? message.timestamp : undefined,
+          stream: message.stream === 'stderr' ? 'stderr' : 'stdout',
+          chunk: typeof message.chunk === 'string' ? message.chunk : undefined,
+          exitCode: typeof message.exitCode === 'number' ? message.exitCode : null,
+          status: typeof message.status === 'string' ? message.status : undefined,
+          durationMs: typeof message.durationMs === 'number' ? message.durationMs : undefined,
+          detectedUrls: Array.isArray(message.detectedUrls) ? message.detectedUrls.map((u) => String(u)) : undefined,
+        });
+      }
+      return;
+    }
     if (message.type === 'done' && request.cancellationRequested) {
       this.requests.delete(requestId);
       this.clearRequestTimers(request);
@@ -1949,6 +2008,24 @@ export class CodingAgentTransport {
             'http://127.0.0.1:3003',
           ].filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx);
 
+          const mirrorCommands = Array.isArray(args.commands)
+            ? args.commands.map((c) => String(c)).filter(Boolean)
+            : typeof args.command === 'string' && args.command.trim()
+              ? [args.command.trim()]
+              : [];
+          if (name === 'execute_workspace_commands') {
+            request.handlers.onAgentTerminalEvent?.({
+              type: 'agent_terminal_event',
+              phase: 'start',
+              requestId: request.requestId,
+              runId: toolCallId,
+              projectRoot: request.projectRoot,
+              commands: mirrorCommands,
+              cwd: typeof args.cwd === 'string' ? args.cwd : request.projectRoot,
+              isolation: 'APPCONTAINER_JOB_CONTAINED',
+            });
+          }
+
           let lastError: Error | null = null;
           let executed = false;
           for (const baseUrl of baseUrls) {
@@ -2015,6 +2092,40 @@ export class CodingAgentTransport {
           const dataObj = (resObj.data && typeof resObj.data === 'object' ? resObj.data : {}) as Record<string, unknown>;
           const ok = resObj.ok === true;
           const exitCode = typeof dataObj.exitCode === 'number' ? dataObj.exitCode : (ok ? 0 : 1);
+          const mirrorStdout = typeof dataObj.stdout === 'string' ? dataObj.stdout : '';
+          const mirrorStderr = typeof dataObj.stderr === 'string' ? dataObj.stderr : '';
+          if (mirrorStdout.trim()) {
+            request.handlers.onAgentTerminalEvent?.({
+              type: 'agent_terminal_event',
+              phase: 'output',
+              requestId: request.requestId,
+              runId: toolCallId,
+              projectRoot: request.projectRoot,
+              stream: 'stdout',
+              chunk: mirrorStdout,
+            });
+          }
+          if (mirrorStderr.trim()) {
+            request.handlers.onAgentTerminalEvent?.({
+              type: 'agent_terminal_event',
+              phase: 'output',
+              requestId: request.requestId,
+              runId: toolCallId,
+              projectRoot: request.projectRoot,
+              stream: 'stderr',
+              chunk: mirrorStderr,
+            });
+          }
+          request.handlers.onAgentTerminalEvent?.({
+            type: 'agent_terminal_event',
+            phase: 'exit',
+            requestId: request.requestId,
+            runId: toolCallId,
+            projectRoot: request.projectRoot,
+            exitCode,
+            status: ok ? 'PASSED' : 'FAILED',
+            detectedUrls: Array.isArray(dataObj.detectedUrls) ? dataObj.detectedUrls.map((u) => String(u)) : undefined,
+          });
           if (!ok) {
             request.handlers.onActivity({
               id: `message:${requestId}:${request.activityCount++}`,

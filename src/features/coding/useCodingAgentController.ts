@@ -18,6 +18,8 @@ import {
   normalizeProjectRuntimeTestWorkflowResult,
   shouldRequireDeveloperWorkflowForAttachedProject,
   type CodingActivity,
+  type AgentTerminalEntry,
+  type AgentTerminalEvent,
   type CodingDiffPreviewEvent,
   type CodingProviderRecovery,
   type TeamworkEventPayload,
@@ -754,6 +756,67 @@ export function useCodingAgentController({
   }, [updateRun]);
 
   const activeRun = runsByProject[focusedRunKey] || getOrCreateRunEntry(focusedRunKey, projectRoot || '');
+  const [agentTerminalEntriesByProject, setAgentTerminalEntriesByProject] = useState<Record<string, AgentTerminalEntry[]>>({});
+  const [agentTerminalRunSeq, setAgentTerminalRunSeq] = useState(0);
+
+  const applyAgentTerminalEvent = useCallback((targetKey: string, rootPath: string, evt: AgentTerminalEvent) => {
+    const entryKey = targetKey || UNASSIGNED_PROJECT_KEY;
+    if (evt.phase === 'start') {
+      setAgentTerminalRunSeq((seq) => seq + 1);
+    }
+    setAgentTerminalEntriesByProject((prev) => {
+      const existingList = prev[entryKey] || [];
+      const idx = existingList.findIndex((item) => item.runId === evt.runId);
+      if (evt.phase === 'start') {
+        const nextEntry: AgentTerminalEntry = {
+          runId: evt.runId,
+          projectRoot: evt.projectRoot || rootPath,
+          commands: evt.commands || [],
+          cwd: evt.cwd || rootPath,
+          isolation: evt.isolation || 'APPCONTAINER_JOB_CONTAINED',
+          stdout: '',
+          stderr: '',
+          status: 'running',
+          startedAt: Date.now(),
+        };
+        const updated = idx >= 0
+          ? existingList.map((item, i) => (i === idx ? { ...item, ...nextEntry } : item))
+          : [...existingList, nextEntry].slice(-30);
+        return { ...prev, [entryKey]: updated };
+      }
+      if (idx < 0) return prev;
+      const target = existingList[idx];
+      let updatedItem = target;
+      if (evt.phase === 'output' && evt.chunk) {
+        if (evt.stream === 'stderr') {
+          updatedItem = { ...target, stderr: `${target.stderr}${target.stderr ? '\n' : ''}${evt.chunk}`.slice(-16000) };
+        } else {
+          updatedItem = { ...target, stdout: `${target.stdout}${target.stdout ? '\n' : ''}${evt.chunk}`.slice(-16000) };
+        }
+      } else if (evt.phase === 'exit') {
+        const passed = evt.status === 'PASSED' || evt.status === 'COMPLETED' || evt.exitCode === 0;
+        updatedItem = {
+          ...target,
+          status: passed ? 'passed' : 'failed',
+          exitCode: evt.exitCode ?? (passed ? 0 : 1),
+          durationMs: evt.durationMs ?? (Date.now() - target.startedAt),
+          detectedUrls: evt.detectedUrls && evt.detectedUrls.length > 0 ? evt.detectedUrls : target.detectedUrls,
+        };
+      }
+      const nextList = existingList.map((item, i) => (i === idx ? updatedItem : item));
+      return { ...prev, [entryKey]: nextList };
+    });
+  }, []);
+
+  const clearAgentTerminalEntries = useCallback(() => {
+    const key = focusedRunKeyRef.current || UNASSIGNED_PROJECT_KEY;
+    setAgentTerminalEntriesByProject((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, []);
   const conversationId = activeRun.conversationId;
   const messages = activeRun.messages;
   const input = activeRun.input;
@@ -2451,6 +2514,7 @@ export function useCodingAgentController({
             activity: upsertCodingActivity(curr.activity, entry, requestId),
           }));
         },
+        onAgentTerminalEvent: (evt) => applyAgentTerminalEvent(runKey, currentProjectRoot, evt),
         onPermissionApprovalRequired: (prompt) => requestPermissionApproval(prompt, runKey),
         onWorkspaceCommandExecution: async (
           commands: string[],
@@ -5456,6 +5520,9 @@ export function useCodingAgentController({
       onCancelRunByProjectKey: cancelRunByProjectKey,
       codingPreferences: preferences, onToggleCodingPreference: togglePreference,
       onResetCodingPreferences: clearPreferences,
+      agentTerminalEntries: agentTerminalEntriesByProject[focusedRunKey] || [],
+      agentTerminalRunSeq,
+      onClearAgentTerminalEntries: clearAgentTerminalEntries,
     },
     restoreHistory,
   };
