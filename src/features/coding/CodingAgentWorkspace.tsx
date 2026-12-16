@@ -2466,6 +2466,23 @@ export function CodingAgentWorkspace({
   const [renamingTaskId, setRenamingTaskId] = useState<string | null>(null);
   const [renameTaskDraft, setRenameTaskDraft] = useState<string>('');
   const [pendingScrollMessageIndex, setPendingScrollMessageIndex] = useState<number | null>(null);
+  const [leftSidebarWidth, setLeftSidebarWidth] = useState<number>(256);
+
+  const handleStartResizeLeftSidebar = useCallback((event: React.MouseEvent) => {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = leftSidebarWidth;
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      const next = Math.min(420, Math.max(200, startWidth + (moveEvent.clientX - startX)));
+      setLeftSidebarWidth(next);
+    };
+    const onMouseUp = () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+  }, [leftSidebarWidth]);
 
   useEffect(() => {
     if (pendingScrollMessageIndex === null) return;
@@ -2873,29 +2890,32 @@ export function CodingAgentWorkspace({
       <CodingWorkspaceLayout
         isLeftSidebarOpen={showProjectBar}
         onCloseLeftSidebar={() => setShowProjectBar(false)}
+        leftSidebarWidth={leftSidebarWidth}
+        onStartResizeLeftSidebar={handleStartResizeLeftSidebar}
         isDockExpanded={workspaceLayout.isExpanded && !workspaceLayout.isCollapsed}
         leftSidebarArea={
           <div className="flex h-full min-h-0 flex-col text-xs">
-            {/* Sticky Panel Header & Primary CTA */}
-            <div className="shrink-0 space-y-2.5 border-b border-slate-800/80 px-3 py-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2">
-                  <span className="text-sm" aria-hidden="true">📁</span>
-                  <h3 className="truncate text-xs font-semibold uppercase tracking-wider text-sky-300">Projects &amp; Workspace</h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowProjectBar(false)}
-                  title="Hide Project Sidebar"
-                  aria-label="Hide Project Sidebar"
-                  className="shrink-0 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface-elevated)] p-1.5 text-slate-300 transition-colors hover:border-sky-400 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
-                >
-                  <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <rect width="18" height="18" x="3" y="3" rx="2" />
-                    <path d="M9 3v18" />
-                  </svg>
-                </button>
+            {/* Sticky Panel Header (aligned 44px hairline) */}
+            <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-slate-800/70 px-3">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="text-sm" aria-hidden="true">📁</span>
+                <h3 className="truncate text-xs font-semibold uppercase tracking-wider text-sky-300">Projects &amp; Workspace</h3>
               </div>
+              <button
+                type="button"
+                onClick={() => setShowProjectBar(false)}
+                title="Hide Project Sidebar"
+                aria-label="Hide Project Sidebar"
+                className="shrink-0 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface-elevated)] p-1.5 text-slate-300 transition-colors hover:border-sky-400 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+              >
+                <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <rect width="18" height="18" x="3" y="3" rx="2" />
+                  <path d="M9 3v18" />
+                </svg>
+              </button>
+            </div>
+            {/* Primary CTAs */}
+            <div className="shrink-0 border-b border-slate-800/70 px-3 py-2">
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
@@ -3771,9 +3791,9 @@ export function CodingAgentWorkspace({
           </div>
         }
         chatArea={
-          <div className="flex flex-col flex-1 min-h-0 h-full overflow-hidden p-0 bg-[#0c0e14]">
+          <div className="flex flex-col flex-1 min-h-0 h-full overflow-hidden rounded-none border-0 p-0 m-0 bg-[#0c0e14]">
             {/* Slim Antigravity Header Bar */}
-            <header className="relative z-20 flex items-center justify-between gap-2 border-b border-slate-800/80 bg-[#0f1117] px-3 py-2 select-none shrink-0">
+            <header className="relative z-20 flex h-11 items-center justify-between gap-2 border-b border-slate-800/70 bg-[#0f1117] px-3 select-none shrink-0">
               <div className="flex flex-1 items-center gap-2 min-w-0">
                 <button
                   type="button"

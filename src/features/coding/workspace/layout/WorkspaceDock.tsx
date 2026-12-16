@@ -203,11 +203,11 @@ export function WorkspaceDock({
     <aside
       aria-label="Workspace Dock"
       style={isExpanded ? undefined : { width: `${width}px` }}
-      className={`relative flex max-w-full flex-col border-l border-slate-800/80 bg-[var(--color-surface)] text-[var(--color-text)] select-text h-full overflow-hidden max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:shadow-2xl ${
+      className={`relative flex max-w-full flex-col rounded-none border-y-0 border-r-0 border-l border-slate-800/70 bg-[var(--color-surface)] text-[var(--color-text)] select-text h-full overflow-visible p-0 m-0 max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:shadow-2xl ${
         isExpanded ? 'flex-1 min-w-0' : 'shrink-0'
       }`}
     >
-      {/* Resizer handle */}
+      {/* Resizer handle (invisible 6px hit-zone, 2px centered hairline on hover/drag) */}
       {!isExpanded && (
         <div
           role="separator"
@@ -215,13 +215,15 @@ export function WorkspaceDock({
           aria-label="Resize Workspace Dock"
           tabIndex={0}
           onMouseDown={onStartResize}
-          className="absolute left-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-sky-500/35 active:bg-sky-500/55 transition-colors z-20"
+          className="group absolute inset-y-0 -left-[3px] w-[6px] z-20 flex items-stretch justify-center cursor-col-resize bg-transparent select-none"
           title="Drag to resize dock"
-        />
+        >
+          <span className="w-[2px] h-full bg-transparent group-hover:bg-sky-500/70 group-active:bg-sky-400/90 transition-colors duration-150 pointer-events-none" />
+        </div>
       )}
 
       {/* Dock Top Bar (Antigravity-style tabs & controls) */}
-      <div className="flex items-center justify-between border-b border-slate-800/80 bg-[#12151b] px-3 py-2 shrink-0 select-none">
+      <div className="flex h-11 items-center justify-between border-b border-slate-800/70 bg-[#12151b] px-3 shrink-0 select-none">
         <div className="flex items-center gap-1.5 min-w-0">
           <button
             type="button"
