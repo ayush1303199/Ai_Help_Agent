@@ -8557,6 +8557,21 @@ def _activity_type_for_tool(tool: str) -> str:
     return exact_types.get(tool, "TOOL")
 
 
+def _extract_workspace_command_entries(data: Any) -> List[Dict[str, Any]]:
+    if not isinstance(data, dict):
+        return []
+    entries: List[Dict[str, Any]] = []
+    for key in ("commandResults", "results", "commands", "runs"):
+        val = data.get(key)
+        if isinstance(val, list):
+            entries.extend(item for item in val if isinstance(item, dict))
+    if not entries and data.get("executed") is True and any(
+        k in data for k in ("command", "exitCode", "actualExitCode", "stdout", "stderr", "output", "pid", "workerPid", "serviceStarted")
+    ):
+        entries.append(data)
+    return entries
+
+
 def _activity_status_for_result(tool: str, result: Any) -> str:
     if not isinstance(result, dict):
         return "UNVERIFIED"
@@ -8637,21 +8652,32 @@ def _activity_status_for_result(tool: str, result: Any) -> str:
     if reported_states.intersection({"FAILED", "FAILURE", "ERROR", "CODE_FAILURE"}):
         return "FAILED"
     if is_verification:
-        results_list = [
-            item for item in (data.get("results") if isinstance(data.get("results"), list) else [])
-            if isinstance(item, dict)
-        ]
+        entries = _extract_workspace_command_entries(data)
         nested_exit_codes = [
             item.get("exitCode")
-            for item in results_list
+            for item in entries
             if isinstance(item.get("exitCode"), int) and not isinstance(item.get("exitCode"), bool)
         ]
         exit_code = data.get("exitCode")
         has_top_exit = data.get("executed") is True and isinstance(exit_code, int) and not isinstance(exit_code, bool)
-        has_nested_exit = len(nested_exit_codes) > 0 and len(nested_exit_codes) == len(results_list)
+        has_nested_exit = len(nested_exit_codes) > 0 and len(nested_exit_codes) == len(entries)
+        has_nonzero_exit = (has_top_exit and exit_code != 0) or any(code != 0 for code in nested_exit_codes)
+        executed_any = data.get("executed") is True or (data.get("executed") is not False and len(entries) > 0)
+        if has_nonzero_exit or (executed_any and result.get("ok") is False):
+            return "FAILED"
+        service_started = bool(
+            data.get("executed") is True
+            and (
+                data.get("serviceStarted") is True
+                or data.get("pid")
+                or data.get("workerPid")
+                or any(item.get("pid") or item.get("workerPid") for item in entries)
+            )
+        )
         if tool == "execute_workspace_commands" and result.get("ok") is True and (
             (has_top_exit and exit_code == 0)
             or (has_nested_exit and all(code == 0 for code in nested_exit_codes))
+            or service_started
             or bool(reported_states.intersection({"PASS", "PASSED"}))
         ):
             return "PASSED"
@@ -8668,8 +8694,6 @@ def _activity_status_for_result(tool: str, result: Any) -> str:
             return ("PASSED" if tool == "execute_workspace_commands" else "COMPLETED") if result.get("ok") is True and exit_code == 0 else "FAILED"
         if has_nested_exit and result.get("ok") is True and all(code == 0 for code in nested_exit_codes):
             return "PASSED" if tool == "execute_workspace_commands" else "COMPLETED"
-        if has_nested_exit and any(code != 0 for code in nested_exit_codes):
-            return "FAILED"
         return "UNVERIFIED"
     if reported_states.intersection({
         "UNAVAILABLE",
@@ -8822,15 +8846,12 @@ def _activity_event_payload(
         elif isinstance(data.get("executed"), bool):
             safe_result["executed"] = data["executed"]
         if tool in ("run_verification", "terminal.run_command", "execute_workspace_commands"):
-            results_list = [
-                item for item in (data.get("results") if isinstance(data.get("results"), list) else [])
-                if isinstance(item, dict)
-            ]
+            results_list = _extract_workspace_command_entries(data)
             last_cmd_res = results_list[-1] if results_list else {}
             cmd = (
                 data.get("command")
                 or ", ".join(str(r.get("command") or "").strip() for r in results_list if str(r.get("command") or "").strip())
-                or ", ".join(action_args.get("commands") or [])
+                or ", ".join(str(c) for c in (action_args.get("commands") or []) if isinstance(c, str))
                 or action.get("command")
                 or action_args.get("command")
             )
@@ -8875,27 +8896,30 @@ def _activity_event_payload(
             for src in (data, *results_list):
                 if isinstance(src.get("detectedUrls"), list):
                     candidate_urls.extend(str(u).strip() for u in src["detectedUrls"] if isinstance(u, str))
-                for u_field in ("liveUrl", "url"):
+                for u_field in ("liveUrl", "listeningUrl", "url"):
                     u_val = src.get(u_field)
                     if isinstance(u_val, str) and u_val.strip():
                         candidate_urls.append(u_val.strip())
                 if isinstance(src.get("urls"), list):
                     candidate_urls.extend(str(u).strip() for u in src["urls"] if isinstance(u, str))
-                if isinstance(src.get("listeningPorts"), list):
-                    for p_num in src["listeningPorts"]:
-                        if isinstance(p_num, int) and not isinstance(p_num, bool) and 1 <= p_num <= 65535:
-                            candidate_urls.append(f"http://localhost:{p_num}")
+                for ports_key in ("listeningPorts", "detectedPorts"):
+                    if isinstance(src.get(ports_key), list):
+                        for p_num in src[ports_key]:
+                            if isinstance(p_num, int) and not isinstance(p_num, bool) and 1 <= p_num <= 65535:
+                                candidate_urls.append(f"http://localhost:{p_num}")
                 for p_field in ("port", "listeningPort"):
                     p_val = src.get(p_field)
                     if isinstance(p_val, int) and not isinstance(p_val, bool) and 1 <= p_val <= 65535:
                         candidate_urls.append(f"http://localhost:{p_val}")
-                probe_obj = src.get("probe")
-                if isinstance(probe_obj, dict):
-                    if isinstance(probe_obj.get("url"), str) and probe_obj["url"].strip():
-                        candidate_urls.append(probe_obj["url"].strip())
-                    probe_port = probe_obj.get("port")
-                    if isinstance(probe_port, int) and not isinstance(probe_port, bool) and 1 <= probe_port <= 65535:
-                        candidate_urls.append(f"http://localhost:{probe_port}")
+                for nested_key in ("probe", "backgroundServer"):
+                    nested_obj = src.get(nested_key)
+                    if isinstance(nested_obj, dict):
+                        for nu in ("url", "listeningUrl"):
+                            if isinstance(nested_obj.get(nu), str) and nested_obj[nu].strip():
+                                candidate_urls.append(nested_obj[nu].strip())
+                        nested_port = nested_obj.get("port")
+                        if isinstance(nested_port, int) and not isinstance(nested_port, bool) and 1 <= nested_port <= 65535:
+                            candidate_urls.append(f"http://localhost:{nested_port}")
             combined_out = f"{stdout}\n{stderr}"
             for m in re.finditer(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::\]|::)(?::(\d+))?(/[^\s\"'<>]*)?", combined_out, re.I):
                 port_part = f":{m.group(1)}" if m.group(1) else ""
@@ -8913,7 +8937,7 @@ def _activity_event_payload(
             if dedup_urls:
                 safe_result["detectedUrls"] = dedup_urls[:8]
 
-            executed = data.get("executed") is True or len(results_list) > 0
+            executed = data.get("executed") is True or (data.get("executed") is not False and len(results_list) > 0)
             if executed and "executed" not in safe_result:
                 safe_result["executed"] = True
             raw_exit = data.get("exitCode")
@@ -8928,15 +8952,17 @@ def _activity_event_payload(
             )
             if executed and isinstance(exit_code, int) and not isinstance(exit_code, bool):
                 safe_result["exitCode"] = exit_code
+            elif executed and result.get("ok") is True and (data.get("serviceStarted") is True or data.get("pid") or data.get("workerPid")):
+                safe_result["exitCode"] = 0
             if status == "SKIPPED" or data.get("skipped") is True:
                 safe_result["executionStatus"] = "SKIPPED"
             else:
                 verification_status = data.get("verificationStatus") or data.get("status")
-                if isinstance(verification_status, str) and verification_status.upper() == "PASSED":
+                if status == "PASSED" or (isinstance(verification_status, str) and verification_status.upper() == "PASSED"):
                     verification_status = "PASS"
                 safe_result["executionStatus"] = (
-                    str(verification_status or ("PASS" if result.get("ok") is True and exit_code == 0 else "FAILED"))
-                    if executed and isinstance(exit_code, int) and not isinstance(exit_code, bool)
+                    str(verification_status or ("PASS" if result.get("ok") is True and (exit_code == 0 or safe_result.get("exitCode") == 0) else "FAILED"))
+                    if (executed and (isinstance(exit_code, int) and not isinstance(exit_code, bool) or status == "PASSED"))
                     else "UNVERIFIED"
                 )
         elif tool.startswith("DATABASE_") or tool in (
@@ -13451,6 +13477,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 (is_project_attached or sandbox_verified)
                 and loop_mode == "RUN_COMMAND"
             )
+            run_command_nudged = False
             primary_intent = str((semantic_task.get("intent") or {}).get("primary") or "").upper()
             selected_action = str(semantic_task.get("action") or semantic_task.get("operation") or "").upper()
             has_resources = bool(semantic_task.get("resources"))
@@ -13626,6 +13653,15 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     "content": (
                         "Edit-and-verify mode: inspect the target file(s) with `read_file` first, then apply the requested change "
                         "directly on disk using `edit_file` or `write_file` within the project root instead of pasting raw code blocks in chat."
+                    ),
+                })
+            elif round_number == 0 and loop_mode == "RUN_COMMAND" and can_execute_commands:
+                conversation.append({
+                    "role": "system",
+                    "content": (
+                        "Run-command mode: inspect `package.json` or the project entrypoint if needed, then "
+                        "immediately call `execute_workspace_commands` with the detected start/dev/test command "
+                        "(e.g. `npm start`, `npm run dev`, `npm test`). Do NOT reply with manual copy-paste shell instructions."
                     ),
                 })
             user_wants_run = bool(re.search(r"\b(?:run|start|launch|boot|serve|chalao|chalu)\b", raw_request or "", re.I))
@@ -14335,6 +14371,24 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         semantic_task["status"] = "INSUFFICIENT_EVIDENCE"
                     final_message = message
                     break
+                if (
+                    loop_mode == "RUN_COMMAND"
+                    and can_execute_commands
+                    and not run_command_nudged
+                    and not has_executed_any_workspace_commands
+                    and not _is_clarification_response(message.get("content"))
+                    and round_number < max_coding_rounds - 1
+                ):
+                    run_command_nudged = True
+                    force_workspace_command_tool = True
+                    conversation.append({
+                        "role": "user",
+                        "content": (
+                            "The user asked to run the project. Call `execute_workspace_commands` now with the "
+                            "detected start script instead of only writing instructions."
+                        ),
+                    })
+                    continue
                 if evidence_sufficiency["unresolved"]:
                     if round_number < max_coding_rounds - 1:
                         conversation.append({
@@ -15112,34 +15166,35 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         raw_data = dict(result.get("data")) if isinstance(result.get("data"), dict) else {}
                         raw_chunks: List[str] = []
                         candidate_urls: List[str] = []
-                        for src_obj in [raw_data, *(raw_data.get("results") if isinstance(raw_data.get("results"), list) else [])]:
-                            if not isinstance(src_obj, dict):
-                                continue
+                        for src_obj in [raw_data, *_extract_workspace_command_entries(raw_data)]:
                             for field in ("stdout", "stderr", "output"):
                                 val = src_obj.get(field)
                                 if isinstance(val, str) and val.strip():
                                     raw_chunks.append(val)
-                            for u_field in ("liveUrl", "url"):
+                            for u_field in ("liveUrl", "listeningUrl", "url"):
                                 u_val = src_obj.get(u_field)
                                 if isinstance(u_val, str) and u_val.strip():
                                     candidate_urls.append(u_val.strip())
                             if isinstance(src_obj.get("urls"), list):
                                 candidate_urls.extend(str(u).strip() for u in src_obj["urls"] if isinstance(u, str))
-                            if isinstance(src_obj.get("listeningPorts"), list):
-                                for p_num in src_obj["listeningPorts"]:
-                                    if isinstance(p_num, int) and 1 <= p_num <= 65535:
-                                        candidate_urls.append(f"http://localhost:{p_num}")
+                            for ports_key in ("listeningPorts", "detectedPorts"):
+                                if isinstance(src_obj.get(ports_key), list):
+                                    for p_num in src_obj[ports_key]:
+                                        if isinstance(p_num, int) and 1 <= p_num <= 65535:
+                                            candidate_urls.append(f"http://localhost:{p_num}")
                             for p_field in ("port", "listeningPort"):
                                 p_val = src_obj.get(p_field)
                                 if isinstance(p_val, int) and not isinstance(p_val, bool) and 1 <= p_val <= 65535:
                                     candidate_urls.append(f"http://localhost:{p_val}")
-                            probe_obj = src_obj.get("probe")
-                            if isinstance(probe_obj, dict):
-                                if isinstance(probe_obj.get("url"), str) and probe_obj["url"].strip():
-                                    candidate_urls.append(probe_obj["url"].strip())
-                                probe_port = probe_obj.get("port")
-                                if isinstance(probe_port, int) and not isinstance(probe_port, bool) and 1 <= probe_port <= 65535:
-                                    candidate_urls.append(f"http://localhost:{probe_port}")
+                            for nested_key in ("probe", "backgroundServer"):
+                                nested_obj = src_obj.get(nested_key)
+                                if isinstance(nested_obj, dict):
+                                    for nu in ("url", "listeningUrl"):
+                                        if isinstance(nested_obj.get(nu), str) and nested_obj[nu].strip():
+                                            candidate_urls.append(nested_obj[nu].strip())
+                                    nested_port = nested_obj.get("port")
+                                    if isinstance(nested_port, int) and not isinstance(nested_port, bool) and 1 <= nested_port <= 65535:
+                                        candidate_urls.append(f"http://localhost:{nested_port}")
                         combined_text = "\n".join(raw_chunks)
                         ansi_clean = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", combined_text)
                         dedup_lines: List[str] = []

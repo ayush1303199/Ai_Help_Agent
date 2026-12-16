@@ -2015,14 +2015,14 @@ export class CodingAgentTransport {
           const dataObj = (resObj.data && typeof resObj.data === 'object' ? resObj.data : {}) as Record<string, unknown>;
           const ok = resObj.ok === true;
           const exitCode = typeof dataObj.exitCode === 'number' ? dataObj.exitCode : (ok ? 0 : 1);
-          request.handlers.onActivity({
-            id: `message:${requestId}:${request.activityCount++}`,
-            executionId: requestId,
-            phase: ok ? 'completed' : 'unverified',
-            message: ok
-              ? `Successfully executed commands in supervisor isolation (exitCode: ${exitCode}).`
-              : `Supervisor execution finished with exitCode: ${exitCode}. Error: ${String((resObj.error as Record<string, unknown> | undefined)?.message || (resObj.error as string) || 'Execution error')}`,
-          });
+          if (!ok) {
+            request.handlers.onActivity({
+              id: `message:${requestId}:${request.activityCount++}`,
+              executionId: requestId,
+              phase: 'unverified',
+              message: `Supervisor execution finished with exitCode: ${exitCode}. Error: ${String((resObj.error as Record<string, unknown> | undefined)?.message || (resObj.error as string) || 'Execution error')}`,
+            });
+          }
         }
         this.collectFileEvidence(name, result, request);
       } catch (error) {

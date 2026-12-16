@@ -324,7 +324,7 @@ function CodingActivityEntry({
             const isZeroExitCommand = ['execute_workspace_commands', 'run_verification', 'terminal.run_command'].includes(item.action.tool)
               && item.status !== 'STARTED'
               && item.status !== 'FAILED'
-              && (item.status === 'PASSED' || result?.exitCode === 0 || Boolean(result?.detectedUrls?.length));
+              && (item.status === 'PASSED' || result?.exitCode === 0 || result?.executionStatus === 'PASS' || Boolean(result?.detectedUrls?.length));
             const effectiveLabel = isZeroExitCommand ? 'Passed' : status.label;
             return (
               <span
@@ -391,6 +391,19 @@ function CodingActivityEntry({
             </details>
           )}
         </div>
+      )}
+      {['execute_workspace_commands', 'run_verification', 'terminal.run_command'].includes(item.action.tool)
+        && item.status !== 'STARTED'
+        && item.status !== 'FAILED'
+        && (item.status === 'PASSED' || result?.exitCode === 0 || result?.executionStatus === 'PASS')
+        && !(result?.detectedUrls && result.detectedUrls.length > 0)
+        && !(result?.outputPreview || result?.stdout) && (
+        <p
+          data-testid="timeline-empty-stdout-note"
+          className="mt-1 pl-2 text-[10px] text-slate-500"
+        >
+          Started in isolated supervisor (no stdout captured · use Host PS 1 terminal for live localhost preview)
+        </p>
       )}
     </div>
   );

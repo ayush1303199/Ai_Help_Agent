@@ -1092,6 +1092,56 @@ class CodingActivityObserverTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(event["result"]["outputPreview"])
         self.assertEqual(event["result"]["outputPreview"].count("> hello@1.0.0 start"), 1)
 
+    def test_execute_workspace_commands_persisted_service_and_unverified_override(self):
+        tool_response = {
+            "ok": True,
+            "tool": "execute_workspace_commands",
+            "data": {
+                "executed": True,
+                "ok": True,
+                "exitCode": None,
+                "verificationStatus": "UNVERIFIED",
+                "serviceStarted": True,
+                "workerPid": 4321,
+                "stdout": "> hello@1.0.0 start\n> node server.js\n[VERIFIED_SERVER_ENDPOINT] http://localhost:5000\n",
+                "stderr": "",
+                "commandResults": [
+                    {
+                        "command": "npm start",
+                        "ok": True,
+                        "exitCode": None,
+                        "stdout": "> hello@1.0.0 start\n> node server.js\n",
+                        "detectedPorts": [5000],
+                    }
+                ],
+            },
+        }
+        status = _activity_status_for_result("execute_workspace_commands", tool_response)
+        self.assertEqual(status, "PASSED")
+        event = _activity_event_payload(
+            {**self._action("execute_workspace_commands"), "target": "npm start"},
+            "request-1",
+            "session-1",
+            status,
+            result=tool_response,
+        )
+        self.assertEqual(event["status"], "PASSED")
+        self.assertEqual(event["result"]["exitCode"], 0)
+        self.assertEqual(event["result"]["executionStatus"], "PASS")
+        self.assertEqual(event["result"]["detectedUrls"], ["http://localhost:5000"])
+        self.assertTrue(event["result"]["outputPreview"])
+
+    def test_run_command_loop_mode_classifies_run_the_project(self):
+        from coding_websocket import _classify_coding_loop_mode
+        self.assertEqual(
+            _classify_coding_loop_mode("run the project", "RUN_PROJECT", False),
+            "RUN_COMMAND",
+        )
+        self.assertEqual(
+            _classify_coding_loop_mode("run the project", "", False),
+            "RUN_COMMAND",
+        )
+
     async def test_observer_preserves_order_identity_and_isolates_publish_failures(self):
         sent = []
 
