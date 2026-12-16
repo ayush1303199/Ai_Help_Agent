@@ -31,11 +31,13 @@ export function WorkspaceProblemsPanel({
   const [error, setError] = useState<string | null>(null);
   const [severityFilter, setSeverityFilter] = useState<'all' | 'error' | 'warning'>('all');
 
+  const isIpcAvailable = typeof window !== 'undefined' && Boolean(window.electronAPI?.getWorkspaceProblems);
+
   const scanWorkspaceProblems = useCallback(async () => {
     if (!projectRoot || typeof window === 'undefined' || !window.electronAPI?.getWorkspaceProblems) {
       setProblems([]);
       setScannedFiles(0);
-      setError(projectRoot ? 'Desktop workspace diagnostics IPC is unavailable.' : null);
+      setError(projectRoot ? 'Desktop app required for live IPC.' : null);
       return;
     }
     setLoading(true);
@@ -131,7 +133,14 @@ export function WorkspaceProblemsPanel({
 
       <div className="flex-1 overflow-y-auto p-2 space-y-1.5 min-h-0">
         {error && (
-          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-200">
+          <div
+            role={isIpcAvailable ? 'alert' : 'status'}
+            className={`rounded-lg border p-2.5 text-xs ${
+              isIpcAvailable
+                ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+                : 'border-slate-700/80 bg-slate-900/60 text-slate-400'
+            }`}
+          >
             {error}
           </div>
         )}

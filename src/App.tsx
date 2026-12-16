@@ -2305,6 +2305,10 @@ function App() {
           onProviderStorageError={setError}
           restoreRequest={codingRestoreRequest}
           onBusyChange={setCodingBusy}
+          onOpenMcpSettings={() => {
+            setSettingsTab('mcp');
+            setSettingsOpen(true);
+          }}
         />
         <MeetingAssistantPage
           active={appMode === 'meeting'}

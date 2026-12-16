@@ -103,7 +103,7 @@ export function TaskActivityPanel({ projectRoot, activeTaskId, onSelectTask }: T
 
   const fetchTaskList = useCallback(async () => {
     if (!window.electronAPI?.listDeveloperTaskHistory) {
-      setError('Task history IPC is not available in this environment. Persistent task records are maintained by the desktop application.');
+      setError('Desktop app required for live IPC.');
       return;
     }
     setLoading(true);

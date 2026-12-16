@@ -173,6 +173,11 @@ export function ProjectFileTreeExplorer({
   const renderedExpanded = nodesOwnerKey === cacheKey ? expanded : (activeCached?.expanded || new Set(['.']));
 
   // Editor layout controls
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [containerWidth, setContainerWidth] = useState<number>(0);
+  const isCompactLayout = containerWidth > 0 && containerWidth < 640;
+  const userToggledTreeRef = useRef(false);
+  const prevCompactRef = useRef(false);
   const [showTree, setShowTree] = useState<boolean>(true);
   const [wrapLines, setWrapLines] = useState<boolean>(true);
   const [copied, setCopied] = useState<boolean>(false);
@@ -184,6 +189,32 @@ export function ProjectFileTreeExplorer({
 
   const activeViewerPath = viewerProps?.activeTab?.path || null;
   const activeViewerContent = viewerProps?.activeTab?.content || '';
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    const updateWidth = () => setContainerWidth(el.clientWidth);
+    updateWidth();
+    const ro = new ResizeObserver((entries) => {
+      const nextWidth = entries[0]?.contentRect?.width ?? el.clientWidth;
+      setContainerWidth(nextWidth);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (isCompactLayout && !prevCompactRef.current) {
+      userToggledTreeRef.current = false;
+      if (activeViewerPath) setShowTree(false);
+    } else if (!isCompactLayout && prevCompactRef.current) {
+      userToggledTreeRef.current = false;
+      setShowTree(true);
+    } else if (isCompactLayout && activeViewerPath && !userToggledTreeRef.current) {
+      setShowTree(false);
+    }
+    prevCompactRef.current = isCompactLayout;
+  }, [isCompactLayout, activeViewerPath]);
 
   useEffect(() => {
     setEditableDraft(false);
@@ -395,6 +426,10 @@ export function ProjectFileTreeExplorer({
 
   const handleFileClick = useCallback(async (path: string) => {
     setSelected(path);
+    if (isCompactLayout) {
+      userToggledTreeRef.current = false;
+      setShowTree(false);
+    }
     if (viewerProps) {
       // If file is already open, just select its tab
       if (viewerProps.openTabs.some((t) => t.path === path)) {
@@ -410,7 +445,7 @@ export function ProjectFileTreeExplorer({
         // handled upstream
       }
     }
-  }, [viewerProps, onOpenFile]);
+  }, [isCompactLayout, viewerProps, onOpenFile]);
 
   const toggleFolder = useCallback((node: WorkspaceFileTreeNode) => {
     const folderPath = node.path;
@@ -559,6 +594,7 @@ export function ProjectFileTreeExplorer({
 
   return (
     <div
+      ref={containerRef}
       aria-label="Project Explorer & Editor"
       className="flex flex-col h-full w-full flex-1 min-h-0 min-w-0 bg-[#0c0e14] text-slate-200 select-none overflow-hidden font-sans"
     >
@@ -578,7 +614,10 @@ export function ProjectFileTreeExplorer({
           {/* Toggle Sidebar/Tree Button */}
           <button
             type="button"
-            onClick={() => setShowTree((prev) => !prev)}
+            onClick={() => {
+              userToggledTreeRef.current = true;
+              setShowTree((prev) => !prev);
+            }}
             title={showTree ? 'Hide File Tree (Maximize Editor)' : 'Show File Tree'}
             className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors flex items-center gap-1 ${
               showTree
@@ -586,7 +625,7 @@ export function ProjectFileTreeExplorer({
                 : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
             }`}
           >
-            <span>◫</span> {showTree ? 'Tree' : 'Show Tree'}
+            <span>◫</span> {showTree ? 'Hide Files' : 'Files'}
           </button>
 
           {allFolderPaths.length > 0 && showTree && (
@@ -613,10 +652,26 @@ export function ProjectFileTreeExplorer({
       </div>
 
       {/* 2. Main Editor Split: Left = File Tree, Right = Code Viewer */}
-      <div className="flex-1 min-h-0 flex overflow-hidden">
+      <div className="relative flex-1 min-h-0 flex overflow-hidden">
+        {showTree && isCompactLayout && (
+          <div
+            aria-hidden="true"
+            onClick={() => {
+              userToggledTreeRef.current = true;
+              setShowTree(false);
+            }}
+            className="absolute inset-0 z-10 bg-black/40"
+          />
+        )}
         {/* Left Column: File Tree Explorer */}
         {showTree && (
-          <div className="w-56 min-w-[190px] max-w-[300px] shrink-0 border-r border-slate-800 flex flex-col bg-[#0f1219] overflow-hidden">
+          <div
+            className={
+              isCompactLayout
+                ? 'absolute inset-y-0 left-0 z-20 w-64 max-w-[85%] shadow-2xl border-r border-slate-700/80 flex flex-col bg-[#0f1219] overflow-hidden'
+                : 'w-56 min-w-[190px] max-w-[300px] shrink-0 border-r border-slate-800 flex flex-col bg-[#0f1219] overflow-hidden'
+            }
+          >
             {/* Search Filter Box */}
             <div className="p-2 border-b border-slate-800/80 shrink-0">
               <div className="relative flex items-center w-full">

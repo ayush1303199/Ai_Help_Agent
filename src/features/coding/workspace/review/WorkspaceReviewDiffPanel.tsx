@@ -148,6 +148,7 @@ export function WorkspaceReviewDiffPanel({
       const result = await inspectWorkspaceDiff({
         scope: thisScope,
         projectRoot: thisRoot,
+        worktreePath,
         proposal: thisProposal,
       });
 
@@ -173,7 +174,9 @@ export function WorkspaceReviewDiffPanel({
         setIsLoading(false);
       }
     }
-  }, [scope, projectRoot, proposal]);
+  }, [scope, projectRoot, worktreePath, proposal]);
+
+  const effectiveIsGitRepo = diffResult.isGitRepo ?? isGitRepo;
 
   useEffect(() => {
     loadDiff();
@@ -508,13 +511,13 @@ export function WorkspaceReviewDiffPanel({
               title="Commit becomes available once working tree has uncommitted Git changes on desktop."
               className="flex items-center gap-1 px-3 py-1 bg-slate-800 border border-slate-700 text-slate-400 text-xs font-medium rounded cursor-not-allowed opacity-75"
             >
-              <span>{changedFiles.length === 0 ? 'Working Tree Clean' : 'Commit (Proposal Only)'}</span>
+              <span>{changedFiles.length === 0 ? (effectiveIsGitRepo ? 'Working Tree Clean' : 'Not a Git Repo') : 'Commit (Proposal Only)'}</span>
             </button>
           )}
         </div>
       </div>
 
-      {viewSource === 'uncommitted' && isGitRepo && projectRoot && (
+      {viewSource === 'uncommitted' && effectiveIsGitRepo && projectRoot && (
         <form
           data-testid="review-git-commit-bar"
           onSubmit={async (event) => {
@@ -683,10 +686,16 @@ export function WorkspaceReviewDiffPanel({
               <path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
             </svg>
             <div className="text-xs font-medium text-slate-400">
-              {diffResult.source === 'blocked' ? 'Git inspection unavailable' : 'Working tree clean'}
+              {!effectiveIsGitRepo
+                ? 'Not a Git repository'
+                : diffResult.source === 'blocked'
+                  ? 'Git inspection unavailable'
+                  : 'Working tree clean'}
             </div>
             <div className="text-[11px] max-w-xs text-slate-500">
-              {diffResult.statusMessage || 'No uncommitted changes or pending proposal diffs in this project workspace.'}
+              {!effectiveIsGitRepo
+                ? 'This workspace folder is not a Git repository. Pending agent proposals will still appear here.'
+                : diffResult.statusMessage || 'No uncommitted changes or pending proposal diffs in this project workspace.'}
             </div>
           </div>
         ) : (

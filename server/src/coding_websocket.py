@@ -2250,6 +2250,10 @@ def understand_human_request(
     }
 
 
+def _is_slash_plan_request(raw_request: str) -> bool:
+    return bool(re.match(r"^\s*/plan(?:\s|$)", str(raw_request or ""), re.I))
+
+
 def _classify_coding_loop_mode(
     raw_request: str,
     selected_intent: str,
@@ -2257,6 +2261,8 @@ def _classify_coding_loop_mode(
     force_workspace_command_tool: bool = False,
 ) -> str:
     req = str(raw_request or "").strip()
+    if _is_slash_plan_request(req):
+        return "READ_ONLY"
     intent_upper = str(selected_intent or "").upper()
     explicit_read_only = bool(re.search(
         r"\b(?:describe|explain|summarize|summary|overview|review|audit|find\s+bugs|how\s+does|what\s+(?:is|does|are)|list\s+(?:the\s+)?files|analyze|analyse|inspect|tell\s+me\s+about|walk\s+through)\b",
@@ -2380,8 +2386,11 @@ def classify_task_intent(request: str, history: Optional[List[Dict[str, Any]]] =
         req, re.I
     ))
 
-    # Capability questions must not be promoted to change proposals by write verbs.
-    if understanding.get("action") == TaskIntent.CAPABILITY_QUESTION:
+    # Capability questions and /plan requests must not be promoted to change proposals by write verbs.
+    if _is_slash_plan_request(request):
+        intent = TaskIntent.QUESTION
+        proposal_required = False
+    elif understanding.get("action") == TaskIntent.CAPABILITY_QUESTION:
         intent = TaskIntent.CAPABILITY_QUESTION
         proposal_required = False
     elif _is_standalone_code_generation_request(req):
@@ -13307,8 +13316,12 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 )
             )
             is_project_attached = bool(project_root) or _active_backend_project.get("status") == "PROJECT_ATTACHED"
+            is_slash_plan = _is_slash_plan_request(raw_request)
+            emitted_failover_notes: set[str] = set()
             loop_mode = (
-                "RUN_COMMAND"
+                "READ_ONLY"
+                if is_slash_plan
+                else "RUN_COMMAND"
                 if force_workspace_command_tool
                 else restored_loop_mode
                 if (explicit_continuation and restored_loop_mode)
@@ -13319,6 +13332,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     force_workspace_command_tool=force_workspace_command_tool,
                 )
             )
+            if is_slash_plan:
+                proposal_required = False
             can_execute_commands = (
                 (is_project_attached or sandbox_verified)
                 and loop_mode == "RUN_COMMAND"
@@ -13334,7 +13349,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 re.I,
             ))
             is_non_project_intent = (
-                not mentions_project_context
+                not is_slash_plan
+                and not mentions_project_context
                 and (
                     primary_intent in ("CONVERSATIONAL", "GENERAL_QA")
                     or selected_action == "ANSWER"
@@ -13471,7 +13487,18 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     and (can_execute_commands or tool.get("function", {}).get("name") != "execute_workspace_commands")
                 )
             ]
-            if round_number == 0 and loop_mode == "READ_ONLY" and mentions_project_context:
+            if round_number == 0 and is_slash_plan:
+                conversation.append({
+                    "role": "system",
+                    "content": (
+                        "PLANNING MODE (/plan): Inspect the relevant project files using read-only tools "
+                        "(`list_directory`, `read_file`, `search_code`) and output a concrete, file-referenced "
+                        "Markdown Implementation Plan with sections:\n"
+                        "## Objective\n## Target Files & Changes\n## Verification Steps\n"
+                        "Do NOT emit a unified diff proposal, do NOT edit files on disk, and do NOT say you could not identify a safe change to propose."
+                    ),
+                })
+            elif round_number == 0 and loop_mode == "READ_ONLY" and mentions_project_context:
                 conversation.append({
                     "role": "system",
                     "content": (
@@ -13913,7 +13940,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     )
             selected_provider_id = getattr(selected_provider, "id", None) or selected_provider_id
             failover_note = pop_coding_failover_note(request_id)
-            if failover_note:
+            if failover_note and failover_note not in emitted_failover_notes:
+                emitted_failover_notes.add(failover_note)
                 try:
                     await _send(send_json, {
                         "type": "activity",
@@ -15702,7 +15730,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 )
                 selected_provider_id = getattr(selected_provider, "id", None) or selected_provider_id
             failover_note = pop_coding_failover_note(request_id)
-            if failover_note:
+            if failover_note and failover_note not in emitted_failover_notes:
+                emitted_failover_notes.add(failover_note)
                 try:
                     await _send(send_json, {
                         "type": "activity",
@@ -15717,7 +15746,20 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     pass
         content = str(final_message.get("content") or "").strip()
         if not content:
-            content = _format_investigation_observation_fallback(semantic_task)
+            if is_slash_plan:
+                inspected = [
+                    str(ev.get("path") or "").strip()
+                    for ev in (semantic_task.get("evidence") or [])
+                    if isinstance(ev, dict) and ev.get("path")
+                ]
+                files_md = "\n".join(f"- `{p}`" for p in dict.fromkeys(inspected)) or "- Project root files"
+                content = (
+                    f"## Objective\n{re.sub(r'^\\s*/plan\\s*', '', raw_request or '', flags=re.I).strip()}\n\n"
+                    f"## Target Files & Changes\nBased on inspected files:\n{files_md}\n\n"
+                    "## Verification Steps\n- Review the target files above and click **Proceed** to implement and verify."
+                )
+            else:
+                content = _format_investigation_observation_fallback(semantic_task)
             final_streamed_live = False
             round_streamed_live = False
         proposal_evidence_clarification = bool(

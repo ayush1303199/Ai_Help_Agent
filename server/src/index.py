@@ -7966,6 +7966,144 @@ def list_coding_worktrees_endpoint(
     return {"ok": True, "isGitRepo": True, "worktrees": _list_git_worktrees(root)}
 
 
+@app.get("/api/coding/git-diff")
+def get_coding_git_diff_endpoint(
+    request: Request,
+    projectRoot: Optional[str] = None,
+    worktreePath: Optional[str] = None,
+) -> Dict[str, Any]:
+    root = _resolve_coding_project_root(project_root=projectRoot, request=request)
+    target_root = _verify_worktree_for_project(root, worktreePath) if (worktreePath and worktreePath.strip()) else root
+    if not _is_git_repository(target_root):
+        return {"ok": True, "isGitRepo": False, "branch": None, "files": [], "rawDiff": ""}
+
+    branch: Optional[str] = None
+    try:
+        br = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=str(target_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if br.returncode == 0 and br.stdout.strip():
+            branch = br.stdout.strip()
+    except Exception:
+        branch = None
+
+    status_map: Dict[str, str] = {}
+    untracked_paths: List[str] = []
+    try:
+        st = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(target_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+        )
+        if st.returncode == 0:
+            for raw_line in st.stdout.splitlines():
+                if len(raw_line) < 4:
+                    continue
+                code = raw_line[:2]
+                rel = raw_line[3:].strip().strip('"').replace("\\", "/")
+                if " -> " in rel:
+                    rel = rel.split(" -> ", 1)[1].strip()
+                if not rel or _is_coding_sensitive(rel):
+                    continue
+                if code == "??":
+                    untracked_paths.append(rel)
+                    status_map[rel] = "untracked"
+                elif "D" in code:
+                    status_map[rel] = "deleted"
+                elif "A" in code:
+                    status_map[rel] = "added"
+                else:
+                    status_map[rel] = "modified"
+    except Exception:
+        pass
+
+    raw_diff = ""
+    try:
+        df = subprocess.run(
+            ["git", "diff", "HEAD"],
+            cwd=str(target_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        if df.returncode == 0 and df.stdout:
+            raw_diff = df.stdout[:180_000]
+    except Exception:
+        raw_diff = ""
+
+    untracked_chunks: List[str] = []
+    for rel in untracked_paths[:15]:
+        if any(seg in CODING_IGNORED_NAMES for seg in rel.split("/")):
+            continue
+        candidate = (target_root / rel).resolve()
+        if not _is_inside_project_root(target_root, candidate) or not candidate.is_file():
+            continue
+        try:
+            if candidate.stat().st_size > 128 * 1024:
+                continue
+            text = candidate.read_text(encoding="utf-8", errors="replace")
+            lines = text.splitlines()[:200]
+            body = "\n".join(f"+{line}" for line in lines)
+            untracked_chunks.append(
+                f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{max(1, len(lines))} @@\n{body}"
+            )
+        except Exception:
+            continue
+
+    combined_raw = "\n".join(part for part in (raw_diff.strip(), "\n".join(untracked_chunks).strip()) if part).strip()
+    files_summary: List[Dict[str, Any]] = []
+    if combined_raw:
+        current_path: Optional[str] = None
+        current_lines: List[str] = []
+        additions = 0
+        deletions = 0
+
+        def _flush_file() -> None:
+            if not current_path:
+                return
+            files_summary.append({
+                "path": current_path,
+                "status": status_map.get(current_path, "modified"),
+                "additions": additions,
+                "deletions": deletions,
+                "diff": "\n".join(current_lines),
+            })
+
+        for line in combined_raw.splitlines():
+            if line.startswith("diff --git "):
+                _flush_file()
+                parts = line.split(" b/", 1)
+                current_path = parts[1].strip() if len(parts) == 2 else None
+                current_lines = [line]
+                additions = 0
+                deletions = 0
+            elif current_path is not None:
+                current_lines.append(line)
+                if line.startswith("+") and not line.startswith("+++"):
+                    additions += 1
+                elif line.startswith("-") and not line.startswith("---"):
+                    deletions += 1
+        _flush_file()
+
+    return {
+        "ok": True,
+        "isGitRepo": True,
+        "branch": branch,
+        "files": files_summary,
+        "rawDiff": combined_raw,
+    }
+
+
 @app.post("/api/coding/worktree/create")
 def create_coding_worktree_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(payload, dict):

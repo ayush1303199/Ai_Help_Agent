@@ -390,8 +390,8 @@ function isBoilerplateNarration(item: CodingActivityMessage): boolean {
   const msg = String(item.message || '').trim();
   if (!msg) return true;
   if (/^\d+\.\s+(?:Identify|Read|Prepare|Inspect|Verify)\b/i.test(msg)) return true;
-  if (/^(?:Starting the Coding Agent task|Inspecting project evidence|Thinking|Understanding|Planning|Writing response\.{0,3}|Listed directory|Read\s+)/i.test(msg)) return true;
-  if (['reading', 'understanding', 'planning', 'writing'].includes(String(item.phase || '').toLowerCase())) return true;
+  if (/^(?:Starting the Coding Agent task|Inspecting project evidence|Thinking|Understanding|Planning|Writing response\.{0,3}|Compacted context to fit model window|Listed directory|Read\s+)/i.test(msg)) return true;
+  if (['reading', 'understanding', 'planning', 'writing', 'provider_failover'].includes(String(item.phase || '').toLowerCase())) return true;
   return false;
 }
 
@@ -617,6 +617,7 @@ interface CodingAgentWorkspaceProps {
   input: string;
   projectRoot: string | null;
   projectStatus?: string;
+  onOpenMcpSettings?: () => void;
   appliedPatchLog?: CodingPatchRecord[];
   executionSettings: CodingExecutionSettings;
   brokerStatus: 'unknown' | 'syncing' | 'ready' | 'unavailable' | 'unauthorized' | 'untrusted';
@@ -959,6 +960,7 @@ export function CodingAgentWorkspace({
   onCancelRunByProjectKey,
   onCopyMessages,
   copiedItem,
+  onOpenMcpSettings,
 }: CodingAgentWorkspaceProps) {
   const isTrustedDesktop = Boolean(window.electronAPI);
   const canSelectProject = isTrustedDesktop || (
@@ -1735,7 +1737,7 @@ export function CodingAgentWorkspace({
     return results.slice(0, 8);
   }, [activeMentionMatch, appliedPatchLog, directory, fileViewer.openTabs, indexedFileHints, path, proposal?.files, symbolHints]);
 
-  const mentionMenuOpen = Boolean(activeMentionMatch && mentionCandidates.length > 0);
+  const mentionMenuOpen = Boolean(activeMentionMatch);
 
   useEffect(() => {
     setActiveMentionIdx((prev) => {
@@ -2844,6 +2846,19 @@ export function CodingAgentWorkspace({
                               <span className={`min-w-0 truncate text-xs font-medium ${isActiveProject ? 'text-white font-semibold' : 'text-slate-300 group-hover:text-white'}`}>
                                 {project.name}
                               </span>
+                              {(() => {
+                                const nameKey = project.name.trim().toLowerCase();
+                                const isDup = effectiveProjects.filter((p) => p.name.trim().toLowerCase() === nameKey).length > 1;
+                                const parentDir = isDup ? (project.root.split(/[\\/]/).filter(Boolean).slice(-2, -1)[0] || '') : '';
+                                return parentDir ? (
+                                  <span
+                                    title={project.root}
+                                    className="shrink-0 rounded bg-slate-800/80 px-1 py-0.2 text-[9px] font-medium text-slate-400"
+                                  >
+                                    {parentDir}
+                                  </span>
+                                ) : null;
+                              })()}
                               {isProjectAttached && !isActiveProject && !isProjectRunning && !isProjectNeedsApproval && (
                                 <span
                                   title="Attached and ready in background"
@@ -2858,44 +2873,40 @@ export function CodingAgentWorkspace({
                                 <span
                                   role="status"
                                   aria-label={`Attaching ${project.name}`}
-                                  className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-sky-300"
+                                  title={`Attaching ${project.name}`}
+                                  className="inline-flex items-center px-1 py-0.5 text-sky-300"
                                 >
-                                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                                  <span>Attaching</span>
+                                  <Loader2 className="h-3 w-3 animate-spin" />
                                 </span>
                               ) : (
                                 <>
                                   {isProjectNeedsApproval && (
                                     <span
                                       role="status"
+                                      aria-label="Needs approval"
                                       title="Command or proposal awaiting approval"
-                                      className="inline-flex items-center gap-1 rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-amber-300"
+                                      className="inline-flex items-center px-1 py-0.5"
                                     >
-                                      <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
-                                      <span>Needs Approval</span>
+                                      <span className="h-2 w-2 rounded-full bg-amber-400 animate-pulse" />
                                     </span>
                                   )}
                                   {isProjectRunning && (
                                     <span
                                       role="status"
+                                      aria-label="AI task running"
                                       title="AI task running"
-                                      className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-300"
+                                      className="inline-flex items-center px-1 py-0.5 text-emerald-400"
                                     >
-                                      <Loader2 className="h-2.5 w-2.5 animate-spin text-emerald-400" />
-                                      <span>Running</span>
+                                      <Loader2 className="h-3 w-3 animate-spin" />
                                     </span>
                                   )}
                                   {isActiveProject && !isProjectRunning && !isProjectNeedsApproval && (
                                     <span
+                                      aria-label="Viewing workspace"
                                       title={brokerStatus === 'ready' ? 'Viewing & synchronized with trusted broker' : 'Currently viewing workspace'}
-                                      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] font-semibold ${
-                                        brokerStatus === 'ready'
-                                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                                          : 'border-sky-500/40 bg-sky-500/10 text-sky-300'
-                                      }`}
+                                      className="inline-flex items-center px-1 py-0.5"
                                     >
-                                      <span className={`h-1.5 w-1.5 rounded-full ${brokerStatus === 'ready' ? 'bg-emerald-400' : 'bg-sky-400'}`} />
-                                      <span>Viewing</span>
+                                      <span className={`h-2 w-2 rounded-full ${brokerStatus === 'ready' ? 'bg-emerald-400' : 'bg-sky-400'}`} />
                                     </span>
                                   )}
                                 </>
@@ -3367,7 +3378,7 @@ export function CodingAgentWorkspace({
                               type="button"
                               onClick={() => onRequestDeleteConversation(conversation.id)}
                               disabled={busy || streaming}
-                              className="shrink-0 rounded px-2 py-1 text-[11px] text-rose-300 opacity-80 hover:bg-rose-500/10 hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 disabled:opacity-40"
+                              className="shrink-0 rounded px-2 py-1 text-[11px] text-rose-300 opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100 transition-opacity hover:bg-rose-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 disabled:opacity-40"
                               aria-label="Delete Coding conversation"
                             >
                               Delete
@@ -3759,7 +3770,13 @@ export function CodingAgentWorkspace({
 
       <div ref={chatScrollRef} onScroll={handleChatScroll} className="flex-1 overflow-y-auto px-4 py-4">
         <div className="mx-auto w-full max-w-3xl space-y-6">
-        {messages.length === 0 && <p className="rounded-[var(--radius-md)] border border-dashed border-[var(--color-border)] p-5 text-center text-sm text-[var(--color-muted)]">Describe a coding task and name its project.</p>}
+        {messages.length === 0 && (
+          <p className="rounded-[var(--radius-md)] border border-dashed border-[var(--color-border)] p-5 text-center text-sm text-[var(--color-muted)]">
+            {projectRoot || projectStatus === 'PROJECT_ATTACHED'
+              ? `Ask a question or describe a coding task in ${projectRoot ? (projectRoot.split(/[\\/]/).filter(Boolean).pop() || 'this project') : 'this project'}.`
+              : 'Describe a coding task and name its project.'}
+          </p>
+        )}
         {hiddenMessageCount > 0 && (
           <button type="button" onClick={() => setShowAllMessages(true)} className="mx-auto block rounded-md border border-slate-700 px-3 py-1.5 text-xs text-sky-300 hover:border-sky-500/50">
             Show {hiddenMessageCount} older messages
@@ -3996,7 +4013,13 @@ export function CodingAgentWorkspace({
       )}
       {proposal && <article className="rounded-xl border border-sky-500/20 bg-slate-950/60 p-4">
         <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-500">Coding Agent</p>
-        <p className="mb-3 text-sm leading-relaxed text-slate-100">Here is the proposed change for review. Nothing is written until you approve it.</p>
+        <p className="mb-3 text-sm leading-relaxed text-slate-100">
+          {proposal.state === 'completed' || proposal.state === 'applied'
+            ? 'Applied to workspace.'
+            : proposal.state === 'undone' || proposal.state === 'reverted'
+              ? 'Reverted workspace changes.'
+              : 'Here is the proposed change for review. Nothing is written until you approve it.'}
+        </p>
         {proposal.handoffPlan && <section role="status" className="mb-3 rounded-md border border-amber-500/30 bg-amber-500/5 p-2 text-[11px] text-amber-100">
           <p className="font-semibold">Request plan remains handed off; this proposal's approval and verification do not complete its work items.</p>
           <ol className="mt-1 list-inside list-decimal">
@@ -4400,36 +4423,42 @@ export function CodingAgentWorkspace({
             <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
               Files &amp; Symbols · Tab or Enter to insert
             </div>
-            {mentionCandidates.map((candidate, idx) => {
-              const isActive = idx === activeMentionIdx;
-              return (
-                <button
-                  key={candidate.id}
-                  type="button"
-                  role="option"
-                  aria-selected={isActive}
-                  onMouseDown={(event) => {
-                    event.preventDefault();
-                    applyMentionCandidate(candidate);
-                  }}
-                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
-                    isActive ? 'bg-sky-500/20 text-sky-100' : 'text-slate-200 hover:bg-slate-800/80'
-                  }`}
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <span className="text-[11px] shrink-0">
-                      {candidate.kind === 'symbol' ? 'ƒ' : '📄'}
+            {mentionCandidates.length === 0 ? (
+              <div className="px-2.5 py-2 text-xs text-slate-500">
+                No matching files or symbols
+              </div>
+            ) : (
+              mentionCandidates.map((candidate, idx) => {
+                const isActive = idx === activeMentionIdx;
+                return (
+                  <button
+                    key={candidate.id}
+                    type="button"
+                    role="option"
+                    aria-selected={isActive}
+                    onMouseDown={(event) => {
+                      event.preventDefault();
+                      applyMentionCandidate(candidate);
+                    }}
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                      isActive ? 'bg-sky-500/20 text-sky-100' : 'text-slate-200 hover:bg-slate-800/80'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <span className="text-[11px] shrink-0">
+                        {candidate.kind === 'symbol' ? 'ƒ' : '📄'}
+                      </span>
+                      <span className="font-mono truncate">{candidate.label}</span>
                     </span>
-                    <span className="font-mono truncate">{candidate.label}</span>
-                  </span>
-                  {candidate.detail && (
-                    <span className="text-[10px] text-slate-400 shrink-0 truncate max-w-[45%]">
-                      {candidate.detail}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
+                    {candidate.detail && (
+                      <span className="text-[10px] text-slate-400 shrink-0 truncate max-w-[45%]">
+                        {candidate.detail}
+                      </span>
+                    )}
+                  </button>
+                );
+              })
+            )}
           </div>
         )}
         <textarea
@@ -4549,6 +4578,7 @@ export function CodingAgentWorkspace({
           >
             <button
               type="button"
+              aria-pressed={executionMode === 'local'}
               disabled={busy || streaming || Boolean(worktreePath)}
               onClick={() => onSetExecutionMode('local')}
               className={`rounded px-2 py-1 font-medium transition-colors ${
@@ -4561,6 +4591,7 @@ export function CodingAgentWorkspace({
             </button>
             <button
               type="button"
+              aria-pressed={executionMode === 'worktree'}
               disabled={!isGitRepo || busy || streaming || Boolean(worktreePath)}
               title={isGitRepo ? 'Run this conversation in an isolated Git worktree' : 'Requires a Git repository'}
               onClick={() => onSetExecutionMode('worktree')}
@@ -4613,6 +4644,8 @@ export function CodingAgentWorkspace({
           <WorkspaceDock
             activeTab={workspaceLayout.activeTab}
             onSelectTab={workspaceLayout.setActiveTab}
+            onOpenMcpSettings={onOpenMcpSettings}
+            activeTaskCount={inboxTasks.length}
             terminalTabs={terminalSessions}
             activeTerminalId={activeTerminalId}
             onSelectTerminal={(id) => setActiveTerminalId(id)}

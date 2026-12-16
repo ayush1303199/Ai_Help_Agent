@@ -1,6 +1,7 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import type { WorkspaceDockTab } from './workspaceTypes';
 import { WorkspaceBrowserPanel } from '../browser/WorkspaceBrowserPanel';
+import { runtimeConfig } from '../../../../config/runtimeConfig';
 
 export interface TerminalTabInfo {
   id: string;
@@ -40,6 +41,7 @@ export interface WorkspaceDockProps {
   reviewSummary?: { filesCount: number; totalAdditions: number; totalDeletions: number } | null;
   modifiedFiles?: Array<{ path: string; additions: number; deletions: number }>;
   onOpenModifiedFile?: (filePath: string) => void;
+  onOpenMcpSettings?: () => void;
 }
 
 const DEFAULT_RECENT_TASKS = [
@@ -75,18 +77,101 @@ export function WorkspaceDock({
   browserContent,
   previewContent,
   previewUrl,
-  activeTaskCount = 50,
+  activeTaskCount = 0,
   recentTasks = DEFAULT_RECENT_TASKS,
   artifactCount = 0,
   memoryCount = 0,
   reviewSummary = null,
   modifiedFiles = [],
   onOpenModifiedFile,
+  onOpenMcpSettings,
 }: WorkspaceDockProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [pendingBrowserUrl, setPendingBrowserUrl] = useState<string | null>(null);
   const [currentBrowserUrl, setCurrentBrowserUrl] = useState('https://www.google.com');
   const [currentBrowserTitle, setCurrentBrowserTitle] = useState('Google');
+  const [sideQuestionOpen, setSideQuestionOpen] = useState(false);
+  const [sideQuestionInput, setSideQuestionInput] = useState('');
+  const [sideQuestionAnswer, setSideQuestionAnswer] = useState('');
+  const [sideQuestionBusy, setSideQuestionBusy] = useState(false);
+  const [sideQuestionError, setSideQuestionError] = useState<string | null>(null);
+  const sideSocketRef = useRef<WebSocket | null>(null);
+
+  const closeSideSocket = useCallback(() => {
+    const sock = sideSocketRef.current;
+    sideSocketRef.current = null;
+    if (sock && (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING)) {
+      try {
+        sock.close();
+      } catch {
+        // ignore close failures
+      }
+    }
+  }, []);
+
+  const submitSideQuestion = useCallback(() => {
+    const question = sideQuestionInput.trim();
+    if (!question || sideQuestionBusy) return;
+    closeSideSocket();
+    setSideQuestionBusy(true);
+    setSideQuestionAnswer('');
+    setSideQuestionError(null);
+    const requestId = typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `side-${Date.now()}`;
+    const generalWsUrl = `${runtimeConfig.wsUrl.replace(/\/+$/, '')}/general`;
+    try {
+      const socket = new WebSocket(generalWsUrl);
+      sideSocketRef.current = socket;
+      socket.onopen = () => {
+        socket.send(JSON.stringify({
+          type: 'chat',
+          mode: 'general',
+          general: true,
+          requestId,
+          messages: [
+            {
+              role: 'system',
+              content: 'Answer concisely and directly as a quick side-question helper without modifying project files.',
+            },
+            { role: 'user', content: question },
+          ],
+        }));
+      };
+      socket.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(String(event.data || '{}')) as Record<string, unknown>;
+          if (msg.type === 'chunk' && typeof msg.delta === 'string') {
+            setSideQuestionAnswer((prev) => prev + msg.delta);
+          } else if (msg.type === 'done') {
+            if (typeof msg.content === 'string' && msg.content.trim()) {
+              setSideQuestionAnswer(msg.content);
+            }
+            setSideQuestionBusy(false);
+            closeSideSocket();
+          } else if (msg.type === 'error') {
+            setSideQuestionError(typeof msg.message === 'string' ? msg.message : 'Side question failed.');
+            setSideQuestionBusy(false);
+            closeSideSocket();
+          }
+        } catch {
+          // ignore malformed frame
+        }
+      };
+      socket.onerror = () => {
+        setSideQuestionError('Could not connect to side-question service.');
+        setSideQuestionBusy(false);
+        closeSideSocket();
+      };
+      socket.onclose = () => {
+        setSideQuestionBusy(false);
+        if (sideSocketRef.current === socket) sideSocketRef.current = null;
+      };
+    } catch (err) {
+      setSideQuestionError(err instanceof Error ? err.message : 'Failed to send side question.');
+      setSideQuestionBusy(false);
+    }
+  }, [closeSideSocket, sideQuestionBusy, sideQuestionInput]);
   const handleBrowserUrlChange = useCallback((newUrl: string, title?: string) => {
     setCurrentBrowserUrl(newUrl);
     setPendingBrowserUrl(null);
@@ -97,12 +182,29 @@ export function WorkspaceDock({
     return null;
   }
 
+  const normalizedDockQuery = searchQuery.trim().toLowerCase();
+  const matchesDockTool = (label: string, keywords = '') => (
+    !normalizedDockQuery || `${label} ${keywords}`.toLowerCase().includes(normalizedDockQuery)
+  );
+  const anyDockToolMatches = !normalizedDockQuery || [
+    'review diff git changes',
+    'artifacts plan walkthrough',
+    'memory project notes',
+    'files explorer editor',
+    'terminal shell console',
+    'problems diagnostics lint',
+    'browser web search',
+    'browser preview localhost',
+    'side question quick ask',
+    'plugins mcp servers',
+  ].some((entry) => entry.includes(normalizedDockQuery));
+
   return (
     <aside
       aria-label="Workspace Dock"
-      style={{ width: isExpanded ? '100%' : `${width}px` }}
-      className={`relative flex max-w-full flex-col border-l border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-text)] shrink-0 select-text h-full max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:shadow-2xl ${
-        isExpanded ? 'w-full' : ''
+      style={isExpanded ? undefined : { width: `${width}px` }}
+      className={`relative flex max-w-full flex-col border-l border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-text)] select-text h-full overflow-hidden max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:shadow-2xl ${
+        isExpanded ? 'flex-1 min-w-0' : 'shrink-0'
       }`}
     >
       {/* Resizer handle */}
@@ -264,7 +366,11 @@ export function WorkspaceDock({
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              setPendingBrowserUrl(searchQuery.trim() || null);
+              const raw = searchQuery.trim();
+              const normalizedUrl = /^localhost(:\d+)?(\/.*)?$/i.test(raw)
+                ? `http://${raw}`
+                : raw;
+              setPendingBrowserUrl(normalizedUrl || null);
               setSearchQuery('');
               onSelectTab('browser');
             }}
@@ -275,13 +381,14 @@ export function WorkspaceDock({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search or enter a URL"
+              placeholder="Filter tools or enter a URL"
               className="w-full rounded-2xl border border-slate-800 bg-[#161922] pl-9 pr-4 py-2 text-xs text-slate-200 placeholder:text-slate-500 outline-none focus:border-sky-500/60 shadow-inner"
             />
           </form>
 
           {/* Overview Quick-Jump Sections */}
           <div className="space-y-1">
+            {matchesDockTool('Review', 'diff git changes') && (
             <button
               type="button"
               onClick={() => onSelectTab('review')}
@@ -296,7 +403,9 @@ export function WorkspaceDock({
                 </span>
               )}
             </button>
+            )}
 
+            {matchesDockTool('Artifacts', 'plan walkthrough') && (
             <button
               type="button"
               onClick={() => onSelectTab('artifacts')}
@@ -310,7 +419,9 @@ export function WorkspaceDock({
                 </span>
               )}
             </button>
+            )}
 
+            {matchesDockTool('Memory', 'project notes') && (
             <button
               type="button"
               data-testid="overview-memory-button"
@@ -325,7 +436,9 @@ export function WorkspaceDock({
                 </span>
               )}
             </button>
+            )}
 
+            {matchesDockTool('Files', 'explorer editor') && (
             <button
               type="button"
               onClick={() => onSelectTab('explorer')}
@@ -334,7 +447,9 @@ export function WorkspaceDock({
               <span className="text-sm opacity-80 group-hover:opacity-100">📁</span>
               <span className="flex-1">Files</span>
             </button>
+            )}
 
+            {matchesDockTool('Terminal', 'shell console') && (
             <button
               type="button"
               onClick={() => onSelectTab('terminal')}
@@ -343,8 +458,9 @@ export function WorkspaceDock({
               <span className="text-sm opacity-80 group-hover:opacity-100">💻</span>
               <span className="flex-1">Terminal</span>
             </button>
+            )}
 
-            {modifiedFiles.length > 0 && (
+            {!normalizedDockQuery && modifiedFiles.length > 0 && (
               <div className="mt-2 rounded-xl border border-slate-800/80 bg-[#12161f] p-2">
                 <p className="mb-1 px-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                   Modified Files ({modifiedFiles.length})
@@ -371,6 +487,7 @@ export function WorkspaceDock({
               </div>
             )}
 
+            {matchesDockTool('Problems', 'diagnostics lint') && (
             <button
               type="button"
               onClick={() => onSelectTab('problems')}
@@ -379,7 +496,9 @@ export function WorkspaceDock({
               <span className="text-sm opacity-80 group-hover:opacity-100">⚠️</span>
               <span className="flex-1">Problems</span>
             </button>
+            )}
 
+            {matchesDockTool('Browser', 'web search') && (
             <button
               type="button"
               onClick={() => onSelectTab('browser')}
@@ -388,7 +507,9 @@ export function WorkspaceDock({
               <span className="text-sm opacity-80 group-hover:opacity-100">🌐</span>
               <span className="flex-1">Browser</span>
             </button>
+            )}
 
+            {matchesDockTool('Browser Preview', 'localhost') && (
             <button
               type="button"
               onClick={() => onSelectTab('preview')}
@@ -398,22 +519,96 @@ export function WorkspaceDock({
               <span className="flex-1">{previewUrl ? 'Open Preview' : 'Browser Preview'}</span>
               {previewUrl && <span className="max-w-40 truncate font-mono text-[10px] text-emerald-300">{previewUrl}</span>}
             </button>
+            )}
 
+            {matchesDockTool('Side Question', 'quick ask') && (
             <button
               type="button"
               onClick={() => {
-                const inputEl = document.querySelector('textarea');
-                if (inputEl) inputEl.focus();
+                setSideQuestionOpen((prev) => {
+                  const next = !prev;
+                  if (!next) {
+                    closeSideSocket();
+                    setSideQuestionBusy(false);
+                  }
+                  return next;
+                });
               }}
-              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300 transition-colors text-left group"
+              aria-expanded={sideQuestionOpen}
+              className={`w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium transition-colors text-left group ${
+                sideQuestionOpen
+                  ? 'bg-[#1a1e27] text-sky-300'
+                  : 'text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300'
+              }`}
             >
               <span className="text-sm opacity-80 group-hover:opacity-100">💬</span>
               <span className="flex-1">Side Question</span>
             </button>
+            )}
 
+            {sideQuestionOpen && (
+              <div
+                data-testid="dock-side-question-panel"
+                className="mx-1 rounded-xl border border-slate-700/80 bg-[#141821] p-2.5 space-y-2"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-medium text-slate-300">Quick Side Question</span>
+                  <button
+                    type="button"
+                    aria-label="Close side question"
+                    onClick={() => {
+                      closeSideSocket();
+                      setSideQuestionBusy(false);
+                      setSideQuestionOpen(false);
+                    }}
+                    className="rounded px-1 text-xs text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                  >
+                    ✕
+                  </button>
+                </div>
+                <form
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    submitSideQuestion();
+                  }}
+                  className="flex items-center gap-1.5"
+                >
+                  <input
+                    type="text"
+                    value={sideQuestionInput}
+                    onChange={(event) => setSideQuestionInput(event.target.value)}
+                    placeholder="Ask a quick question..."
+                    className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-[#0d1017] px-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 outline-none focus:border-sky-500/70"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!sideQuestionInput.trim() || sideQuestionBusy}
+                    className="shrink-0 rounded-lg bg-sky-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-sky-500 disabled:opacity-40"
+                  >
+                    {sideQuestionBusy ? '...' : 'Ask'}
+                  </button>
+                </form>
+                {sideQuestionError && (
+                  <p className="text-[11px] text-rose-300">{sideQuestionError}</p>
+                )}
+                {(sideQuestionAnswer || sideQuestionBusy) && (
+                  <div className="max-h-40 overflow-y-auto rounded-lg border border-slate-800 bg-[#0c0f16] p-2 text-[11px] leading-relaxed text-slate-200 whitespace-pre-wrap">
+                    {sideQuestionAnswer || 'Thinking...'}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {matchesDockTool('Plugins', 'mcp servers') && (
             <button
               type="button"
-              onClick={() => onSelectTab('history')}
+              onClick={() => {
+                if (onOpenMcpSettings) {
+                  onOpenMcpSettings();
+                } else {
+                  onSelectTab('history');
+                }
+              }}
               className="w-full flex items-center justify-between rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300 transition-colors text-left group"
             >
               <div className="flex items-center gap-3.5">
@@ -422,6 +617,13 @@ export function WorkspaceDock({
               </div>
               <span className="text-slate-600 text-[11px] group-hover:text-slate-400">›</span>
             </button>
+            )}
+
+            {!anyDockToolMatches && (
+              <div className="rounded-xl border border-dashed border-slate-800 px-3 py-3 text-center text-[11px] text-slate-400">
+                No matching tools. Press <span className="font-mono text-sky-300">Enter</span> to open or search in Browser.
+              </div>
+            )}
           </div>
 
           {/* Background Tasks Section (Exact layout from Antigravity Image 1) */}

@@ -8,6 +8,8 @@
 
 import type { DeveloperDiffFile } from '../../codingDiff';
 import { parseUnifiedDiff } from '../../codingDiff';
+import { runtimeConfig } from '../../../../config/runtimeConfig';
+import { codingFetch } from '../../codingTransport';
 
 export interface GitInspectionResult {
   source: 'git' | 'proposal' | 'empty' | 'blocked';
@@ -18,6 +20,7 @@ export interface GitInspectionResult {
     totalDeletions: number;
     filesCount: number;
   };
+  isGitRepo?: boolean;
   error?: string | null;
   statusMessage?: string;
   projectRoot?: string | null;
@@ -27,6 +30,7 @@ export interface GitInspectionResult {
 export interface GitServiceOptions {
   scope?: 'uncommitted' | 'staged';
   projectRoot?: string | null;
+  worktreePath?: string | null;
   proposal?: {
     files?: DeveloperDiffFile[];
     raw?: string;
@@ -80,14 +84,16 @@ export async function inspectWorkspaceDiff(options: GitServiceOptions = {}): Pro
     };
   }
 
-  // 1. Attempt Git Inspection through Electron IPC
+  // 1. Attempt Git Inspection through Electron IPC or Backend HTTP (browser mode)
   let gitInspectionSucceeded = false;
+  let detectedIsGitRepo: boolean | undefined = undefined;
   if (hasProjectRoot) {
     try {
       if (typeof window !== 'undefined' && window.electronAPI?.inspectDeveloperGit) {
         const res = await window.electronAPI.inspectDeveloperGit('diff');
         if (res && typeof res.stdout === 'string') {
           gitInspectionSucceeded = true;
+          detectedIsGitRepo = true;
           if (res.stdout.trim().length > 0) {
             rawDiff = res.stdout;
             source = 'git';
@@ -95,6 +101,32 @@ export async function inspectWorkspaceDiff(options: GitServiceOptions = {}): Pro
           } else {
             source = 'empty';
             statusMessage = 'Working tree clean (no uncommitted Git changes)';
+          }
+        }
+      } else {
+        const params = new URLSearchParams({ projectRoot: String(options.projectRoot) });
+        if (options.worktreePath) params.set('worktreePath', options.worktreePath);
+        const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git-diff?${params.toString()}`);
+        if (res.ok) {
+          const data = (await res.json()) as {
+            ok?: boolean;
+            isGitRepo?: boolean;
+            rawDiff?: string;
+          };
+          if (data && data.ok) {
+            gitInspectionSucceeded = true;
+            detectedIsGitRepo = Boolean(data.isGitRepo);
+            if (!data.isGitRepo) {
+              source = 'empty';
+              statusMessage = 'This workspace folder is not a Git repository.';
+            } else if (typeof data.rawDiff === 'string' && data.rawDiff.trim().length > 0) {
+              rawDiff = data.rawDiff;
+              source = 'git';
+              statusMessage = 'Actual Git working tree diff';
+            } else {
+              source = 'empty';
+              statusMessage = 'Working tree clean (no uncommitted Git changes)';
+            }
           }
         }
       }
@@ -150,6 +182,7 @@ export async function inspectWorkspaceDiff(options: GitServiceOptions = {}): Pro
       totalDeletions,
       filesCount: files.length,
     },
+    isGitRepo: detectedIsGitRepo,
     error,
     statusMessage,
     projectRoot: options.projectRoot || null,

@@ -175,7 +175,8 @@ export function CodingAgentInbox({
                             </span>
                           )}
                         </div>
-                        {task.latestActivityLabel && (
+                        {task.latestActivityLabel &&
+                          task.latestActivityLabel.trim().toLowerCase() !== pill.label.trim().toLowerCase() && (
                           <p className="truncate text-[11px] text-slate-400">
                             {task.latestActivityLabel}
                           </p>
