@@ -523,7 +523,7 @@ export function WorkspaceReviewDiffPanel({
           onSubmit={async (event) => {
             event.preventDefault();
             const clean = commitMessage.trim();
-            if (!clean || commitBusy || !projectRoot) return;
+            if (!clean || commitBusy || !projectRoot || !effectiveIsGitRepo || changedFiles.length === 0) return;
             setCommitBusy(true);
             setCommitNotice(null);
             try {
@@ -561,16 +561,17 @@ export function WorkspaceReviewDiffPanel({
             type="text"
             value={commitMessage}
             onChange={(event) => setCommitMessage(event.target.value)}
-            placeholder="Commit message (e.g. feat(ui): add ...)"
-            disabled={commitBusy || generatingCommitMsg}
-            className="flex-1 min-w-[180px] rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-500"
+            placeholder={changedFiles.length === 0 ? 'Working tree clean — no changes to commit' : 'Commit message (e.g. feat(ui): add ...)'}
+            disabled={commitBusy || generatingCommitMsg || changedFiles.length === 0}
+            className="flex-1 min-w-[180px] rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-500 disabled:opacity-50"
           />
           <button
             type="button"
             data-testid="review-git-generate-btn"
-            disabled={commitBusy || generatingCommitMsg}
+            disabled={!effectiveIsGitRepo || commitBusy || generatingCommitMsg || changedFiles.length === 0}
+            title={changedFiles.length === 0 ? 'No uncommitted changes to commit' : 'Generate commit message from working tree diff'}
             onClick={async () => {
-              if (!projectRoot) return;
+              if (!projectRoot || changedFiles.length === 0) return;
               setGeneratingCommitMsg(true);
               setCommitNotice(null);
               try {
@@ -600,7 +601,8 @@ export function WorkspaceReviewDiffPanel({
           <button
             type="submit"
             data-testid="review-git-commit-btn"
-            disabled={!commitMessage.trim() || commitBusy}
+            disabled={!effectiveIsGitRepo || !commitMessage.trim() || commitBusy || changedFiles.length === 0}
+            title={changedFiles.length === 0 ? 'No uncommitted changes to commit' : 'Stage and commit working tree changes'}
             className="rounded bg-emerald-600 px-2.5 py-1 text-[10px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
           >
             {commitBusy ? 'Committing…' : 'Commit'}

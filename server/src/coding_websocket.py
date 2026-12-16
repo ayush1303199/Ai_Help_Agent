@@ -8811,8 +8811,19 @@ def _activity_event_payload(
                     for u in detected_urls
                     if isinstance(u, str) and re.match(r"^https?://(?:localhost|127\.0\.0\.1)(?::\d+)?(?:/.*)?$", u.strip(), re.I)
                 ][:8]
-            executed = data.get("executed") is True
-            exit_code = data.get("exitCode")
+            results_list = data.get("results") if isinstance(data.get("results"), list) else []
+            last_cmd_res = results_list[-1] if results_list and isinstance(results_list[-1], dict) else {}
+            executed = data.get("executed") is True or len(results_list) > 0
+            raw_exit = data.get("exitCode")
+            exit_code = (
+                raw_exit
+                if isinstance(raw_exit, int) and not isinstance(raw_exit, bool)
+                else (
+                    last_cmd_res.get("exitCode")
+                    if isinstance(last_cmd_res.get("exitCode"), int) and not isinstance(last_cmd_res.get("exitCode"), bool)
+                    else None
+                )
+            )
             if executed and isinstance(exit_code, int) and not isinstance(exit_code, bool):
                 safe_result["exitCode"] = exit_code
             if status == "SKIPPED" or data.get("skipped") is True:
@@ -15016,10 +15027,27 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                 for p_num in src_obj["listeningPorts"]:
                                     if isinstance(p_num, int) and 1 <= p_num <= 65535:
                                         candidate_urls.append(f"http://localhost:{p_num}")
+                            for p_field in ("port", "listeningPort"):
+                                p_val = src_obj.get(p_field)
+                                if isinstance(p_val, int) and not isinstance(p_val, bool) and 1 <= p_val <= 65535:
+                                    candidate_urls.append(f"http://localhost:{p_val}")
+                            probe_obj = src_obj.get("probe")
+                            if isinstance(probe_obj, dict):
+                                if isinstance(probe_obj.get("url"), str) and probe_obj["url"].strip():
+                                    candidate_urls.append(probe_obj["url"].strip())
+                                probe_port = probe_obj.get("port")
+                                if isinstance(probe_port, int) and not isinstance(probe_port, bool) and 1 <= probe_port <= 65535:
+                                    candidate_urls.append(f"http://localhost:{probe_port}")
                         combined_text = "\n".join(raw_chunks)
                         ansi_clean = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", combined_text)
-                        lines = [ln.rstrip() for ln in ansi_clean.splitlines() if ln.strip()]
-                        output_preview = "\n".join(lines[:12])[:800]
+                        dedup_lines: List[str] = []
+                        for raw_ln in ansi_clean.splitlines():
+                            clean_ln = raw_ln.rstrip()
+                            if not clean_ln.strip():
+                                continue
+                            if not dedup_lines or clean_ln != dedup_lines[-1]:
+                                dedup_lines.append(clean_ln)
+                        output_preview = "\n".join(dedup_lines[:12])[:800]
                         for m in re.finditer(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::\]|::)(?::(\d+))?(/[^\s\"'<>]*)?", ansi_clean, re.I):
                             port_part = f":{m.group(1)}" if m.group(1) else ""
                             path_part = m.group(2) or ""

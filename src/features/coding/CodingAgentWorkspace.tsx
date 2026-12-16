@@ -319,22 +319,31 @@ function CodingActivityEntry({
               exit {result.exitCode}
             </span>
           )}
-          {item.status !== 'COMPLETED' && (
-            <span
-              className={`text-[10px] font-medium ${
-                item.status === 'FAILED'
-                  ? 'text-rose-400'
-                  : item.status === 'BLOCKED'
-                    ? 'text-amber-300'
-                    : isRunning
-                      ? 'text-sky-300'
-                      : 'text-slate-500'
-              }`}
-              aria-label={status.label}
-            >
-              {status.label}
-            </span>
-          )}
+          {item.status !== 'COMPLETED' && (() => {
+            const isZeroExitCommand = ['execute_workspace_commands', 'run_verification', 'terminal.run_command'].includes(item.action.tool)
+              && item.status !== 'STARTED'
+              && item.status !== 'FAILED'
+              && (result?.exitCode === 0 || Boolean(result?.detectedUrls?.length));
+            const effectiveLabel = isZeroExitCommand ? 'Passed' : status.label;
+            return (
+              <span
+                className={`text-[10px] font-medium ${
+                  isZeroExitCommand
+                    ? 'text-emerald-400'
+                    : item.status === 'FAILED'
+                      ? 'text-rose-400'
+                      : item.status === 'BLOCKED'
+                        ? 'text-amber-300'
+                        : isRunning
+                          ? 'text-sky-300'
+                          : 'text-slate-500'
+                }`}
+                aria-label={effectiveLabel}
+              >
+                {effectiveLabel}
+              </span>
+            );
+          })()}
         </div>
       </div>
       {item.status !== 'SKIPPED' && item.error?.message && (
@@ -391,7 +400,7 @@ function isBoilerplateNarration(item: CodingActivityMessage): boolean {
   if (!msg) return true;
   if (/^\d+\.\s+(?:Identify|Read|Prepare|Inspect|Verify)\b/i.test(msg)) return true;
   if (/^(?:Starting the Coding Agent task|Inspecting project evidence|Thinking|Understanding|Planning|Writing response\.{0,3}|Compacted context to fit model window|Listed directory|Read\s+)/i.test(msg)) return true;
-  if (['reading', 'understanding', 'planning', 'writing', 'provider_failover'].includes(String(item.phase || '').toLowerCase())) return true;
+  if (['reading', 'understanding', 'planning', 'writing', 'provider_failover', 'launch_verified'].includes(String(item.phase || '').toLowerCase())) return true;
   return false;
 }
 
@@ -2840,10 +2849,10 @@ export function CodingAgentWorkspace({
                                   ? project.root
                                   : 'Not authorized by the desktop app. Open it in the desktop app.'
                               }
-                              className="flex min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                              className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                             >
                               <Folder className={`h-3.5 w-3.5 shrink-0 ${isActiveProject ? 'text-sky-400' : 'text-[var(--color-muted)] group-hover:text-sky-300'}`} />
-                              <span className={`min-w-0 truncate text-xs font-medium ${isActiveProject ? 'text-white font-semibold' : 'text-slate-300 group-hover:text-white'}`}>
+                              <span className={`min-w-0 flex-1 truncate text-xs font-medium ${isActiveProject ? 'text-white font-semibold' : 'text-slate-300 group-hover:text-white'}`}>
                                 {project.name}
                               </span>
                               {(() => {
@@ -2853,7 +2862,7 @@ export function CodingAgentWorkspace({
                                 return parentDir ? (
                                   <span
                                     title={project.root}
-                                    className="shrink-0 rounded bg-slate-800/80 px-1 py-0.2 text-[9px] font-medium text-slate-400"
+                                    className="shrink-0 rounded bg-slate-800/80 px-1 py-0 text-[9px] font-medium text-slate-400"
                                   >
                                     {parentDir}
                                   </span>
@@ -2912,7 +2921,7 @@ export function CodingAgentWorkspace({
                                 </>
                               )}
                               {!projectFilterQuery.trim() && effectiveProjects.length > 1 && (
-                                <div className="flex items-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                                <div className="hidden items-center group-hover:flex group-focus-within:flex">
                                   <button
                                     type="button"
                                     aria-label={`Move ${project.name} up`}
