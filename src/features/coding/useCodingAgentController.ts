@@ -20,6 +20,10 @@ import {
   type CodingActivity,
   type AgentTerminalEntry,
   type AgentTerminalEvent,
+  type BrowserApprovalDecision,
+  type BrowserApprovalRequestEvent,
+  type BrowserSubagentFrameEvent,
+  type BrowserSubagentStatusEvent,
   type CodingDiffPreviewEvent,
   type CodingProviderRecovery,
   type TeamworkEventPayload,
@@ -592,6 +596,9 @@ interface ProjectRunEntry {
     updatedAt: number;
   } | null;
   pendingPermissionPrompt: PendingPermissionPromptState | null;
+  browserSubagentStatus: BrowserSubagentStatusEvent | null;
+  browserSubagentFrame: BrowserSubagentFrameEvent | null;
+  pendingBrowserApproval: BrowserApprovalRequestEvent | null;
   clarificationAction: ClarificationActionState | null;
   teamworkState: TeamworkRunUiState | null;
   providerRecovery: CodingProviderRecovery | null;
@@ -643,6 +650,9 @@ function createEmptyRunEntry(
     proposal: null,
     streamingDiffPreview: null,
     pendingPermissionPrompt: null,
+    browserSubagentStatus: null,
+    browserSubagentFrame: null,
+    pendingBrowserApproval: null,
     clarificationAction: null,
     teamworkState: null,
     providerRecovery: null,
@@ -2515,6 +2525,25 @@ export function useCodingAgentController({
           }));
         },
         onAgentTerminalEvent: (evt) => applyAgentTerminalEvent(runKey, currentProjectRoot, evt),
+        onBrowserSubagentStatus: (evt) => {
+          updateTargetRun((curr) => ({
+            ...curr,
+            browserSubagentStatus: evt,
+            pendingBrowserApproval: evt.phase === 'blocked' ? curr.pendingBrowserApproval : null,
+          }));
+        },
+        onBrowserSubagentFrame: (evt) => {
+          updateTargetRun((curr) => ({
+            ...curr,
+            browserSubagentFrame: evt,
+          }));
+        },
+        onBrowserApprovalRequest: (evt) => {
+          updateTargetRun((curr) => ({
+            ...curr,
+            pendingBrowserApproval: evt,
+          }));
+        },
         onPermissionApprovalRequired: (prompt) => requestPermissionApproval(prompt, runKey),
         onWorkspaceCommandExecution: async (
           commands: string[],
@@ -5435,6 +5464,30 @@ export function useCodingAgentController({
     }
   }, [restoreHistory, switchProject]);
 
+  const respondToBrowserApproval = useCallback((decision: BrowserApprovalDecision, note?: string) => {
+    const key = focusedRunKeyRef.current;
+    const pending = runsByProjectRef.current[key]?.pendingBrowserApproval;
+    if (!pending) return;
+    transportRef.current?.sendBrowserApprovalResponse(pending.approvalId, decision, note);
+    updateRun(key, (curr) => ({
+      ...curr,
+      pendingBrowserApproval: null,
+    }));
+  }, [updateRun]);
+
+  const stopActiveBrowserSubagent = useCallback(async (runId?: string) => {
+    const key = focusedRunKeyRef.current;
+    const targetRunId = runId || runsByProjectRef.current[key]?.browserSubagentStatus?.runId;
+    await transportRef.current?.stopBrowserSubagent(targetRunId);
+    updateRun(key, (curr) => ({
+      ...curr,
+      pendingBrowserApproval: null,
+      browserSubagentStatus: curr.browserSubagentStatus
+        ? { ...curr.browserSubagentStatus, phase: 'stopped', label: 'Stopped by user.' }
+        : null,
+    }));
+  }, [updateRun]);
+
   return {
     workspace: {
       messages, input, projectRoot, projectStatus: projectLifecycleState, projectCandidates,
@@ -5457,6 +5510,11 @@ export function useCodingAgentController({
           }
         : null,
       onRespondPermissionPrompt: respondToPermissionPrompt,
+      browserSubagentStatus: activeRun.browserSubagentStatus,
+      browserSubagentFrame: activeRun.browserSubagentFrame,
+      pendingBrowserApproval: activeRun.pendingBrowserApproval,
+      onRespondBrowserApproval: respondToBrowserApproval,
+      onStopBrowserSubagent: stopActiveBrowserSubagent,
       executionSettings, brokerStatus,
       onExecutionSettingsChange: updateExecutionSettings,
       onSynchronizeBroker: () => void synchronizeBrokerProject(),

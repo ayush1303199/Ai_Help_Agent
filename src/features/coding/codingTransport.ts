@@ -262,10 +262,49 @@ export interface AgentTerminalEntry {
   startedAt: number;
 }
 
+export type BrowserApprovalDecision = 'allow_once' | 'allow_conversation' | 'allow_always' | 'deny';
+
+export interface BrowserSubagentStatusEvent {
+  type: 'browser_subagent_status';
+  requestId?: string;
+  runId: string;
+  phase: 'started' | 'blocked' | 'using_browser' | 'thinking' | 'completed' | 'stopped' | 'error';
+  label: string;
+  url?: string;
+  origin?: string;
+}
+
+export interface BrowserSubagentFrameEvent {
+  type: 'browser_subagent_frame';
+  requestId?: string;
+  runId: string;
+  url: string;
+  title: string;
+  imageBase64: string;
+  viewport: { width: number; height: number };
+  cursor: { x: number; y: number; label?: string } | null;
+  loadError: string | null;
+}
+
+export interface BrowserApprovalRequestEvent {
+  type: 'browser_approval_request';
+  approvalId: string;
+  requestId?: string;
+  runId: string;
+  url: string;
+  origin: string;
+  goal: string;
+  kind: 'url_access' | 'preview_server';
+  command?: string;
+}
+
 interface CodingHandlers {
   onStart: (turnId: string, projectRoot: string, scope: string) => void;
   onActivity: (activity: CodingActivity) => void;
   onAgentTerminalEvent?: (event: AgentTerminalEvent) => void;
+  onBrowserSubagentStatus?: (event: BrowserSubagentStatusEvent) => void;
+  onBrowserSubagentFrame?: (event: BrowserSubagentFrameEvent) => void;
+  onBrowserApprovalRequest?: (event: BrowserApprovalRequestEvent) => void;
   onToken: (content: string) => void;
   onDiffPreview?: (preview: CodingDiffPreviewEvent) => void;
   onDone: (result: CodingTransportResult) => void;
@@ -1593,6 +1632,35 @@ export class CodingAgentTransport {
     return this.connecting;
   }
 
+  sendBrowserApprovalResponse(approvalId: string, decision: BrowserApprovalDecision, note?: string): void {
+    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+      this.socket.send(JSON.stringify({
+        type: 'browser_approval_response',
+        approvalId,
+        decision,
+        ...(note ? { note } : {}),
+      }));
+    }
+  }
+
+  async stopBrowserSubagent(runId?: string): Promise<void> {
+    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+      this.socket.send(JSON.stringify({
+        type: 'stop_browser_subagent',
+        ...(runId ? { runId } : {}),
+      }));
+    }
+    try {
+      await codingFetch('/api/coding/browser-subagent/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(runId ? { runId } : {}),
+      });
+    } catch {
+      // Best-effort REST fallback alongside WebSocket stop frame.
+    }
+  }
+
   private async handleMessage(socket: WebSocket, raw: unknown) {
     let message: Record<string, unknown>;
     try {
@@ -1634,6 +1702,63 @@ export class CodingAgentTransport {
     }
     this.resetIdleDeadline(request);
     if (message.type === 'heartbeat' || message.type === 'progress' || message.type === 'approval_waiting' || message.type === 'status') {
+      return;
+    }
+    if (message.type === 'browser_subagent_status') {
+      const phaseRaw = String(message.phase || 'using_browser').toLowerCase();
+      const phase: BrowserSubagentStatusEvent['phase'] = (
+        phaseRaw === 'started'
+        || phaseRaw === 'blocked'
+        || phaseRaw === 'using_browser'
+        || phaseRaw === 'thinking'
+        || phaseRaw === 'completed'
+        || phaseRaw === 'stopped'
+        || phaseRaw === 'error'
+      ) ? phaseRaw : 'using_browser';
+      request.handlers.onBrowserSubagentStatus?.({
+        type: 'browser_subagent_status',
+        requestId,
+        runId: String(message.runId || requestId),
+        phase,
+        label: String(message.label || ''),
+        url: typeof message.url === 'string' ? message.url : undefined,
+        origin: typeof message.origin === 'string' ? message.origin : undefined,
+      });
+      return;
+    }
+    if (message.type === 'browser_subagent_frame') {
+      const vp = (message.viewport && typeof message.viewport === 'object') ? message.viewport as Record<string, unknown> : {};
+      const cur = (message.cursor && typeof message.cursor === 'object') ? message.cursor as Record<string, unknown> : null;
+      request.handlers.onBrowserSubagentFrame?.({
+        type: 'browser_subagent_frame',
+        requestId,
+        runId: String(message.runId || requestId),
+        url: String(message.url || ''),
+        title: String(message.title || ''),
+        imageBase64: String(message.imageBase64 || ''),
+        viewport: {
+          width: typeof vp.width === 'number' ? vp.width : 1280,
+          height: typeof vp.height === 'number' ? vp.height : 800,
+        },
+        cursor: cur && typeof cur.x === 'number' && typeof cur.y === 'number'
+          ? { x: cur.x, y: cur.y, label: typeof cur.label === 'string' ? cur.label : undefined }
+          : null,
+        loadError: typeof message.loadError === 'string' ? message.loadError : null,
+      });
+      return;
+    }
+    if (message.type === 'browser_approval_request') {
+      request.handlers.onBrowserApprovalRequest?.({
+        type: 'browser_approval_request',
+        approvalId: String(message.approvalId || ''),
+        requestId,
+        runId: String(message.runId || requestId),
+        url: String(message.url || ''),
+        origin: String(message.origin || ''),
+        goal: String(message.goal || ''),
+        kind: message.kind === 'preview_server' ? 'preview_server' : 'url_access',
+        command: typeof message.command === 'string' ? message.command : undefined,
+      });
       return;
     }
     if (message.type === 'agent_terminal_event') {

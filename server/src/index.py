@@ -260,7 +260,14 @@ def _install_proactor_connection_reset_filter(loop: asyncio.AbstractEventLoop) -
 @asynccontextmanager
 async def _app_lifespan(_fastapi_app: FastAPI):
     _install_proactor_connection_reset_filter(asyncio.get_running_loop())
-    yield
+    try:
+        yield
+    finally:
+        try:
+            from browser_verifier import stop_local_preview_servers
+            stop_local_preview_servers()
+        except Exception:
+            pass
 
 
 app = FastAPI(title="AI Assistant Backend", lifespan=_app_lifespan)
@@ -2303,6 +2310,11 @@ def _remove_coding_project_state(project_root: Any, request: Request) -> Dict[st
     except Exception as error:
         cleanup = {"ok": False, "reason": str(error), "closedSessions": []}
     try:
+        from browser_verifier import stop_local_preview_servers
+        stop_local_preview_servers(canonical_root)
+    except Exception:
+        pass
+    try:
         state = remove_backend_project_state(canonical_root)
     except (OSError, RuntimeError) as error:
         raise HTTPException(
@@ -2319,6 +2331,13 @@ def _remove_coding_project_state(project_root: Any, request: Request) -> Dict[st
 @app.post("/api/coding/project-remove")
 def remove_coding_project_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
     return _remove_coding_project_state(payload.get("projectRoot"), request)
+
+
+@app.post("/api/coding/browser-subagent/stop")
+def stop_browser_subagent_endpoint(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    from browser_verifier import request_browser_subagent_stop
+    run_id = payload.get("runId") if isinstance(payload, dict) else None
+    return request_browser_subagent_stop(str(run_id).strip() if isinstance(run_id, str) and run_id.strip() else None)
 
 
 @app.post("/api/coding/project-detach")

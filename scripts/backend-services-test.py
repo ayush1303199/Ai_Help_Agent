@@ -13112,6 +13112,169 @@ class BrowserVerifierTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(res["textExcerpt"]), 2000)
         self.assertTrue(all(closed.values()), closed)
 
+    async def test_browser_approval_gate_scopes_and_deny(self) -> None:
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.json"
+            cfg_path.write_text("{}", encoding="utf-8")
+            state: dict = {}
+            sent_events: list = []
+
+            async def _send_json(payload: dict) -> None:
+                sent_events.append(payload)
+
+            for decision, expected_note in (
+                ("allow_once", ""),
+                ("allow_conversation", ""),
+                ("allow_always", ""),
+                ("deny", "Use port 5174 instead"),
+            ):
+                wait_task = asyncio.create_task(
+                    coding_websocket._wait_for_browser_approval(
+                        state=state,
+                        send_json=_send_json,
+                        request_id="req-1",
+                        run_id="run-1",
+                        url="http://127.0.0.1:5000/",
+                        origin="127.0.0.1:5000",
+                        goal="Test UI",
+                    )
+                )
+                await asyncio.sleep(0.02)
+                approval_reqs = [e for e in sent_events if e.get("type") == "browser_approval_request"]
+                self.assertGreaterEqual(len(approval_reqs), 1)
+                approval_id = approval_reqs[-1]["approvalId"]
+                await coding_websocket.handle_coding_payload(
+                    json.dumps({
+                        "type": "browser_approval_response",
+                        "approvalId": approval_id,
+                        "decision": decision,
+                        **({"note": expected_note} if expected_note else {}),
+                    }),
+                    _send_json,
+                    state,
+                    None,
+                    str(cfg_path),
+                )
+                resp = await wait_task
+                self.assertEqual(resp["decision"], decision)
+                self.assertEqual(resp.get("note", ""), expected_note)
+
+            coding_websocket._save_browser_allowlist_origin(str(cfg_path), "127.0.0.1:5000")
+            self.assertIn("127.0.0.1:5000", coding_websocket._load_browser_allowlist(str(cfg_path)))
+
+    async def test_browser_subagent_stop_signal_cancels_cleanly(self) -> None:
+        import browser_verifier
+        import types
+
+        ev = browser_verifier.register_browser_subagent_cancel("run-stop-test")
+        stop_res = browser_verifier.request_browser_subagent_stop("run-stop-test")
+        self.assertTrue(stop_res["ok"])
+        self.assertIn("run-stop-test", stop_res["stoppedRunIds"])
+        self.assertTrue(ev.is_set())
+
+        class FakePlaywrightCM:
+            async def __aenter__(self):
+                return types.SimpleNamespace(chromium=None)
+
+            async def __aexit__(self, *_args):
+                return False
+
+        events: list = []
+
+        async def _on_event(evt: dict) -> None:
+            events.append(evt)
+
+        with unittest.mock.patch.dict(
+            "sys.modules",
+            {"playwright.async_api": types.SimpleNamespace(async_playwright=lambda: FakePlaywrightCM())},
+        ):
+            res = await browser_verifier.run_browser_tester_subagent(
+                url="http://127.0.0.1:5000/",
+                goal="Test cancel",
+                on_event=_on_event,
+                run_id="run-stop-test",
+                cancel_event=ev,
+            )
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("stopped"))
+        self.assertTrue(any(e.get("phase") == "stopped" for e in events))
+
+    async def test_browser_subagent_unreachable_host_diagnostics(self) -> None:
+        import browser_verifier
+        import types
+
+        closed = {"page": False, "context": False, "browser": False}
+
+        class FakePage:
+            def __init__(self) -> None:
+                self.url = "about:blank"
+
+            def set_default_timeout(self, _ms: int) -> None:
+                pass
+
+            def on(self, _event: str, _fn) -> None:
+                pass
+
+            async def goto(self, _url: str, **_kwargs) -> None:
+                raise RuntimeError("Page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:5999/")
+
+            async def title(self) -> str:
+                return ""
+
+            async def screenshot(self, **_kwargs) -> bytes:
+                return b"fakejpg"
+
+            async def close(self) -> None:
+                closed["page"] = True
+
+        class FakeContext:
+            async def new_page(self):
+                return FakePage()
+
+            async def close(self) -> None:
+                closed["context"] = True
+
+        class FakeBrowser:
+            async def new_context(self, **_kwargs):
+                return FakeContext()
+
+            async def close(self) -> None:
+                closed["browser"] = True
+
+        class FakeChromium:
+            async def launch(self, **_kwargs):
+                return FakeBrowser()
+
+        class FakePlaywrightCM:
+            async def __aenter__(self):
+                return types.SimpleNamespace(chromium=FakeChromium())
+
+            async def __aexit__(self, *_args):
+                return False
+
+        events: list = []
+
+        async def _on_event(evt: dict) -> None:
+            events.append(evt)
+
+        with unittest.mock.patch.dict(
+            "sys.modules",
+            {"playwright.async_api": types.SimpleNamespace(async_playwright=lambda: FakePlaywrightCM())},
+        ):
+            res = await browser_verifier.run_browser_tester_subagent(
+                url="http://127.0.0.1:5999/",
+                goal="Test unreachable",
+                on_event=_on_event,
+                run_id="run-err-test",
+            )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res.get("connectionError"), "ERR_CONNECTION_REFUSED")
+        self.assertTrue(all(closed.values()), closed)
+        frames = [e for e in events if e.get("type") == "browser_subagent_frame"]
+        self.assertTrue(any(f.get("loadError") == "ERR_CONNECTION_REFUSED" for f in frames))
+
 
 class SymbolIndexAndMcpTests(unittest.TestCase):
     def test_symbol_index_extracts_and_skips_ignored_dirs(self) -> None:

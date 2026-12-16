@@ -44,7 +44,13 @@ from backend_config import (
     CODING_TOOL_ROUNDS,
     CODING_TOOL_WAIT_TIMEOUT_SECONDS,
 )
-from browser_verifier import verify_in_browser as _verify_in_browser_impl
+from browser_verifier import (
+    extract_url_origin,
+    request_browser_subagent_stop,
+    run_browser_tester_subagent,
+    start_local_preview_server,
+    verify_in_browser as _verify_in_browser_impl,
+)
 from symbol_index import build_codebase_context as _build_codebase_context
 from mcp_runtime import (
     load_mcp_config as _load_mcp_config,
@@ -857,6 +863,43 @@ CODING_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "browser_test_url",
+            "description": "Launch the interactive Playwright Browser Tester subagent on a localhost URL (with mandatory user URL permission gate) to inspect, click, fill, and test the live web UI while streaming live frames.",
+            "parameters": {
+                "type": "object",
+                "required": ["url", "goal"],
+                "properties": {
+                    "url": {"type": "string", "description": "Localhost URL to open and test (http://localhost:* or http://127.0.0.1:*)."},
+                    "goal": {"type": "string", "description": "What to test or verify in the browser UI."},
+                    "actions_hint": {
+                        "type": "array",
+                        "description": "Optional sequence of browser actions (navigate, click, fill, press, wait, extract_dom_summary, finish).",
+                        "items": {"type": "object"},
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "start_local_preview_server",
+            "description": "Ask the user for explicit approval to start a local loopback preview server (e.g. npm start) outside AppContainer when browser_test_url hits ERR_CONNECTION_REFUSED, wait until the port accepts TCP, then re-test.",
+            "parameters": {
+                "type": "object",
+                "required": ["command", "port"],
+                "properties": {
+                    "command": {"type": "string", "description": "Single start command (e.g. npm start or npm run dev)."},
+                    "port": {"type": "integer", "description": "Loopback TCP port (1-65535) to wait for."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "save_project_memory",
             "description": "Save a concise 1-line verified project fact (dev/test command, port number, convention, or gotcha) to .agents/memory.md without secrets.",
             "parameters": {
@@ -1324,6 +1367,8 @@ TOOL_ALIASES: Dict[str, str] = {
     "run_swarm": "parallel_swarm",
     "verify_browser_route": "verify_browser_route",
     "verify_in_browser": "verify_in_browser",
+    "browser_test_url": "browser_test_url",
+    "start_local_preview_server": "start_local_preview_server",
     "save_project_memory": "save_project_memory",
     "browser_verify": "verify_browser_route",
     "check_route": "verify_browser_route",
@@ -8213,6 +8258,15 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
             normalized_args["actions"] = arguments["actions"][:12]
         if isinstance(arguments.get("capture_screenshot"), bool):
             normalized_args["capture_screenshot"] = arguments["capture_screenshot"]
+    elif canonical_name == "browser_test_url":
+        normalized_args["url"] = str(arguments.get("url") or "").strip()[:CODING_MAX_PATH_CHARS]
+        normalized_args["goal"] = str(arguments.get("goal") or "Inspect and test the live web UI.").strip()[:500]
+        if isinstance(arguments.get("actions_hint"), list):
+            normalized_args["actions_hint"] = arguments["actions_hint"][:16]
+    elif canonical_name == "start_local_preview_server":
+        normalized_args["command"] = str(arguments.get("command") or "").strip()[:300]
+        if isinstance(arguments.get("port"), int) and not isinstance(arguments.get("port"), bool):
+            normalized_args["port"] = arguments["port"]
     elif canonical_name in ("verify_browser_route", "browser_interact"):
         if isinstance(arguments.get("port"), int) and not isinstance(arguments.get("port"), bool):
             normalized_args["port"] = arguments["port"]
@@ -8500,6 +8554,8 @@ def _activity_type_for_tool(tool: str) -> str:
         "run_swarm": "TOOL",
         "verify_browser_route": "VERIFYING",
         "verify_in_browser": "VERIFYING",
+        "browser_test_url": "VERIFYING",
+        "start_local_preview_server": "TOOL",
         "browser_verify": "VERIFYING",
         "browser_interact": "VERIFYING",
         "list_mcp_tools": "TOOL",
@@ -9877,6 +9933,115 @@ async def _dispatch_coding_tool(
     await _send(send_json, tool_payload)
 
 
+_BROWSER_ALLOWLIST_LOCK = threading.Lock()
+
+
+def _browser_allowlist_path(config_path: Any) -> Optional[Path]:
+    if not config_path:
+        return None
+    try:
+        return Path(str(config_path)).parent / "browser_allowlist.json"
+    except Exception:
+        return None
+
+
+def _load_browser_allowlist(config_path: Any) -> set[str]:
+    path = _browser_allowlist_path(config_path)
+    if not path or not path.is_file():
+        return set()
+    try:
+        with _BROWSER_ALLOWLIST_LOCK:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return {str(item).strip().lower() for item in data if isinstance(item, str) and item.strip()}
+    except Exception:
+        pass
+    return set()
+
+
+def _save_browser_allowlist_origin(config_path: Any, origin: str) -> None:
+    path = _browser_allowlist_path(config_path)
+    norm = str(origin or "").strip().lower()
+    if not path or not norm:
+        return
+    try:
+        with _BROWSER_ALLOWLIST_LOCK:
+            existing: List[str] = []
+            if path.is_file():
+                try:
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(raw, list):
+                        existing = [str(x).strip().lower() for x in raw if isinstance(x, str) and x.strip()]
+                except Exception:
+                    existing = []
+            if norm not in existing:
+                existing.append(norm)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+async def _wait_for_browser_approval(
+    state: Dict[str, Any],
+    send_json: Any,
+    request_id: str,
+    run_id: str,
+    url: str,
+    origin: str,
+    goal: str,
+    kind: str = "url_access",
+    command: Optional[str] = None,
+) -> Dict[str, Any]:
+    approval_id = f"bappr-{uuid.uuid4().hex[:10]}"
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+    approvals = state.setdefault("browser_approvals", {})
+    approvals[approval_id] = future
+    try:
+        await _send(send_json, {
+            "type": "browser_subagent_status",
+            "requestId": request_id,
+            "runId": run_id,
+            "phase": "blocked",
+            "label": "1 subagent blocked",
+            "url": url,
+            "origin": origin,
+        })
+        await _send(send_json, {
+            "type": "browser_approval_request",
+            "approvalId": approval_id,
+            "requestId": request_id,
+            "runId": run_id,
+            "url": url,
+            "origin": origin,
+            "goal": goal,
+            "kind": kind,
+            **({"command": command} if command else {}),
+        })
+        elapsed = 0.0
+        max_wait = 900.0
+        while not future.done():
+            if elapsed >= max_wait:
+                return {"decision": "deny", "note": "Timed out waiting for browser approval."}
+            slice_s = min(3.0, max(0.2, max_wait - elapsed))
+            try:
+                return await asyncio.wait_for(asyncio.shield(future), timeout=slice_s)
+            except asyncio.TimeoutError:
+                elapsed += slice_s
+                try:
+                    await _send(send_json, {
+                        "type": "heartbeat",
+                        "requestId": request_id,
+                        "status": "approval_waiting",
+                    })
+                except Exception:
+                    pass
+        return await future
+    finally:
+        approvals.pop(approval_id, None)
+
+
 async def _wait_for_tool(
     state: Dict[str, Any],
     request_id: str,
@@ -9943,6 +10108,19 @@ async def handle_coding_payload(raw: str, send_json, state: Dict[str, Any], regi
         await _send(send_json, {"type": "error", "message": "Coding Agent message must be an object."})
         return
     notification_type = payload.get("type")
+    if notification_type == "browser_approval_response":
+        approval_id = str(payload.get("approvalId") or "").strip()
+        decision = str(payload.get("decision") or "deny").strip()
+        note = str(payload.get("note") or "").strip()
+        fut = state.get("browser_approvals", {}).get(approval_id)
+        if fut is not None and not fut.done():
+            fut.set_result({"decision": decision, "note": note})
+        return
+    if notification_type == "stop_browser_subagent":
+        run_id = payload.get("runId")
+        stop_res = request_browser_subagent_stop(str(run_id).strip() if isinstance(run_id, str) and run_id.strip() else None)
+        await _send(send_json, {"type": "browser_subagent_stopped", **stop_res})
+        return
     if notification_type == "approval_waiting":
         req_id = str(payload.get("requestId") or "").strip()
         tc_id = str(payload.get("toolCallId") or "").strip()
@@ -13599,18 +13777,19 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 "verify_in_browser",
             }
             include_browser_verifier = bool(
-                re.search(r"\b(?:browser|ui|frontend|verify|playwright|localhost|page|render)\b", raw_request or "", re.I)
+                re.search(r"\b(?:browser|ui|frontend|verify|playwright|localhost|page|render|preview|127\.0\.0\.1)\b", raw_request or "", re.I)
             )
+            browser_tools_list = ["verify_in_browser", "browser_test_url", "start_local_preview_server"] if include_browser_verifier else []
             compact_core_tools = {
                 "list_directory",
                 "read_file",
                 "execute_workspace_commands",
-                *(["verify_in_browser"] if include_browser_verifier else []),
+                *browser_tools_list,
             } if loop_mode == "RUN_COMMAND" else {
                 "list_directory",
                 "read_file",
                 "search_code",
-                *(["verify_in_browser"] if include_browser_verifier else []),
+                *browser_tools_list,
             } if (
                 loop_mode == "READ_ONLY"
                 and not database_routed_to_code
@@ -13624,7 +13803,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 "write_file",
                 "save_project_memory",
                 *(["load_skill"] if discovered_skills else []),
-                *(["verify_in_browser"] if include_browser_verifier else []),
+                *browser_tools_list,
                 *(["call_mcp_tool"] if discovered_mcp_tools else []),
             } if (loop_mode == "EDIT_AND_VERIFY" and not can_execute_commands) else {
                 "list_directory",
@@ -13637,7 +13816,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 "save_project_memory",
                 "execute_workspace_commands",
                 *(["load_skill"] if discovered_skills else []),
-                *(["verify_in_browser"] if include_browser_verifier else []),
+                *browser_tools_list,
                 *(["call_mcp_tool"] if discovered_mcp_tools else []),
             }
             use_compact_toolset = (
@@ -15096,6 +15275,108 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             "data": mcp_res,
                             **({"error": str(mcp_res.get("error"))} if mcp_res.get("error") else {}),
                         }
+                    elif name == "browser_test_url":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        target_url = str(arguments.get("url") or "")
+                        goal_text = str(arguments.get("goal") or "Inspect and test the live web UI.")
+                        actions_hint = arguments.get("actions_hint") if isinstance(arguments.get("actions_hint"), list) else None
+                        subagent_run_id = f"browser-{tool_call_id}"
+                        try:
+                            origin = extract_url_origin(target_url)
+                            conv_allowed = state.setdefault("browser_allowed_origins", set())
+                            persisted_allowed = _load_browser_allowlist(config_path)
+                            if origin not in conv_allowed and origin not in persisted_allowed:
+                                approval = await _wait_for_browser_approval(
+                                    state=state,
+                                    send_json=send_json,
+                                    request_id=request_id,
+                                    run_id=subagent_run_id,
+                                    url=target_url,
+                                    origin=origin,
+                                    goal=goal_text,
+                                    kind="url_access",
+                                )
+                                decision = str(approval.get("decision") or "deny").strip().lower()
+                                if decision == "allow_conversation":
+                                    conv_allowed.add(origin)
+                                elif decision == "allow_always":
+                                    conv_allowed.add(origin)
+                                    _save_browser_allowlist_origin(config_path, origin)
+                                elif decision != "allow_once":
+                                    note = str(approval.get("note") or "User denied browser access.").strip()
+                                    await _send(send_json, {
+                                        "type": "browser_subagent_status",
+                                        "requestId": request_id,
+                                        "runId": subagent_run_id,
+                                        "phase": "stopped",
+                                        "label": "Browser access denied by user",
+                                    })
+                                    result = {
+                                        "ok": False,
+                                        "denied": True,
+                                        "userInstruction": note,
+                                        "error": f"Browser access denied for {origin}: {note}",
+                                        "data": {"url": target_url, "origin": origin, "denied": True, "userInstruction": note},
+                                    }
+                                    origin = ""
+
+                            if origin:
+                                async def _forward_browser_event(evt: Dict[str, Any]) -> None:
+                                    await _send(send_json, {"requestId": request_id, **evt})
+
+                                bt_data = await run_browser_tester_subagent(
+                                    url=target_url,
+                                    goal=goal_text,
+                                    actions_hint=actions_hint,
+                                    on_event=_forward_browser_event,
+                                    run_id=subagent_run_id,
+                                )
+                                if bt_data.get("connectionError") in ("ERR_CONNECTION_REFUSED", "ERR_CONNECTION_TIMED_OUT"):
+                                    bt_data["selfHealHint"] = (
+                                        f"{bt_data['connectionError']} on {target_url}. "
+                                        "You can call start_local_preview_server(command, port) to ask the user to start the local preview server, then re-invoke browser_test_url."
+                                    )
+                                result = {
+                                    "ok": bool(bt_data.get("ok")),
+                                    "data": bt_data,
+                                    **({"error": str(bt_data.get("error"))} if bt_data.get("error") else {}),
+                                }
+                        except Exception as bt_exc:
+                            result = {"ok": False, "error": str(bt_exc), "data": {"url": target_url}}
+                    elif name == "start_local_preview_server":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        srv_cmd = str(arguments.get("command") or "").strip()
+                        srv_port = int(arguments.get("port") or 0)
+                        srv_url = f"http://127.0.0.1:{srv_port}" if srv_port > 0 else "http://127.0.0.1"
+                        srv_origin = f"127.0.0.1:{srv_port}" if srv_port > 0 else "127.0.0.1"
+                        approval = await _wait_for_browser_approval(
+                            state=state,
+                            send_json=send_json,
+                            request_id=request_id,
+                            run_id=f"preview-{tool_call_id}",
+                            url=srv_url,
+                            origin=srv_origin,
+                            goal=f"Start local preview server ({srv_cmd}) on port {srv_port}",
+                            kind="preview_server",
+                            command=srv_cmd,
+                        )
+                        decision = str(approval.get("decision") or "deny").strip().lower()
+                        if decision not in ("allow_once", "allow_conversation", "allow_always"):
+                            note = str(approval.get("note") or "User declined starting preview server.").strip()
+                            result = {
+                                "ok": False,
+                                "denied": True,
+                                "userInstruction": note,
+                                "error": f"Preview server start denied: {note}",
+                                "data": {"command": srv_cmd, "port": srv_port, "denied": True},
+                            }
+                        else:
+                            srv_data = await start_local_preview_server(project_root, srv_cmd, srv_port)
+                            result = {
+                                "ok": bool(srv_data.get("ok")),
+                                "data": srv_data,
+                                **({"error": str(srv_data.get("error"))} if srv_data.get("error") else {}),
+                            }
                     elif name == "verify_in_browser":
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         try:
