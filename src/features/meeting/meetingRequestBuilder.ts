@@ -7,7 +7,6 @@ import { resolveContext, type ContextDocument, type ContextProfile } from '../..
 import type { MeetingChatMessage, MeetingChatRequest } from './meetingTransport';
 
 export interface MeetingRequestContext {
-  mode: string;
   sessionDocuments: ContextDocument[];
   activeProfile: ContextProfile | null;
   interviewConfig: InterviewContextConfig;
@@ -31,7 +30,7 @@ export function buildMeetingChatRequest(
 ): MeetingChatRequest {
   if (screenImage) {
     return {
-      mode: context.mode,
+      mode: 'direct',
       messages: [
         {
           role: 'system',
@@ -49,7 +48,6 @@ export function buildMeetingChatRequest(
   }
 
   const resolvedContext = resolveContext({
-    mode: context.mode as 'direct' | 'langchain',
     sessionDocuments: context.sessionDocuments,
     activeProfile: context.activeProfile,
     contextCharBudget: context.contextCharBudget,
@@ -57,12 +55,12 @@ export function buildMeetingChatRequest(
   });
   const { domain, background } = context.interviewConfig;
   const interviewContextActive = Boolean(resolvedContext.trim() || domain || background.length);
-  const directModeContextInstruction = context.mode === 'direct' && interviewContextActive
-    ? '\n\nDIRECT MODE ACTIVE CONTEXT:\nThe request includes the selected Resume, Job Description, profile, interview domain, and technical background when available. Use Resume/profile evidence for personal claims, Job Description for role requirements, and domain/background as interview focus only. Answer in first person as the user when the question is about their qualifications or introduction. Never switch to a generic ChatGPT identity.'
+  const meetingContextInstruction = interviewContextActive
+    ? '\n\nMEETING CONTEXT:\nThe request includes the selected Resume, Job Description, profile, interview domain, and technical background when available. Use Resume/profile evidence for personal claims, Job Description for role requirements, and domain/background as interview focus only. Answer in first person as the user when the question is about their qualifications or introduction. Never switch to a generic ChatGPT identity.'
     : '';
 
   return {
-    mode: context.mode,
+    mode: 'direct',
     messages: [
       {
         role: 'system',
@@ -71,7 +69,7 @@ export function buildMeetingChatRequest(
           hasCandidateContext: Boolean(resolvedContext.trim()),
           domain,
           background,
-        }))}${directModeContextInstruction}`,
+        }))}${meetingContextInstruction}`,
       },
       ...history.slice(-context.maxHistoryMessages),
       {

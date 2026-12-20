@@ -15,7 +15,7 @@ export {
 } from './meetingHistoryRetention';
 export type { MeetingHistoryRetentionDays } from './meetingHistoryRetention';
 
-export type HistoryMode = 'assistant' | 'meeting' | 'developer' | 'general';
+export type HistoryMode = 'meeting' | 'developer';
 
 export interface HistoryMessage {
   role: 'user' | 'assistant';
@@ -107,7 +107,7 @@ function isHistorySession(value: unknown): value is HistorySession {
     && typeof session.updatedAt === 'string'
     && Array.isArray(session.messages)
     && session.messages.every(isHistoryMessage)
-    && (session.mode === 'assistant' || session.mode === 'meeting' || session.mode === 'developer' || session.mode === 'general');
+    && (session.mode === 'meeting' || session.mode === 'developer');
 }
 
 function isDeveloperConversationState(value: unknown): value is DeveloperConversationState {

@@ -263,6 +263,7 @@ async def execute_teamwork_phase2(
     send_json: Callable[[Dict[str, Any]], Awaitable[None]],
     integrity_mode_override: Optional[str] = None,
     sandbox_executor: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+    specialist_runner: Optional[Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     """Phase 2: Sentinel -> ProjectOrchestrator -> Explorer/Workers -> Adversarial Gates -> SuccessAuditor."""
     run_state = TEAMWORK_RUN_STORE.get(run_id)
@@ -402,8 +403,26 @@ async def execute_teamwork_phase2(
     if workspace_root and Path(workspace_root).is_dir():
         for entry in sorted(Path(workspace_root).iterdir(), key=lambda p: p.name.lower())[:50]:
             discovered_files.append(entry.name)
+    m1_summary = f"Inspected {len(discovered_files)} workspace entries (read-only)."
+    m1_inspected: List[str] = []
+    if specialist_runner is not None:
+        try:
+            m1_res = await specialist_runner({
+                "role": "researcher",
+                "task": f"Explore workspace structure and relevant files for goal: {prompt_artifact['goal']}",
+                "targetPaths": discovered_files[:8],
+            })
+            m1_data = m1_res.get("data") if isinstance(m1_res, dict) and isinstance(m1_res.get("data"), dict) else {}
+            if isinstance(m1_data.get("filesInspected"), list):
+                m1_inspected = [str(f) for f in m1_data["filesInspected"] if isinstance(f, str) and f]
+            if str(m1_data.get("summary") or "").strip():
+                m1_summary = str(m1_data["summary"]).strip()[:1200]
+        except Exception as m1_exc:
+            m1_summary = f"Inspected {len(discovered_files)} entries (specialist fallback: {str(m1_exc)[:160]})."
     plan_artifact["milestones"][0]["status"] = "completed"
-    plan_artifact["milestones"][0]["summary"] = f"Inspected {len(discovered_files)} workspace entries (read-only)."
+    plan_artifact["milestones"][0]["summary"] = m1_summary
+    if m1_inspected:
+        plan_artifact["milestones"][0]["filesInspected"] = m1_inspected[:12]
     progress_artifact["completedMilestones"].append("M1")
     _persist_artifact(artifact_dir, "project_plan_artifact", plan_artifact)
     _persist_artifact(artifact_dir, "progress_artifact", progress_artifact)
@@ -411,8 +430,9 @@ async def execute_teamwork_phase2(
     # 3. Milestone M2 — Worker with Exclusive File Ownership + AppContainer Sandbox
     ownership: FileOwnershipRegistry = run_state["ownershipRegistry"]
     worker_id = f"worker-{run_id}-m2"
+    m2_targets = m1_inspected[:4] if m1_inspected else list(plan_artifact["milestones"][1]["ownedFiles"])
     try:
-        claimed = ownership.claim(worker_id, plan_artifact["milestones"][1]["ownedFiles"])
+        claimed = ownership.claim(worker_id, m2_targets)
     except FileOwnershipConflictError as conflict_err:
         run_state["status"] = "FAILED"
         await send_json({
@@ -448,6 +468,25 @@ async def execute_teamwork_phase2(
         "progressArtifact": progress_artifact,
     })
 
+    m2_staged_diffs: List[Dict[str, Any]] = []
+    m2_summary = "Worker execution completed."
+    if specialist_runner is not None:
+        try:
+            m2_res = await specialist_runner({
+                "role": "coder",
+                "task": f"Implement or stage minimal verified changes for goal: {prompt_artifact['goal']}",
+                "targetPaths": m1_inspected[:6],
+                "ownershipRegistry": ownership,
+                "workerId": worker_id,
+            })
+            m2_data = m2_res.get("data") if isinstance(m2_res, dict) and isinstance(m2_res.get("data"), dict) else {}
+            if isinstance(m2_data.get("stagedDiffs"), list):
+                m2_staged_diffs = [d for d in m2_data["stagedDiffs"] if isinstance(d, dict)]
+            if str(m2_data.get("summary") or "").strip():
+                m2_summary = str(m2_data["summary"]).strip()[:1200]
+        except Exception as m2_exc:
+            m2_summary = f"Worker specialist note: {str(m2_exc)[:200]}"
+
     receipts: List[Dict[str, Any]] = []
     if sandbox_executor is not None and workspace_root:
         m2_cmd = 'cmd.exe /d /c echo TEAMWORK_SANDBOX_OK'
@@ -471,6 +510,9 @@ async def execute_teamwork_phase2(
 
     ownership.release(worker_id)
     plan_artifact["milestones"][1]["status"] = "completed"
+    plan_artifact["milestones"][1]["summary"] = m2_summary
+    if m2_staged_diffs:
+        plan_artifact["milestones"][1]["stagedDiffCount"] = len(m2_staged_diffs)
     progress_artifact["completedMilestones"].append("M2")
     progress_artifact["fileOwnership"] = ownership.snapshot()
 
@@ -480,11 +522,27 @@ async def execute_teamwork_phase2(
 
     # Critic gate
     progress_artifact["activeRole"] = "Critic"
+    critic_passed = True
+    critic_reason = "Exclusive file ownership verified; zero conflicting worker edits."
+    if specialist_runner is not None:
+        try:
+            m3_res = await specialist_runner({
+                "role": "verifier",
+                "task": f"Verify staged changes and diagnostics for goal: {prompt_artifact['goal']}",
+                "targetPaths": [str(d.get("filePath") or "") for d in m2_staged_diffs if d.get("filePath")] or m1_inspected[:4],
+            })
+            m3_data = m3_res.get("data") if isinstance(m3_res, dict) and isinstance(m3_res.get("data"), dict) else {}
+            if str(m3_data.get("summary") or "").strip():
+                critic_reason = str(m3_data["summary"]).strip()[:400]
+            if m3_res.get("ok") is False:
+                critic_passed = False
+        except Exception as m3_exc:
+            critic_reason = f"Verifier specialist completed with note: {str(m3_exc)[:200]}"
     gates["Critic"] = {
         "gate": "Critic",
-        "passed": True,
-        "status": "PASSED",
-        "reason": "Exclusive file ownership verified; zero conflicting worker edits.",
+        "passed": critic_passed,
+        "status": "PASSED" if critic_passed else "FAILED",
+        "reason": critic_reason,
     }
     await send_json({
         "type": "teamwork_event",

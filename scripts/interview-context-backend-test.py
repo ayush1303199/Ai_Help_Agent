@@ -9,7 +9,7 @@ async def main():
     captured = []
     original_call_model = index.call_model
 
-    def fake_call_model(messages, request_id=None, trace_metadata=None):
+    def fake_call_model(messages, provider_id=None, request_id=None, trace_metadata=None, required_capability=None):
         captured.append((messages, trace_metadata))
         return "Grounded test answer."
 

@@ -92,6 +92,8 @@ writeAppState('ai-help-agent-provider-selection:meeting', 'groq', meetingPrefere
 assert.equal(meetingPreferenceStorage.getItem('ai-help-agent-provider-selection:meeting'), 'groq');
 clearAppState('ai-help-agent-provider-selection:meeting', meetingPreferenceStorage);
 assert.equal(meetingPreferenceStorage.getItem('ai-help-agent-provider-selection:meeting'), null);
+assert.throws(() => writeAppState('ai-help-agent-provider-selection:assistant', 'groq', meetingPreferenceStorage), /not allow-listed/);
+assert.throws(() => writeAppState('ai-help-agent-provider-selection:general', 'groq', meetingPreferenceStorage), /not allow-listed/);
 const storageBeforeRestart = new MemoryStorage();
 assert.equal(writePersistedProviderSettings('gemini', [{
   id: 'gemini-instance-1',

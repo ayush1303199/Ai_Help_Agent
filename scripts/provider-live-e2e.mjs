@@ -4,7 +4,8 @@ import path from 'node:path';
 import WebSocket from 'ws';
 
 const HEALTH_URL = 'http://127.0.0.1:3001/api/health';
-const WS_URL = 'ws://127.0.0.1:3002';
+const MEETING_WS_URL = 'ws://127.0.0.1:3002/meeting';
+const CODING_WS_URL = 'ws://127.0.0.1:3003';
 const timeoutMs = 90000;
 
 async function fetchHealth() {
@@ -61,10 +62,11 @@ async function safeReadOnlyTool(name, argumentsValue) {
   };
 }
 
-function runWebSocketRequest(payload) {
+function runWebSocketRequest(payload, { url = MEETING_WS_URL, authToken } = {}) {
   return new Promise((resolve, reject) => {
     const requestId = `provider-live-e2e-${Date.now()}`;
-    const socket = new WebSocket(WS_URL);
+    const requestPayload = { ...payload, requestId };
+    const socket = new WebSocket(url);
     const startedAt = Date.now();
     const result = {
       requestId,
@@ -85,7 +87,9 @@ function runWebSocketRequest(payload) {
       if (error) reject(error);
       else resolve({ ...result, elapsedMs: Date.now() - startedAt });
     };
-    socket.on('open', () => socket.send(JSON.stringify({ ...payload, requestId })));
+    socket.on('open', () => socket.send(JSON.stringify(
+      authToken ? { type: 'authenticate', token: authToken } : requestPayload,
+    )));
     socket.on('message', async (raw) => {
       let event;
       try {
@@ -95,6 +99,14 @@ function runWebSocketRequest(payload) {
         return;
       }
       result.events.push(event.type);
+      if (event.type === 'authenticated') {
+        if (!authToken || event.authenticated !== true) {
+          finish(new Error('Coding Agent WebSocket authentication failed.'));
+          return;
+        }
+        socket.send(JSON.stringify(requestPayload));
+        return;
+      }
       if (event.type === 'token') result.content += event.content || '';
       if (event.type === 'tool_call') {
         const call = {
@@ -136,24 +148,34 @@ const health = await fetchHealth();
 assert.equal(health.reachable, true);
 assert.equal(health.configured, true, 'Provider must be configured for live E2E.');
 assert.equal(health.toolCallingVerified, true, 'Provider tool calling must be verified.');
+const codingAuthToken = process.env.AI_CODING_AUTH_TOKEN;
+assert.ok(codingAuthToken, 'Set AI_CODING_AUTH_TOKEN to the same value used by the running Coding Agent service.');
 
 const direct = await runWebSocketRequest({
   type: 'chat',
+  agent: 'meeting',
   mode: 'direct',
-  messages: [{ role: 'user', content: 'Hello. Reply with exactly: GENERAL_AGENT_LIVE_OK' }],
+  messages: [{ role: 'user', content: 'Hello. Reply with exactly: MEETING_PROVIDER_LIVE_OK' }],
 });
-assert.equal(direct.content.trim(), 'GENERAL_AGENT_LIVE_OK');
+assert.equal(direct.content.trim(), 'MEETING_PROVIDER_LIVE_OK');
 assert.ok(direct.events.includes('done'));
 
+const codingSessionId = `provider-live-e2e-${Date.now()}`;
 const loop = await runWebSocketRequest({
   type: 'chat',
-  mode: 'developer',
-  developer: true,
+  sessionId: codingSessionId,
+  conversationId: codingSessionId,
+  turnId: `${codingSessionId}-turn`,
+  projectRoot: path.resolve('.'),
+  scope: '.',
+  sandboxVerified: false,
+  processIsolationGate: 'BLOCKED',
+  processIsolationAllowed: false,
   messages: [{
     role: 'user',
     content: 'Use only read-only tools. Inspect package.json exactly once, then answer with the package name and whether the file exists. Do not propose changes.',
   }],
-});
+}, { url: CODING_WS_URL, authToken: codingAuthToken });
 assert.ok(loop.toolCalls.length >= 1, 'The live model must emit at least one tool call.');
 assert.equal(loop.toolCalls.some((call) => call.name === 'read_file'), true, 'The live model must request read_file.');
 assert.equal(loop.toolResults.some((result) => result.name === 'read_file' && result.ok), true);

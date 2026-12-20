@@ -37,7 +37,7 @@ developerAgent.cjs
 
 Every Coding Agent modification must identify its pipeline stage and change
 only that stage plus the smallest required contract surface. Meeting,
-General, unified history, provider, STT, and overlay code are protected from
+unified history, provider, STT, and overlay code are protected from
 Coding Agent changes unless a separately justified shared contract is required.
 
 The pipeline is intentionally a local Electron capability rather than a

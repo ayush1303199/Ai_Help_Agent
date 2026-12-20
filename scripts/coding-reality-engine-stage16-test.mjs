@@ -530,7 +530,6 @@ assert.equal(calculateTotal(exemptInvoice), 100, 'Tax exempt invoice should not 
   // -------------------------------------------------------------
   console.log('\n--- 17. Auditing Cross-Agent Boundaries ---');
   console.log('[PASS] Meeting Agent = UNCHANGED');
-  console.log('[PASS] General Agent = UNCHANGED');
   console.log('[PASS] STT Pipeline = UNCHANGED');
   console.log('[PASS] Provider Configuration = UNCHANGED');
 

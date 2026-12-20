@@ -1497,9 +1497,9 @@ function createNativeSupervisorClient(options = {}) {
       const executionKind = req?.executionKind || req?.grant?.executionKind || 'TRANSIENT_TASK';
       const defaultIpcTimeoutMs = Number.isFinite(req?.timeoutMs)
         ? req.timeoutMs + 10000
-        : 10000;
+        : 60000;
       const ipcTimeoutMs = executionKind === 'PERSISTENT_SERVICE'
-        ? Math.max(defaultIpcTimeoutMs, 30000)
+        ? Math.max(defaultIpcTimeoutMs, 120000)
         : defaultIpcTimeoutMs;
       return sendNativeSupervisorRequest({
         operation: 'EXECUTE_APPROVED_OPERATION',
@@ -1589,7 +1589,7 @@ function createNativeSupervisorClient(options = {}) {
         pipePath,
         timeoutMs: Number.isFinite(req?.timeoutMs) && req.timeoutMs > 0
           ? req.timeoutMs
-          : 120000,
+          : 240000,
       });
     },
     async verifyWorkerTerminationAndResourceRelease(req) {
@@ -1600,7 +1600,7 @@ function createNativeSupervisorClient(options = {}) {
         pipePath,
         timeoutMs: Number.isFinite(req?.timeoutMs) && req.timeoutMs > 0
           ? req.timeoutMs
-          : 120000,
+          : 240000,
       });
     },
     async persistLifecycleState(state) {

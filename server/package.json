@@ -1,5 +1,5 @@
 {
-  "name": "ai-assistant-server",
+  "name": "ai-help-agent-server",
   "version": "1.0.0",
   "type": "module",
   "description": "Python AI service with direct LLM API, PDF extraction, and WebSocket streaming",

@@ -24,10 +24,10 @@
     "endpoint": { "required": true, "configurable": true },
     "capabilities": { "stt": "SUPPORTED" },
     "models": [
-      { "id": "gpt-4o-mini", "displayName": "GPT-4o mini", "supportsToolCalling": true },
-      { "id": "gpt-4.1-mini", "displayName": "GPT-4.1 mini", "supportsToolCalling": true },
-      { "id": "gpt-4.1", "displayName": "GPT-4.1", "supportsToolCalling": true },
-      { "id": "o3-mini", "displayName": "o3 mini", "supportsToolCalling": true }
+      { "id": "gpt-4o-mini", "displayName": "GPT-4o mini", "supportsToolCalling": true, "contextWindowTokens": 128000 },
+      { "id": "gpt-4.1-mini", "displayName": "GPT-4.1 mini", "supportsToolCalling": true, "contextWindowTokens": 128000 },
+      { "id": "gpt-4.1", "displayName": "GPT-4.1", "supportsToolCalling": true, "contextWindowTokens": 128000 },
+      { "id": "o3-mini", "displayName": "o3 mini", "supportsToolCalling": true, "contextWindowTokens": 128000 }
     ]
   },
   "anthropic": {
@@ -38,9 +38,9 @@
     "authentication": { "type": "apiKey" },
     "endpoint": { "required": true, "configurable": true },
     "models": [
-      { "id": "claude-3-5-haiku-latest", "displayName": "Claude 3.5 Haiku", "supportsToolCalling": true },
-      { "id": "claude-3-7-sonnet-latest", "displayName": "Claude 3.7 Sonnet", "supportsToolCalling": true },
-      { "id": "claude-sonnet-4-20250514", "displayName": "Claude Sonnet 4", "supportsToolCalling": true }
+      { "id": "claude-3-5-haiku-latest", "displayName": "Claude 3.5 Haiku", "supportsToolCalling": true, "contextWindowTokens": 200000 },
+      { "id": "claude-3-7-sonnet-latest", "displayName": "Claude 3.7 Sonnet", "supportsToolCalling": true, "contextWindowTokens": 200000 },
+      { "id": "claude-sonnet-4-20250514", "displayName": "Claude Sonnet 4", "supportsToolCalling": true, "contextWindowTokens": 200000 }
     ]
   },
   "deepseek": {
@@ -51,8 +51,8 @@
     "authentication": { "type": "apiKey" },
     "endpoint": { "required": true, "configurable": true },
     "models": [
-      { "id": "deepseek-chat", "displayName": "DeepSeek Chat", "supportsToolCalling": true },
-      { "id": "deepseek-reasoner", "displayName": "DeepSeek Reasoner", "supportsToolCalling": true }
+      { "id": "deepseek-chat", "displayName": "DeepSeek Chat", "supportsToolCalling": true, "contextWindowTokens": 128000 },
+      { "id": "deepseek-reasoner", "displayName": "DeepSeek Reasoner", "supportsToolCalling": true, "contextWindowTokens": 128000 }
     ]
   },
   "openrouter": {
@@ -63,9 +63,9 @@
     "authentication": { "type": "apiKey" },
     "endpoint": { "required": true, "configurable": true },
     "models": [
-      { "id": "openai/gpt-4o-mini", "displayName": "OpenAI GPT-4o mini", "supportsToolCalling": true },
-      { "id": "anthropic/claude-3.7-sonnet", "displayName": "Anthropic Claude 3.7 Sonnet", "supportsToolCalling": true },
-      { "id": "google/gemini-2.5-flash", "displayName": "Google Gemini 2.5 Flash", "supportsToolCalling": true }
+      { "id": "openai/gpt-4o-mini", "displayName": "OpenAI GPT-4o mini", "supportsToolCalling": true, "contextWindowTokens": 128000 },
+      { "id": "anthropic/claude-3.7-sonnet", "displayName": "Anthropic Claude 3.7 Sonnet", "supportsToolCalling": true, "contextWindowTokens": 200000 },
+      { "id": "google/gemini-2.5-flash", "displayName": "Google Gemini 2.5 Flash", "supportsToolCalling": true, "contextWindowTokens": 1048576 }
     ]
   },
   "llama": {
@@ -87,20 +87,24 @@
     "authentication": { "type": "apiKey" },
     "endpoint": { "required": true, "configurable": true },
     "models": [
-      { "id": "mistral-small-latest", "displayName": "Mistral Small", "supportsToolCalling": true },
-      { "id": "mistral-large-latest", "displayName": "Mistral Large", "supportsToolCalling": true }
+      { "id": "mistral-small-latest", "displayName": "Mistral Small", "supportsToolCalling": true, "contextWindowTokens": 128000 },
+      { "id": "mistral-large-latest", "displayName": "Mistral Large", "supportsToolCalling": true, "contextWindowTokens": 128000 }
     ]
   },
   "gemini": {
     "displayName": "Gemini",
     "baseURL": "https://generativelanguage.googleapis.com/v1beta",
     "adapter": "gemini",
-    "defaultModel": "gemini-3.6-flash",
+    "defaultModel": "gemini-3-flash-preview",
     "authentication": { "type": "apiKey" },
     "endpoint": { "required": true, "configurable": true },
     "capabilities": { "stt": "SUPPORTED" },
     "models": [
-      { "id": "gemini-3.6-flash", "displayName": "Gemini 3.6 Flash", "supportsToolCalling": true }
+      { "id": "gemini-3-flash-preview", "displayName": "Gemini 3 Flash Preview", "supportsToolCalling": true, "contextWindowTokens": 1048576 },
+      { "id": "gemini-3.1-flash-lite-preview", "displayName": "Gemini 3.1 Flash-Lite Preview", "supportsToolCalling": true, "contextWindowTokens": 1048576 },
+      { "id": "gemini-2.5-flash", "displayName": "Gemini 2.5 Flash", "supportsToolCalling": true, "contextWindowTokens": 1048576 },
+      { "id": "gemini-2.5-flash-lite", "displayName": "Gemini 2.5 Flash-Lite", "supportsToolCalling": true, "contextWindowTokens": 1048576 },
+      { "id": "gemini-3.6-flash", "displayName": "Gemini 3.6 Flash", "supportsToolCalling": true, "contextWindowTokens": 1048576 }
     ]
   },
   "xai": {
@@ -111,8 +115,8 @@
     "authentication": { "type": "apiKey" },
     "endpoint": { "required": true, "configurable": true },
     "models": [
-      { "id": "grok-3-mini", "displayName": "Grok 3 mini", "supportsToolCalling": true },
-      { "id": "grok-3", "displayName": "Grok 3", "supportsToolCalling": true }
+      { "id": "grok-3-mini", "displayName": "Grok 3 mini", "supportsToolCalling": true, "contextWindowTokens": 128000 },
+      { "id": "grok-3", "displayName": "Grok 3", "supportsToolCalling": true, "contextWindowTokens": 128000 }
     ]
   },
   "perplexity": {

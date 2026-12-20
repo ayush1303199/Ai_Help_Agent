@@ -444,10 +444,9 @@ console.log('[PASS] Zero file deletions confirmed via Git audit.');
 // 16. Cross-Agent Boundary Audit
 // -------------------------------------------------------------
 console.log('\n--- 16. Auditing Cross-Agent Boundaries ---');
-const crossAgentDiff = await runGit(['diff', 'origin/main', '--', 'src/features/meeting/', 'src/features/general/', 'src/features/assistant/', 'server/src/stt_service.py', 'src/config/providerRegistry.json']);
+const crossAgentDiff = await runGit(['diff', 'origin/main', '--', 'src/features/meeting/', 'server/src/stt_service.py', 'src/config/providerRegistry.json']);
 assert.equal(crossAgentDiff.stdout.length, 0, 'Cross-agent files must have 0 diff against origin/main');
 console.log('[PASS] Meeting Agent = UNCHANGED');
-console.log('[PASS] General Agent = UNCHANGED');
 console.log('[PASS] STT Pipeline = UNCHANGED');
 console.log('[PASS] Provider Configuration = UNCHANGED');
 

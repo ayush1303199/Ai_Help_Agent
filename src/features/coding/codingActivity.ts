@@ -53,6 +53,9 @@ export interface CodingActivityResult {
   endLine?: number;
   additions?: number;
   deletions?: number;
+  subSteps?: string[];
+  checkpointScreenshots?: Array<{ label: string; dataUrl: string }>;
+  visualIssues?: Array<{ severity: string; type: string; description: string }>;
 }
 
 export interface CodingActivityError {
@@ -170,9 +173,15 @@ export function parseCodingActivityEvent(value: unknown): CodingActivityEvent | 
     : 'TOOL';
   const result: CodingActivityResult = {};
   const rawResult = isRecord(value.result) ? value.result : null;
-  const verificationCompletionEstablished = rawResult?.executed === true
-    && rawResult.exitCode === 0
-    && !Object.prototype.hasOwnProperty.call(rawResult, 'evidenceState')
+  const verificationCompletionEstablished = (
+    rawResult?.verified === true
+    || rawResult?.passed === true
+    || (
+      rawResult?.executed === true
+      && rawResult.exitCode === 0
+      && !Object.prototype.hasOwnProperty.call(rawResult, 'evidenceState')
+    )
+  )
     && (rawResult.status === undefined || rawResult.status === 'PASS')
     && (rawResult.executionStatus === undefined || rawResult.executionStatus === 'PASS')
     && (rawResult.ok === undefined || rawResult.ok === true)
@@ -230,6 +239,30 @@ export function parseCodingActivityEvent(value: unknown): CodingActivityEvent | 
     const resultDeletions = nonnegativeInteger(rawResult.deletions);
     if (resultAdditions !== undefined) result.additions = resultAdditions;
     if (resultDeletions !== undefined) result.deletions = resultDeletions;
+    const subSteps = boundedStringArray(rawResult.subSteps, 12, 180);
+    if (subSteps && subSteps.length > 0) result.subSteps = subSteps;
+    if (Array.isArray(rawResult.checkpointScreenshots)) {
+      const shots = rawResult.checkpointScreenshots
+        .filter((s): s is Record<string, unknown> => isRecord(s) && typeof s.dataUrl === 'string' && s.dataUrl.startsWith('data:image/'))
+        .slice(0, 3)
+        .map((s) => ({
+          label: boundedString(s.label, 60) || 'Checkpoint',
+          dataUrl: String(s.dataUrl),
+        }));
+      if (shots.length > 0) result.checkpointScreenshots = shots;
+    }
+    if (Array.isArray(rawResult.visualIssues)) {
+      const issues = rawResult.visualIssues
+        .filter((v): v is Record<string, unknown> => isRecord(v))
+        .slice(0, 6)
+        .map((v) => ({
+          severity: boundedString(v.severity, 20) || 'medium',
+          type: boundedString(v.type, 40) || 'layout',
+          description: boundedString(v.description, 200) || '',
+        }))
+        .filter((v) => Boolean(v.description));
+      if (issues.length > 0) result.visualIssues = issues;
+    }
     const matchCount = nonnegativeInteger(rawResult.matchCount);
     const fileCount = nonnegativeInteger(rawResult.fileCount);
     if (matchCount !== undefined) result.matchCount = matchCount;

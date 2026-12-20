@@ -72,13 +72,11 @@ platform contract).
 ## Current architecture caveat
 
 The renderer experiences now use feature-owned controllers and transports:
-Assistant uses `src/features/assistant` and `/assistant`, Meeting uses
-`src/features/meeting` and `/meeting`, General uses `/general`, and Coding uses
-its dedicated transport. `src/App.tsx` remains the application shell and composition root for shared
-provider configuration, context, history, and navigation. Assistant, Meeting,
-Coding, and General each have a feature-owned page/workspace folder; Assistant
-and Meeting also have independent transports and endpoints. Agent-owned UI,
-request lifecycle, and errors/status should stay local to the owning feature.
+Meeting uses `src/features/meeting` and `/meeting`, while Coding uses its
+dedicated transport. `src/App.tsx` remains the application shell and composition
+root for shared provider configuration, context, history, and navigation.
+Agent-owned UI, request lifecycle, and errors/status should stay local to the
+owning feature.
 The shell routes typed mode changes and supplies intentionally shared
 capabilities; it must not combine agent output or block one page based on
 another page's busy state. The architecture boundary test prevents direct

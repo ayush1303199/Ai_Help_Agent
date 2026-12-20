@@ -4,7 +4,6 @@ export const PREVIEW_FIXTURES = {
   provider: 'Sample provider',
   exampleLabel: 'Example only',
   modes: [
-    { id: 'assistant', label: 'Assistant' },
     { id: 'coding', label: 'Coding' },
     { id: 'meeting', label: 'Meeting' },
   ],

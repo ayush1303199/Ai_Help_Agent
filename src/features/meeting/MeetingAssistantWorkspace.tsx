@@ -400,7 +400,7 @@ export function MeetingAssistantWorkspace({
           </div>
 
           <p className="text-center text-[11px] text-[var(--color-muted)]">
-            System audio requires the Electron desktop app and an active playback source.
+            In a browser, select the tab playing audio and enable Share with tab audio; you do not need to share the whole screen. Electron captures system audio without a share picker.
           </p>
 
           <div className="rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-bg)]/40 p-3">

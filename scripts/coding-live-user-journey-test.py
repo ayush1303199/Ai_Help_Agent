@@ -1263,7 +1263,7 @@ def run_tests():
         #   4. Source-write approval remains unchanged
         #   5. DB read-only investigation does NOT enter source-write approval
         #   6. Provider state remains separate
-        #   7. Meeting / General / STT / overlay remain untouched
+        #   7. Meeting / STT / overlay remain untouched; General stays absent
         # =========================================================================
         print("\n" + "=" * 60)
         print("TEST I: Verification of 7 User Invariants")
@@ -1358,12 +1358,12 @@ def run_tests():
         assert not hasattr(DatabaseSessionManager.get_session(project_root), "groq_api_key")
         print("  -> 6. INVARIANT 6: DatabaseSession state completely decoupled from ProviderRegistry.")
 
-        # 7. Meeting / General / STT / overlay remain untouched
+        # 7. Meeting / STT / overlay remain isolated from Coding
         import coding_intelligence
         assert "stt_service" not in dir(coding_intelligence)
         assert "meeting" not in dir(coding_intelligence)
         assert "general" not in dir(coding_intelligence)
-        print("  -> 7. INVARIANT 7: Cross-agent module isolation confirmed.")
+        print("  -> 7. INVARIANT 7: Feature isolation confirmed; removed General symbol remains absent.")
 
         print("  ==> TEST I (USER REQUEST INVARIANTS) PASSED (100% compliant)")
 

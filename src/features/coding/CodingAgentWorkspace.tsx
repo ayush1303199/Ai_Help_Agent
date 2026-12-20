@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Copy, Folder, FolderPlus, GripVertical, ListFilter, Loader2, MoreVertical, Paperclip, Pencil, Plus, Search, ShieldCheck, Terminal, ThumbsDown, ThumbsUp, Trash2, Undo2, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Copy, Folder, FolderPlus, Globe, GripVertical, ListFilter, Loader2, MoreVertical, Paperclip, Pencil, Plus, Search, ShieldCheck, Terminal, ThumbsDown, ThumbsUp, Trash2, Undo2, X } from 'lucide-react';
 import { runtimeConfig } from '../../config/runtimeConfig';
 import {
   extractProjectName,
@@ -17,7 +17,7 @@ import {
   type CodingProjectRunStatus,
   type SavedCodingProject,
 } from './codingSessionStore';
-import { codingFetch, type AgentTerminalEntry, type CodingActivity, type CodingActivityMessage, type CodingProviderRecovery, type TeamworkIntegrityMode } from './codingTransport';
+import { codingFetch, type AgentTerminalEntry, type BrowserApprovalDecision, type BrowserApprovalRequestEvent, type BrowserSubagentFrameEvent, type BrowserSubagentStatusEvent, type ChecklistStepItem, type CodingActivity, type CodingActivityMessage, type CodingProviderRecovery, type TeamworkIntegrityMode, type WaitStatusEvent } from './codingTransport';
 import type { DeveloperDiffFile } from './codingDiff';
 import { TeamworkProgressPanel, type TeamworkRunUiState } from './TeamworkProgressPanel';
 import { InlineProposalActionCard } from './InlineProposalActionCard';
@@ -112,6 +112,9 @@ function codingActivityLabel(item: CodingActivity): string {
       if (item.action.tool === 'verify_browser_route') {
         return item.status === 'STARTED' ? 'Verifying local route' : 'Verified browser route';
       }
+      if (item.action.tool === 'start_local_preview_server') {
+        return item.status === 'STARTED' ? 'Starting local preview server' : 'Start local preview server';
+      }
       if (item.result?.exitCode !== undefined && item.result.exitCode !== null) {
         if (item.result.exitCode === 0) return 'Command succeeded';
         return `Command exited with code ${item.result.exitCode}`;
@@ -141,6 +144,9 @@ function codingActivityLabel(item: CodingActivity): string {
     default:
       if (item.action.tool === 'proposal_apply') return 'Applying approved patch';
       if (item.action.tool === 'rollback') return 'Rolling back change';
+      if (item.action.tool === 'start_local_preview_server') {
+        return item.status === 'STARTED' ? 'Starting local preview server' : 'Start local preview server';
+      }
       if (item.result?.exitCode !== undefined && item.result.exitCode !== null && item.result.exitCode !== 0) {
         return `Command exited with code ${item.result.exitCode}`;
       }
@@ -433,6 +439,7 @@ function CodingActivityEntry({
   onOpenInTerminal?: () => void;
 }) {
   const [matchesExpanded, setMatchesExpanded] = useState(false);
+  const [selectedReplayIndex, setSelectedReplayIndex] = useState<number | null>(null);
   if (!('event' in item)) {
     return <div className="coding-step-enter flex items-start gap-2 py-1 pl-1 text-[11px] text-slate-400">
       <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-slate-600" aria-hidden="true" />
@@ -496,8 +503,15 @@ function CodingActivityEntry({
   const deletions = result?.deletions;
   const hasDiffStats = typeof additions === 'number' || typeof deletions === 'number';
   const status = codingActivityStatus(item);
+  const rawActivityLabel = codingActivityLabel(item);
   const actionVerb = isRunning
-    ? (isCommandTool ? 'Running' : `Running ${codingActivityLabel(item)}`)
+    ? (
+        isCommandTool
+          ? 'Running'
+          : /^(?:Running|Starting|Verifying|Analyzing|Listing|Searching|Editing|Applying|Rolling|Discovering|Resolving|Selecting|Attempting|Inspecting|Connecting|Executing)\b/i.test(rawActivityLabel)
+            ? rawActivityLabel
+            : `Running ${rawActivityLabel}`
+      )
     : isReadFileTool
       ? 'Analyzed'
       : isListTool
@@ -510,12 +524,16 @@ function CodingActivityEntry({
               ? 'Ran'
               : item.action.tool === 'call_mcp_tool'
                 ? 'MCP ·'
-                : codingActivityLabel(item);
+                : rawActivityLabel;
   const formattedTarget = isCommandTool
     ? ''
-    : isSearchTool && targetFile
-      ? `"${targetFile.replace(/^"+|"+$/g, '')}"`
-      : targetFile;
+    : item.action.tool === 'start_local_preview_server' && (!targetFile || targetFile === 'start_local_preview_server')
+      ? ''
+      : item.action.tool === 'browser_test_url' && (!targetFile || targetFile === 'browser_test_url')
+        ? '· browser_test_url'
+        : isSearchTool && targetFile
+          ? `"${targetFile.replace(/^"+|"+$/g, '')}"`
+          : targetFile;
 
   return (
     <div
@@ -702,6 +720,104 @@ function CodingActivityEntry({
           Started in isolated supervisor (no stdout captured · use Host PS 1 terminal for live localhost preview)
         </p>
       )}
+      {(item.action.tool === 'browser_test_url' || item.action.tool === 'verify_in_browser')
+        && item.status !== 'STARTED'
+        && ((result?.subSteps && result.subSteps.length > 0) || (result?.checkpointScreenshots && result.checkpointScreenshots.length > 0)) && (
+        <div className="mt-1.5 space-y-1.5 pl-2" data-testid="browser-substeps-panel">
+          {result?.subSteps && result.subSteps.length > 0 && (
+            <ul className="space-y-0.5 border-l border-slate-800/90 pl-2 text-[10px] text-slate-400">
+              {result.subSteps.map((stepText, idx) => (
+                <li key={idx} className="leading-snug text-slate-300">
+                  {stepText}
+                </li>
+              ))}
+            </ul>
+          )}
+          {result?.checkpointScreenshots && result.checkpointScreenshots.length > 0 && (
+            <div className="space-y-1.5" data-testid="browser-checkpoint-thumbnails">
+              <div className="flex flex-wrap gap-1.5">
+                {result.checkpointScreenshots.map((shot, idx) => {
+                  const isSelected = selectedReplayIndex === idx;
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      data-testid="browser-replay-thumb"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedReplayIndex(isSelected ? null : idx);
+                      }}
+                      className={`overflow-hidden rounded border text-left transition-colors cursor-pointer ${
+                        isSelected
+                          ? 'border-sky-400 bg-sky-950/50 ring-1 ring-sky-400/50'
+                          : 'border-slate-700/80 bg-slate-950/80 hover:border-slate-500'
+                      }`}
+                    >
+                      <img
+                        src={shot.dataUrl}
+                        alt={shot.label}
+                        className="h-14 w-20 object-cover object-top"
+                      />
+                      <div className="px-1 py-0.5 text-[9px] text-slate-300 truncate max-w-[80px]">{shot.label}</div>
+                    </button>
+                  );
+                })}
+              </div>
+              {selectedReplayIndex !== null && result.checkpointScreenshots[selectedReplayIndex] && (
+                <div
+                  data-testid="browser-replay-preview"
+                  className="rounded-lg border border-slate-700/90 bg-slate-950/95 p-2 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[10px] text-slate-300">
+                    <span className="font-medium truncate">
+                      Step {selectedReplayIndex + 1}/{result.checkpointScreenshots.length} · {result.checkpointScreenshots[selectedReplayIndex].label}
+                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        disabled={selectedReplayIndex <= 0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedReplayIndex((i) => (i !== null && i > 0 ? i - 1 : i));
+                        }}
+                        className="rounded border border-slate-700 px-1.5 py-0.5 text-[9px] hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                      >
+                        Prev
+                      </button>
+                      <button
+                        type="button"
+                        disabled={selectedReplayIndex >= result.checkpointScreenshots.length - 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedReplayIndex((i) => (i !== null && i < (result.checkpointScreenshots?.length || 1) - 1 ? i + 1 : i));
+                        }}
+                        className="rounded border border-slate-700 px-1.5 py-0.5 text-[9px] hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                      >
+                        Next
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedReplayIndex(null);
+                        }}
+                        className="rounded border border-slate-700 px-1.5 py-0.5 text-[9px] hover:bg-slate-800 cursor-pointer"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </div>
+                  <img
+                    src={result.checkpointScreenshots[selectedReplayIndex].dataUrl}
+                    alt={result.checkpointScreenshots[selectedReplayIndex].label}
+                    className="max-h-48 w-full rounded border border-slate-800 object-contain bg-slate-900"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
       {isCommandTool && onOpenInTerminal && (
         <div className="mt-1 flex items-center gap-2 pl-2">
           <button
@@ -735,6 +851,11 @@ function CodingActivityTimeline({
   streaming,
   content,
   isWaitingForApproval = false,
+  waitStatus = null,
+  turnStartedAt = null,
+  turnDurationMs = null,
+  approvalWaitMs = 0,
+  approvalWaitStartedAt = null,
   projectName = 'workspace',
   agentTerminalEntries = [],
   onOpenFileAtLine,
@@ -745,6 +866,11 @@ function CodingActivityTimeline({
   streaming: boolean;
   content?: string;
   isWaitingForApproval?: boolean;
+  waitStatus?: WaitStatusEvent | null;
+  turnStartedAt?: number | null;
+  turnDurationMs?: number | null;
+  approvalWaitMs?: number;
+  approvalWaitStartedAt?: number | null;
   projectName?: string;
   agentTerminalEntries?: AgentTerminalEntry[];
   onOpenFileAtLine?: (filePath: string, line?: number) => void | Promise<void>;
@@ -785,15 +911,24 @@ function CodingActivityTimeline({
     return true;
   });
 
-  const totalItems = narrationItems.length + toolItems.length;
+  const browserSubStepsCount = toolItems.reduce((acc, item) => {
+    const subs = 'event' in item ? item.result?.subSteps : undefined;
+    return acc + (Array.isArray(subs) && subs.length > 0 ? subs.length : 0);
+  }, 0);
+  const totalItems = narrationItems.length + toolItems.length + browserSubStepsCount;
   if (!isRunning && totalItems === 0) return null;
 
   const timestamps = activity
     .map((item) => (item.timestamp ? Date.parse(item.timestamp) : NaN))
     .filter((ms) => Number.isFinite(ms));
-  const minTs = timestamps.length > 0 ? Math.min(...timestamps) : nowMs;
+  const minTs = turnStartedAt ?? (timestamps.length > 0 ? Math.min(...timestamps) : nowMs);
   const maxTs = isTurnActive ? nowMs : (timestamps.length > 0 ? Math.max(...timestamps) : minTs);
-  const durationLabel = formatWorkedDuration(Math.max(1000, maxTs - minTs));
+  const activeApprovalPauseMs = approvalWaitStartedAt ? Math.max(0, nowMs - approvalWaitStartedAt) : 0;
+  const totalApprovalPauseMs = Math.max(0, approvalWaitMs + activeApprovalPauseMs);
+  const effectiveElapsedMs = !isRunning && typeof turnDurationMs === 'number' && turnDurationMs > 0
+    ? turnDurationMs
+    : Math.max(1000, (maxTs - minTs) - totalApprovalPauseMs);
+  const durationLabel = formatWorkedDuration(effectiveElapsedMs);
 
   const latestTool = toolItems[toolItems.length - 1];
   const latestToolLabel = latestTool && 'event' in latestTool && latestTool.status === 'STARTED'
@@ -809,12 +944,18 @@ function CodingActivityTimeline({
                 : `Running ${latestTool.action.tool}`
       )
     : '';
+  const waitSecs = waitStatus?.startedAt ? Math.max(0, Math.floor((nowMs - waitStatus.startedAt) / 1000)) : 0;
+  const waitDisplayLabel = waitStatus?.label
+    ? `${waitStatus.label}${waitSecs >= 2 && !/\(\d+s\)/.test(waitStatus.label) ? ` (${waitSecs}s)` : ''}`
+    : '';
   const liveHeaderLabel = isRunning
     ? (isWaitingForApproval
         ? `Waiting for user input... · ${durationLabel}`
-        : latestToolLabel
-          ? `${latestToolLabel} · ${durationLabel}`
-          : `Thinking... · ${durationLabel}`)
+        : waitDisplayLabel
+          ? `${waitDisplayLabel} · ${durationLabel}`
+          : latestToolLabel
+            ? `${latestToolLabel} · ${durationLabel}`
+            : `Thinking... · ${durationLabel}`)
     : `Worked for ${durationLabel}`;
 
   return (
@@ -883,6 +1024,9 @@ interface CodingMessage {
   feedback?: 'up' | 'down' | null;
   changedFiles?: Array<{ path: string; additions: number; deletions: number }>;
   attachments?: CodingImageAttachment[];
+  thought?: string;
+  thoughtDurationMs?: number;
+  turnDurationMs?: number;
 }
 
 interface SearchResult {
@@ -1017,6 +1161,17 @@ interface CodingAgentWorkspaceProps {
     permissionRequest?: Record<string, unknown> | null;
   } | null;
   onRespondPermissionPrompt?: (choice: 'allow_once' | 'allow_conversation' | 'allow_workspace' | 'save_rule' | 'deny') => void;
+  browserSubagentStatus?: BrowserSubagentStatusEvent | null;
+  browserSubagentFrame?: BrowserSubagentFrameEvent | null;
+  pendingBrowserApproval?: BrowserApprovalRequestEvent | null;
+  workflowChecklist?: ChecklistStepItem[];
+  waitStatus?: WaitStatusEvent | null;
+  turnStartedAt?: number | null;
+  turnDurationMs?: number | null;
+  approvalWaitMs?: number;
+  approvalWaitStartedAt?: number | null;
+  onRespondBrowserApproval?: (decision: BrowserApprovalDecision, note?: string) => void;
+  onStopBrowserSubagent?: (runId?: string) => void | Promise<void>;
   autoRepairChoice: boolean;
   deleteConfirmed: boolean;
   activity: CodingActivity[];
@@ -1258,6 +1413,17 @@ export function CodingAgentWorkspace({
   onDismissTeamwork,
   pendingPermissionPrompt = null,
   onRespondPermissionPrompt,
+  browserSubagentStatus = null,
+  browserSubagentFrame = null,
+  pendingBrowserApproval = null,
+  workflowChecklist = [],
+  waitStatus = null,
+  turnStartedAt = null,
+  turnDurationMs = null,
+  approvalWaitMs = 0,
+  approvalWaitStartedAt = null,
+  onRespondBrowserApproval,
+  onStopBrowserSubagent,
   autoRepairChoice,
   deleteConfirmed,
   activity,
@@ -1511,9 +1677,24 @@ export function CodingAgentWorkspace({
     }
   }, [projectRoot]);
 
-  const handleOpenFileAtLine = useCallback(async (targetFilePath: string, targetLineNum?: number, forceReload = false) => {
+  const isBrowserRunActiveOrPresent = useMemo(() => {
+    if (browserSubagentStatus && ['started', 'blocked', 'using_browser', 'thinking'].includes(browserSubagentStatus.phase)) {
+      return true;
+    }
+    return activity.some(
+      (a) => 'event' in a && (a.action.tool === 'browser_test_url' || a.action.tool === 'start_local_preview_server'),
+    );
+  }, [activity, browserSubagentStatus]);
+
+  const handleOpenFileAtLine = useCallback(async (
+    targetFilePath: string,
+    targetLineNum?: number,
+    forceReload = false,
+    options?: { preserveBrowserDock?: boolean },
+  ) => {
     setViewerTargetLine(typeof targetLineNum === 'number' && targetLineNum > 0 ? targetLineNum : null);
     await fileViewer.openFile(targetFilePath, forceReload ? { forceReload: true } : undefined);
+    if (options?.preserveBrowserDock) return;
     workspaceLayout.setIsCollapsed(false);
     workspaceLayout.setActiveTab('viewer');
   }, [fileViewer, workspaceLayout]);
@@ -1550,18 +1731,19 @@ export function CodingAgentWorkspace({
       if (!target || target === '.' || target.endsWith('/')) continue;
       const startLine = item.action.startLine ?? item.result?.startLine ?? null;
       const isEditWrite = item.action.tool === 'edit_file' || item.action.tool === 'write_file';
+      const preserveBrowserDock = workspaceLayout.activeTab === 'browser' && isBrowserRunActiveOrPresent;
       if (isEditWrite && item.status === 'COMPLETED' && !refreshedEditActivityIdsRef.current.has(item.activityId)) {
         refreshedEditActivityIdsRef.current.add(item.activityId);
         autoOpenedActivityIdsRef.current.add(item.activityId);
-        void handleOpenFileAtLine(target, typeof startLine === 'number' ? startLine : undefined, true);
+        void handleOpenFileAtLine(target, typeof startLine === 'number' ? startLine : undefined, true, { preserveBrowserDock });
         break;
       }
       if (autoOpenedActivityIdsRef.current.has(item.activityId)) break;
       autoOpenedActivityIdsRef.current.add(item.activityId);
-      void handleOpenFileAtLine(target, typeof startLine === 'number' ? startLine : undefined);
+      void handleOpenFileAtLine(target, typeof startLine === 'number' ? startLine : undefined, false, { preserveBrowserDock });
       break;
     }
-  }, [activity, handleOpenFileAtLine, projectRoot]);
+  }, [activity, handleOpenFileAtLine, isBrowserRunActiveOrPresent, projectRoot, workspaceLayout.activeTab]);
 
   useEffect(() => {
     if (!projectRoot) return;
@@ -1589,7 +1771,7 @@ export function CodingAgentWorkspace({
       for (const filePath of pathsToRefresh) {
         void fileViewer.refreshFile(filePath);
       }
-      if (pathsToRefresh.length > 0) {
+      if (pathsToRefresh.length > 0 && !(workspaceLayout.activeTab === 'browser' && isBrowserRunActiveOrPresent)) {
         workspaceLayout.setIsCollapsed(false);
         workspaceLayout.setActiveTab('viewer');
       }
@@ -1599,7 +1781,7 @@ export function CodingAgentWorkspace({
     if (currentPaths.length > 0) {
       prevProposalPathsRef.current = currentPaths;
     }
-  }, [fileViewer, projectRoot, proposal?.files, proposal?.state, workspaceLayout]);
+  }, [fileViewer, isBrowserRunActiveOrPresent, projectRoot, proposal?.files, proposal?.state, workspaceLayout]);
 
   useEffect(() => {
     setIndexedFileHints([]);
@@ -2502,6 +2684,31 @@ export function CodingAgentWorkspace({
   const [addProjectModalError, setAddProjectModalError] = useState('');
   const [headerSwitcherOpen, setHeaderSwitcherOpen] = useState(false);
   const headerSwitcherRef = useRef<HTMLDivElement | null>(null);
+  const chatHeaderRef = useRef<HTMLElement | null>(null);
+  const [isNarrowHeader, setIsNarrowHeader] = useState(false);
+  const [headerActionsOpen, setHeaderActionsOpen] = useState(false);
+  const headerActionsRef = useRef<HTMLDivElement | null>(null);
+  const [usingBrowserPopoverOpen, setUsingBrowserPopoverOpen] = useState(false);
+  useEffect(() => {
+    const el = chatHeaderRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect?.width ?? el.clientWidth;
+      setIsNarrowHeader(width > 0 && width < 440);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  useEffect(() => {
+    if (!headerActionsOpen) return undefined;
+    const closeOutside = (event: MouseEvent) => {
+      if (headerActionsRef.current && !headerActionsRef.current.contains(event.target as Node)) {
+        setHeaderActionsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', closeOutside);
+    return () => document.removeEventListener('mousedown', closeOutside);
+  }, [headerActionsOpen]);
   const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
   const [quickSwitcherQuery, setQuickSwitcherQuery] = useState('');
   const [quickSwitcherIndex, setQuickSwitcherIndex] = useState(0);
@@ -2860,6 +3067,183 @@ export function CodingAgentWorkspace({
               type="button"
               data-testid="approval-submit-button"
               onClick={() => submitPermissionChoice(approvalOptionIndex)}
+              className="rounded-md bg-sky-500 px-3 py-1 text-[11px] font-semibold text-slate-950 hover:bg-sky-400 cursor-pointer"
+            >
+              Submit ↵
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const [browserApprovalOptionIndex, setBrowserApprovalOptionIndex] = useState(0);
+  const [browserApprovalSteerText, setBrowserApprovalSteerText] = useState('');
+  const browserApprovalCardRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setBrowserApprovalOptionIndex(0);
+    setBrowserApprovalSteerText('');
+  }, [pendingBrowserApproval?.approvalId]);
+
+  useEffect(() => {
+    if (
+      browserSubagentStatus?.phase === 'using_browser'
+      || browserSubagentStatus?.phase === 'started'
+      || browserSubagentStatus?.phase === 'thinking'
+    ) {
+      workspaceLayout.setIsCollapsed(false);
+      workspaceLayout.setActiveTab('browser');
+    }
+  }, [browserSubagentStatus?.phase, browserSubagentStatus?.runId]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || workspaceLayout.isCollapsed || !showProjectBar) return;
+    const vw = window.innerWidth;
+    if (vw < 1024) {
+      const clampedDock = Math.min(workspaceLayout.dockWidth, Math.max(260, Math.floor(vw * 0.48)));
+      if (leftSidebarWidth + clampedDock + 280 > vw) {
+        setShowProjectBar(false);
+      }
+    }
+  }, [workspaceLayout.isCollapsed, workspaceLayout.dockWidth, showProjectBar, leftSidebarWidth]);
+
+  const submitBrowserApprovalChoice = (index: number) => {
+    if (!pendingBrowserApproval || !onRespondBrowserApproval) return;
+    if (index < 3 && pendingBrowserApproval.kind !== 'preview_server') {
+      workspaceLayout.setIsCollapsed(false);
+      workspaceLayout.setActiveTab('browser');
+    }
+    if (index === 0) onRespondBrowserApproval('allow_once');
+    else if (index === 1) onRespondBrowserApproval('allow_conversation');
+    else if (index === 2) onRespondBrowserApproval('allow_always');
+    else onRespondBrowserApproval('deny', browserApprovalSteerText.trim() || undefined);
+  };
+
+  const renderBrowserApprovalCard = () => {
+    if (!pendingBrowserApproval || !onRespondBrowserApproval) return null;
+    const isPreviewServer = pendingBrowserApproval.kind === 'preview_server';
+    const options = [
+      { id: 'allow_once', label: 'Yes, allow this time' },
+      { id: 'allow_conversation', label: `Yes, allow ${pendingBrowserApproval.origin} in this conversation` },
+      { id: 'allow_always', label: `Yes, always allow ${pendingBrowserApproval.origin}` },
+      { id: 'deny', label: 'No (tell the agent what to do instead)' },
+    ];
+    return (
+      <div
+        ref={browserApprovalCardRef}
+        data-testid="docked-browser-approval"
+        role="region"
+        aria-label="Browser Tester URL approval"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              submitBrowserApprovalChoice(3);
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              onRespondBrowserApproval('deny');
+            }
+            return;
+          }
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            setBrowserApprovalOptionIndex((prev) => (prev + 1) % options.length);
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            setBrowserApprovalOptionIndex((prev) => (prev - 1 + options.length) % options.length);
+          } else if (e.key >= '1' && e.key <= '4') {
+            e.preventDefault();
+            setBrowserApprovalOptionIndex(Number(e.key) - 1);
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            submitBrowserApprovalChoice(browserApprovalOptionIndex);
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            onRespondBrowserApproval('deny');
+          }
+        }}
+        className="coding-step-enter mx-auto mb-2 w-full max-w-3xl rounded-xl border border-sky-500/45 bg-slate-900/95 p-3 text-xs text-slate-200 shadow-lg outline-none focus:border-sky-400/80"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-sky-300 font-semibold">
+            <Globe className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Browser Tester</span>
+            <span
+              data-testid="docked-browser-approval-status"
+              className="ml-1 inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
+              Waiting for approval · {pendingBrowserApproval.origin}
+            </span>
+          </div>
+          <span className="rounded border border-sky-500/40 bg-sky-950/60 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+            {pendingBrowserApproval.origin}
+          </span>
+        </div>
+        <p className="mt-1.5 font-semibold text-slate-100">
+          {isPreviewServer ? 'Allow starting local preview server?' : 'Allow executing actions on this URL?'}
+        </p>
+        <p className="mt-1 truncate text-[11px] text-slate-300">
+          <span className="font-mono text-sky-200">{pendingBrowserApproval.url}</span>
+          {pendingBrowserApproval.goal ? ` — ${pendingBrowserApproval.goal}` : ''}
+        </p>
+        {pendingBrowserApproval.command && (
+          <p className="mt-1 rounded border border-slate-800 bg-slate-950/90 px-2 py-1 font-mono text-[11px] text-amber-200">
+            $ {pendingBrowserApproval.command}
+          </p>
+        )}
+        <div className="mt-2 space-y-1">
+          {options.map((opt, idx) => {
+            const selected = browserApprovalOptionIndex === idx;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                data-testid={`browser-approval-option-${idx + 1}`}
+                onClick={() => setBrowserApprovalOptionIndex(idx)}
+                onDoubleClick={() => submitBrowserApprovalChoice(idx)}
+                className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] transition-colors cursor-pointer ${
+                  selected
+                    ? 'border border-sky-500/50 bg-sky-500/15 text-sky-100'
+                    : 'border border-transparent text-slate-300 hover:bg-slate-800/70'
+                }`}
+              >
+                <span className={`font-mono text-[10px] ${selected ? 'text-sky-300' : 'text-slate-500'}`}>
+                  {idx + 1}.
+                </span>
+                <span className="flex-1">{opt.label}</span>
+              </button>
+            );
+          })}
+        </div>
+        {browserApprovalOptionIndex === 3 && (
+          <input
+            type="text"
+            value={browserApprovalSteerText}
+            onChange={(e) => setBrowserApprovalSteerText(e.target.value)}
+            placeholder="Tell the agent what to do instead..."
+            aria-label="Alternative instruction for Browser Tester"
+            autoFocus
+            className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+          />
+        )}
+        <div className="mt-2.5 flex items-center justify-between gap-2">
+          <span className="text-[10px] text-slate-500">Use ↑/↓ or 1–4, Enter to submit</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              data-testid="browser-approval-skip-button"
+              onClick={() => onRespondBrowserApproval('deny')}
+              className="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-700 cursor-pointer"
+            >
+              Skip
+            </button>
+            <button
+              type="button"
+              data-testid="browser-approval-submit-button"
+              onClick={() => submitBrowserApprovalChoice(browserApprovalOptionIndex)}
               className="rounded-md bg-sky-500 px-3 py-1 text-[11px] font-semibold text-slate-950 hover:bg-sky-400 cursor-pointer"
             >
               Submit ↵
@@ -3793,7 +4177,7 @@ export function CodingAgentWorkspace({
         chatArea={
           <div className="flex flex-col flex-1 min-h-0 h-full overflow-hidden rounded-none border-0 p-0 m-0 bg-[#0c0e14]">
             {/* Slim Antigravity Header Bar */}
-            <header className="relative z-20 flex h-11 items-center justify-between gap-2 border-b border-slate-800/70 bg-[#0f1117] px-3 select-none shrink-0">
+            <header ref={chatHeaderRef} className="relative z-30 flex h-11 items-center justify-between gap-2 border-b border-slate-800/70 bg-[#0f1117] px-3 select-none shrink-0">
               <div className="flex flex-1 items-center gap-2 min-w-0">
                 <button
                   type="button"
@@ -3812,7 +4196,7 @@ export function CodingAgentWorkspace({
                     <path d="M9 3v18" />
                   </svg>
                 </button>
-                <div ref={headerSwitcherRef} className="relative flex min-w-0 items-center">
+                <div ref={headerSwitcherRef} className="relative flex shrink-0 items-center">
                   <button
                     type="button"
                     data-testid="header-project-switcher"
@@ -3820,7 +4204,7 @@ export function CodingAgentWorkspace({
                     aria-expanded={headerSwitcherOpen}
                     title={projectRoot ? `${projectRoot} — Click to switch project (Ctrl+Shift+K)` : 'Switch project (Ctrl+Shift+K)'}
                     onClick={() => setHeaderSwitcherOpen((open) => !open)}
-                    className={`flex min-w-0 max-w-[240px] items-center gap-1.5 rounded-md border px-2 py-1 text-xs font-semibold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                    className={`flex max-w-[180px] items-center gap-1.5 rounded-md border px-2 py-1 text-xs font-semibold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
                       headerSwitcherOpen
                         ? 'border-sky-400 bg-slate-800 text-white'
                         : 'border-slate-700/80 bg-slate-800/60 text-slate-100 hover:border-sky-500/60 hover:bg-slate-800'
@@ -3840,7 +4224,7 @@ export function CodingAgentWorkspace({
                     <div
                       role="listbox"
                       aria-label="Switch workspace project"
-                      className="absolute left-0 top-full z-40 mt-1.5 w-72 rounded-xl border border-slate-700 bg-[#10131c] p-1.5 shadow-2xl"
+                      className="absolute left-0 top-full z-50 mt-1.5 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#10131c] p-1.5 shadow-2xl"
                     >
                       <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                         <span>Switch Project ({effectiveProjects.length})</span>
@@ -3949,9 +4333,12 @@ export function CodingAgentWorkspace({
                   )}
                 </div>
                 {messages.length > 0 && (
-                  <span className="truncate text-xs text-slate-400 font-normal min-w-0" title={messages[0]?.content}>
-                    / {messages[0]?.content.slice(0, 24) || 'Conversation'}
-                  </span>
+                  <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
+                    <span className="shrink-0 select-none text-xs text-slate-500" aria-hidden="true">/</span>
+                    <span className="min-w-0 truncate text-xs text-slate-400 font-normal" title={messages[0]?.content}>
+                      {messages[0]?.content.slice(0, 24) || 'Conversation'}
+                    </span>
+                  </div>
                 )}
                 {projectStatus && projectStatus !== 'NO_PROJECT' && (
                   <span className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-mono font-semibold uppercase tracking-wider ${
@@ -3998,7 +4385,47 @@ export function CodingAgentWorkspace({
               </div>
 
               <div className="flex shrink-0 items-center gap-1">
-                {messages.length > 0 && (
+                {messages.length > 0 && (isNarrowHeader ? (
+                  <div ref={headerActionsRef} className="relative">
+                    <button
+                      type="button"
+                      data-testid="conversation-actions-menu-btn"
+                      aria-label="Conversation actions"
+                      aria-expanded={headerActionsOpen}
+                      onClick={() => setHeaderActionsOpen((open) => !open)}
+                      className="rounded border border-slate-700/80 px-2 py-0.5 text-xs text-slate-300 hover:border-sky-500/60 hover:text-sky-200 cursor-pointer"
+                    >
+                      ⋯
+                    </button>
+                    {headerActionsOpen && (
+                      <div className="absolute right-0 top-full z-50 mt-1 flex w-28 flex-col gap-1 rounded-lg border border-slate-700 bg-[#10131c] p-1 shadow-xl">
+                        <button
+                          type="button"
+                          onClick={() => { setHeaderActionsOpen(false); onClearMessages(); }}
+                          disabled={busy || streaming || proposalNeedsDecision}
+                          className="rounded px-2 py-1 text-left text-[11px] text-slate-200 hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                        >
+                          New
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { setHeaderActionsOpen(false); void copyMessages(messages, 'coding-all'); }}
+                          className="rounded px-2 py-1 text-left text-[11px] text-slate-200 hover:bg-slate-800 cursor-pointer"
+                        >
+                          {copiedItem === 'coding-all' ? 'Copied' : 'Copy'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { setHeaderActionsOpen(false); onRequestDeleteConversation(activeConversationId); }}
+                          disabled={busy || streaming || proposalNeedsDecision}
+                          className="rounded px-2 py-1 text-left text-[11px] text-rose-300 hover:bg-rose-950/60 disabled:opacity-40 cursor-pointer"
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : (
                   <>
                     <button
                       type="button"
@@ -4028,7 +4455,7 @@ export function CodingAgentWorkspace({
                       Delete
                     </button>
                   </>
-                )}
+                ))}
                 <button
                   type="button"
                   onClick={toggleCollapse}
@@ -4134,7 +4561,9 @@ export function CodingAgentWorkspace({
         </div>
       </div>
       {copyError && <p role="status" className="mx-3 mt-2 text-[11px] text-rose-300">{copyError}</p>}
-      {errorMessage && errorMessage !== dismissedError && (
+      {errorMessage
+        && errorMessage !== dismissedError
+        && !(!isTrustedDesktop && /^Trusted broker synchronization failed/i.test(errorMessage)) && (
         <div role="alert" className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-[var(--radius-md)] border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200 shrink-0">
           <span className="min-w-0 break-words">
             {errorMessage !== '[object Object]' ? errorMessage : 'An unexpected error occurred while processing the project request.'}
@@ -4211,7 +4640,70 @@ export function CodingAgentWorkspace({
                       })}
                     </div>
                   )}
-                  {message.content ? <CodingMarkdown content={message.content} /> : null}
+                  {messageIndex === messages.length - 1 && browserSubagentStatus && (
+                <div
+                  data-testid="browser-subagent-status"
+                  className="coding-step-enter my-1.5 flex flex-wrap items-center gap-2 rounded-lg border border-slate-800/80 bg-slate-900/50 px-2.5 py-1.5 text-[11px] text-slate-300"
+                >
+                  <span className="inline-flex items-center gap-1.5 font-medium text-sky-300">
+                    <Globe className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Started Browser Tester</span>
+                  </span>
+                  <span className="text-slate-400 truncate max-w-md">
+                    {browserSubagentStatus.url
+                      ? `Opening ${browserSubagentStatus.url} in the browser to test the project.`
+                      : browserSubagentStatus.label}
+                  </span>
+                  {browserSubagentStatus.phase === 'blocked' && (
+                    <button
+                      type="button"
+                      onClick={() => browserApprovalCardRef.current?.focus()}
+                      className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-500/25 cursor-pointer"
+                    >
+                      1 subagent blocked
+                    </button>
+                  )}
+                  {['started', 'using_browser', 'thinking'].includes(browserSubagentStatus.phase) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        workspaceLayout.setIsCollapsed(false);
+                        workspaceLayout.setActiveTab('browser');
+                      }}
+                      className="inline-flex items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-200 animate-pulse hover:bg-sky-500/25 cursor-pointer"
+                    >
+                      <span>Using browser · {browserSubagentStatus.label}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+              {message.content ? (() => {
+                const detailMarker = ' Provider detail: ';
+                const detailIdx = message.content.indexOf(detailMarker);
+                if (detailIdx === -1) {
+                  return <CodingMarkdown content={message.content} />;
+                }
+                const summaryPart = message.content.slice(0, detailIdx).trim();
+                const rawDetail = message.content.slice(detailIdx + detailMarker.length).trim();
+                const friendlyHint = /expired_api_key|invalid_api_key|\b401\b/i.test(rawDetail)
+                  ? 'Provider API key is expired or invalid (401). Update your key in Configuration → AI Providers.'
+                  : /\b429\b|rate limit|tokens per day|requests per day/i.test(rawDetail)
+                    ? 'Provider rate limit or daily quota reached (429). Wait for reset or switch model/provider in Configuration → AI Providers.'
+                    : '';
+                return (
+                  <div className="space-y-2">
+                    <CodingMarkdown content={friendlyHint ? `${summaryPart}\n\n**${friendlyHint}**` : summaryPart} />
+                    <details className="rounded-lg border border-slate-700/70 bg-slate-950/60 px-2.5 py-1.5 text-[11px] text-slate-300">
+                      <summary className="cursor-pointer select-none font-medium text-slate-400 hover:text-slate-200">
+                        Provider error details
+                      </summary>
+                      <p className="mt-1.5 whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-slate-400">
+                        {rawDetail}
+                      </p>
+                    </details>
+                  </div>
+                );
+              })() : null}
               {message.streaming && message.content.trim().length > 0 && (
                 <span
                   data-testid="streaming-cursor"
@@ -4260,12 +4752,75 @@ export function CodingAgentWorkspace({
                   <p className="text-xs font-medium text-slate-400">Thinking…</p>
                 </div>
               )}
+              {message.thought && (
+                <details
+                  data-testid="coding-thought-block"
+                  open={Boolean(message.streaming && !message.content)}
+                  className="rounded-lg border border-slate-800/80 bg-slate-950/60 px-2.5 py-1.5 text-[11px] text-slate-400"
+                >
+                  <summary className="cursor-pointer select-none font-medium text-slate-400 hover:text-slate-200">
+                    Thought for {Math.max(1, Math.round((message.thoughtDurationMs ?? 1000) / 1000))}s
+                  </summary>
+                  <p className="mt-1.5 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-slate-400">
+                    {message.thought}
+                  </p>
+                </details>
+              )}
+              {messageIndex === messages.length - 1 && workflowChecklist.length > 0 && (
+                <details
+                  data-testid="workflow-checklist-card"
+                  open={workflowChecklist.some((s) => s.status === 'running' || s.status === 'pending')}
+                  className="rounded-lg border border-slate-800/90 bg-[#121620] px-2.5 py-1.5 text-[11px] text-slate-300"
+                >
+                  <summary className="flex cursor-pointer select-none items-center justify-between gap-2 font-medium text-slate-200">
+                    <span>
+                      Workflow Checklist ({workflowChecklist.filter((s) => s.status === 'done').length}/{workflowChecklist.length})
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-400">
+                      {workflowChecklist.some((s) => s.status === 'running') ? 'Running' : 'Completed'}
+                    </span>
+                  </summary>
+                  <ul className="mt-1.5 space-y-1 border-t border-slate-800/70 pt-1.5">
+                    {workflowChecklist.map((step) => (
+                      <li key={step.id} className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="flex min-w-0 items-center gap-1.5 truncate">
+                          <span
+                            className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+                              step.status === 'done'
+                                ? 'bg-emerald-400'
+                                : step.status === 'running'
+                                  ? 'bg-sky-400 animate-pulse'
+                                  : step.status === 'failed'
+                                    ? 'bg-rose-400'
+                                    : 'bg-slate-500'
+                            }`}
+                          />
+                          <span className="truncate">{step.title}</span>
+                          {step.workerLabel && (
+                            <span className="shrink-0 rounded bg-slate-800 px-1 py-0.2 text-[9px] text-slate-400">
+                              {step.workerLabel}
+                            </span>
+                          )}
+                        </span>
+                        <span className="shrink-0 font-mono text-[10px] text-slate-500">
+                          {typeof step.elapsedMs === 'number' && step.elapsedMs > 0 ? `${step.elapsedMs}ms` : step.status}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
               {messageIndex === messages.length - 1 && (activity.length > 0 || busy || streaming) && (
                 <CodingActivityTimeline
                   activity={activity}
                   busy={busy}
                   streaming={streaming}
-                  isWaitingForApproval={Boolean(pendingPermissionPrompt)}
+                  isWaitingForApproval={Boolean(pendingPermissionPrompt || pendingBrowserApproval)}
+                  waitStatus={waitStatus}
+                  turnStartedAt={turnStartedAt}
+                  turnDurationMs={message.turnDurationMs ?? turnDurationMs}
+                  approvalWaitMs={approvalWaitMs}
+                  approvalWaitStartedAt={approvalWaitStartedAt}
                   content={message.content}
                   projectName={extractProjectName(projectRoot || '') || 'workspace'}
                   agentTerminalEntries={agentTerminalEntries}
@@ -4277,7 +4832,70 @@ export function CodingAgentWorkspace({
                   }}
                 />
               )}
-              {message.content ? <CodingMarkdown content={message.content} /> : null}
+              {messageIndex === messages.length - 1 && browserSubagentStatus && (
+                <div
+                  data-testid="browser-subagent-status"
+                  className="coding-step-enter my-1.5 flex flex-wrap items-center gap-2 rounded-lg border border-slate-800/80 bg-slate-900/50 px-2.5 py-1.5 text-[11px] text-slate-300"
+                >
+                  <span className="inline-flex items-center gap-1.5 font-medium text-sky-300">
+                    <Globe className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Started Browser Tester</span>
+                  </span>
+                  <span className="text-slate-400 truncate max-w-md">
+                    {browserSubagentStatus.url
+                      ? `Opening ${browserSubagentStatus.url} in the browser to test the project.`
+                      : browserSubagentStatus.label}
+                  </span>
+                  {browserSubagentStatus.phase === 'blocked' && (
+                    <button
+                      type="button"
+                      onClick={() => browserApprovalCardRef.current?.focus()}
+                      className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-500/25 cursor-pointer"
+                    >
+                      1 subagent blocked
+                    </button>
+                  )}
+                  {['started', 'using_browser', 'thinking'].includes(browserSubagentStatus.phase) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        workspaceLayout.setIsCollapsed(false);
+                        workspaceLayout.setActiveTab('browser');
+                      }}
+                      className="inline-flex items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-200 animate-pulse hover:bg-sky-500/25 cursor-pointer"
+                    >
+                      <span>Using browser · {browserSubagentStatus.label}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+              {message.content ? (() => {
+                const detailMarker = ' Provider detail: ';
+                const detailIdx = message.content.indexOf(detailMarker);
+                if (detailIdx === -1) {
+                  return <CodingMarkdown content={message.content} />;
+                }
+                const summaryPart = message.content.slice(0, detailIdx).trim();
+                const rawDetail = message.content.slice(detailIdx + detailMarker.length).trim();
+                const friendlyHint = /expired_api_key|invalid_api_key|\b401\b/i.test(rawDetail)
+                  ? 'Provider API key is expired or invalid (401). Update your key in Configuration → AI Providers.'
+                  : /\b429\b|rate limit|tokens per day|requests per day/i.test(rawDetail)
+                    ? 'Provider rate limit or daily quota reached (429). Wait for reset or switch model/provider in Configuration → AI Providers.'
+                    : '';
+                return (
+                  <div className="space-y-2">
+                    <CodingMarkdown content={friendlyHint ? `${summaryPart}\n\n**${friendlyHint}**` : summaryPart} />
+                    <details className="rounded-lg border border-slate-700/70 bg-slate-950/60 px-2.5 py-1.5 text-[11px] text-slate-300">
+                      <summary className="cursor-pointer select-none font-medium text-slate-400 hover:text-slate-200">
+                        Provider error details
+                      </summary>
+                      <p className="mt-1.5 whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-slate-400">
+                        {rawDetail}
+                      </p>
+                    </details>
+                  </div>
+                );
+              })() : null}
               {message.streaming && message.content.trim().length > 0 && (
                 <span
                   data-testid="streaming-cursor"
@@ -4393,11 +5011,58 @@ export function CodingAgentWorkspace({
               <span aria-hidden="true" className="grid h-5 w-5 place-items-center rounded-full border border-sky-400/30 bg-sky-400/10 text-[9px] font-bold text-sky-200">AI</span>
               <p className="text-xs font-semibold text-slate-300">Coding Agent</p>
             </div>
+            {workflowChecklist.length > 0 && (
+              <details
+                data-testid="workflow-checklist-card"
+                open={workflowChecklist.some((s) => s.status === 'running' || s.status === 'pending')}
+                className="rounded-lg border border-slate-800/90 bg-[#121620] px-2.5 py-1.5 text-[11px] text-slate-300"
+              >
+                <summary className="flex cursor-pointer select-none items-center justify-between gap-2 font-medium text-slate-200">
+                  <span>
+                    Workflow Checklist ({workflowChecklist.filter((s) => s.status === 'done').length}/{workflowChecklist.length})
+                  </span>
+                  <span className="font-mono text-[10px] text-slate-400">
+                    {workflowChecklist.some((s) => s.status === 'running') ? 'Running' : 'Completed'}
+                  </span>
+                </summary>
+                <ul className="mt-1.5 space-y-1 border-t border-slate-800/70 pt-1.5">
+                  {workflowChecklist.map((step) => (
+                    <li key={step.id} className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="flex min-w-0 items-center gap-1.5 truncate">
+                        <span
+                          className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+                            step.status === 'done'
+                              ? 'bg-emerald-400'
+                              : step.status === 'running'
+                                ? 'bg-sky-400 animate-pulse'
+                                : step.status === 'failed'
+                                  ? 'bg-rose-400'
+                                  : 'bg-slate-500'
+                          }`}
+                        />
+                        <span className="truncate">{step.title}</span>
+                        {step.workerLabel && (
+                          <span className="shrink-0 rounded bg-slate-800 px-1 py-0.2 text-[9px] text-slate-400">
+                            {step.workerLabel}
+                          </span>
+                        )}
+                      </span>
+                      <span className="shrink-0 font-mono text-[10px] text-slate-500">
+                        {typeof step.elapsedMs === 'number' && step.elapsedMs > 0 ? `${step.elapsedMs}ms` : step.status}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
             <CodingActivityTimeline
               activity={activity}
               busy={busy}
               streaming={streaming}
-              isWaitingForApproval={Boolean(pendingPermissionPrompt)}
+              isWaitingForApproval={Boolean(pendingPermissionPrompt || pendingBrowserApproval)}
+              waitStatus={waitStatus}
+              turnStartedAt={turnStartedAt}
+              turnDurationMs={turnDurationMs}
               projectName={extractProjectName(projectRoot || '') || 'workspace'}
               agentTerminalEntries={agentTerminalEntries}
               onOpenFileAtLine={handleOpenFileAtLine}
@@ -4609,6 +5274,7 @@ export function CodingAgentWorkspace({
         );
       })()}
       {renderPermissionApprovalCard()}
+      {renderBrowserApprovalCard()}
       {reviewComments.length > 0 && (
         <div className="relative mx-auto mb-1 flex w-full max-w-3xl items-center gap-2 px-1">
           <button
@@ -4791,7 +5457,84 @@ export function CodingAgentWorkspace({
           </div>
         </div>
       )}
-      <div className="relative mx-auto flex w-full max-w-3xl items-end gap-2 rounded-lg border border-slate-700/80 bg-[#111520] p-2">
+      {(browserSubagentStatus && ['started', 'using_browser', 'thinking', 'blocked'].includes(browserSubagentStatus.phase)) && (
+        <div className="relative mx-auto mb-1.5 flex w-full max-w-3xl items-center justify-between gap-2">
+          <button
+            type="button"
+            data-testid="using-browser-popover-trigger"
+            onClick={() => setUsingBrowserPopoverOpen((open) => !open)}
+            className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-sky-500/40 bg-slate-900/95 px-2.5 py-1 text-[11px] text-sky-200 hover:bg-slate-800 cursor-pointer"
+          >
+            <Globe className="h-3.5 w-3.5 shrink-0 text-sky-400 animate-pulse" aria-hidden="true" />
+            <span className="truncate font-medium">
+              Using browser · {browserSubagentStatus.label || browserSubagentStatus.url || 'Active'}
+            </span>
+            <ChevronDown className={`h-3 w-3 shrink-0 transition-transform ${usingBrowserPopoverOpen ? 'rotate-180' : ''}`} />
+          </button>
+          {usingBrowserPopoverOpen && (
+            <div
+              data-testid="using-browser-popover"
+              className="absolute bottom-full left-0 z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#10131c] p-2.5 text-[11px] shadow-2xl space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-1.5">
+                <span className="font-semibold text-slate-200">Browser Tester &amp; Background Tasks</span>
+                <button
+                  type="button"
+                  onClick={() => setUsingBrowserPopoverOpen(false)}
+                  className="text-slate-400 hover:text-white cursor-pointer"
+                >
+                  ×
+                </button>
+              </div>
+              <div className="space-y-1 max-h-36 overflow-y-auto">
+                {activity
+                  .filter((a): a is Extract<CodingActivity, { event: string }> => 'event' in a && ['browser_test_url', 'verify_in_browser', 'start_local_preview_server'].includes(a.action.tool))
+                  .slice(-4)
+                  .map((a) => (
+                    <div key={a.activityId} className="flex items-center justify-between gap-2 text-[10px] text-slate-300">
+                      <span className="truncate">🌐 {a.action.target || a.action.command || a.action.tool}</span>
+                      <span className="shrink-0 font-mono text-sky-300">{a.status}</span>
+                    </div>
+                  ))}
+              </div>
+              <div className="border-t border-slate-800 pt-1.5 space-y-1">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Background Tasks</div>
+                <div className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/70 px-2 py-1 text-[10px]">
+                  <span className="truncate text-slate-200">
+                    {browserSubagentStatus.url || browserSubagentStatus.origin || 'Local Preview / Browser'}
+                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUsingBrowserPopoverOpen(false);
+                        workspaceLayout.setIsCollapsed(false);
+                        workspaceLayout.setActiveTab('browser');
+                      }}
+                      className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[9px] text-sky-200 hover:bg-sky-500/25 cursor-pointer"
+                    >
+                      Open
+                    </button>
+                    {onStopBrowserSubagent && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUsingBrowserPopoverOpen(false);
+                          void onStopBrowserSubagent(browserSubagentStatus.runId);
+                        }}
+                        className="rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 text-[9px] text-rose-200 hover:bg-rose-500/25 cursor-pointer"
+                      >
+                        Stop
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+      <div className="relative mx-auto flex w-full max-w-3xl flex-col gap-1.5 rounded-lg border border-slate-700/80 bg-[#111520] p-2">
         {slashMenuOpen && !mentionMenuOpen && (
           <div
             role="listbox"
@@ -4955,8 +5698,9 @@ export function CodingAgentWorkspace({
           aria-label="Coding Agent message input"
           placeholder="Ask anything, @ to mention, / for actions"
           rows={2}
-          className="min-w-0 flex-1 resize-y bg-transparent px-2 py-2 text-sm text-[var(--color-text)] outline-none placeholder:text-slate-500 focus-visible:ring-1 focus-visible:ring-sky-400/50"
+          className="w-full min-w-0 resize-y bg-transparent px-2 py-1.5 text-sm text-[var(--color-text)] outline-none placeholder:text-slate-500 focus-visible:ring-1 focus-visible:ring-sky-400/50"
         />
+        <div className="flex w-full items-center justify-end gap-2">
         <input
           ref={imageFileInputRef}
           type="file"
@@ -5016,6 +5760,23 @@ export function CodingAgentWorkspace({
             </button>
           </div>
         )}
+        <button
+          type="button"
+          data-testid="composer-review-pill"
+          onClick={() => {
+            workspaceLayout.setIsCollapsed(false);
+            workspaceLayout.setActiveTab('review');
+          }}
+          title="Open Review tab for staged or applied file diffs"
+          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900/90 px-2 py-1 text-[10px] font-medium text-slate-300 hover:border-sky-500/50 hover:text-sky-200 cursor-pointer"
+        >
+          <span>Review</span>
+          {((proposal?.files?.length || 0) + (appliedPatchLog?.length || 0)) > 0 && (
+            <span className="rounded-full bg-sky-500/20 px-1.5 py-0.2 font-mono text-[9px] text-sky-300">
+              {(proposal?.files?.length || 0) + (appliedPatchLog?.length || 0)}
+            </span>
+          )}
+        </button>
         {streaming && !awaitingProposalApproval
           ? <button type="button" aria-label="Stop Coding Agent" onClick={onCancelRequest} className="rounded-[var(--radius-lg)] border border-rose-400/50 px-4 py-2.5 text-sm font-semibold text-rose-200 hover:bg-rose-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400">Stop</button>
           : <>
@@ -5043,8 +5804,9 @@ export function CodingAgentWorkspace({
                   Auto Workflow
                 </button>
               )}
-              <button type="button" aria-label="Send Coding Agent message" onClick={handleSendWithComments} disabled={(!input.trim() && composerAttachments.length === 0) || (busy && !awaitingProposalApproval) || proposalNeedsDecision} title={proposalNeedsDecision ? 'Approve, apply, or reject the pending proposal first.' : (!input.trim() && composerAttachments.length === 0) ? 'Type a request first' : 'Send'} className="rounded-[var(--radius-lg)] bg-sky-400 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-sky-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300 disabled:opacity-40">{busy && !awaitingProposalApproval ? 'Working…' : 'Send'}</button>
+              <button type="button" aria-label="Send Coding Agent message" onClick={handleSendWithComments} disabled={(!input.trim() && composerAttachments.length === 0) || (busy && !awaitingProposalApproval) || proposalNeedsDecision} title={proposalNeedsDecision ? 'Approve, apply, or reject the pending proposal first.' : (!input.trim() && composerAttachments.length === 0) ? 'Type a request first' : 'Send'} className="rounded-[var(--radius-lg)] bg-sky-400 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-sky-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300 disabled:opacity-40">{busy && !awaitingProposalApproval ? 'Working…' : 'Send'}</button>
             </>}
+        </div>
       </div>
       </div>
               </>
@@ -5063,6 +5825,10 @@ export function CodingAgentWorkspace({
             onNewTerminal={handleNewTerminal}
             onDeleteTerminal={handleDeleteTerminal}
             previewUrl={previewUrl}
+            projectRoot={worktreePath || projectRoot}
+            browserSubagentStatus={browserSubagentStatus}
+            browserSubagentFrame={browserSubagentFrame}
+            onStopBrowserSubagent={onStopBrowserSubagent}
             isCollapsed={workspaceLayout.isCollapsed}
             onToggleCollapse={workspaceLayout.toggleCollapse}
             isExpanded={workspaceLayout.isExpanded}

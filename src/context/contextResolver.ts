@@ -1,5 +1,3 @@
-export type ContextMode = 'direct' | 'langchain';
-
 export interface ContextDocument {
   name: string;
   text: string;
@@ -18,19 +16,16 @@ export function truncateContextText(text: string, maxChars: number) {
 }
 
 export function resolveContext({
-  mode,
   sessionDocuments,
   activeProfile,
   contextCharBudget,
   profileCharBudget,
 }: {
-  mode: ContextMode;
   sessionDocuments: ContextDocument[];
   activeProfile: ContextProfile | null;
   contextCharBudget: number;
   profileCharBudget: number;
 }) {
-  void mode;
   const sections: string[] = [];
   if (activeProfile?.context) {
     sections.push(`Trained profile: ${activeProfile.name}\n${truncateContextText(activeProfile.context, profileCharBudget / 2)}`);

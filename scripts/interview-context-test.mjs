@@ -13,10 +13,7 @@ const {
 } = await import('../src/ai/interviewContext.ts');
 const { buildInterviewSystemPrompt, buildCanonicalInterviewSystemPrompt } = await import('../src/ai/interviewSystemPrompt.ts');
 const appSource = await fs.readFile(new URL('../src/App.tsx', import.meta.url), 'utf8');
-const meetingControllerSource = await fs.readFile(new URL('../src/features/meeting/useMeetingAssistantController.ts', import.meta.url), 'utf8');
 const meetingAudioSourcesSource = await fs.readFile(new URL('../src/features/meeting/useMeetingAudioSources.ts', import.meta.url), 'utf8');
-const assistantControllerSource = await fs.readFile(new URL('../src/features/assistant/useAssistantAgentController.ts', import.meta.url), 'utf8');
-const assistantRequestBuilderSource = await fs.readFile(new URL('../src/features/assistant/assistantRequestBuilder.ts', import.meta.url), 'utf8');
 const meetingRequestBuilderSource = await fs.readFile(new URL('../src/features/meeting/meetingRequestBuilder.ts', import.meta.url), 'utf8');
 
 const cases = [
@@ -83,7 +80,6 @@ let meetingRequest;
 try {
   const { buildMeetingChatRequest } = await vite.ssrLoadModule('/src/features/meeting/meetingRequestBuilder.ts');
   meetingRequest = buildMeetingChatRequest({
-    mode: 'direct',
     sessionDocuments: [{ name: 'Job Description: Pasted text', text: 'Build backend APIs with Node.js and PostgreSQL.' }],
     activeProfile: { name: 'Candidate', context: 'Backend engineer with API experience.' },
     interviewConfig: {
@@ -100,6 +96,7 @@ try {
   await vite.close();
 }
 assert.equal(meetingRequest.interviewContext.domain, 'Backend Engineer');
+assert.equal(meetingRequest.mode, 'direct');
 assert.deepEqual(meetingRequest.interviewContext.background, ['Node.js', 'PostgreSQL']);
 assert.match(meetingRequest.messages[0].content, /INTERVIEW DOMAIN: Backend Engineer/);
 assert.match(meetingRequest.messages[0].content, /TECHNICAL BACKGROUND: Node\.js, PostgreSQL/);
@@ -168,17 +165,13 @@ assert.equal(microphoneDisplayLabel(null), 'Microphone unavailable');
 assert.match(microphoneDisplayLabel({ deviceId: 'usb', label: 'AB13X USB Audio' }), /AB13X USB Audio/);
 assert.match(appSource, /readPersistedInterviewContext\(\)/);
 assert.match(appSource, /writePersistedInterviewContext\(interviewConfig\)/);
-assert.match(appSource, /appMode === 'assistant' \|\| appMode === 'meeting' \? '' : 'hidden'/, 'The shared Context control must be visible in Meeting mode.');
+assert.match(appSource, /appMode === 'meeting' \? '' : 'hidden'/, 'The shared Context control must be visible in Meeting mode.');
 assert.match(appSource, /Meeting questions use the selected domain, technical background, and uploaded documents/);
 assert.match(meetingAudioSourcesSource, /normalizeMicrophoneDevices\(/);
 assert.match(appSource, />Background<\/label>/);
 assert.match(meetingAudioSourcesSource, /enumerateDevices\(\)/);
 assert.match(meetingAudioSourcesSource, /deviceId: \{ exact: microphoneDeviceId \}/);
 assert.match(meetingAudioSourcesSource, /deviceId: \{ exact: fallbackDeviceId \}/);
-assert.match(assistantRequestBuilderSource, /microphoneConfigured: Boolean\(context\.interviewConfig\.microphoneDeviceId\)/);
-assert.match(assistantRequestBuilderSource, /microphoneDevicePresent: context\.microphoneDevicePresent/);
-assert.match(assistantRequestBuilderSource, /contextCharBudget: context\.contextCharBudget/);
-assert.match(assistantRequestBuilderSource, /profileCharBudget: context\.contextCharBudget/);
 assert.match(meetingRequestBuilderSource, /microphoneConfigured: Boolean\(context\.interviewConfig\.microphoneDeviceId\)/);
 assert.match(meetingRequestBuilderSource, /microphoneDevicePresent: context\.microphoneDevicePresent/);
 assert.match(meetingRequestBuilderSource, /contextCharBudget: context\.contextCharBudget/);

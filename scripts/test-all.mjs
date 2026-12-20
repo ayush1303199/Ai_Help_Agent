@@ -20,7 +20,6 @@ const environmentDependentTests = new Set([
   'coding-real-world-e2e-test.mjs',
   'docker-provider-adapter-test.mjs',
   'docker-provider-synthetic-regression-test.mjs',
-  'general-agent-electron-browser-test.mjs',
   'isolation-provider-verification-test.mjs',
   'isolation-provisioning-workflow-test.mjs',
   'sandbox-execution-test.mjs',
@@ -167,7 +166,6 @@ const scripts = [
   'coding-real-world-e2e-test.mjs',
   'coding-intelligence-acceptance-test.mjs',
   'coding-performance-investigation-test.mjs',
-  'assistant-smoke-test.mjs',
   'document-service-test.mjs',
   'stt-service-test.mjs',
   'interview-context-test.mjs',
@@ -180,13 +178,6 @@ const scripts = [
   'meeting-capture-lifecycle-test.mjs',
   'meeting-ui-integration-test.mjs',
   'meeting-transport-test.mjs',
-  'general-agent-runtime-test.mjs',
-  'general-agent-capability-test.mjs',
-  'general-agent-food-research-test.mjs',
-  'general-agent-benchmark.mjs',
-  'general-agent-execution-test.mjs',
-  'general-agent-execution-integration-test.mjs',
-  'general-agent-electron-browser-test.mjs',
 ];
 const integrationScripts = [
   'coding-real-world-e2e-test.mjs',
@@ -196,7 +187,7 @@ const availableTestFiles = (await fs.readdir(scriptDirectory))
   .filter((name) => (conventionalTestFilePattern.test(name) || additionalTestFiles.has(name)) && name !== 'test-all.mjs')
   .sort();
 const defaultTestFiles = new Set([...scripts, 'backend-services-test.py']);
-const testCatalog = new Set([...availableTestFiles, 'general-agent-benchmark.mjs', fixtureTestId]);
+const testCatalog = new Set([...availableTestFiles, fixtureTestId]);
 
 if (listTests) {
   for (const name of availableTestFiles) {
@@ -204,7 +195,6 @@ if (listTests) {
     const environment = environmentDependentTests.has(name) ? 'environment-dependent' : 'local';
     console.log(`${category}\t${environment}\t${name}`);
   }
-  console.log(`default\tlocal\tgeneral-agent-benchmark.mjs`);
   console.log(`default\tlocal\t${fixtureTestId}`);
   for (const scenario of electronScenarios) {
     console.log(`selectable\tenvironment-dependent\tscenario:${scenario}`);
@@ -213,7 +203,7 @@ if (listTests) {
 }
 
 for (const name of selectedTests) {
-  if (!availableTestFiles.includes(name) && name !== 'general-agent-benchmark.mjs' && name !== fixtureTestId) {
+  if (!availableTestFiles.includes(name) && name !== fixtureTestId) {
     throw new Error(`Unknown test file: ${name}`);
   }
 }

@@ -11,17 +11,11 @@ assert.doesNotMatch(
   /onClick=\{\(\) => \{\s*setSettingsOpen\(true\);\s*void loadAgentActivity\(\);\s*\}\}/,
 );
 
-const configurationButtons = [
-  ...appSource.matchAll(/<button(?=[^>]*aria-label="Configuration")[^>]*>[\s\S]*?<\/button>/g),
-  ...headerActionsSource.matchAll(/<button(?=[^>]*aria-label=\{label\})[^>]*>[\s\S]*?<\/button>/g),
-];
-assert.equal(configurationButtons.length, 2, 'both visible header variants must expose Configuration');
-for (const match of configurationButtons) {
-  assert.match(match[0], /type="button"/);
-  assert.doesNotMatch(match[0], /\bdisabled=/);
-}
-
-assert.match(appSource, /useEffect\(\(\) => \{\s*if \(!settingsOpen\) return;\s*void loadAgentActivity\(\);\s*\}, \[loadAgentActivity, settingsOpen\]\);/);
+const configurationButtons = [...headerActionsSource.matchAll(/<button(?=[^>]*aria-label=\{label\})[^>]*>[\s\S]*?<\/button>/g)];
+assert.equal(configurationButtons.length, 1, 'the responsive header exposes one Configuration action');
+assert.match(configurationButtons[0][0], /type="button"/);
+assert.doesNotMatch(configurationButtons[0][0], /\bdisabled=/);
+assert.doesNotMatch(appSource, /loadAgentActivity|api\/agent\/activity/);
 
 const settingsStart = appSource.indexOf('{settingsOpen && (');
 assert.notEqual(settingsStart, -1, 'configuration UI must be rendered from local state');
@@ -31,16 +25,14 @@ assert.match(settingsSource, /aria-modal="true"/);
 assert.match(settingsSource, /aria-labelledby="configuration-title"/);
 assert.doesNotMatch(settingsSource, /onMouseDown=\{\(\) => \{/);
 
-const openConfigurationBody = appSource.slice(
-  appSource.indexOf('const openConfiguration'),
-  appSource.indexOf('const enableAllAgentPermissions'),
-);
-assert.doesNotMatch(openConfigurationBody, /fetch\(|sendMessage|provider|refusal|blocked|confirmation/i);
+const openConfigurationHandler = appSource.match(/const openConfiguration = useCallback\(\(\) => \{[\s\S]*?\}, \[\]\);/);
+assert.ok(openConfigurationHandler);
+assert.doesNotMatch(openConfigurationHandler[0], /fetch\(|sendMessage|provider|refusal|blocked|confirmation/i);
 
 console.log(JSON.stringify({
   configurationAction: true,
   localOpenHandler: true,
   busyStateIndependent: true,
-  asyncRefreshDecoupled: true,
+  removedAgentActivityDecoupled: true,
   stableBackdrop: true,
 }));

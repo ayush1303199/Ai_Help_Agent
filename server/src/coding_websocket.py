@@ -111,6 +111,8 @@ from coding_intelligence import (
     UNIVERSAL_SUBAGENT_COORDINATOR,
 )
 from teamwork_orchestrator import (
+    FileOwnershipConflictError,
+    FileOwnershipRegistry,
     is_teamwork_command,
     start_teamwork_phase1,
     execute_teamwork_phase2,
@@ -578,7 +580,15 @@ def _provider_failure_user_message(
         and retry_after_seconds > 0
     ):
         guidance += f" Retry after at least {retry_after_seconds:g} seconds."
-    detail = SecretProtector.redact_text(str(error))[:500]
+    raw_detail = SecretProtector.redact_text(str(error)).strip()
+    if len(raw_detail) > 480:
+        cut = raw_detail[:480]
+        last_space = cut.rfind(" ")
+        if last_space > 240:
+            cut = cut[:last_space]
+        detail = f"{cut.rstrip()}..."
+    else:
+        detail = raw_detail
     return f"{guidance} Provider detail: {detail}"
 
 
@@ -1057,7 +1067,7 @@ CODING_TOOLS = [
         "function": {
             "name": "parallel_swarm",
             "description": (
-                "Run 2 to 4 bounded specialist subagents concurrently (researcher, coder, verifier, browser) "
+                "Run 2 to 6 bounded specialist subagents concurrently (researcher, coder, verifier, browser) "
                 "and aggregate their findings, staged edits, and verification results into shared session memory."
             ),
             "parameters": {
@@ -1068,10 +1078,14 @@ CODING_TOOLS = [
                         "type": "string",
                         "description": "Optional overall swarm coordination objective.",
                     },
+                    "useWorktrees": {
+                        "type": "boolean",
+                        "description": "Optional: run coder workers in temporary isolated git worktrees (default false).",
+                    },
                     "tasks": {
                         "type": "array",
                         "minItems": 1,
-                        "maxItems": 4,
+                        "maxItems": 6,
                         "items": {
                             "type": "object",
                             "required": ["role", "task"],
@@ -6009,7 +6023,7 @@ def _record_provider_failure(
             "evidenceIds": [],
         })
         task_state["unknowns"] = unknowns[-40:]
-    task_state["timestamps"]["updatedAt"] = time.strftime(
+    task_state.setdefault("timestamps", {})["updatedAt"] = time.strftime(
         "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
     )
     return resumable
@@ -6216,8 +6230,10 @@ def _provider_failure_evidence_fallback(
 def _task_resource_for_tool(name: str) -> str:
     if not isinstance(name, str) or not name.strip():
         return "UNKNOWN"
-    if name in ("execute_workspace_commands", "execute_commands", "run_workspace_commands", "run_project", "run_commands"):
+    if name in ("execute_workspace_commands", "execute_commands", "run_workspace_commands", "run_project", "run_commands", "start_local_preview_server"):
         return "RUNTIME"
+    if name in ("browser_test_url", "verify_in_browser"):
+        return "BROWSER"
     database_capabilities = {
         value for key, value in vars(DatabaseCapability).items()
         if key.startswith("DATABASE_") and isinstance(value, str)
@@ -6604,7 +6620,7 @@ def _update_task_from_tool_result(
         "status": action["status"],
         "evidenceIds": list(action["resultEvidenceIds"]),
     })
-    task_state["timestamps"]["lastActionAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    task_state.setdefault("timestamps", {})["lastActionAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     task_state["status"] = "REASONING" if succeeded and informative_result else "REPLANNING"
     execution = task_state.setdefault("execution", {})
     execution["selectedCapability"] = action.get("tool")
@@ -7569,6 +7585,13 @@ def _prune_superseded_tool_messages(
 
 def _serialize_coding_tool_result(result: Any, terms: Optional[Set[str]] = None) -> str:
     safe_result = SecretProtector.redact_data(result)
+    if isinstance(safe_result, dict) and isinstance(safe_result.get("data"), dict):
+        cleaned_data = {
+            k: v
+            for k, v in safe_result["data"].items()
+            if k not in ("screenshotDataUrl", "checkpointScreenshots", "imageBase64")
+        }
+        safe_result = {**safe_result, "data": cleaned_data}
     serialized = json.dumps(safe_result, ensure_ascii=False, default=str)
     if len(serialized) <= MAX_CODING_TOOL_RESULT_CHARS:
         return serialized
@@ -8123,6 +8146,31 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
     schema = declared_tool.get("function", {}).get("parameters")
     if not isinstance(schema, dict):
         raise ValueError("INVALID_TOOL_ARGUMENTS: the selected tool has no valid parameter schema.")
+    if canonical_name == "browser_test_url" and isinstance(arguments, dict):
+        ah = arguments.get("actions_hint")
+        if ah is None:
+            arguments.pop("actions_hint", None)
+        elif isinstance(ah, str):
+            stripped_ah = ah.strip()
+            if stripped_ah.startswith("[") or stripped_ah.startswith("{"):
+                try:
+                    parsed_ah = json.loads(stripped_ah)
+                    if isinstance(parsed_ah, list):
+                        arguments["actions_hint"] = parsed_ah
+                    elif isinstance(parsed_ah, dict):
+                        arguments["actions_hint"] = [parsed_ah]
+                    else:
+                        arguments.pop("actions_hint", None)
+                except Exception:
+                    arguments.pop("actions_hint", None)
+            else:
+                arguments.pop("actions_hint", None)
+        elif isinstance(ah, dict):
+            arguments["actions_hint"] = [ah]
+    elif canonical_name == "start_local_preview_server" and isinstance(arguments, dict):
+        p_val = arguments.get("port")
+        if isinstance(p_val, str) and p_val.strip().isdigit():
+            arguments["port"] = int(p_val.strip())
     validate_schema(arguments, schema, "arguments")
 
     if not canonical_name or canonical_name not in TOOL_CAPABILITIES or not TOOL_CAPABILITIES[canonical_name].get("available"):
@@ -8243,11 +8291,12 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
             raise ValueError("INVALID_TOOL_ARGUMENTS: parallel_swarm requires a non-empty 'tasks' list")
         normalized_tasks = [
             SubagentCoordinator.normalize_delegation(item if isinstance(item, dict) else {})
-            for item in raw_tasks[:4]
+            for item in raw_tasks[:6]
         ]
         normalized_args = {
             "tasks": normalized_tasks,
             **({"goal": str(arguments.get("goal") or "").strip()[:400]} if arguments.get("goal") else {}),
+            **({"useWorktrees": bool(arguments.get("useWorktrees"))} if "useWorktrees" in arguments else {}),
         }
     elif canonical_name == "save_project_memory":
         normalized_args["section"] = str(arguments.get("section") or "Commands & Ports").strip()[:80]
@@ -8377,12 +8426,21 @@ async def _with_coding_heartbeat(
     awaitable: Any,
     status: str = "generating",
     interval: float = 3.0,
+    wait_label: Optional[str] = None,
 ) -> Any:
     if send_json is None or not request_id:
         return await awaitable
     stop_event = asyncio.Event()
+    started_ms = int(time.time() * 1000)
 
     async def _pulse() -> None:
+        if wait_label:
+            await _send(send_json, {
+                "type": "wait_status",
+                "requestId": request_id,
+                "label": wait_label,
+                "startedAt": started_ms,
+            })
         while not stop_event.is_set():
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=interval)
@@ -8416,13 +8474,25 @@ async def _complete_coding_model_streaming(
     allow_fallback: bool,
     request_id: str,
     session_id: str,
+    phase_thought_hint: Optional[str] = None,
+    execution_context: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], Any, bool]:
-    """Run complete_coding_model in a worker thread and stream live token/diff frames when supported."""
+    """Run complete_coding_model in a worker thread and stream live token/thought/wait frames."""
     try:
         sig = inspect.signature(complete_coding_model)
         supports_on_token = "on_token" in sig.parameters
+        supports_on_thought = "on_thought" in sig.parameters
+        supports_on_status = "on_status" in sig.parameters
+        supports_execution_context = "execution_context" in sig.parameters
     except (TypeError, ValueError):
         supports_on_token = False
+        supports_on_thought = False
+        supports_on_status = False
+        supports_execution_context = False
+
+    active_prov = registry.get_active_provider() if (registry and hasattr(registry, "get_active_provider")) else None
+    prov_label = str(getattr(active_prov, "type", "") or "model").capitalize()
+    wait_label = f"Waiting for {prov_label} response"
 
     if not supports_on_token or send_json is None:
         final_msg, provider = await asyncio.to_thread(
@@ -8441,6 +8511,8 @@ async def _complete_coding_model_streaming(
     loop = asyncio.get_running_loop()
     token_queue: asyncio.Queue = asyncio.Queue()
     emitted_chunks: List[str] = []
+    emitted_thoughts: List[str] = []
+    thought_t0 = time.monotonic()
     last_diff_emit_len = 0
 
     def _on_token(delta: str) -> None:
@@ -8448,14 +8520,46 @@ async def _complete_coding_model_streaming(
             return
         safe_delta = SecretProtector.redact_text(str(delta))
         if safe_delta:
-            loop.call_soon_threadsafe(token_queue.put_nowait, safe_delta)
+            loop.call_soon_threadsafe(token_queue.put_nowait, ("token", safe_delta))
+
+    def _on_thought(delta: str) -> None:
+        if not delta:
+            return
+        safe_delta = SecretProtector.redact_text(str(delta))
+        if safe_delta:
+            loop.call_soon_threadsafe(token_queue.put_nowait, ("thought", safe_delta))
+
+    def _on_status(status_text: str) -> None:
+        if not status_text:
+            return
+        safe_status = SecretProtector.redact_text(str(status_text))[:200]
+        if safe_status:
+            loop.call_soon_threadsafe(token_queue.put_nowait, ("wait_status", safe_status))
 
     async def _drain_tokens() -> None:
         nonlocal last_diff_emit_len
         while True:
-            chunk = await token_queue.get()
-            if chunk is None:
+            item = await token_queue.get()
+            if item is None:
                 break
+            kind, chunk = item
+            if kind == "thought":
+                emitted_thoughts.append(chunk)
+                await _send(send_json, {
+                    "type": "thought",
+                    "requestId": request_id,
+                    "delta": chunk,
+                    "durationMs": max(1, int((time.monotonic() - thought_t0) * 1000)),
+                })
+                continue
+            if kind == "wait_status":
+                await _send(send_json, {
+                    "type": "wait_status",
+                    "requestId": request_id,
+                    "label": chunk,
+                    "startedAt": int(time.time() * 1000),
+                })
+                continue
             emitted_chunks.append(chunk)
             await _send(send_json, {
                 "type": "chunk",
@@ -8478,6 +8582,13 @@ async def _complete_coding_model_streaming(
 
     async def _run_model() -> Tuple[Dict[str, Any], Any]:
         try:
+            kwargs: Dict[str, Any] = {"on_token": _on_token}
+            if supports_on_thought:
+                kwargs["on_thought"] = _on_thought
+            if supports_on_status:
+                kwargs["on_status"] = _on_status
+            if supports_execution_context and execution_context is not None:
+                kwargs["execution_context"] = execution_context
             return await asyncio.to_thread(
                 complete_coding_model,
                 registry,
@@ -8488,7 +8599,7 @@ async def _complete_coding_model_streaming(
                 allow_fallback,
                 request_id,
                 session_id,
-                on_token=_on_token,
+                **kwargs,
             )
         finally:
             loop.call_soon_threadsafe(token_queue.put_nowait, None)
@@ -8498,7 +8609,15 @@ async def _complete_coding_model_streaming(
         request_id,
         asyncio.gather(_run_model(), _drain_tokens()),
         status="generating",
+        wait_label=wait_label,
     )
+    if not emitted_thoughts and phase_thought_hint:
+        await _send(send_json, {
+            "type": "thought",
+            "requestId": request_id,
+            "delta": SecretProtector.redact_text(phase_thought_hint),
+            "durationMs": max(1, int((time.monotonic() - thought_t0) * 1000)),
+        })
     return final_msg, provider, bool(emitted_chunks)
 
 
@@ -8628,6 +8747,347 @@ def _extract_workspace_command_entries(data: Any) -> List[Dict[str, Any]]:
     return entries
 
 
+async def _run_parallel_read_workers(
+    project_root: str,
+    worker_specs: List[Dict[str, Any]],
+    cancel_event: Optional[asyncio.Event] = None,
+    max_workers: int = 3,
+) -> List[Dict[str, Any]]:
+    """Run bounded read-only file/search inspection workers concurrently (max 3)."""
+    sem = asyncio.Semaphore(max(1, min(3, int(max_workers))))
+    root_path = Path(project_root).resolve()
+
+    async def _run_one(spec: Dict[str, Any]) -> Dict[str, Any]:
+        if cancel_event is not None and cancel_event.is_set():
+            return {"worker": spec.get("label", "worker"), "cancelled": True}
+        async with sem:
+            if cancel_event is not None and cancel_event.is_set():
+                return {"worker": spec.get("label", "worker"), "cancelled": True}
+            rel = str(spec.get("path") or "").strip()
+            pattern = str(spec.get("pattern") or "").strip()
+            label = str(spec.get("label") or rel or "read")
+
+            def _sync_read() -> Dict[str, Any]:
+                out: Dict[str, Any] = {"worker": label, "matches": []}
+                if rel:
+                    cand = (root_path / rel).resolve()
+                    try:
+                        cand.relative_to(root_path)
+                    except ValueError:
+                        return out
+                    if cand.is_file():
+                        txt = cand.read_text(encoding="utf-8", errors="replace")[:900]
+                        out["matches"].append({"path": rel, "snippet": txt})
+                    return out
+                if pattern:
+                    rx = re.compile(pattern, re.I)
+                    for sub in ("controllers", "routes", "models", "components", "src"):
+                        d = root_path / sub
+                        if not d.is_dir():
+                            continue
+                        for f in list(d.rglob("*"))[:30]:
+                            if not f.is_file() or f.suffix.lower() not in (".js", ".jsx", ".ts", ".tsx", ".py", ".html"):
+                                continue
+                            try:
+                                content = f.read_text(encoding="utf-8", errors="replace")
+                            except Exception:
+                                continue
+                            if rx.search(content):
+                                rel_f = str(f.relative_to(root_path)).replace("\\", "/")
+                                out["matches"].append({"path": rel_f, "snippet": content[:700]})
+                                if len(out["matches"]) >= 2:
+                                    return out
+                return out
+
+            return await asyncio.to_thread(_sync_read)
+
+    results = await asyncio.gather(*[_run_one(s) for s in worker_specs[:max_workers]], return_exceptions=True)
+    return [r for r in results if isinstance(r, dict)]
+
+
+async def _prebundle_diagnostic_snippets(
+    project_root: str,
+    bt_data: Dict[str, Any],
+    cancel_event: Optional[asyncio.Event] = None,
+) -> List[Dict[str, str]]:
+    """Pre-bundle relevant workspace file snippets in parallel for faster self-heal."""
+    if not project_root:
+        return []
+    err_blob = json.dumps(
+        {
+            "httpErrors": bt_data.get("httpErrors") or [],
+            "failedRequests": bt_data.get("failedRequests") or [],
+            "consoleErrors": bt_data.get("consoleErrors") or [],
+            "pageErrors": bt_data.get("pageErrors") or [],
+            "validationErrors": bt_data.get("validationErrors") or [],
+        },
+        ensure_ascii=True,
+    )
+    specs: List[Dict[str, Any]] = [
+        {"label": "server-entry", "path": "server.js"},
+        {"label": "backend-routes", "pattern": r"(?:router\.|registerRoutes|handleOrder|status\s*:\s*500|api/)"},
+        {"label": "frontend-ui", "pattern": r"(?:OrderForm|fetch\(|onSubmit|validation)"},
+    ]
+    if "order" in err_blob.lower():
+        specs[1] = {"label": "order-controller", "path": "controllers/orderController.js"}
+    worker_results = await _run_parallel_read_workers(project_root, specs, cancel_event=cancel_event, max_workers=3)
+    snippets: List[Dict[str, str]] = []
+    seen_paths: set[str] = set()
+    for wr in worker_results:
+        for m in wr.get("matches") or []:
+            p = str(m.get("path") or "")
+            if p and p not in seen_paths:
+                seen_paths.add(p)
+                snippets.append({"path": p, "snippet": str(m.get("snippet") or "")[:800]})
+    return snippets[:3]
+
+
+async def _emit_checklist_update(
+    send_json: Any,
+    request_id: str,
+    steps: List[Dict[str, Any]],
+) -> None:
+    try:
+        await _send(send_json, {
+            "type": "checklist_update",
+            "requestId": request_id,
+            "steps": steps,
+        })
+    except Exception:
+        pass
+
+
+def _strip_stray_leading_zero_prefix(text: str) -> str:
+    """Remove a stray leading '0' or '0:00' token leaked before prose (without touching numbers like '0.5' or '0 errors')."""
+    if not text:
+        return text
+    return re.sub(r"^(?:0(?::0+)?)(?=[A-Za-z])", "", text)
+
+
+def _ground_browser_test_summary(
+    llm_text: str,
+    last_bt_result: Optional[Dict[str, Any]],
+    applied_file_changes: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """Prevent hallucinated success summaries when the last browser_test_url result failed or lacked Saved successfully."""
+    llm_text = _strip_stray_leading_zero_prefix(str(llm_text or ""))
+    if not isinstance(last_bt_result, dict):
+        return llm_text
+    bt_data = last_bt_result.get("data") if isinstance(last_bt_result.get("data"), dict) else last_bt_result
+    verified = bool(last_bt_result.get("verified") is True and bt_data.get("ok") is True)
+    val_errs = [str(e) for e in (bt_data.get("validationErrors") or []) if e]
+    vis_issues = [v for v in (bt_data.get("visualIssues") or []) if isinstance(v, dict)]
+    high_vis = [v for v in vis_issues if v.get("severity") == "high"]
+    c_errs = [str(e) for e in (bt_data.get("consoleErrors") or []) if e]
+    f_reqs = bt_data.get("failedRequests") or bt_data.get("httpErrors") or []
+    page_text = f"{bt_data.get('statusText') or ''}\n{bt_data.get('textExcerpt') or ''}\n{bt_data.get('digest') or ''}".lower()
+    claims_saved = "saved successfully" in str(llm_text or "").lower()
+    actually_saved = "saved successfully" in page_text
+    edited_files = [
+        str(c.get("path") or "").strip()
+        for c in (applied_file_changes or [])
+        if isinstance(c, dict) and c.get("path")
+    ]
+    edit_status = f"edited {', '.join(edited_files)}" if edited_files else "no code edit applied"
+    url_str = str(bt_data.get("finalUrl") or bt_data.get("url") or "")
+
+    if not verified or val_errs or high_vis or c_errs or f_reqs or (claims_saved and not actually_saved):
+        lines = [
+            "Browser Verification Report (Grounded):",
+            f"- **URL:** `{url_str}`" if url_str else "- **URL:** local preview",
+            "- **Status:** Failed",
+            f"- **Code Edit Status:** {edit_status}",
+            f"- **Console Errors:** {len(c_errs)}" + (f" ({'; '.join(c_errs[:2])})" if c_errs else ""),
+            f"- **HTTP Errors:** {len(f_reqs)}",
+        ]
+        for req in f_reqs[:3]:
+            if isinstance(req, dict):
+                snippet = str(req.get("responseBodySnippet") or "").strip()
+                lines.append(
+                    f"  - `{req.get('method', 'GET')} {req.get('url', '')}` -> HTTP {req.get('status', '')}"
+                    + (f": `{snippet[:180]}`" if snippet else "")
+                )
+        if val_errs:
+            lines.append(f"- **Validation Errors:** {'; '.join(val_errs[:3])}")
+        if high_vis:
+            lines.append(
+                "- **Visual Issues:** "
+                + "; ".join(f"[{v.get('type')}] {v.get('description')}" for v in high_vis[:3])
+            )
+        if bt_data.get("error"):
+            lines.append(f"- **Error:** `{str(bt_data['error'])[:200]}`")
+        return "\n".join(lines)
+
+    _unexecuted_template_re = re.compile(
+        r"(?:please\s+provide\s+(?:the\s+)?(?:specific\s+)?url|please\s+provide\s+the\s+url\s+or\s+instructions|once\s+the\s+(?:browser\s+tool|test)\s+is\s+executed|to\s+provide\s+(?:an?\s+)?(?:accurate|concise)\s+summary,\s+please\s+provide|to\s+begin\s+the\s+test|exceeded\s+the\s+\d+[- ]character|tool\s+output\s+failed|results\s+are\s+insufficient|no\s+specific\s+details\s+regarding\s+the\s+url)",
+        re.I,
+    )
+    if not str(llm_text or "").strip() or _unexecuted_template_re.search(str(llm_text or "")):
+        sub_steps = [str(s).strip() for s in (bt_data.get("subSteps") or []) if str(s).strip()]
+        status_label = '"Saved successfully."' if actually_saved else (str(bt_data.get("statusText") or "").strip() or "Passed")
+        lines = [
+            "Browser verification completed and **Passed**.",
+            f"- **URL Tested:** `{url_str}`" if url_str else "- **URL Tested:** local preview",
+        ]
+        if sub_steps:
+            lines.append("- **Actions Performed:**")
+            for step_line in sub_steps[:8]:
+                lines.append(f"  - {step_line}")
+        lines.extend([
+            f"- **Status/Toast Text:** {status_label}",
+            f"- **Console Error Count:** {len(c_errs)}",
+            f"- **HTTP Error Count:** {len(f_reqs)}",
+            f"- **Code Edit Status:** {edit_status}",
+        ])
+        if vis_issues:
+            lines.append("- **Observed Visual & Layout Issues:**")
+            for v in vis_issues[:4]:
+                lines.append(f"  - [{v.get('severity', 'medium')}] `{v.get('type', 'layout')}` ({v.get('area', 'page')}): {v.get('description', '')}")
+        return "\n".join(lines)
+
+    if actually_saved:
+        if re.search(r"status(?:/toast)?(?:\s+text)?\s*:\s*(?:none\s+observed|none|n/a)\.?$", str(llm_text or ""), re.I | re.M):
+            llm_text = re.sub(
+                r"(status(?:/toast)?(?:\s+text)?\s*:\s*)(?:none\s+observed|none|n/a)\.?",
+                r'\1"Saved successfully."',
+                str(llm_text),
+                flags=re.I,
+            )
+        elif not claims_saved:
+            llm_text = f'{str(llm_text).rstrip()}\n\n- **Status/Toast Text:** "Saved successfully."'
+
+    if vis_issues and "visual" not in str(llm_text).lower() and "layout" not in str(llm_text).lower() and "spacing" not in str(llm_text).lower():
+        vis_lines = "\n\n**Observed Visual & Layout Issues:**\n" + "\n".join(
+            f"- [{v.get('severity', 'medium')}] `{v.get('type', 'layout')}` ({v.get('area', 'page')}): {v.get('description', '')}"
+            for v in vis_issues[:4]
+        )
+        return f"{llm_text.rstrip()}{vis_lines}"
+
+    return llm_text
+
+
+def _should_unlock_browser_code_repair(bt_data: Dict[str, Any]) -> bool:
+    """Unlock code-repair tools when browser_test_url observes a real runtime/HTTP/console/page error."""
+    if not isinstance(bt_data, dict):
+        return False
+    return bool(
+        (bt_data.get("consoleErrors") or [])
+        or (bt_data.get("pageErrors") or [])
+        or (bt_data.get("httpErrors") or [])
+        or (bt_data.get("failedRequests") or [])
+        or (bt_data.get("validationErrors") or [])
+        or bt_data.get("blankPage")
+        or bt_data.get("pageError")
+    )
+
+
+_BROWSER_INTENT_RE = re.compile(
+    r"(?:browser_test_url|start_local_preview_server|\b(?:browser|ui|frontend|verify|playwright|localhost|page|render|preview|127\.0\.0\.1)\b|\b(?:open|inspect|visually\s+inspect|view|check)\b.*\b(?:ui|url|app|site|server|http://|https://))",
+    re.I,
+)
+_SOURCE_ONLY_BROWSER_QUESTION_RE = re.compile(
+    r"\b(?:explain|describe|what\s+(?:does|is)|how\s+does)\b.*\b(?:source|code|implementation|function|method|class)\b",
+    re.I,
+)
+_LIVE_BROWSER_ACTION_RE = re.compile(
+    r"\b(?:open|inspect|visually\s+inspect|view|check|test|verify|render|click|fill)\b"
+    r".{0,100}\b(?:browser|ui|url|app|site|page|server|http://|https://|localhost|127\.0\.0\.1)\b",
+    re.I,
+)
+_NO_BROWSER_CLAIM_RE = re.compile(
+    r"(?:"
+    r"(?:do\s+not|don't|does\s+not|doesn't)\s+have\s+a\s+(?:graphical\s+)?browser"
+    r"|no\s+(?:graphical\s+)?browser(?:\s+(?:interface|access|tool|capability))?"
+    r"|lack(?:s|ing)?\s+a\s+(?:graphical\s+)?browser"
+    r"|(?:cannot|can't|unable\s+to)\s+(?:open|view|render|visually\s+inspect|inspect\s+the\s+rendered|interact\s+with)\b[^.\n]{0,80}\b(?:browser|rendered\s+page|live\s+ui|visual)"
+    r"|only\s+(?:have\s+)?(?:text|source|file|code)[- ]based\s+(?:tools|access|inspection)"
+    r")",
+    re.I,
+)
+
+
+def _classify_browser_turn(
+    raw_request: str,
+    *,
+    explicit_continuation: bool = False,
+    original_objective: str = "",
+    is_slash_plan: bool = False,
+) -> tuple[str, bool, bool, bool]:
+    """Preserve browser intent across Resume turns and classify browser-test turns."""
+    effective_request = (
+        f"{original_objective} {raw_request}".strip()
+        if explicit_continuation and str(original_objective or "").strip()
+        else str(raw_request or "")
+    )
+    include_browser_verifier = bool(_BROWSER_INTENT_RE.search(effective_request))
+    source_only_browser_question = bool(
+        _SOURCE_ONLY_BROWSER_QUESTION_RE.search(effective_request)
+        and not _LIVE_BROWSER_ACTION_RE.search(effective_request)
+    )
+    conditional_browser_heal = bool(
+        re.search(
+            r"(?:\bif\s+(?:anything|it|there|test|submission|any\s+error|an\s+error)\s+(?:fails?|is|has|occurs?)|until\s+.*appears|self[- ]?heal|\bagar\s+(?:koi\s+)?(?:error|fail|issue|bug|dikkat)|\b(?:test|verify|check|submit|open)\b.*\b(?:and|aur)\b.*\bfix\b)",
+            effective_request,
+            re.I,
+        )
+    )
+    is_browser_test_turn = bool(
+        include_browser_verifier
+        and not is_slash_plan
+        and not source_only_browser_question
+        and (
+            conditional_browser_heal
+            or not re.search(r"\b(?:fix|edit|update|refactor|implement|add|create|delete|change|patch|modify)\b", effective_request, re.I)
+        )
+    )
+    return effective_request, include_browser_verifier, conditional_browser_heal, is_browser_test_turn
+
+
+def _is_false_no_browser_claim(text: Any) -> bool:
+    """Detect model text falsely claiming it lacks a graphical browser or visual inspection."""
+    return bool(_NO_BROWSER_CLAIM_RE.search(str(text or "")))
+
+
+def _should_force_browser_correction(
+    content_text: Any,
+    *,
+    is_browser_test_turn: bool,
+    has_called_browser_test_url: bool,
+    browser_claim_corrected: bool,
+    browser_access_denied_or_cancelled: bool,
+) -> bool:
+    """Trigger a one-shot re-dispatch when the model falsely claims no browser on a browser turn."""
+    return bool(
+        is_browser_test_turn
+        and not has_called_browser_test_url
+        and not browser_claim_corrected
+        and not browser_access_denied_or_cancelled
+        and _is_false_no_browser_claim(content_text)
+    )
+
+
+def _browser_compact_tool_names(
+    repair_unlocked: bool,
+    can_execute_commands: bool = True,
+    awaiting_edit: bool = False,
+) -> set[str]:
+    """Return slim browser-test tools initially, expanding to code-repair tools on runtime failure."""
+    base = {
+        "list_directory",
+        "read_file",
+        "browser_test_url",
+        "start_local_preview_server",
+    }
+    if not repair_unlocked:
+        return base
+    if awaiting_edit:
+        return {"list_directory", "search_code", "read_file", "edit_file", "write_file"}
+    expanded = set(base) | {"search_code", "edit_file", "write_file"}
+    if can_execute_commands:
+        expanded.add("execute_workspace_commands")
+    return expanded
+
+
 def _activity_status_for_result(tool: str, result: Any) -> str:
     if not isinstance(result, dict):
         return "UNVERIFIED"
@@ -8643,6 +9103,24 @@ def _activity_status_for_result(tool: str, result: Any) -> str:
                 malformed_status = True
                 continue
             reported_states.add(value.strip().upper())
+    if tool in ("browser_test_url", "verify_in_browser"):
+        if data.get("cancelled") is True or result.get("cancelled") is True or data.get("stopped") is True:
+            return "CANCELLED"
+        if data.get("denied") is True or result.get("denied") is True:
+            return "BLOCKED"
+        if (
+            result.get("ok") is True
+            and result.get("verified") is not False
+            and data.get("verified") is not False
+            and not data.get("connectionError")
+            and not data.get("loadError")
+            and not (data.get("consoleErrors") or [])
+            and not (data.get("failedRequests") or [])
+            and not (data.get("httpErrors") or [])
+            and not (data.get("validationErrors") or [])
+        ):
+            return "PASSED"
+        return "FAILED"
     is_verification = tool in ("run_verification", "terminal.run_command", "execute_workspace_commands")
     if is_verification and malformed_status:
         return "UNVERIFIED"
@@ -8708,6 +9186,8 @@ def _activity_status_for_result(tool: str, result: Any) -> str:
     if reported_states.intersection({"FAILED", "FAILURE", "ERROR", "CODE_FAILURE"}):
         return "FAILED"
     if is_verification:
+        if tool in ("browser_test_url", "verify_in_browser") and result.get("ok") is True and not data.get("connectionError") and not data.get("denied"):
+            return "PASSED"
         entries = _extract_workspace_command_entries(data)
         nested_exit_codes = [
             item.get("exitCode")
@@ -9021,6 +9501,33 @@ def _activity_event_payload(
                     if (executed and (isinstance(exit_code, int) and not isinstance(exit_code, bool) or status == "PASSED"))
                     else "UNVERIFIED"
                 )
+        elif tool in ("browser_test_url", "verify_in_browser"):
+            if isinstance(data.get("subSteps"), list) and data["subSteps"]:
+                safe_result["subSteps"] = [
+                    _redact_activity_text(str(s), 180)
+                    for s in data["subSteps"][:12]
+                    if str(s).strip()
+                ]
+            if isinstance(data.get("checkpointScreenshots"), list) and data["checkpointScreenshots"]:
+                safe_shots: List[Dict[str, str]] = []
+                for sh in data["checkpointScreenshots"][:3]:
+                    if isinstance(sh, dict) and isinstance(sh.get("dataUrl"), str) and sh["dataUrl"].startswith("data:image/"):
+                        safe_shots.append({
+                            "label": _redact_activity_text(str(sh.get("label") or "Checkpoint"), 60),
+                            "dataUrl": sh["dataUrl"],
+                        })
+                if safe_shots:
+                    safe_result["checkpointScreenshots"] = safe_shots
+            if isinstance(data.get("visualIssues"), list) and data["visualIssues"]:
+                safe_result["visualIssues"] = [
+                    {
+                        "severity": str(v.get("severity") or "medium"),
+                        "type": str(v.get("type") or "layout"),
+                        "description": _redact_activity_text(str(v.get("description") or ""), 200),
+                    }
+                    for v in data["visualIssues"][:6]
+                    if isinstance(v, dict)
+                ]
         elif tool.startswith("DATABASE_") or tool in (
             "execute_sql",
             "discover_database_configuration",
@@ -9560,6 +10067,75 @@ def _execute_coding_memory_tool(
     }
 
 
+class SwarmMessageBoard:
+    """Async-safe bounded inter-worker message board for a single parallel_swarm run."""
+
+    def __init__(self, max_entries: int = 40) -> None:
+        self._lock = asyncio.Lock()
+        self._max_entries = max(1, int(max_entries))
+        self._seq = 0
+        self._entries: List[Dict[str, Any]] = []
+
+    async def post(self, from_worker: str, topic: str, content: str) -> Dict[str, Any]:
+        clean_content = SecretProtector.redact_text(str(content or "").strip())[:500]
+        clean_topic = SecretProtector.redact_text(str(topic or "finding").strip())[:80]
+        async with self._lock:
+            self._seq += 1
+            entry = {
+                "seq": self._seq,
+                "fromWorker": str(from_worker or "worker")[:48],
+                "topic": clean_topic or "finding",
+                "content": clean_content,
+            }
+            self._entries.append(entry)
+            if len(self._entries) > self._max_entries:
+                del self._entries[:-self._max_entries]
+            return dict(entry)
+
+    async def read_recent(self, limit: int = 10, since_seq: int = 0) -> List[Dict[str, Any]]:
+        async with self._lock:
+            filtered = [e for e in self._entries if e["seq"] > since_seq]
+            return [dict(e) for e in filtered[-max(1, int(limit)):]]
+
+
+async def _create_temp_swarm_worktree(repo_root: str, wt_id: str) -> Optional[Path]:
+    root_path = Path(repo_root)
+    if not (root_path / ".git").exists():
+        return None
+    import tempfile
+    wt_dir = Path(tempfile.gettempdir()) / f"aihelp-swarm-wt-{wt_id}"
+    if wt_dir.exists():
+        shutil.rmtree(wt_dir, ignore_errors=True)
+    proc = await asyncio.create_subprocess_exec(
+        "git", "-C", str(root_path), "worktree", "add", "--detach", str(wt_dir), "HEAD",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    await proc.communicate()
+    if proc.returncode != 0 or not wt_dir.is_dir():
+        shutil.rmtree(wt_dir, ignore_errors=True)
+        return None
+    return wt_dir
+
+
+async def _remove_temp_swarm_worktree(repo_root: str, wt_dir: Optional[Path]) -> None:
+    if wt_dir is None:
+        return
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git", "-C", str(repo_root), "worktree", "remove", "--force", str(wt_dir),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        await proc.communicate()
+    except Exception:
+        pass
+    try:
+        shutil.rmtree(wt_dir, ignore_errors=True)
+    except Exception:
+        pass
+
+
 async def _execute_subagent_delegation(
     *,
     state: Dict[str, Any],
@@ -9576,6 +10152,13 @@ async def _execute_subagent_delegation(
     parent_tool_call_id: str,
     arguments: Dict[str, Any],
     subagent_read_files: Dict[str, str],
+    ownership_registry: Optional[FileOwnershipRegistry] = None,
+    worker_id: Optional[str] = None,
+    write_lock: Optional[asyncio.Lock] = None,
+    swarm_shared_context: Optional[Dict[str, Any]] = None,
+    swarm_board: Optional[SwarmMessageBoard] = None,
+    cancel_event: Optional[asyncio.Event] = None,
+    emit_checklist: bool = True,
 ) -> Dict[str, Any]:
     """Run a bounded role-scoped micro-ReAct subtask under the single Coding Agent owner."""
     delegation = SubagentCoordinator.normalize_delegation(arguments)
@@ -9589,6 +10172,18 @@ async def _execute_subagent_delegation(
         target_paths=delegation["targetPaths"],
         route=delegation["route"],
     )
+    if isinstance(swarm_shared_context, dict):
+        shared_files = swarm_shared_context.get("files") if isinstance(swarm_shared_context.get("files"), dict) else {}
+        shared_findings = swarm_shared_context.get("findings") if isinstance(swarm_shared_context.get("findings"), list) else []
+        if shared_files or shared_findings:
+            ctx_lines = ["Shared swarm context (avoid re-reading already-inspected files unless needed):"]
+            if shared_files:
+                ctx_lines.append("Inspected files: " + ", ".join(list(shared_files.keys())[:12]))
+            for sf in shared_findings[-6:]:
+                if isinstance(sf, dict):
+                    ctx_lines.append(f"- [{sf.get('role', 'worker')}] {str(sf.get('summary') or '')[:260]}")
+            sub_messages.append({"role": "system", "content": "\n".join(ctx_lines)})
+
     sub_tools = SubagentCoordinator.filter_tools_for_role(CODING_TOOLS, sub_role)
     await _send(send_json, {
         "type": "activity",
@@ -9600,40 +10195,110 @@ async def _execute_subagent_delegation(
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     })
 
+    sub_t0 = time.monotonic()
+    if emit_checklist:
+        await _emit_checklist_update(send_json, request_id, [
+            {"id": f"sub-{parent_tool_call_id[:12]}", "title": f"{sub_role}: {sub_task[:48]}", "workerLabel": sub_role, "status": "running"},
+        ])
+
+    def _is_cancelled() -> bool:
+        return (cancel_event is not None and cancel_event.is_set()) or (request_id in state.get("cancelled_request_ids", []))
+
+    def _pick_failover_provider(current_pid: Optional[str]) -> Optional[str]:
+        providers = getattr(registry, "providers", None)
+        if not isinstance(providers, list):
+            return None
+        for prov in providers:
+            pid = str(getattr(prov, "id", "") or "")
+            status_val = str(getattr(getattr(prov, "status", None), "value", getattr(prov, "status", "")) or "").lower()
+            if pid and pid != str(current_pid or "") and status_val in ("", "ready", "configured", "healthy", "active"):
+                return pid
+        return None
+
     tools_executed: List[Dict[str, Any]] = []
     files_inspected: List[str] = []
     staged_diffs: List[Dict[str, Any]] = []
     final_summary = ""
     rounds_used = 0
+    active_provider_id = selected_provider_id
+    board_cursor = 0
+    max_role_rounds = SubagentCoordinator.max_rounds_for_role(sub_role)
 
-    for sub_round in range(SubagentCoordinator.MAX_ROUNDS):
-        if request_id in state.get("cancelled_request_ids", []):
+    for sub_round in range(max_role_rounds):
+        if _is_cancelled():
             break
+        if swarm_board is not None and sub_round > 0:
+            peer_msgs = await swarm_board.read_recent(limit=8, since_seq=board_cursor)
+            if peer_msgs:
+                board_cursor = peer_msgs[-1]["seq"]
+                peer_lines = [
+                    f"- [{pm['fromWorker']}] ({pm['topic']}): {pm['content']}"
+                    for pm in peer_msgs
+                    if pm.get("fromWorker") != (worker_id or sub_role)
+                ]
+                if peer_lines:
+                    sub_messages.append({
+                        "role": "system",
+                        "content": "Real-time peer swarm findings:\n" + "\n".join(peer_lines),
+                    })
         rounds_used = sub_round + 1
         try:
+            call_kwargs = {"cancel_event": cancel_event} if cancel_event is not None else {}
             sub_msg, _ = await asyncio.to_thread(
                 complete_coding_model,
                 registry,
                 config_path,
                 sub_messages,
                 sub_tools,
-                selected_provider_id,
+                active_provider_id,
                 False,
                 request_id,
                 session_id,
+                **call_kwargs,
             )
         except Exception as sub_err:
-            return {
-                "ok": False,
-                "tool": "delegate_subagent",
-                "error": SecretProtector.redact_text(str(sub_err))[:500],
-                "data": {
-                    "role": sub_role,
-                    "task": sub_task,
-                    "roundsUsed": rounds_used,
-                    "toolsExecuted": tools_executed,
-                },
-            }
+            if _is_cancelled() or sub_err.__class__.__name__ == "CodingRequestCancelledError":
+                break
+            err_str = str(sub_err)
+            if "429" in err_str or "rate limit" in err_str.lower():
+                alt_pid = _pick_failover_provider(active_provider_id)
+                if alt_pid and not _is_cancelled():
+                    active_provider_id = alt_pid
+                    try:
+                        sub_msg, _ = await asyncio.to_thread(
+                            complete_coding_model,
+                            registry,
+                            config_path,
+                            sub_messages,
+                            sub_tools,
+                            active_provider_id,
+                            False,
+                            request_id,
+                            session_id,
+                            **call_kwargs,
+                        )
+                    except Exception as retry_err:
+                        if _is_cancelled() or retry_err.__class__.__name__ == "CodingRequestCancelledError":
+                            break
+                        sub_err = retry_err
+                    else:
+                        sub_err = None
+            if sub_err is not None:
+                if emit_checklist:
+                    await _emit_checklist_update(send_json, request_id, [
+                        {"id": f"sub-{parent_tool_call_id[:12]}", "title": f"{sub_role}: {sub_task[:48]}", "workerLabel": sub_role, "status": "failed", "elapsedMs": int((time.monotonic() - sub_t0) * 1000)},
+                    ])
+                return {
+                    "ok": False,
+                    "tool": "delegate_subagent",
+                    "error": SecretProtector.redact_text(str(sub_err))[:500],
+                    "data": {
+                        "role": sub_role,
+                        "task": sub_task,
+                        "roundsUsed": rounds_used,
+                        "toolsExecuted": tools_executed,
+                    },
+                }
 
         sub_messages.append(sub_msg)
         sub_calls = sub_msg.get("tool_calls") or []
@@ -9642,7 +10307,7 @@ async def _execute_subagent_delegation(
             break
 
         for sub_idx, sub_call in enumerate(sub_calls[:4]):
-            if request_id in state.get("cancelled_request_ids", []):
+            if _is_cancelled():
                 break
             fn = (sub_call.get("function") or {}) if isinstance(sub_call, dict) else {}
             raw_sub_name = str(fn.get("name") or "")
@@ -9693,6 +10358,44 @@ async def _execute_subagent_delegation(
                 if sub_name in ("save_memory", "read_memory"):
                     await _publish_activity_event(send_json, sub_action, request_id, session_id, "STARTED")
                     sub_result = _execute_coding_memory_tool(sub_name, sub_args, project_root)
+                elif sub_name == "edit_file":
+                    edit_target = str(sub_args.get("relativePath") or sub_args.get("path") or "").strip()
+                    if ownership_registry is not None and worker_id and edit_target:
+                        try:
+                            ownership_registry.claim(worker_id, [edit_target])
+                        except FileOwnershipConflictError as own_err:
+                            sub_result = {
+                                "ok": False,
+                                "code": "FILE_OWNERSHIP_CONFLICT",
+                                "error": str(own_err),
+                            }
+                            edit_target = ""
+                    if sub_name == "edit_file" and (ownership_registry is None or not worker_id or edit_target):
+                        if write_lock is not None:
+                            async with write_lock:
+                                await _dispatch_coding_tool(
+                                    send_json,
+                                    sub_action,
+                                    request_id,
+                                    turn_id,
+                                    session_id,
+                                    sub_action_id,
+                                    sub_name,
+                                    sub_args,
+                                )
+                                sub_result = await _wait_for_tool(state, request_id, sub_action_id)
+                        else:
+                            await _dispatch_coding_tool(
+                                send_json,
+                                sub_action,
+                                request_id,
+                                turn_id,
+                                session_id,
+                                sub_action_id,
+                                sub_name,
+                                sub_args,
+                            )
+                            sub_result = await _wait_for_tool(state, request_id, sub_action_id)
                 else:
                     await _dispatch_coding_tool(
                         send_json,
@@ -9718,12 +10421,28 @@ async def _execute_subagent_delegation(
                     files_inspected.append(p)
                     if isinstance(c, str):
                         subagent_read_files[p] = c
+                        if isinstance(swarm_shared_context, dict):
+                            swarm_shared_context.setdefault("files", {})[p] = c[:400]
+                    if swarm_board is not None:
+                        await swarm_board.post(worker_id or sub_role, "file_read", f"Inspected {p}")
+                        await _send(send_json, {
+                            "type": "activity",
+                            "requestId": request_id,
+                            "executionId": request_id,
+                            "sessionId": session_id,
+                            "phase": "swarm:finding",
+                            "message": _redact_activity_text(f"[{sub_role}] Shared finding: inspected {p}", 300),
+                            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        })
             elif sub_ok and sub_name == "edit_file" and isinstance(sub_data.get("stagedDiff"), str) and sub_data["stagedDiff"].strip():
+                staged_path = str(sub_data.get("filePath") or sub_args.get("relativePath") or "")
                 staged_diffs.append({
-                    "filePath": str(sub_data.get("filePath") or sub_args.get("relativePath") or ""),
+                    "filePath": staged_path,
                     "stagedDiff": sub_data["stagedDiff"],
                     "diagnostics": sub_data.get("diagnostics"),
                 })
+                if swarm_board is not None and staged_path:
+                    await swarm_board.post(worker_id or sub_role, "staged_diff", f"Staged edit for {staged_path}")
                 await _send(send_json, {
                     "type": "diff_preview",
                     "requestId": request_id,
@@ -9768,8 +10487,25 @@ async def _execute_subagent_delegation(
     if not final_summary:
         final_summary = f"{sub_role} specialist completed {len(tools_executed)} tool call(s)."
 
+    if isinstance(swarm_shared_context, dict):
+        swarm_shared_context.setdefault("findings", []).append({
+            "role": sub_role,
+            "summary": SecretProtector.redact_text(final_summary)[:400],
+        })
+
+    if emit_checklist:
+        await _emit_checklist_update(send_json, request_id, [
+            {
+                "id": f"sub-{parent_tool_call_id[:12]}",
+                "title": f"{sub_role}: {sub_task[:48]}",
+                "workerLabel": sub_role,
+                "status": "skipped" if _is_cancelled() else "done",
+                "elapsedMs": int((time.monotonic() - sub_t0) * 1000),
+            },
+        ])
+
     return {
-        "ok": True,
+        "ok": not _is_cancelled(),
         "tool": "delegate_subagent",
         "data": {
             "role": sub_role,
@@ -9799,40 +10535,144 @@ async def _execute_parallel_swarm(
     parent_tool_call_id: str,
     arguments: Dict[str, Any],
     subagent_read_files: Dict[str, str],
+    cancel_event: Optional[asyncio.Event] = None,
 ) -> Dict[str, Any]:
     raw_tasks = arguments.get("tasks")
     if not isinstance(raw_tasks, list) or not raw_tasks:
         raise ValueError("INVALID_TOOL_ARGUMENTS: parallel_swarm requires a non-empty 'tasks' list")
     bounded_tasks = [
         SubagentCoordinator.normalize_delegation(item if isinstance(item, dict) else {})
-        for item in raw_tasks[:4]
+        for item in raw_tasks[:6]
     ]
     goal_text = SecretProtector.redact_text(str(arguments.get("goal") or "").strip())[:400]
+    use_worktrees = bool(arguments.get("useWorktrees"))
+
+    ownership_registry = FileOwnershipRegistry()
+    write_lock = asyncio.Lock()
+    swarm_shared_context: Dict[str, Any] = {"files": {}, "findings": []}
+    swarm_board = SwarmMessageBoard()
+
+    healthy_providers: List[str] = []
+    for prov in (getattr(registry, "providers", None) or []):
+        pid = str(getattr(prov, "id", "") or "")
+        st_val = str(getattr(getattr(prov, "status", None), "value", getattr(prov, "status", "")) or "").lower()
+        if pid and st_val in ("", "ready", "configured", "healthy", "active"):
+            healthy_providers.append(pid)
+    if selected_provider_id and selected_provider_id not in healthy_providers:
+        healthy_providers.insert(0, selected_provider_id)
+
+    checklist_steps: List[Dict[str, Any]] = [
+        {
+            "id": f"swarm-{idx}",
+            "title": f"{spec.get('role', 'worker')}: {str(spec.get('task') or '')[:44]}",
+            "workerLabel": str(spec.get("role") or "worker"),
+            "status": "pending",
+        }
+        for idx, spec in enumerate(bounded_tasks)
+    ]
+    await _emit_checklist_update(send_json, request_id, [dict(s) for s in checklist_steps])
+
+    preclaimed_conflicts: Dict[int, str] = {}
+    for idx, spec in enumerate(bounded_tasks):
+        if spec.get("role") == "coder" and spec.get("targetPaths"):
+            wid = f"{parent_tool_call_id}:worker:{idx}"
+            try:
+                ownership_registry.claim(wid, list(spec["targetPaths"]))
+            except FileOwnershipConflictError as conf_err:
+                preclaimed_conflicts[idx] = str(conf_err)
 
     async def _run_worker(worker_index: int, worker_args: Dict[str, Any]) -> Dict[str, Any]:
         worker_call_id = f"{parent_tool_call_id}:swarm:{worker_index}"
-        outcome = await _execute_subagent_delegation(
-            state=state,
-            send_json=send_json,
-            semantic_task=semantic_task,
-            registry=registry,
-            config_path=config_path,
-            selected_provider_id=selected_provider_id,
-            request_id=request_id,
-            turn_id=turn_id,
-            session_id=session_id,
-            project_root=project_root,
-            scope=scope,
-            parent_tool_call_id=worker_call_id,
-            arguments=worker_args,
-            subagent_read_files=subagent_read_files,
+        wid = f"{parent_tool_call_id}:worker:{worker_index}"
+        if worker_index in preclaimed_conflicts:
+            checklist_steps[worker_index]["status"] = "failed"
+            checklist_steps[worker_index]["elapsedMs"] = 0
+            await _emit_checklist_update(send_json, request_id, [dict(s) for s in checklist_steps])
+            return {
+                "ok": False,
+                "code": "FILE_OWNERSHIP_CONFLICT",
+                "error": preclaimed_conflicts[worker_index],
+                "data": {"role": worker_args.get("role", "coder"), "task": worker_args.get("task", ""), "summary": ""},
+            }
+
+        if cancel_event is not None and cancel_event.is_set() or (request_id in state.get("cancelled_request_ids", [])):
+            checklist_steps[worker_index]["status"] = "skipped"
+            await _emit_checklist_update(send_json, request_id, [dict(s) for s in checklist_steps])
+            return {"ok": False, "cancelled": True, "data": {"role": worker_args.get("role", "researcher"), "summary": "Cancelled."}}
+
+        if worker_index > 0:
+            await asyncio.sleep(0.12 * worker_index)
+
+        checklist_steps[worker_index]["status"] = "running"
+        await _emit_checklist_update(send_json, request_id, [dict(s) for s in checklist_steps])
+        w_t0 = time.monotonic()
+        worker_pid = (
+            healthy_providers[worker_index % len(healthy_providers)]
+            if healthy_providers
+            else selected_provider_id
         )
+        wt_dir: Optional[Path] = None
+        effective_root = project_root
+        try:
+            if use_worktrees and worker_args.get("role") == "coder" and project_root:
+                wt_dir = await _create_temp_swarm_worktree(project_root, f"{request_id[:8]}-{worker_index}")
+                if wt_dir is not None:
+                    effective_root = str(wt_dir)
+            outcome = await _execute_subagent_delegation(
+                state=state,
+                send_json=send_json,
+                semantic_task=semantic_task,
+                registry=registry,
+                config_path=config_path,
+                selected_provider_id=worker_pid,
+                request_id=request_id,
+                turn_id=turn_id,
+                session_id=session_id,
+                project_root=effective_root,
+                scope=scope,
+                parent_tool_call_id=worker_call_id,
+                arguments=worker_args,
+                subagent_read_files=subagent_read_files,
+                ownership_registry=ownership_registry,
+                worker_id=wid,
+                write_lock=write_lock,
+                swarm_shared_context=swarm_shared_context,
+                swarm_board=swarm_board,
+                cancel_event=cancel_event,
+                emit_checklist=False,
+            )
+            if wt_dir is not None and isinstance(outcome, dict) and isinstance(outcome.get("data"), dict):
+                outcome["data"]["worktreeIsolated"] = True
+        except Exception as worker_exc:
+            outcome = {
+                "ok": False,
+                "error": SecretProtector.redact_text(str(worker_exc))[:400],
+                "data": {"role": worker_args.get("role", "researcher"), "task": worker_args.get("task", ""), "summary": ""},
+            }
+        finally:
+            if wt_dir is not None:
+                await _remove_temp_swarm_worktree(project_root, wt_dir)
+            ownership_registry.release(wid)
+        w_elapsed = int((time.monotonic() - w_t0) * 1000)
+        w_ok = isinstance(outcome, dict) and bool(outcome.get("ok", True))
+        checklist_steps[worker_index]["status"] = "done" if w_ok else ("skipped" if (cancel_event and cancel_event.is_set()) else "failed")
+        checklist_steps[worker_index]["elapsedMs"] = w_elapsed
+        await _emit_checklist_update(send_json, request_id, [dict(s) for s in checklist_steps])
         return outcome if isinstance(outcome, dict) else {"ok": False, "data": {"role": worker_args.get("role", "researcher"), "summary": ""}}
 
-    gathered = await asyncio.gather(
-        *[_run_worker(idx, spec) for idx, spec in enumerate(bounded_tasks)],
-        return_exceptions=True,
-    )
+    worker_tasks = [asyncio.create_task(_run_worker(idx, spec)) for idx, spec in enumerate(bounded_tasks)]
+    try:
+        gathered = await asyncio.gather(*worker_tasks, return_exceptions=True)
+    except asyncio.CancelledError:
+        for wt in worker_tasks:
+            if not wt.done():
+                wt.cancel()
+        await asyncio.gather(*worker_tasks, return_exceptions=True)
+        for step in checklist_steps:
+            if step["status"] in ("pending", "running"):
+                step["status"] = "skipped"
+        await _emit_checklist_update(send_json, request_id, [dict(s) for s in checklist_steps])
+        raise
 
     worker_results: List[Dict[str, Any]] = []
     merged_files: List[str] = []
@@ -9982,6 +10822,14 @@ def _save_browser_allowlist_origin(config_path: Any, origin: str) -> None:
         pass
 
 
+async def _emit_browser_overlay_ws(project_root: Optional[str], overlay: Dict[str, Any]) -> None:
+    try:
+        from embedded_browser import EMBEDDED_BROWSER
+        await EMBEDDED_BROWSER.broadcast_overlay(project_root, overlay)
+    except Exception:
+        pass
+
+
 async def _wait_for_browser_approval(
     state: Dict[str, Any],
     send_json: Any,
@@ -9992,6 +10840,7 @@ async def _wait_for_browser_approval(
     goal: str,
     kind: str = "url_access",
     command: Optional[str] = None,
+    project_root: Optional[str] = None,
 ) -> Dict[str, Any]:
     approval_id = f"bappr-{uuid.uuid4().hex[:10]}"
     loop = asyncio.get_running_loop()
@@ -9999,6 +10848,18 @@ async def _wait_for_browser_approval(
     approvals = state.setdefault("browser_approvals", {})
     approvals[approval_id] = future
     try:
+        await _emit_browser_overlay_ws(project_root, {
+            "active": True,
+            "phase": "waiting_approval",
+            "label": f"Waiting for approval to open {url}",
+            "pendingUrl": url,
+        })
+        await _send(send_json, {
+            "type": "wait_status",
+            "requestId": request_id,
+            "label": f"Waiting for approval ({origin})",
+            "startedAt": int(time.time() * 1000),
+        })
         await _send(send_json, {
             "type": "browser_subagent_status",
             "requestId": request_id,
@@ -10040,6 +10901,7 @@ async def _wait_for_browser_approval(
         return await future
     finally:
         approvals.pop(approval_id, None)
+        await _emit_browser_overlay_ws(project_root, {"active": False})
 
 
 async def _wait_for_tool(
@@ -10056,7 +10918,7 @@ async def _wait_for_tool(
     future = loop.create_future()
     state["pending"][key] = future
     approval_wait_map = state.setdefault("approval_waiting", {})
-    is_command_tool = tool_name == "execute_workspace_commands"
+    is_command_tool = tool_name in ("execute_workspace_commands", "edit_file", "write_file")
     human_wait_ceiling = 900.0
     base_timeout = max(float(CODING_TOOL_WAIT_TIMEOUT_SECONDS), 30.0)
     elapsed = 0.0
@@ -10119,6 +10981,7 @@ async def handle_coding_payload(raw: str, send_json, state: Dict[str, Any], regi
     if notification_type == "stop_browser_subagent":
         run_id = payload.get("runId")
         stop_res = request_browser_subagent_stop(str(run_id).strip() if isinstance(run_id, str) and run_id.strip() else None)
+        await _emit_browser_overlay_ws(None, {"active": False})
         await _send(send_json, {"type": "browser_subagent_stopped", **stop_res})
         return
     if notification_type == "approval_waiting":
@@ -10166,6 +11029,32 @@ async def handle_coding_payload(raw: str, send_json, state: Dict[str, Any], regi
         async def _send_teamwork_json(msg: Dict[str, Any]) -> None:
             await _send(send_json, msg)
 
+        async def _teamwork_specialist_runner(spec: Dict[str, Any]) -> Dict[str, Any]:
+            from teamwork_orchestrator import TEAMWORK_RUN_STORE as _TWS
+            run_s = _TWS.get(run_id) or {}
+            ws_root = str(run_s.get("workspaceRoot") or "")
+            if not ws_root:
+                return {"ok": False, "data": {"summary": "No workspaceRoot attached."}}
+            return await _execute_subagent_delegation(
+                state=state,
+                send_json=send_json,
+                semantic_task={"taskId": run_id, "turnId": run_id, "actions": []},
+                registry=registry,
+                config_path=config_path,
+                selected_provider_id=None,
+                request_id=str(run_s.get("requestId") or run_id),
+                turn_id=run_id,
+                session_id=str(run_s.get("sessionId") or "teamwork"),
+                project_root=ws_root,
+                scope="",
+                parent_tool_call_id=f"teamwork:{run_id}:{spec.get('role', 'worker')}",
+                arguments=spec,
+                subagent_read_files={},
+                ownership_registry=spec.get("ownershipRegistry"),
+                worker_id=spec.get("workerId"),
+                emit_checklist=False,
+            )
+
         task = asyncio.create_task(
             execute_teamwork_phase2(
                 run_id=run_id,
@@ -10173,6 +11062,7 @@ async def handle_coding_payload(raw: str, send_json, state: Dict[str, Any], regi
                 send_json=_send_teamwork_json,
                 integrity_mode_override=integrity_override if isinstance(integrity_override, str) else None,
                 sandbox_executor=sandbox_executor,
+                specialist_runner=_teamwork_specialist_runner,
             )
         )
         teamwork_tasks = state.setdefault("teamwork_tasks", {})
@@ -11016,25 +11906,55 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         }
         # Semantic task resolution runs first; only emit understanding activity for actionable/project tasks.
         logger.info("coding.timing request_id=%s stage=request_received", request_id)
+        is_explicit_browser_test_prompt = bool(
+            re.search(
+                r"(?:browser_test_url|start_local_preview_server|\b(?:browser|playwright|localhost|127\.0\.0\.1)\b)",
+                str(request or ""),
+                re.I,
+            )
+            and not re.search(
+                r"\b(?:database|db|sql|table|tables|schema|postgres|mysql|sqlite|mongo|mongodb|query|records|rows|credentials?)\b",
+                str(request or ""),
+                re.I,
+            )
+        )
+        if is_explicit_browser_test_prompt:
+            db_det = {
+                "is_deterministic": False,
+                "route_to_code": True,
+                "resolved_by_model": False,
+                "semanticTask": {
+                    "intent": "RUN_COMMAND",
+                    "goal": request,
+                    "resourceCandidates": ["CODE", "REPOSITORY"],
+                    "resolvedResources": ["CODE", "REPOSITORY"],
+                    "resourceDetails": [{
+                        "type": "CODE",
+                        "reason": "Run and verify the local project UI in the browser.",
+                        "confidence": 0.95,
+                    }],
+                },
+            }
         try:
             _sem_t0 = time.monotonic()
             _sem_outcome = "ok"
-            _sem_action = "unknown"
+            _sem_action = "ROUTE_TO_CODE" if is_explicit_browser_test_prompt else "unknown"
             try:
-                db_det = await _resolve_semantic_task_with_model(
-                    registry,
-                    config_path,
-                    supplied,
-                    safe_task_context,
-                    selected_provider_id,
-                    request_id,
-                    session_id,
-                )
-                _sem_action = (
-                    "ANSWER" if db_det.get("answer")
-                    else ("CLARIFY" if db_det.get("clarification")
-                          else ("ROUTE_TO_CODE" if db_det.get("route_to_code") else str(db_det.get("capability") or "ROUTE_TO_CODE")))
-                )
+                if not is_explicit_browser_test_prompt:
+                    db_det = await _resolve_semantic_task_with_model(
+                        registry,
+                        config_path,
+                        supplied,
+                        safe_task_context,
+                        selected_provider_id,
+                        request_id,
+                        session_id,
+                    )
+                    _sem_action = (
+                        "ANSWER" if db_det.get("answer")
+                        else ("CLARIFY" if db_det.get("clarification")
+                              else ("ROUTE_TO_CODE" if db_det.get("route_to_code") else str(db_det.get("capability") or "ROUTE_TO_CODE")))
+                    )
             except Exception as error:
                 _sem_outcome = f"error:{type(error).__name__}"
                 raise
@@ -13337,7 +14257,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         "\n[AUTONOMOUS REACT TOOL-CALLING PROTOCOL]\n"
         "You operate in an autonomous ReAct (Reasoning + Acting) loop like Google Antigravity and Cursor:\n"
         "1. Thought: Reason about what information is missing, what file to read, what code to search, or what test/diagnostic to run.\n"
-        "2. Action: Call the appropriate tool (`read_file`, `list_directory`, `search_code`, `semantic_search`, `search_symbols`, `find_references`, `get_file_outline`, `find_callers`, `find_callees`, `get_call_graph`, `goto_definition`, `get_type_info`, `fast_diagnostics`, `execute_workspace_commands`, `edit_file`, `verify_browser_route`, `browser_interact`, `list_mcp_tools`, `call_mcp_tool`, `debug_inspect`, `worktree_swarm_run`, `research_docs`, `web_search`, `save_memory`, `read_memory`, `delegate_subagent`, or `parallel_swarm`).\n"
+        "2. Action: Call the appropriate tool (`read_file`, `list_directory`, `search_code`, `semantic_search`, `search_symbols`, `find_references`, `get_file_outline`, `find_callers`, `find_callees`, `get_call_graph`, `goto_definition`, `get_type_info`, `fast_diagnostics`, `execute_workspace_commands`, `edit_file`, `browser_test_url`, `start_local_preview_server`, `list_mcp_tools`, `call_mcp_tool`, `debug_inspect`, `worktree_swarm_run`, `research_docs`, `web_search`, `save_memory`, `read_memory`, `delegate_subagent`, or `parallel_swarm`).\n"
+        "   - Embedded Browser Capability: You DO have an embedded headless Chromium browser (`browser_test_url`) with live viewport streaming and screenshot/visual layout inspection. When asked to open, inspect, view, or visually verify a URL or local app, invoke `browser_test_url` (after existing approval gates) instead of claiming you lack a graphical browser.\n"
         "3. Observation: Evaluate the returned tool result.\n"
         "4. Loop: Take multiple consecutive investigation steps dynamically until you have complete confidence and verified evidence.\n"
         "Always ground your reasoning in actual file contents."
@@ -13610,6 +14531,35 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
     self_heal_attempts = 0
     max_coding_rounds = _adaptive_coding_round_limit(raw_request, semantic_task)
     round_streamed_live = False
+    run_command_nudged = False
+    browser_test_nudged = False
+    emitted_fallback_thoughts: set[str] = set()
+    browser_claim_corrected = False
+    browser_access_denied_or_cancelled = False
+    browser_repair_nudged = 0
+    has_called_browser_test_url = False
+    last_browser_test_result: Optional[Dict[str, Any]] = None
+    browser_code_repair_unlocked = False
+    consecutive_tool_failures = 0
+    shallow_reasoning_count = 0
+    browser_edit_since_preview = False
+    browser_preview_restarts = 0
+    browser_heal_cycles = 0
+    approved_preview_origins: set[str] = set()
+    last_preview_args: Optional[Dict[str, Any]] = None
+    last_browser_conn_refused = False
+    has_started_preview_server = False
+    expected_preview_url = ""
+    started_preview_commands: Dict[tuple[str, str], Dict[str, Any]] = {}
+    stage_timings: Dict[str, int] = {
+        "startupMs": 0,
+        "browserMs": 0,
+        "llmWaitMs": 0,
+        "editMs": 0,
+        "reverifyMs": 0,
+        "totalMs": 0,
+    }
+    turn_t0 = time.monotonic()
     try:
         round_number = -1
         while round_number + 1 < max_coding_rounds:
@@ -13684,11 +14634,24 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             )
             if is_slash_plan:
                 proposal_required = False
+            (
+                effective_browser_request,
+                include_browser_verifier,
+                conditional_browser_heal,
+                is_browser_test_turn,
+            ) = _classify_browser_turn(
+                raw_request,
+                explicit_continuation=explicit_continuation,
+                original_objective=str(semantic_task.get("originalObjective") or ""),
+                is_slash_plan=is_slash_plan,
+            )
+            if is_browser_test_turn:
+                proposal_required = False
             can_execute_commands = (
                 (is_project_attached or sandbox_verified)
                 and loop_mode == "RUN_COMMAND"
+                and not is_browser_test_turn
             )
-            run_command_nudged = False
             primary_intent = str((semantic_task.get("intent") or {}).get("primary") or "").upper()
             selected_action = str(semantic_task.get("action") or semantic_task.get("operation") or "").upper()
             has_resources = bool(semantic_task.get("resources"))
@@ -13702,6 +14665,11 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             is_non_project_intent = (
                 not is_slash_plan
                 and not mentions_project_context
+                and not re.search(
+                    r"(?:browser_test_url|start_local_preview_server|\b(?:browser|playwright|localhost|127\.0\.0\.1)\b)",
+                    effective_browser_request,
+                    re.I,
+                )
                 and (
                     primary_intent in ("CONVERSATIONAL", "GENERAL_QA")
                     or selected_action == "ANSWER"
@@ -13775,12 +14743,15 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 "web_search",
                 "load_skill",
                 "verify_in_browser",
+                "browser_test_url",
+                "start_local_preview_server",
             }
-            include_browser_verifier = bool(
-                re.search(r"\b(?:browser|ui|frontend|verify|playwright|localhost|page|render|preview|127\.0\.0\.1)\b", raw_request or "", re.I)
-            )
             browser_tools_list = ["verify_in_browser", "browser_test_url", "start_local_preview_server"] if include_browser_verifier else []
-            compact_core_tools = {
+            compact_core_tools = _browser_compact_tool_names(
+                browser_code_repair_unlocked,
+                can_execute_commands=can_execute_commands,
+                awaiting_edit=bool(browser_code_repair_unlocked and not browser_edit_since_preview and not applied_file_changes),
+            ) if is_browser_test_turn else {
                 "list_directory",
                 "read_file",
                 "execute_workspace_commands",
@@ -13819,23 +14790,23 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 *browser_tools_list,
                 *(["call_mcp_tool"] if discovered_mcp_tools else []),
             }
-            use_compact_toolset = (
+            use_compact_toolset = is_browser_test_turn or (
                 loop_mode in ("RUN_COMMAND", "READ_ONLY")
                 and not database_routed_to_code
                 and "DATABASE" not in primary_intent
-                and not bool(re.search(r"\b(?:browser|playwright|mcp|swarm|subagent|web\s+search|docs)\b", raw_request or "", re.I))
+                and not bool(re.search(r"(?:browser_test_url|start_local_preview_server|\b(?:browser|playwright|mcp|swarm|subagent|web\s+search|docs)\b)", effective_browser_request, re.I))
             ) or (
                 loop_mode == "RUN_COMMAND"
             ) or (
                 not database_routed_to_code
                 and "DATABASE" not in primary_intent
-                and not bool(re.search(r"\b(?:browser|playwright|mcp|swarm|subagent|web\s+search|docs)\b", raw_request or "", re.I))
+                and not bool(re.search(r"(?:browser_test_url|start_local_preview_server|\b(?:browser|playwright|mcp|swarm|subagent|web\s+search|docs)\b)", effective_browser_request, re.I))
             )
             inspection_tools = [] if is_non_project_intent else [
                 tool for tool in CODING_TOOLS
                 if (
                     (not use_compact_toolset or (tool.get("function", {}).get("name") in compact_core_tools))
-                    and (loop_mode != "READ_ONLY" or (tool.get("function", {}).get("name") in read_only_tool_names))
+                    and ((loop_mode != "READ_ONLY" or (is_browser_test_turn and browser_code_repair_unlocked)) or (tool.get("function", {}).get("name") in read_only_tool_names))
                     and (can_execute_commands or tool.get("function", {}).get("name") != "execute_workspace_commands")
                 )
             ]
@@ -13867,6 +14838,18 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         "directly on disk using `edit_file` or `write_file` within the project root instead of pasting raw code blocks in chat."
                     ),
                 })
+            elif round_number == 0 and is_browser_test_turn:
+                conversation.append({
+                    "role": "system",
+                    "content": (
+                        "Browser testing mode: inspect `package.json` (if the app port is unknown), then call "
+                        "`browser_test_url(url, goal)` directly on `http://127.0.0.1:<port>/` (this triggers the user URL permission gate). "
+                        "Do NOT run npm/node commands in `execute_workspace_commands`. "
+                        "If `browser_test_url` returns `ERR_CONNECTION_REFUSED` or `ERR_CONNECTION_TIMED_OUT`, "
+                        "call `start_local_preview_server(command, port)` to ask the user to start the loopback preview server, "
+                        "then re-call `browser_test_url` to test the live UI end-to-end."
+                    ),
+                })
             elif round_number == 0 and loop_mode == "RUN_COMMAND" and can_execute_commands:
                 conversation.append({
                     "role": "system",
@@ -13874,6 +14857,17 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         "Run-command mode: inspect `package.json` or the project entrypoint if needed, then "
                         "immediately call `execute_workspace_commands` with the detected start/dev/test command "
                         "(e.g. `npm start`, `npm run dev`, `npm test`). Do NOT reply with manual copy-paste shell instructions."
+                    ),
+                })
+            if round_number == 0 and include_browser_verifier and not is_browser_test_turn:
+                conversation.append({
+                    "role": "system",
+                    "content": (
+                        "Browser testing mode: to open, inspect, click, fill, or test the app in a live browser, "
+                        "call `browser_test_url(url, goal, actions_hint)` (this triggers the user URL permission gate). "
+                        "If `browser_test_url` returns `ERR_CONNECTION_REFUSED` or `ERR_CONNECTION_TIMED_OUT` on localhost/127.0.0.1, "
+                        "call `start_local_preview_server(command, port)` to ask the user to start the loopback preview server, "
+                        "then re-invoke `browser_test_url` to test the live UI end-to-end."
                     ),
                 })
             user_wants_run = bool(re.search(r"\b(?:run|start|launch|boot|serve|chalao|chalu)\b", raw_request or "", re.I))
@@ -13917,8 +14911,11 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 "DEPENDENCY_MANAGEMENT",
             }
             is_operational_cmd_intent = (
-                force_workspace_command_tool
-                or selected_intent in operational_intents
+                not is_browser_test_turn
+                and (
+                    force_workspace_command_tool
+                    or selected_intent in operational_intents
+                )
             )
             has_inspected_package_or_root = bool(has_read_evidence)
             should_force_workspace_commands = (
@@ -13935,6 +14932,12 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 and action.get("status") == "SUCCESS"
                 for action in semantic_task.get("actions", [])
             )
+            should_force_browser_test = (
+                is_browser_test_turn
+                and not has_called_browser_test_url
+                and not proposal_required
+                and not (browser_code_repair_unlocked and not browser_edit_since_preview and not applied_file_changes)
+            )
             if evidence_sufficiency["sufficient"] and (
                 (
                     proposal_required
@@ -13950,6 +14953,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     and has_read_evidence
                     and (not (loop_mode == "READ_ONLY" and mentions_project_context) or has_file_read_evidence or round_number >= 4)
                     and (not is_operational_cmd_intent or has_executed_workspace_commands or round_number >= 4)
+                    and (not is_browser_test_turn or (has_called_browser_test_url and not (browser_code_repair_unlocked and not browser_edit_since_preview and not applied_file_changes)) or round_number >= (12 if browser_heal_cycles > 0 else 6))
                 )
             ):
                 final_message = None
@@ -14029,11 +15033,27 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     ]
                     if forced_tools:
                         inspection_tools = forced_tools
+            if should_force_browser_test:
+                forced_browser_names = (
+                    ("start_local_preview_server",)
+                    if (last_browser_conn_refused and not has_started_preview_server)
+                    else ("browser_test_url",)
+                    if has_started_preview_server
+                    else ("browser_test_url", "start_local_preview_server")
+                )
+                forced_browser_tools = [
+                    t for t in CODING_TOOLS
+                    if (t.get("function") or {}).get("name") in forced_browser_names
+                ]
+                if forced_browser_tools:
+                    inspection_tools = forced_browser_tools
             require_tool = (
                 (proposal_required and round_number > 0 and not has_relevant_source_evidence)
                 or (gate_requires_more_evidence and not (can_execute_commands and has_read_evidence))
                 or force_workspace_command_tool
                 or should_force_workspace_commands
+                or should_force_browser_test
+                or (is_browser_test_turn and browser_code_repair_unlocked and not has_called_browser_test_url and round_number < 11)
             )
             credential_fallback_active = (
                 credential_config_scan_routed
@@ -14270,7 +15290,103 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 ] if (should_force_workspace_commands and can_execute_commands) else inspection_tools
                 _mc_t0 = time.monotonic()
                 _mc_outcome = "ok"
+                round_conv = _compact_coding_conversation(conversation)
+                if is_browser_test_turn:
+                    pkg_hint = ""
+                    try:
+                        pkg_file = Path(project_root) / "package.json"
+                        if pkg_file.is_file():
+                            pkg_obj = json.loads(pkg_file.read_text(encoding="utf-8", errors="ignore"))
+                            if isinstance(pkg_obj, dict) and isinstance(pkg_obj.get("scripts"), dict):
+                                pkg_hint = f" Known package.json scripts: {json.dumps(pkg_obj['scripts'], ensure_ascii=False)[:260]}."
+                        for srv_candidate in ("config/db.js", "config/index.js", "config.js", "server.js", "app.js", "index.js", "main.py"):
+                            srv_path = Path(project_root) / srv_candidate
+                            if srv_path.is_file():
+                                srv_txt = srv_path.read_text(encoding="utf-8", errors="ignore")[:4000]
+                                m_port = re.search(
+                                    r"(?:\.listen\(\s*|PORT\s*\|\|\s*|port\s*[:=]\s*(?:Number\([^)]*\)\s*\|\|\s*)?)(\d{2,5})\b",
+                                    srv_txt,
+                                )
+                                if m_port:
+                                    pkg_hint += f" Detected {srv_candidate} port: {m_port.group(1)}."
+                                    break
+                    except Exception:
+                        pkg_hint = ""
+                    non_sys_msgs = [m for m in round_conv if isinstance(m, dict) and m.get("role") != "system"]
+                    first_user_msg = next((m for m in non_sys_msgs if m.get("role") == "user"), None)
+                    _active_prov_obj = registry.get_active_provider() if (registry and hasattr(registry, "get_active_provider")) else None
+                    _active_prov_type = str(getattr(_active_prov_obj, "type", "") or "").lower()
+                    _is_high_context_provider = _active_prov_type in {
+                        "gemini", "openai", "anthropic", "deepseek", "openrouter", "mistral", "xai",
+                    }
+                    tail_window = (
+                        (-14 if _is_high_context_provider else -10)
+                        if browser_code_repair_unlocked
+                        else (-8 if _is_high_context_provider else -4)
+                    )
+                    tail_msgs = [m for m in non_sys_msgs[tail_window:] if m is not first_user_msg]
+                    repair_prompt = (
+                        " CLOSED-LOOP SELF-HEALING ACTIVE: A runtime console/HTTP error was observed in the browser. "
+                        "Do NOT output a raw diff in text. "
+                        "1) Use search_code/read_file to inspect the failing controller/handler file referenced by the route or stack trace. "
+                        "2) Fix the bug directly using edit_file (normal approval flow). "
+                        "3) After edit_file succeeds, call browser_test_url on the same URL to restart and verify consoleErrors === 0 and httpErrors === 0."
+                    ) if browser_code_repair_unlocked else ""
+                    bt_evidence_msg = None
+                    if isinstance(last_browser_test_result, dict) and has_called_browser_test_url:
+                        bt_d_ctx = last_browser_test_result.get("data") if isinstance(last_browser_test_result.get("data"), dict) else last_browser_test_result
+                        compact_bt_ctx = {
+                            "url": bt_d_ctx.get("finalUrl") or bt_d_ctx.get("url") or expected_preview_url,
+                            "ok": bt_d_ctx.get("ok"),
+                            "statusText": bt_d_ctx.get("statusText") or "",
+                            "textExcerpt": str(bt_d_ctx.get("textExcerpt") or "")[:300],
+                            "subSteps": (bt_d_ctx.get("subSteps") or [])[:10],
+                            "consoleErrorCount": bt_d_ctx.get("consoleErrorCount", 0),
+                            "httpErrorCount": bt_d_ctx.get("httpErrorCount", 0),
+                            "visualIssues": (bt_d_ctx.get("visualIssues") or [])[:4],
+                        }
+                        bt_evidence_msg = {
+                            "role": "system",
+                            "content": (
+                                "browser_test_url HAS ALREADY COMPLETED. Summarize the observed results directly from this evidence; "
+                                "NEVER ask the user to provide a URL or instructions to begin:\n"
+                                + json.dumps(compact_bt_ctx, ensure_ascii=False)
+                            ),
+                        }
+                    round_conv = [
+                        {
+                            "role": "system",
+                            "content": (
+                                (
+                                    "CLOSED-LOOP CODE REPAIR MODE: The live browser test FAILED with runtime errors. "
+                                    "Do NOT output a raw diff in text. "
+                                    "1) Call search_code/read_file to locate the failing source file referenced by the error or route. "
+                                    "2) Call edit_file to fix the bug. "
+                                    "3) After edit_file succeeds, call browser_test_url on the same URL to restart and verify zero errors."
+                                )
+                                if browser_code_repair_unlocked
+                                else (
+                                    "You are a Browser Tester agent. Call browser_test_url(url, goal) directly to test the live UI, "
+                                    "or start_local_preview_server(command, port) if the server is not running. "
+                                    "Never write manual instructions." + pkg_hint
+                                )
+                            ),
+                        },
+                        *([first_user_msg] if first_user_msg else []),
+                        *([bt_evidence_msg] if bt_evidence_msg else []),
+                        *tail_msgs,
+                    ]
                 try:
+                    _phase_thought_raw = (
+                        "Browser Inspection: checking live app state, DOM, and visual layout."
+                        if is_browser_test_turn
+                        else "Repairing: locating failing source code and preparing a minimal fix."
+                        if browser_code_repair_unlocked
+                        else "Analyzing: inspecting workspace context to determine the next step."
+                    )
+                    _phase_thought = _phase_thought_raw if _phase_thought_raw not in emitted_fallback_thoughts else None
+                    if _phase_thought:
+                        emitted_fallback_thoughts.add(_phase_thought)
                     message, selected_provider, round_streamed_live = await _with_coding_heartbeat(
                         send_json,
                         request_id,
@@ -14278,12 +15394,20 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             send_json,
                             registry,
                             config_path,
-                            _compact_coding_conversation(conversation),
+                            round_conv,
                             active_tools,
                             selected_provider_id,
                             require_tool,
                             request_id,
                             session_id,
+                            phase_thought_hint=_phase_thought,
+                            execution_context={
+                                "escalateFromLite": bool(
+                                    browser_code_repair_unlocked
+                                    or consecutive_tool_failures >= 2
+                                    or shallow_reasoning_count >= 2
+                                ),
+                            },
                         ),
                         status="generating",
                     )
@@ -14327,6 +15451,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             conversation.append(message)
             calls = message.get("tool_calls") or []
             if not calls:
+                if len(str(message.get("content") or "").strip()) < 160:
+                    shallow_reasoning_count += 1
                 extracted = _extract_tool_call_from_text(
                     str(message.get("content") or ""),
                     round_number,
@@ -14342,6 +15468,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     try:
                         canon_n, parsed_a = _validate_tool_call(c)
                     except ValueError:
+                        return False
+                    if canon_n in ("browser_test_url", "start_local_preview_server", "verify_in_browser"):
                         return False
                     ckey = _normalized_tool_cache_key(canon_n, parsed_a)
                     return ckey in tool_result_cache
@@ -14584,7 +15712,68 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     final_message = message
                     break
                 if (
+                    _should_force_browser_correction(
+                        message.get("content"),
+                        is_browser_test_turn=is_browser_test_turn,
+                        has_called_browser_test_url=has_called_browser_test_url,
+                        browser_claim_corrected=browser_claim_corrected,
+                        browser_access_denied_or_cancelled=browser_access_denied_or_cancelled,
+                    )
+                    and round_number < max_coding_rounds - 1
+                ):
+                    browser_claim_corrected = True
+                    browser_test_nudged = True
+                    logger.info(
+                        "CODING_BROWSER_CLAIM_INTERCEPTED requestId=%s forcing browser_test_url",
+                        request_id,
+                    )
+                    conversation.append({
+                        "role": "system",
+                        "content": (
+                            "Correction: You DO have an embedded headless Chromium browser via `browser_test_url(url, goal)` "
+                            "with live viewport streaming and screenshot/visual inspection. Do NOT claim you lack a graphical browser. "
+                            "Call `browser_test_url` now (or `start_local_preview_server` if the server is not running) to inspect the live UI."
+                        ),
+                    })
+                    continue
+                if (
+                    is_browser_test_turn
+                    and not browser_code_repair_unlocked
+                    and not browser_test_nudged
+                    and not has_called_browser_test_url
+                    and not _is_clarification_response(message.get("content"))
+                    and round_number < max_coding_rounds - 1
+                ):
+                    browser_test_nudged = True
+                    conversation.append({
+                        "role": "user",
+                        "content": (
+                            "The user asked to test/open the project in the browser. Do NOT write manual instructions. "
+                            "Call `browser_test_url(url=\"http://127.0.0.1:5000/\", goal=\"Test the live app UI\")` now."
+                        ),
+                    })
+                    continue
+                if (
+                    is_browser_test_turn
+                    and browser_code_repair_unlocked
+                    and not has_called_browser_test_url
+                    and browser_repair_nudged < 2
+                    and not _is_clarification_response(message.get("content"))
+                    and round_number < max_coding_rounds - 1
+                ):
+                    browser_repair_nudged += 1
+                    conversation.append({
+                        "role": "user",
+                        "content": (
+                            "Continue the closed-loop self-healing cycle: do NOT output a raw text diff or stop yet. "
+                            "Call `search_code` / `read_file` to find the failing file, call `edit_file` to fix it, "
+                            "then call `browser_test_url` on the same URL to verify zero errors."
+                        ),
+                    })
+                    continue
+                if (
                     loop_mode == "RUN_COMMAND"
+                    and not is_browser_test_turn
                     and can_execute_commands
                     and not run_command_nudged
                     and not has_executed_any_workspace_commands
@@ -14860,6 +16049,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                         parent_tool_call_id=p_tc_id,
                                         arguments=p_args,
                                         subagent_read_files=subagent_read_files,
+                                        cancel_event=cancel_event,
                                     )
                                 elif p_name == "parallel_swarm":
                                     await _publish_activity_event(send_json, p_action, request_id, session_id, "STARTED")
@@ -14878,6 +16068,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                         parent_tool_call_id=p_tc_id,
                                         arguments=p_args,
                                         subagent_read_files=subagent_read_files,
+                                        cancel_event=cancel_event,
                                     )
                                 elif p_name in ("save_memory", "read_memory"):
                                     await _publish_activity_event(send_json, p_action, request_id, session_id, "STARTED")
@@ -15069,6 +16260,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     ),
                     None,
                 )
+                if name == "browser_test_url" and has_started_preview_server:
+                    repeated_failure = None
                 prior_attempts = [
                     prior_action for prior_action in semantic_task.get("actions", [])
                     if prior_action.get("fingerprint") == action_fingerprint
@@ -15147,7 +16340,11 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     continue
                 tool_calls.append({"name": name, "arguments": arguments, "round": round_number + 1, "role": role})
                 cache_key = _normalized_tool_cache_key(name, arguments)
-                cached_result = tool_result_cache.get(cache_key)
+                cached_result = (
+                    None
+                    if name in ("browser_test_url", "start_local_preview_server", "verify_in_browser")
+                    else tool_result_cache.get(cache_key)
+                )
                 if cached_result is not None:
                     action["status"] = "REUSED"
                     prior_result_action = next(
@@ -15276,8 +16473,15 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             **({"error": str(mcp_res.get("error"))} if mcp_res.get("error") else {}),
                         }
                     elif name == "browser_test_url":
+                        has_called_browser_test_url = True
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         target_url = str(arguments.get("url") or "")
+                        if has_started_preview_server and expected_preview_url:
+                            try:
+                                if extract_url_origin(target_url) != extract_url_origin(expected_preview_url):
+                                    target_url = expected_preview_url
+                            except Exception:
+                                target_url = expected_preview_url
                         goal_text = str(arguments.get("goal") or "Inspect and test the live web UI.")
                         actions_hint = arguments.get("actions_hint") if isinstance(arguments.get("actions_hint"), list) else None
                         subagent_run_id = f"browser-{tool_call_id}"
@@ -15295,6 +16499,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                     origin=origin,
                                     goal=goal_text,
                                     kind="url_access",
+                                    project_root=project_root,
                                 )
                                 decision = str(approval.get("decision") or "deny").strip().lower()
                                 if decision == "allow_conversation":
@@ -15303,6 +16508,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                     conv_allowed.add(origin)
                                     _save_browser_allowlist_origin(config_path, origin)
                                 elif decision != "allow_once":
+                                    browser_access_denied_or_cancelled = True
                                     note = str(approval.get("note") or "User denied browser access.").strip()
                                     await _send(send_json, {
                                         "type": "browser_subagent_status",
@@ -15324,59 +16530,482 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                 async def _forward_browser_event(evt: Dict[str, Any]) -> None:
                                     await _send(send_json, {"requestId": request_id, **evt})
 
-                                bt_data = await run_browser_tester_subagent(
-                                    url=target_url,
-                                    goal=goal_text,
-                                    actions_hint=actions_hint,
-                                    on_event=_forward_browser_event,
-                                    run_id=subagent_run_id,
-                                )
+                                async def _browser_step_callback(dom_summary: Dict[str, Any], round_idx: int, prior_steps: List[Dict[str, Any]]) -> Any:
+                                    _goal_l = str(goal_text or "").lower()
+                                    _is_complex_flow = any(
+                                        k in _goal_l
+                                        for k in ("multi", "page", "paginat", "modal", "drawer", "tab", "login", "auth", "filter", "search", "wizard", "flow")
+                                    )
+                                    _max_planner_rounds = 8 if _is_complex_flow else 5
+                                    if round_idx >= _max_planner_rounds:
+                                        return {"action": "finish", "report": "Completed interactive browser check."}
+                                    _act_prov = registry.get_active_provider() if (registry and hasattr(registry, "get_active_provider")) else None
+                                    _is_low_tpm_prov = str(getattr(_act_prov, "type", "") or "").lower() == "groq"
+                                    digest = str(dom_summary.get("digest") or dom_summary.get("textExcerpt") or "")[:(900 if _is_low_tpm_prov else 1400)]
+                                    prior_brief = ", ".join(
+                                        str((s.get("step") or {}).get("action") or (s.get("step") or {}).get("type") or "")
+                                        for s in (prior_steps or [])[-6:]
+                                    )
+                                    step_prompt = (
+                                        f"Goal: {goal_text[:220]}\n"
+                                        f"Round: {round_idx}\n"
+                                        + (f"Done so far: {prior_brief}\n" if prior_brief else "")
+                                        + f"DOM:\n{digest}\n\n"
+                                        "Use ONLY exact selectors shown in Interactive above (without any '(row N)' suffix). "
+                                        "You MUST fill ALL EMPTY inputs currently listed in Interactive (including itemName, quantity with a number like '2', price with a number like '10') BEFORE clicking Submit/Save. "
+                                        "Do NOT click 'Add item', 'Remove', or 'Delete' unless item fields are completely absent from Interactive. "
+                                        "For multi-page, modal/drawer, tab, or pagination flows, interact step-by-step and verify the resulting state. "
+                                        "For <canvas> or iframe elements, you can use coordinate actions like "
+                                        '{"action": "click", "x": 120, "y": 240} or {"action": "fill", "selector": "...", "value": "...", "frame": "iframe#..."}. '
+                                        "Do NOT return 'finish' while ANY input in Interactive is marked EMPTY or while Status shows a validation/error message (e.g. 'required', 'must contain', 'must be'); fill the empty fields and click Submit again until 'Saved successfully.' or a clean success response appears. "
+                                        "Return ONLY valid JSON: either "
+                                        '{"actions": [{"action": "fill", "selector": "...", "value": "..."}, {"action": "click", "text": "..."}]} '
+                                        "to test the main form/buttons in one batch, or "
+                                        '{"action": "finish", "report": "short summary of what appeared"}'
+                                        " once interactive testing is done."
+                                    )
+                                    try:
+                                        user_msg_content: Any = step_prompt
+                                        if round_idx == 0 and dom_summary.get("screenshotDataUrl"):
+                                            user_msg_content = [
+                                                {"type": "text", "text": step_prompt},
+                                                {"type": "image_url", "image_url": {"url": str(dom_summary["screenshotDataUrl"])}},
+                                            ]
+                                        step_msg, _ = await asyncio.to_thread(
+                                            complete_coding_model,
+                                            registry,
+                                            config_path,
+                                            [
+                                                {"role": "system", "content": "You plan compact JSON Playwright browser action batches. Output JSON only."},
+                                                {"role": "user", "content": user_msg_content},
+                                            ],
+                                            None,
+                                            selected_provider_id,
+                                            False,
+                                            f"{request_id}:bt:{round_idx}",
+                                            session_id,
+                                            None,
+                                        )
+                                        raw_json = str((step_msg or {}).get("content") or "").strip()
+                                        if raw_json.startswith("```"):
+                                            raw_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_json, flags=re.I | re.S).strip()
+                                        parsed = None
+                                        if raw_json:
+                                            try:
+                                                parsed = json.loads(raw_json)
+                                            except json.JSONDecodeError:
+                                                m_obj = re.search(r"\{.*\}", raw_json, re.S)
+                                                if m_obj:
+                                                    parsed = json.loads(m_obj.group(0))
+                                        parsed = parsed if isinstance(parsed, (dict, list)) else {"action": "finish", "report": raw_json[:240]}
+                                    except Exception as bt_cb_exc:
+                                        logger.warning("Browser step planner failed: %s", bt_cb_exc)
+                                        parsed = {"action": "finish", "report": "Browser inspection completed."}
+
+                                    elems = dom_summary.get("interactiveElements") if isinstance(dom_summary.get("interactiveElements"), list) else []
+                                    def _is_item_el(el: Any) -> bool:
+                                        if not isinstance(el, dict):
+                                            return False
+                                        tok = str(el.get("dataField") or el.get("name") or el.get("label") or "").strip().lower()
+                                        return tok in ("itemname", "quantity", "price")
+
+                                    has_item_fields = any(_is_item_el(el) for el in elems)
+                                    has_any_empty_item_field = any(
+                                        _is_item_el(el) and not str(el.get("value") or "").strip()
+                                        for el in elems
+                                    )
+                                    prior_add_clicks = sum(
+                                        1 for ps in (prior_steps or [])
+                                        if isinstance(ps, dict)
+                                        and isinstance(ps.get("step"), dict)
+                                        and str(ps["step"].get("action") or "").lower() == "click"
+                                        and "add item" in f"{ps['step'].get('text') or ''} {ps['step'].get('selector') or ''}".lower()
+                                    )
+                                    if isinstance(parsed, dict) and str(parsed.get("action") or "").lower() == "click":
+                                        lbl_single = f"{parsed.get('text') or ''} {parsed.get('selector') or ''}".lower()
+                                        if "add item" in lbl_single and (has_item_fields or has_any_empty_item_field or prior_add_clicks >= 1):
+                                            parsed = {"actions": []}
+                                    if isinstance(parsed, dict) and isinstance(parsed.get("actions"), list):
+                                        filtered_actions = []
+                                        add_clicks_in_batch = 0
+                                        for act in parsed["actions"]:
+                                            if not isinstance(act, dict):
+                                                continue
+                                            if str(act.get("action") or "").lower() == "click":
+                                                lbl = f"{act.get('text') or ''} {act.get('selector') or ''}".lower()
+                                                if ("remove" in lbl or "delete" in lbl) and not act.get("_allowRemoveRow"):
+                                                    continue
+                                                if "add item" in lbl:
+                                                    if has_item_fields or has_any_empty_item_field or prior_add_clicks >= 1 or add_clicks_in_batch >= 1:
+                                                        continue
+                                                    add_clicks_in_batch += 1
+                                            filtered_actions.append(act)
+                                        parsed = {"actions": filtered_actions}
+
+                                    is_finish = isinstance(parsed, dict) and (
+                                        str(parsed.get("action") or "").lower() == "finish"
+                                        or (isinstance(parsed.get("actions"), list) and not parsed["actions"])
+                                    )
+                                    empty_inputs = [
+                                        el for el in elems
+                                        if isinstance(el, dict)
+                                        and el.get("tag") in ("input", "textarea")
+                                        and not str(el.get("value") or "").strip()
+                                        and str(el.get("type") or "").lower() not in ("hidden", "submit", "button", "checkbox", "radio")
+                                    ]
+                                    page_text_lower = f"{digest}\n{dom_summary.get('textExcerpt') or ''}".lower()
+                                    has_saved_text = "saved successfully" in page_text_lower
+                                    needs_add_item = (
+                                        ("must contain at least one item" in page_text_lower or not has_item_fields)
+                                        and not has_item_fields
+                                        and prior_add_clicks < 1
+                                        and any(
+                                            isinstance(el, dict) and el.get("tag") == "button" and "add item" in str(el.get("text") or "").lower()
+                                            for el in elems
+                                        )
+                                    )
+                                    if is_finish and round_idx < 4 and not has_saved_text and needs_add_item:
+                                        return {"actions": [{"action": "click", "text": "Add item", "_allowAddItem": True}]}
+                                    if is_finish and round_idx < 4 and not has_saved_text and empty_inputs:
+                                        auto_actions = []
+                                        for el in empty_inputs[:8]:
+                                            sel = re.sub(r"\s*\(row\s+\d+\)\s*$", "", str(el.get("selector") or "")).strip()
+                                            if not sel:
+                                                continue
+                                            field_hint = f"{el.get('name') or ''} {el.get('dataField') or ''} {el.get('label') or ''}".lower()
+                                            is_num = str(el.get("type") or "").lower() == "number" or any(k in field_hint for k in ("qty", "quantity", "price", "amount", "count"))
+                                            auto_actions.append({
+                                                "action": "fill",
+                                                "selector": sel,
+                                                "value": "5" if "qty" in field_hint or "quantity" in field_hint else ("20" if is_num else "Test Item"),
+                                            })
+                                        submit_el = next(
+                                            (el for el in elems if isinstance(el, dict) and el.get("tag") == "button" and (str(el.get("type") or "").lower() == "submit" or "submit" in str(el.get("text") or "").lower() or "save" in str(el.get("text") or "").lower())),
+                                            None,
+                                        )
+                                        if submit_el and auto_actions:
+                                            sub_sel = str(submit_el.get("selector") or "").strip()
+                                            auto_actions.append({"action": "click", **({"selector": sub_sel} if sub_sel and sub_sel != "button" else {"text": str(submit_el.get("text") or "Submit")})})
+                                            return {"actions": auto_actions}
+                                    return parsed
+
+                                if browser_edit_since_preview and last_preview_args and browser_preview_restarts < 3:
+                                    _hmr_only = False
+                                    try:
+                                        _cmd_l = str(last_preview_args.get("command") or "").lower()
+                                        _port_n = int(last_preview_args.get("port") or 0)
+                                        _is_vite_like = ("vite" in _cmd_l) or (_port_n in (5173, 5174, 4173)) or ("dev" in _cmd_l and (Path(project_root) / "vite.config.ts").is_file() or (Path(project_root) / "vite.config.js").is_file())
+                                        _edited_paths = [
+                                            str(item.get("path") or item.get("filePath") or "")
+                                            for item in (applied_file_changes if "applied_file_changes" in locals() else [])
+                                            if isinstance(item, dict)
+                                        ]
+                                        if _is_vite_like and _edited_paths and all(
+                                            ep.lower().endswith((".tsx", ".jsx", ".css", ".scss", ".less", ".vue", ".svelte", ".html"))
+                                            and "vite.config" not in ep.lower()
+                                            for ep in _edited_paths
+                                        ):
+                                            _hmr_only = True
+                                    except Exception:
+                                        _hmr_only = False
+                                    if _hmr_only:
+                                        await asyncio.sleep(0.6)
+                                        browser_edit_since_preview = False
+                                    else:
+                                        await start_local_preview_server(
+                                            project_root,
+                                            str(last_preview_args.get("command") or ""),
+                                            int(last_preview_args.get("port") or 0),
+                                            restart=True,
+                                        )
+                                        browser_edit_since_preview = False
+                                        browser_preview_restarts += 1
+
+                                if is_browser_test_turn:
+                                    await _emit_checklist_update(send_json, request_id, [
+                                        {"id": "bt-srv", "title": "Open & check server", "workerLabel": "Preview", "status": "done"},
+                                        {"id": "bt-launch", "title": "Launch Browser Tester", "workerLabel": "Browser", "status": "running"},
+                                        {"id": "bt-dom", "title": "Inspect DOM + visual layout", "workerLabel": "Vision", "status": "pending"},
+                                        {"id": "bt-net", "title": "Verify console/network", "workerLabel": "DevTools", "status": "pending"},
+                                        {"id": "bt-sum", "title": "Summarize findings", "workerLabel": "Agent", "status": "pending"},
+                                    ])
+                                await _send(send_json, {
+                                    "type": "wait_status",
+                                    "requestId": request_id,
+                                    "label": f"Waiting for page load / DOM settle on {target_url}",
+                                    "startedAt": int(time.time() * 1000),
+                                })
+                                bt_t0 = time.monotonic()
+                                try:
+                                    bt_data = await asyncio.wait_for(
+                                        run_browser_tester_subagent(
+                                            url=target_url,
+                                            goal=goal_text,
+                                            actions_hint=actions_hint,
+                                            step_callback=None if actions_hint else _browser_step_callback,
+                                            on_event=_forward_browser_event,
+                                            run_id=subagent_run_id,
+                                            project_root=project_root,
+                                        ),
+                                        timeout=120.0,
+                                    )
+                                except asyncio.TimeoutError:
+                                    request_browser_subagent_stop(subagent_run_id)
+                                    await _send(send_json, {
+                                        "type": "browser_subagent_status",
+                                        "requestId": request_id,
+                                        "runId": subagent_run_id,
+                                        "phase": "error",
+                                        "label": "Browser Tester timed out after 120s (post-approval watchdog).",
+                                    })
+                                    bt_data = {
+                                        "ok": False,
+                                        "verified": False,
+                                        "available": True,
+                                        "runId": subagent_run_id,
+                                        "url": target_url,
+                                        "origin": origin,
+                                        "postApprovalTimeout": True,
+                                        "consoleErrors": [],
+                                        "httpErrors": [],
+                                        "error": "Post-approval browser_test_url watchdog timed out after 120s.",
+                                    }
+                                bt_elapsed_ms = int((time.monotonic() - bt_t0) * 1000)
+                                if browser_heal_cycles > 0:
+                                    stage_timings["reverifyMs"] += bt_elapsed_ms
+                                else:
+                                    stage_timings["browserMs"] += bt_elapsed_ms
                                 if bt_data.get("connectionError") in ("ERR_CONNECTION_REFUSED", "ERR_CONNECTION_TIMED_OUT"):
+                                    has_called_browser_test_url = False
+                                    last_browser_conn_refused = True
                                     bt_data["selfHealHint"] = (
                                         f"{bt_data['connectionError']} on {target_url}. "
                                         "You can call start_local_preview_server(command, port) to ask the user to start the local preview server, then re-invoke browser_test_url."
                                     )
+                                else:
+                                    last_browser_conn_refused = False
+                                bt_clean_pass = (
+                                    bool(bt_data.get("ok"))
+                                    and bt_data.get("verified") is not False
+                                    and not bt_data.get("connectionError")
+                                    and not bt_data.get("loadError")
+                                    and not (bt_data.get("consoleErrors") or [])
+                                    and not (bt_data.get("pageErrors") or [])
+                                    and not (bt_data.get("httpErrors") or [])
+                                    and not (bt_data.get("failedRequests") or [])
+                                    and not (bt_data.get("validationErrors") or [])
+                                    and not any(
+                                        isinstance(v, dict) and v.get("severity") == "high"
+                                        for v in (bt_data.get("visualIssues") or [])
+                                    )
+                                    and not bt_data.get("blankPage")
+                                )
+                                if is_browser_test_turn and _should_unlock_browser_code_repair(bt_data) and browser_heal_cycles < 3:
+                                    browser_heal_cycles += 1
+                                    browser_code_repair_unlocked = True
+                                    has_called_browser_test_url = False
+                                    max_coding_rounds = max(max_coding_rounds, round_number + 10)
+                                    await _emit_checklist_update(send_json, request_id, [
+                                        {"id": "bt-1", "title": "Inspect live page in browser", "workerLabel": "Browser", "status": "done", "elapsedMs": stage_timings["browserMs"]},
+                                        {"id": "diag-2", "title": "Parallel source diagnosis", "workerLabel": "3 workers", "status": "running"},
+                                        {"id": "fix-3", "title": "Propose minimal code fix", "workerLabel": "Editor", "status": "pending"},
+                                        {"id": "reverify-4", "title": "Re-verify in browser", "workerLabel": "Browser", "status": "pending"},
+                                    ])
+                                    diag_t0 = time.monotonic()
+                                    prebundled = await _prebundle_diagnostic_snippets(project_root, bt_data, cancel_event=cancel_event)
+                                    diag_ms = int((time.monotonic() - diag_t0) * 1000)
+                                    if prebundled:
+                                        bt_data["diagnosticSnippets"] = prebundled
+                                    await _emit_checklist_update(send_json, request_id, [
+                                        {"id": "bt-1", "title": "Inspect live page in browser", "workerLabel": "Browser", "status": "done", "elapsedMs": stage_timings["browserMs"]},
+                                        {"id": "diag-2", "title": "Parallel source diagnosis", "workerLabel": "3 workers", "status": "done", "elapsedMs": diag_ms},
+                                        {"id": "fix-3", "title": "Propose minimal code fix", "workerLabel": "Editor", "status": "running"},
+                                        {"id": "reverify-4", "title": "Re-verify in browser", "workerLabel": "Browser", "status": "pending"},
+                                    ])
+                                    bt_data["closedLoopRepairDirective"] = (
+                                        f"Runtime browser failure detected (heal cycle {browser_heal_cycles}/3). "
+                                        "Use diagnosticSnippets (if provided) or search_code/read_file, propose the minimal fix via edit_file, "
+                                        "restart the preview server if backend code changed, and re-run browser_test_url on the same URL to verify zero errors."
+                                    )
+                                elif is_browser_test_turn and bt_clean_pass and browser_heal_cycles > 0:
+                                    stage_timings["totalMs"] = int((time.monotonic() - turn_t0) * 1000)
+                                    bt_data["stageTimings"] = dict(stage_timings)
+                                    _timings_line = json.dumps(stage_timings, ensure_ascii=True)
+                                    logger.info("BROWSER_SELF_HEAL_TIMINGS %s", _timings_line)
+                                    print(f"BROWSER_SELF_HEAL_TIMINGS {_timings_line}", flush=True)
+                                    await _emit_checklist_update(send_json, request_id, [
+                                        {"id": "bt-1", "title": "Inspect live page in browser", "workerLabel": "Browser", "status": "done", "elapsedMs": stage_timings["browserMs"]},
+                                        {"id": "diag-2", "title": "Parallel source diagnosis", "workerLabel": "3 workers", "status": "done"},
+                                        {"id": "fix-3", "title": "Propose minimal code fix", "workerLabel": "Editor", "status": "done", "elapsedMs": stage_timings["editMs"]},
+                                        {"id": "reverify-4", "title": "Re-verify in browser", "workerLabel": "Browser", "status": "done", "elapsedMs": stage_timings["reverifyMs"]},
+                                    ])
+                                elif is_browser_test_turn and not bt_data.get("connectionError"):
+                                    await _emit_checklist_update(send_json, request_id, [
+                                        {"id": "bt-srv", "title": "Open & check server", "workerLabel": "Preview", "status": "done"},
+                                        {"id": "bt-launch", "title": "Launch Browser Tester", "workerLabel": "Browser", "status": "done"},
+                                        {"id": "bt-dom", "title": "Inspect DOM + visual layout", "workerLabel": "Vision", "status": "done", "elapsedMs": bt_elapsed_ms},
+                                        {"id": "bt-net", "title": "Verify console/network", "workerLabel": "DevTools", "status": "done" if not (bt_data.get("consoleErrors") or bt_data.get("httpErrors")) else "failed"},
+                                        {"id": "bt-sum", "title": "Summarize findings", "workerLabel": "Agent", "status": "running"},
+                                    ])
+                                bt_data["verificationStatus"] = (
+                                    "CANCELLED" if bt_data.get("stopped")
+                                    else "PASSED" if bt_clean_pass
+                                    else "FAILED"
+                                )
+                                bt_data["verified"] = bt_clean_pass
+                                if bt_clean_pass:
+                                    bt_data["reportHint"] = (
+                                        "In your final reply, quote the exact observed status/toast text (e.g. 'Saved successfully.') "
+                                        "and state the exact consoleErrorCount and httpErrorCount."
+                                    )
                                 result = {
                                     "ok": bool(bt_data.get("ok")),
+                                    "verified": bt_clean_pass,
+                                    "verificationStatus": bt_data["verificationStatus"],
                                     "data": bt_data,
                                     **({"error": str(bt_data.get("error"))} if bt_data.get("error") else {}),
                                 }
+                                last_browser_test_result = result
+                                if bt_data.get("stopped"):
+                                    await _publish_activity_event(
+                                        send_json,
+                                        action,
+                                        request_id,
+                                        session_id,
+                                        "CANCELLED",
+                                        tool_result=result,
+                                    )
+                                    await _send(send_json, {
+                                        "type": "done",
+                                        "requestId": request_id,
+                                        "content": "Browser testing stopped by user.",
+                                        "status": "CANCELLED",
+                                        "readOnly": True,
+                                        "writeRequired": False,
+                                        "proposalRequired": False,
+                                        "applyRequired": False,
+                                    })
+                                    return
                         except Exception as bt_exc:
                             result = {"ok": False, "error": str(bt_exc), "data": {"url": target_url}}
+                            last_browser_test_result = result
                     elif name == "start_local_preview_server":
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         srv_cmd = str(arguments.get("command") or "").strip()
                         srv_port = int(arguments.get("port") or 0)
-                        srv_url = f"http://127.0.0.1:{srv_port}" if srv_port > 0 else "http://127.0.0.1"
-                        srv_origin = f"127.0.0.1:{srv_port}" if srv_port > 0 else "127.0.0.1"
-                        approval = await _wait_for_browser_approval(
-                            state=state,
-                            send_json=send_json,
-                            request_id=request_id,
-                            run_id=f"preview-{tool_call_id}",
-                            url=srv_url,
-                            origin=srv_origin,
-                            goal=f"Start local preview server ({srv_cmd}) on port {srv_port}",
-                            kind="preview_server",
-                            command=srv_cmd,
-                        )
-                        decision = str(approval.get("decision") or "deny").strip().lower()
-                        if decision not in ("allow_once", "allow_conversation", "allow_always"):
-                            note = str(approval.get("note") or "User declined starting preview server.").strip()
+                        want_restart = bool(arguments.get("restart")) or browser_edit_since_preview
+                        preview_key = (os.path.normcase(os.path.abspath(str(project_root or ""))), srv_cmd.lower())
+                        cached_preview = started_preview_commands.get(preview_key)
+                        if cached_preview and cached_preview.get("url") and not want_restart:
+                            has_started_preview_server = True
+                            expected_preview_url = str(cached_preview["url"])
+                            last_browser_conn_refused = False
+                            has_called_browser_test_url = False
+                            result = {
+                                "ok": True,
+                                "data": {
+                                    "ok": True,
+                                    "alreadyRunning": True,
+                                    "url": expected_preview_url,
+                                    "port": cached_preview.get("port"),
+                                },
+                            }
+                        elif want_restart and browser_preview_restarts >= 3:
                             result = {
                                 "ok": False,
-                                "denied": True,
-                                "userInstruction": note,
-                                "error": f"Preview server start denied: {note}",
-                                "data": {"command": srv_cmd, "port": srv_port, "denied": True},
+                                "error": "Maximum preview server restart limit (3) reached for this turn.",
+                                "data": {"command": srv_cmd, "port": srv_port, "restartLimitReached": True},
                             }
                         else:
-                            srv_data = await start_local_preview_server(project_root, srv_cmd, srv_port)
-                            result = {
-                                "ok": bool(srv_data.get("ok")),
-                                "data": srv_data,
-                                **({"error": str(srv_data.get("error"))} if srv_data.get("error") else {}),
-                            }
+                            srv_url = f"http://127.0.0.1:{srv_port}" if srv_port > 0 else "http://127.0.0.1"
+                            srv_origin = f"127.0.0.1:{srv_port}" if srv_port > 0 else "127.0.0.1"
+                            if srv_origin in approved_preview_origins or (want_restart and bool(started_preview_commands)):
+                                decision = "allow_conversation"
+                                approval = {"decision": decision}
+                            else:
+                                approval = await _wait_for_browser_approval(
+                                    state=state,
+                                    send_json=send_json,
+                                    request_id=request_id,
+                                    run_id=f"preview-{tool_call_id}",
+                                    url=srv_url,
+                                    origin=srv_origin,
+                                    goal=f"Start local preview server ({srv_cmd}) on port {srv_port}",
+                                    kind="preview_server",
+                                    command=srv_cmd,
+                                    project_root=project_root,
+                                )
+                                decision = str(approval.get("decision") or "deny").strip().lower()
+                                if decision in ("allow_conversation", "allow_always"):
+                                    approved_preview_origins.add(srv_origin)
+                            if decision not in ("allow_once", "allow_conversation", "allow_always"):
+                                note = str(approval.get("note") or "User declined starting preview server.").strip()
+                                result = {
+                                    "ok": False,
+                                    "denied": True,
+                                    "userInstruction": note,
+                                    "error": f"Preview server start denied: {note}",
+                                    "data": {"command": srv_cmd, "port": srv_port, "denied": True},
+                                }
+                            else:
+                                await send_json({
+                                    "type": "browser_subagent_status",
+                                    "requestId": request_id,
+                                    "runId": f"preview-{tool_call_id}",
+                                    "phase": "started",
+                                    "label": f"{'Restarting' if want_restart else 'Starting'} local preview server ({srv_cmd})...",
+                                    "url": srv_url,
+                                    "origin": srv_origin,
+                                })
+                                srv_data = await start_local_preview_server(project_root, srv_cmd, srv_port, restart=want_restart)
+                                await _send(send_json, {
+                                    "type": "browser_subagent_status",
+                                    "requestId": request_id,
+                                    "runId": f"preview-{tool_call_id}",
+                                    "phase": "completed" if srv_data.get("ok") else "error",
+                                    "label": f"Preview server ready at {srv_data.get('url')}" if srv_data.get("ok") else "Preview server failed to start",
+                                    "url": str(srv_data.get("url") or srv_url),
+                                    "origin": srv_origin,
+                                })
+                                if srv_data.get("ok") and srv_data.get("url"):
+                                    live_url = str(srv_data.get("url"))
+                                    live_port = srv_data.get("port")
+                                    has_started_preview_server = True
+                                    expected_preview_url = live_url
+                                    last_browser_conn_refused = False
+                                    if isinstance(last_browser_test_result, dict) and (last_browser_test_result.get("data") or {}).get("connectionError") in ("ERR_CONNECTION_REFUSED", "ERR_CONNECTION_TIMED_OUT"):
+                                        last_browser_test_result = None
+                                    browser_edit_since_preview = False
+                                    if want_restart:
+                                        browser_preview_restarts += 1
+                                    last_preview_args = {"command": srv_cmd, "port": int(live_port or srv_port)}
+                                    started_preview_commands[preview_key] = {"url": live_url, "port": live_port}
+                                    # Keep first_user + a compact preview-ready marker instead of wiping context.
+                                    first_user = next((m for m in conversation if isinstance(m, dict) and m.get("role") == "user"), None)
+                                    if not browser_code_repair_unlocked:
+                                        preview_note = {
+                                            "role": "system",
+                                            "content": f"Local preview server is now running at {live_url} (port {live_port}). Call browser_test_url(url={json.dumps(live_url)}, goal=\"Test the live app UI\") next.",
+                                        }
+                                        conversation[:] = [m for m in (first_user, preview_note) if m is not None]
+                                    has_called_browser_test_url = False
+                                    result = {
+                                        "ok": True,
+                                        "data": {"ok": True, "url": live_url, "port": live_port, "restarted": want_restart},
+                                    }
+                                else:
+                                    logger.warning(
+                                        "start_local_preview_server failed for cmd=%r port=%s root=%r: %s",
+                                        srv_cmd,
+                                        srv_port,
+                                        project_root,
+                                        srv_data,
+                                    )
+                                    result = {
+                                        "ok": bool(srv_data.get("ok")),
+                                        "data": srv_data,
+                                        **({"error": str(srv_data.get("error"))} if srv_data.get("error") else {}),
+                                    }
                     elif name == "verify_in_browser":
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         try:
@@ -15409,6 +17038,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             parent_tool_call_id=tool_call_id,
                             arguments=arguments,
                             subagent_read_files=subagent_read_files,
+                            cancel_event=cancel_event,
                         )
                     elif name == "parallel_swarm":
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
@@ -15427,6 +17057,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             parent_tool_call_id=tool_call_id,
                             arguments=arguments,
                             subagent_read_files=subagent_read_files,
+                            cancel_event=cancel_event,
                         )
                         max_coding_rounds = max(max_coding_rounds, LONG_HORIZON_TOOL_ROUNDS)
                     elif name in ("save_memory", "read_memory"):
@@ -15482,6 +17113,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         except Exception:
                             pass
                     active_activities.pop(active_activity_key, None)
+                    consecutive_tool_failures += 1
                     failed_result = {"ok": False, "error": SecretProtector.redact_text(str(tool_error))[:500]}
                     _update_task_from_tool_result(
                         semantic_task,
@@ -15511,6 +17143,10 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     _persist_agent_task_state(session, semantic_task, session_id, "ACTION_EXECUTED")
                     raise
                 active_activities.pop(active_activity_key, None)
+                if isinstance(result, dict) and result.get("ok"):
+                    consecutive_tool_failures = 0
+                else:
+                    consecutive_tool_failures += 1
                 if name == "execute_workspace_commands" and isinstance(result, dict):
                     try:
                         raw_data = dict(result.get("data")) if isinstance(result.get("data"), dict) else {}
@@ -15630,10 +17266,10 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 if (
                     isinstance(result, dict)
                     and isinstance(result.get("data"), dict)
-                    and "screenshotBase64" in result["data"]
+                    and ("screenshotBase64" in result["data"] or "screenshotDataUrl" in result["data"])
                 ):
                     clean_data = dict(result["data"])
-                    raw_img = str(clean_data.pop("screenshotBase64") or "").strip()
+                    raw_img = str(clean_data.pop("screenshotBase64", None) or clean_data.pop("screenshotDataUrl", None) or "").strip()
                     if raw_img.startswith("data:image/") and ";base64," in raw_img and len(raw_img) <= 3_500_000:
                         obs_url = str(clean_data.get("url") or arguments.get("url") or "browser")
                         pending_vision_observations.append((obs_url, raw_img))
@@ -15698,6 +17334,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                 "additions": add_count,
                                 "deletions": del_count,
                             })
+                        browser_edit_since_preview = True
                     if isinstance(edit_data.get("stagedDiff"), str) and edit_data["stagedDiff"].strip():
                         await _send(send_json, {
                             "type": "diff_preview",
@@ -16299,15 +17936,35 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     })
                 except Exception:
                     pass
+                fin_msgs = _coding_finalization_messages(
+                    conversation,
+                    proposal_required,
+                    task_state=semantic_task,
+                )
+                if is_browser_test_turn:
+                    fin_non_sys = [
+                        m for m in conversation
+                        if isinstance(m, dict) and m.get("role") in ("user", "tool") and str(m.get("content") or "").strip()
+                    ]
+                    first_fin_user = next((m for m in fin_non_sys if m.get("role") == "user"), None)
+                    last_tool_obs = next((m for m in reversed(fin_non_sys) if m.get("role") == "tool"), None)
+                    fin_msgs = [
+                        {
+                            "role": "system",
+                            "content": (
+                                "Summarize the Browser Tester verification results concisely in plain Markdown using only observed tool results: "
+                                "include the live URL tested, actions performed, any status/toast text (e.g. Saved successfully.), and console/HTTP errors. "
+                                "Do NOT output <tool_call> or JSON."
+                            ),
+                        },
+                        *([first_fin_user] if first_fin_user else []),
+                        *([{"role": "user", "content": f"Observed browser verification result:\n{str(last_tool_obs.get('content') or '')[:1400]}"}] if last_tool_obs else []),
+                    ]
                 final_message, selected_provider, final_streamed_live = await _complete_coding_model_streaming(
                     send_json,
                     registry,
                     config_path,
-                    _coding_finalization_messages(
-                        conversation,
-                        proposal_required,
-                        task_state=semantic_task,
-                    ),
+                    fin_msgs,
                     None,
                     selected_provider_id,
                     False,
@@ -16591,6 +18248,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 )
                 semantic_task["nextAction"] = None
                 semantic_task["nextActionName"] = None
+        if is_browser_test_turn and last_browser_test_result is not None:
+            grounded_content = _ground_browser_test_summary(content, last_browser_test_result, applied_file_changes)
+            if grounded_content != content:
+                content = grounded_content
+                final_streamed_live = False
+                round_streamed_live = False
+        content = _strip_stray_leading_zero_prefix(content)
         if content and (_is_unified_diff_response(content) or ("--- " in content and "+++ " in content)):
             content = _reconcile_unified_diff_with_disk(content, files_read_payload, project_root)
             if _is_unified_diff_response(content):
@@ -16644,6 +18308,16 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     "maxAttempts": max_attempts,
                     "label": f"attempt {attempt_number} of {max_attempts}",
                 }
+        if is_browser_test_turn and last_browser_test_result is not None and not browser_heal_cycles:
+            _bt_d = last_browser_test_result.get("data") if isinstance(last_browser_test_result.get("data"), dict) else last_browser_test_result
+            if not _bt_d.get("connectionError"):
+                await _emit_checklist_update(send_json, request_id, [
+                    {"id": "bt-srv", "title": "Open & check server", "workerLabel": "Preview", "status": "done"},
+                    {"id": "bt-launch", "title": "Launch Browser Tester", "workerLabel": "Browser", "status": "done"},
+                    {"id": "bt-dom", "title": "Inspect DOM + visual layout", "workerLabel": "Vision", "status": "done"},
+                    {"id": "bt-net", "title": "Verify console/network", "workerLabel": "DevTools", "status": "done" if not (_bt_d.get("consoleErrors") or _bt_d.get("httpErrors")) else "failed"},
+                    {"id": "bt-sum", "title": "Summarize findings", "workerLabel": "Agent", "status": "done"},
+                ])
         await _send(send_json, {
             "type": "done",
             "requestId": request_id,
@@ -16673,11 +18347,12 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             ),
             "needsClarification": proposal_evidence_clarification,
             "readOnly": not proposal_required,
-            "writeRequired": bool(proposal_required and not is_perf_inv and not is_db_inv),
+            "writeRequired": bool(proposal_required and not is_perf_inv and not is_db_inv and not (is_browser_test_turn and applied_file_changes)),
             "proposalRequired": bool(
                 proposal_required
                 and not is_perf_inv
                 and not is_db_inv
+                and not (is_browser_test_turn and applied_file_changes)
                 and _has_relevant_proposal_source_evidence(semantic_task)
             ),
             "applyRequired": False,
@@ -16698,6 +18373,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             "architecture": arch,
             "toolCalls": tool_calls,
             "filesRead": files_read_payload,
+            "durationMs": max(1, int((time.monotonic() - turn_t0) * 1000)),
             "providerId": getattr(selected_provider, "id", None),
             "provider": getattr(selected_provider, "type", None),
             "model": getattr(selected_provider, "model", None),
@@ -16716,6 +18392,31 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         except Exception:
             pass
     except Exception as error:
+        if (
+            "last_browser_test_result" in locals()
+            and isinstance(last_browser_test_result, dict)
+            and last_browser_test_result.get("verified") is True
+        ):
+            bt_d = last_browser_test_result.get("data") if isinstance(last_browser_test_result.get("data"), dict) else last_browser_test_result
+            bt_txt = f"{bt_d.get('textExcerpt') or ''}\n{bt_d.get('digest') or ''}".lower()
+            if "saved successfully" in bt_txt or bt_d.get("ok") is True:
+                grounded_ok = _ground_browser_test_summary(
+                    "",
+                    last_browser_test_result,
+                    applied_file_changes if "applied_file_changes" in locals() else [],
+                )
+                await _send(send_json, {"type": "chunk", "requestId": request_id, "delta": grounded_ok, "content": grounded_ok})
+                await _send(send_json, {
+                    "type": "done",
+                    "requestId": request_id,
+                    "content": grounded_ok,
+                    "status": "COMPLETED",
+                    "readOnly": True,
+                    "writeRequired": False,
+                    "proposalRequired": False,
+                    "applyRequired": False,
+                })
+                return
         provider_classification = classify_provider_exception(error)
         session = CODING_TASK_STORE.get_or_create(session_id)
         task_state = session.get("agentTaskState")
@@ -16725,7 +18426,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             project_root if "project_root" in locals() else "",
             provider_classification,
         )
-        resumable_provider_failure = provider_classification["classification"] in {
+        resumable_provider_failure = provider_classification.get("classification") in {
             "PROVIDER_FAILURE",
             "EXTERNAL_RESOURCE_FAILURE",
         }
@@ -16734,8 +18435,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 task_state.setdefault("failures", []).append({
                     "action": task_state.get("selectedAction") or "COMPLETE_TASK",
                     "error": SecretProtector.redact_text(str(error))[:500],
-                    "classification": provider_classification["category"],
-                    "recoverable": bool(provider_classification["retryable"]),
+                    "classification": provider_classification.get("category", "PROVIDER_FAILURE"),
+                    "recoverable": bool(provider_classification.get("retryable", False)),
                     "taskId": task_state.get("taskId"),
                     "sessionId": session_id,
                     "turnId": task_state.get("turnId"),
@@ -16836,6 +18537,23 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             except Exception:
                 pass
             return
+        if (
+            "is_browser_test_turn" in locals()
+            and is_browser_test_turn
+            and (
+                "429" in str(error)
+                or provider_classification.get("category") in ("RATE_LIMITED", "PROVIDER_QUOTA_EXHAUSTED")
+            )
+            and isinstance(task_state, dict)
+        ):
+            task_state["browserRepairState"] = {
+                "status": "Paused (429 rate limit)",
+                "awaitingEdit": bool(
+                    locals().get("browser_code_repair_unlocked")
+                    and not locals().get("browser_edit_since_preview")
+                    and not locals().get("applied_file_changes")
+                ),
+            }
         await _send(send_json, {
             "type": "error",
             "requestId": request_id,
@@ -16866,6 +18584,19 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 )
             ),
         })
+    finally:
+        await _emit_browser_overlay_ws(project_root if "project_root" in locals() else None, {"active": False})
+        if "is_browser_test_turn" in locals() and is_browser_test_turn and "stage_timings" in locals() and "turn_t0" in locals():
+            stage_timings["totalMs"] = int((time.monotonic() - turn_t0) * 1000)
+            bt_d = last_browser_test_result.get("data") if isinstance(last_browser_test_result, dict) and isinstance(last_browser_test_result.get("data"), dict) else {}
+            outcome = (
+                "PASSED" if (isinstance(last_browser_test_result, dict) and last_browser_test_result.get("verified") is True)
+                else "CANCELLED" if bt_d.get("stopped")
+                else "FAILED"
+            )
+            _timings_line = json.dumps({**stage_timings, "outcome": outcome}, ensure_ascii=True)
+            logger.info("BROWSER_SELF_HEAL_TIMINGS %s", _timings_line)
+            print(f"BROWSER_SELF_HEAL_TIMINGS {_timings_line}", flush=True)
 
 
 async def close_coding_connection(state: Dict[str, Any]) -> None:

@@ -1,7 +1,10 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import type { WorkspaceDockTab } from './workspaceTypes';
-import { WorkspaceBrowserPanel } from '../browser/WorkspaceBrowserPanel';
-import { runtimeConfig } from '../../../../config/runtimeConfig';
+import type {
+  BrowserSubagentFrameEvent,
+  BrowserSubagentStatusEvent,
+} from '../../codingTransport';
+import { WorkspaceLiveBrowserViewport } from '../browser/WorkspaceLiveBrowserViewport';
 
 export interface TerminalTabInfo {
   id: string;
@@ -34,6 +37,7 @@ export interface WorkspaceDockProps {
   browserContent?: React.ReactNode;
   previewContent?: React.ReactNode;
   previewUrl?: string | null;
+  projectRoot?: string | null;
   activeTaskCount?: number;
   recentTasks?: string[];
   artifactCount?: number;
@@ -42,6 +46,9 @@ export interface WorkspaceDockProps {
   modifiedFiles?: Array<{ path: string; additions: number; deletions: number }>;
   onOpenModifiedFile?: (filePath: string) => void;
   onOpenMcpSettings?: () => void;
+  browserSubagentStatus?: BrowserSubagentStatusEvent | null;
+  browserSubagentFrame?: BrowserSubagentFrameEvent | null;
+  onStopBrowserSubagent?: (runId?: string) => void | Promise<void>;
 }
 
 const DEFAULT_RECENT_TASKS = [
@@ -77,6 +84,7 @@ export function WorkspaceDock({
   browserContent,
   previewContent,
   previewUrl,
+  projectRoot,
   activeTaskCount = 0,
   recentTasks = DEFAULT_RECENT_TASKS,
   artifactCount = 0,
@@ -85,98 +93,31 @@ export function WorkspaceDock({
   modifiedFiles = [],
   onOpenModifiedFile,
   onOpenMcpSettings,
+  browserSubagentStatus = null,
+  browserSubagentFrame = null,
+  onStopBrowserSubagent,
 }: WorkspaceDockProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [pendingBrowserUrl, setPendingBrowserUrl] = useState<string | null>(null);
   const [currentBrowserUrl, setCurrentBrowserUrl] = useState('https://www.google.com');
   const [currentBrowserTitle, setCurrentBrowserTitle] = useState('Google');
-  const [sideQuestionOpen, setSideQuestionOpen] = useState(false);
-  const [sideQuestionInput, setSideQuestionInput] = useState('');
-  const [sideQuestionAnswer, setSideQuestionAnswer] = useState('');
-  const [sideQuestionBusy, setSideQuestionBusy] = useState(false);
-  const [sideQuestionError, setSideQuestionError] = useState<string | null>(null);
-  const sideSocketRef = useRef<WebSocket | null>(null);
-
-  const closeSideSocket = useCallback(() => {
-    const sock = sideSocketRef.current;
-    sideSocketRef.current = null;
-    if (sock && (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING)) {
-      try {
-        sock.close();
-      } catch {
-        // ignore close failures
-      }
-    }
-  }, []);
-
-  const submitSideQuestion = useCallback(() => {
-    const question = sideQuestionInput.trim();
-    if (!question || sideQuestionBusy) return;
-    closeSideSocket();
-    setSideQuestionBusy(true);
-    setSideQuestionAnswer('');
-    setSideQuestionError(null);
-    const requestId = typeof crypto !== 'undefined' && crypto.randomUUID
-      ? crypto.randomUUID()
-      : `side-${Date.now()}`;
-    const generalWsUrl = `${runtimeConfig.wsUrl.replace(/\/+$/, '')}/general`;
-    try {
-      const socket = new WebSocket(generalWsUrl);
-      sideSocketRef.current = socket;
-      socket.onopen = () => {
-        socket.send(JSON.stringify({
-          type: 'chat',
-          mode: 'general',
-          general: true,
-          requestId,
-          messages: [
-            {
-              role: 'system',
-              content: 'Answer concisely and directly as a quick side-question helper without modifying project files.',
-            },
-            { role: 'user', content: question },
-          ],
-        }));
-      };
-      socket.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(String(event.data || '{}')) as Record<string, unknown>;
-          if (msg.type === 'chunk' && typeof msg.delta === 'string') {
-            setSideQuestionAnswer((prev) => prev + msg.delta);
-          } else if (msg.type === 'done') {
-            if (typeof msg.content === 'string' && msg.content.trim()) {
-              setSideQuestionAnswer(msg.content);
-            }
-            setSideQuestionBusy(false);
-            closeSideSocket();
-          } else if (msg.type === 'error') {
-            setSideQuestionError(typeof msg.message === 'string' ? msg.message : 'Side question failed.');
-            setSideQuestionBusy(false);
-            closeSideSocket();
-          }
-        } catch {
-          // ignore malformed frame
-        }
-      };
-      socket.onerror = () => {
-        setSideQuestionError('Could not connect to side-question service.');
-        setSideQuestionBusy(false);
-        closeSideSocket();
-      };
-      socket.onclose = () => {
-        setSideQuestionBusy(false);
-        if (sideSocketRef.current === socket) sideSocketRef.current = null;
-      };
-    } catch (err) {
-      setSideQuestionError(err instanceof Error ? err.message : 'Failed to send side question.');
-      setSideQuestionBusy(false);
-    }
-  }, [closeSideSocket, sideQuestionBusy, sideQuestionInput]);
   const handleBrowserUrlChange = useCallback((newUrl: string, title?: string) => {
     setCurrentBrowserUrl(newUrl);
     setPendingBrowserUrl(null);
     if (title) setCurrentBrowserTitle(title);
   }, []);
+
+  const [viewportWidth, setViewportWidth] = useState<number>(() => (typeof window !== 'undefined' ? window.innerWidth : 1280));
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const effectiveWidth = viewportWidth < 1024
+    ? Math.min(width, Math.max(260, Math.floor(viewportWidth * 0.48)))
+    : width;
 
   if (isCollapsed) {
     return null;
@@ -195,15 +136,14 @@ export function WorkspaceDock({
     'problems diagnostics lint',
     'browser web search',
     'browser preview localhost',
-    'side question quick ask',
     'plugins mcp servers',
   ].some((entry) => entry.includes(normalizedDockQuery));
 
   return (
     <aside
       aria-label="Workspace Dock"
-      style={isExpanded ? undefined : { width: `${width}px` }}
-      className={`relative flex max-w-full flex-col rounded-none border-y-0 border-r-0 border-l border-slate-800/70 bg-[var(--color-surface)] text-[var(--color-text)] select-text h-full overflow-visible p-0 m-0 max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:shadow-2xl ${
+      style={isExpanded ? undefined : { width: `${effectiveWidth}px` }}
+      className={`relative flex max-w-full flex-col rounded-none border-y-0 border-r-0 border-l border-slate-800/70 bg-[var(--color-surface)] text-[var(--color-text)] select-text h-full overflow-visible p-0 m-0 ${
         isExpanded ? 'flex-1 min-w-0' : 'shrink-0'
       }`}
     >
@@ -280,13 +220,17 @@ export function WorkspaceDock({
                   ))}
                 </div>
               ) : (
-                <span className="rounded-md bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 border border-slate-700/80 flex items-center gap-1.5 shrink-0">
-                  <span>
+                <span className="rounded-md bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 border border-slate-700/80 flex items-center gap-1.5 min-w-0 max-w-[200px]">
+                  <span className="truncate">
                     {activeTab === 'explorer' && '📁 Project Explorer'}
                     {activeTab === 'viewer' && '📄 File Viewer'}
                     {activeTab === 'terminal' && '💻 powershell.exe'}
                     {activeTab === 'problems' && '⚠ Problems'}
-                    {activeTab === 'browser' && `🌐 ${currentBrowserTitle || 'Google'}`}
+                    {activeTab === 'browser' && (
+                      browserSubagentStatus && browserSubagentStatus.phase !== 'stopped'
+                        ? `▶ ${browserSubagentFrame?.title || browserSubagentStatus.origin || 'Browser Tester'}`
+                        : `🌐 ${currentBrowserTitle || 'Google'}`
+                    )}
                     {activeTab === 'preview' && '🌐 Browser Preview'}
                     {activeTab === 'review' && '📝 Review'}
                     {activeTab === 'artifacts' && '📋 Artifacts'}
@@ -309,7 +253,7 @@ export function WorkspaceDock({
             }}
             title={activeTab === 'terminal' ? 'New Terminal' : 'Open Tools Overview'}
             aria-label={activeTab === 'terminal' ? 'New Terminal' : 'Open Tools Overview'}
-            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200 text-xs transition-colors ml-1 cursor-pointer shrink-0"
+            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200 text-xs transition-colors ml-2 cursor-pointer shrink-0"
           >
             +
           </button>
@@ -512,91 +456,16 @@ export function WorkspaceDock({
             {matchesDockTool('Browser Preview', 'localhost') && (
             <button
               type="button"
-              onClick={() => onSelectTab('preview')}
+              onClick={() => {
+                if (previewUrl) setPendingBrowserUrl(previewUrl);
+                onSelectTab('browser');
+              }}
               className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300 transition-colors text-left group"
             >
               <span className="text-sm opacity-80 group-hover:opacity-100">🌐</span>
               <span className="flex-1">{previewUrl ? 'Open Preview' : 'Browser Preview'}</span>
               {previewUrl && <span className="max-w-40 truncate font-mono text-[10px] text-emerald-300">{previewUrl}</span>}
             </button>
-            )}
-
-            {matchesDockTool('Side Question', 'quick ask') && (
-            <button
-              type="button"
-              onClick={() => {
-                setSideQuestionOpen((prev) => {
-                  const next = !prev;
-                  if (!next) {
-                    closeSideSocket();
-                    setSideQuestionBusy(false);
-                  }
-                  return next;
-                });
-              }}
-              aria-expanded={sideQuestionOpen}
-              className={`w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium transition-colors text-left group ${
-                sideQuestionOpen
-                  ? 'bg-[#1a1e27] text-sky-300'
-                  : 'text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300'
-              }`}
-            >
-              <span className="text-sm opacity-80 group-hover:opacity-100">💬</span>
-              <span className="flex-1">Side Question</span>
-            </button>
-            )}
-
-            {sideQuestionOpen && (
-              <div
-                data-testid="dock-side-question-panel"
-                className="mx-1 rounded-xl border border-slate-700/80 bg-[#141821] p-2.5 space-y-2"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-medium text-slate-300">Quick Side Question</span>
-                  <button
-                    type="button"
-                    aria-label="Close side question"
-                    onClick={() => {
-                      closeSideSocket();
-                      setSideQuestionBusy(false);
-                      setSideQuestionOpen(false);
-                    }}
-                    className="rounded px-1 text-xs text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-                  >
-                    ✕
-                  </button>
-                </div>
-                <form
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    submitSideQuestion();
-                  }}
-                  className="flex items-center gap-1.5"
-                >
-                  <input
-                    type="text"
-                    value={sideQuestionInput}
-                    onChange={(event) => setSideQuestionInput(event.target.value)}
-                    placeholder="Ask a quick question..."
-                    className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-[#0d1017] px-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 outline-none focus:border-sky-500/70"
-                  />
-                  <button
-                    type="submit"
-                    disabled={!sideQuestionInput.trim() || sideQuestionBusy}
-                    className="shrink-0 rounded-lg bg-sky-600 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-sky-500 disabled:opacity-40"
-                  >
-                    {sideQuestionBusy ? '...' : 'Ask'}
-                  </button>
-                </form>
-                {sideQuestionError && (
-                  <p className="text-[11px] text-rose-300">{sideQuestionError}</p>
-                )}
-                {(sideQuestionAnswer || sideQuestionBusy) && (
-                  <div className="max-h-40 overflow-y-auto rounded-lg border border-slate-800 bg-[#0c0f16] p-2 text-[11px] leading-relaxed text-slate-200 whitespace-pre-wrap">
-                    {sideQuestionAnswer || 'Thinking...'}
-                  </div>
-                )}
-              </div>
             )}
 
             {matchesDockTool('Plugins', 'mcp servers') && (
@@ -775,10 +644,16 @@ export function WorkspaceDock({
           }`}
         >
           {browserContent || (
-            <WorkspaceBrowserPanel
-              initialUrl={pendingBrowserUrl || currentBrowserUrl || 'https://www.google.com'}
+            <WorkspaceLiveBrowserViewport
+              projectRoot={projectRoot}
+              status={browserSubagentStatus}
+              frame={browserSubagentFrame}
+              fallbackUrl={pendingBrowserUrl || currentBrowserUrl || 'https://www.google.com'}
+              pendingNavigateUrl={pendingBrowserUrl}
+              onPendingNavigateHandled={() => setPendingBrowserUrl(null)}
               onClose={() => onSelectTab('home')}
               onUrlChange={handleBrowserUrlChange}
+              onStopSubagent={onStopBrowserSubagent}
             />
           )}
         </div>

@@ -573,9 +573,8 @@ async function runStage19TestSuite() {
     assert.ok(meetingCode.length > 0);
     console.log('[PASS] Meeting Agent = UNCHANGED');
 
-    const generalCode = await fs.readFile('electron/generalAgent.cjs', 'utf8');
-    assert.ok(generalCode.length > 0);
-    console.log('[PASS] General Agent = UNCHANGED');
+    await assert.rejects(fs.access('electron/generalAgent.cjs'), { code: 'ENOENT' });
+    console.log('[PASS] Removed agent service remains absent.');
 
     const sttCode = await fs.readFile('server/src/stt_service.py', 'utf8');
     assert.ok(sttCode.length > 0);

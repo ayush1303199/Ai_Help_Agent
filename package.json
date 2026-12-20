@@ -13,8 +13,9 @@
     "server:dev": "node scripts/server-dev.mjs",
     "electron:dev": "npm run preflight && node scripts/electron-dev.mjs",
     "electron:start": "electron electron/main.cjs",
-    "desktop:build": "npm run prepare:offline-models && npm run build:backend && npm run build && electron-builder --win nsis --publish never",
+    "desktop:build": "npm run prepare:offline-models && npm run prepare:playwright && npm run build:backend && npm run build && electron-builder --win nsis --publish never",
     "prepare:offline-models": "node scripts/prepare-offline-models.mjs",
+    "prepare:playwright": "node scripts/prepare-playwright-browsers.mjs",
     "build:backend": "node scripts/build-backend.mjs",
     "build": "vite build",
     "test": "node scripts/test-all.mjs",
@@ -60,7 +61,6 @@
     "test:electron-inline-approval": "node scripts/test-all.mjs --scenario inline-approve-once --scenario inline-reject-once",
     "test:coding-acceptance": "node scripts/test-all.mjs --test coding-intelligence-acceptance-test.mjs",
     "test:coding-diff": "node scripts/test-all.mjs --test coding-diff-test.mjs",
-    "test:assistant-smoke": "node scripts/test-all.mjs --test assistant-smoke-test.mjs",
     "test:document-service": "node scripts/test-all.mjs --test document-service-test.mjs",
     "test:stt-service": "node scripts/test-all.mjs --test stt-service-test.mjs",
     "test:backend-services": "node scripts/test-all.mjs --test backend-services-test.py",
@@ -81,17 +81,7 @@
     "test:antigravity-terminal": "node scripts/test-all.mjs --test antigravity-terminal-runner-test.mjs --test coding-route-reachability-test.mjs",
     "test:runtime-settings": "node scripts/test-all.mjs --test runtime-settings-test.mjs",
     "test:coding-acceptance-preflight": "node scripts/test-all.mjs --test coding-acceptance-preflight-test.mjs",
-    "test:general-agent-runtime": "node scripts/test-all.mjs --test general-agent-runtime-test.mjs",
-    "test:general-agent-context": "node scripts/test-all.mjs --test general-agent-context-test.py",
-    "test:general-agent-provider-compatibility": "node scripts/test-all.mjs --test general-agent-provider-compatibility-test.py",
-    "validate:general-agent-real": "electron scripts/general-agent-real-validation.cjs",
     "validate:provider-live-e2e": "node scripts/provider-live-e2e.mjs",
-    "validate:general-agent-provider-browser": "electron scripts/general-agent-provider-browser-e2e.cjs",
-    "test:general-agent-capability": "node scripts/test-all.mjs --test general-agent-capability-test.mjs",
-    "test:general-agent-benchmark": "node scripts/test-all.mjs --test general-agent-benchmark.mjs",
-    "test:general-agent-execution": "node scripts/test-all.mjs --test general-agent-execution-test.mjs",
-    "test:general-agent-execution-integration": "node scripts/test-all.mjs --test general-agent-execution-integration-test.mjs",
-    "test:general-agent-electron-browser": "node scripts/test-all.mjs --test general-agent-electron-browser-test.mjs",
     "lint": "eslint .",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.app.json",
@@ -167,13 +157,26 @@
     ],
     "extraResources": [
       {
-        "from": "resources",
-        "to": "resources",
+        "from": "build/backend-dist/ai-help-agent-backend",
+        "to": "backend",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "resources/playwright-browsers",
+        "to": "playwright-browsers",
         "filter": [
           "**/*"
         ]
       }
     ],
+    "mac": {
+      "extendInfo": {
+        "NSAudioCaptureUsageDescription": "AI Help Agent captures system audio when you select System Audio as the meeting input.",
+        "NSMicrophoneUsageDescription": "AI Help Agent uses the microphone when you select Microphone as the meeting input."
+      }
+    },
     "win": {
       "target": [
         "nsis",

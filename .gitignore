@@ -31,3 +31,4 @@ build
 .developer-gates-*
 .developer-lifecycle-*
 query
+resources/playwright-browsers/

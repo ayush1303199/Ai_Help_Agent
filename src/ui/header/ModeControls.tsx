@@ -1,19 +1,15 @@
-import type { AppMode, AssistantMode } from '../../app/appTypes';
+import type { AppMode } from '../../app/appTypes';
 
 interface ModeControlsProps {
   appMode: AppMode;
-  assistantMode: AssistantMode;
   disabled: boolean;
   onAppModeChange: (mode: AppMode) => void;
-  onAssistantModeChange: (mode: AssistantMode) => void;
 }
 
 export function ModeControls({
   appMode,
-  assistantMode,
   disabled,
   onAppModeChange,
-  onAssistantModeChange,
 }: ModeControlsProps) {
   return (
     <div className="flex flex-wrap items-center gap-2">
@@ -22,18 +18,8 @@ export function ModeControls({
         role="group"
         aria-label="Application mode"
       >
-        <ModeButton active={appMode === 'assistant'} activeClass="bg-emerald-500 text-slate-950 shadow-sm" disabled={disabled} onClick={() => onAppModeChange('assistant')}>AI Assistant</ModeButton>
         <ModeButton active={appMode === 'meeting'} activeClass="bg-teal-500 text-slate-950 shadow-sm" disabled={disabled} onClick={() => onAppModeChange('meeting')}>Meeting</ModeButton>
         <ModeButton active={appMode === 'developer'} activeClass="bg-sky-500 text-slate-950 shadow-sm" disabled={disabled} onClick={() => onAppModeChange('developer')}>Developer</ModeButton>
-        <ModeButton active={appMode === 'general'} activeClass="bg-violet-500 text-slate-950 shadow-sm" disabled={disabled} onClick={() => onAppModeChange('general')}>General</ModeButton>
-      </div>
-      <div
-        className={`${appMode === 'assistant' ? '' : 'hidden'} flex items-center rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface)] p-0.5`}
-        role="group"
-        aria-label="AI mode"
-      >
-        <ModeButton active={assistantMode === 'direct'} activeClass="bg-emerald-500 text-slate-950 shadow-sm" onClick={() => onAssistantModeChange('direct')}>Direct</ModeButton>
-        <ModeButton active={assistantMode === 'langchain'} activeClass="bg-teal-500 text-slate-950 shadow-sm" onClick={() => onAssistantModeChange('langchain')}>LangChain</ModeButton>
       </div>
     </div>
   );

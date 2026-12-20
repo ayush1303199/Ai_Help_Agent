@@ -40,8 +40,20 @@ compiledWorkspaceGitService.filename = workspaceGitServicePath;
 compiledWorkspaceGitService.paths = Module._nodeModulePaths(path.dirname(workspaceGitServicePath));
 const originalLoad = Module._load;
 Module._load = function loadWorkspaceGitServiceDependency(request, parent, isMain) {
-  if (parent === compiledWorkspaceGitService && request === '../../codingDiff') {
-    return { parseUnifiedDiff };
+  if (parent === compiledWorkspaceGitService) {
+    if (request === '../../codingDiff') {
+      return { parseUnifiedDiff };
+    }
+    if (request === '../../../../config/runtimeConfig') {
+      return { runtimeConfig: { services: { http: { baseUrl: 'http://test.invalid' } } } };
+    }
+    if (request === '../../codingTransport') {
+      return {
+        codingFetch: async () => {
+          throw new Error('Unexpected browser-mode Git API request in the IPC test.');
+        },
+      };
+    }
   }
   return originalLoad.call(this, request, parent, isMain);
 };

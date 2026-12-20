@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import packageJson from '../package.json' with { type: 'json' };
 import {
   adaptiveAudioLevelThreshold,
   adaptiveSilenceTimeoutMs,
@@ -8,6 +10,7 @@ import {
 } from '../src/features/meeting/meetingTranscriptQuality.ts';
 import { resolveMeetingMicrophoneInventory } from '../src/features/meeting/meetingAudioDeviceState.ts';
 import { meetingSttUserError } from '../src/features/meeting/meetingSttError.ts';
+import { systemAudioErrorMessage } from '../src/features/meeting/meetingAudioError.ts';
 import {
   DEFAULT_MEETING_HISTORY_RETENTION_DAYS,
   isMeetingHistoryRetentionDue,
@@ -15,6 +18,53 @@ import {
   readMeetingHistoryRetention,
   writeMeetingHistoryRetention,
 } from '../src/history/meetingHistoryRetention.ts';
+const require = createRequire(import.meta.url);
+const {
+  createSystemAudioCaptureHandler,
+  isAllowedCapturePermission,
+  supportsSystemAudioCapture,
+} = require('../electron/meetingSystemAudio.cjs');
+
+const originalWindow = globalThis.window;
+const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+Object.defineProperty(globalThis, 'navigator', {
+  configurable: true,
+  value: { userAgent: 'Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 Electron/43.8.13' },
+});
+try {
+  globalThis.window = {};
+  assert.match(
+    systemAudioErrorMessage(new Error('NotSupportedError: capture not supported'), 'test'),
+    /Select the Chrome tab playing audio and enable Share with tab audio; sharing the entire screen is not required/,
+    'An Electron-containing browser user-agent should receive browser sharing guidance without the app preload bridge.',
+  );
+  assert.match(
+    systemAudioErrorMessage(new Error('Requested device not found'), 'test'),
+    /Select the Chrome tab playing audio and enable Share with tab audio/,
+    'Browser capture-source failures should direct users to the browser sharing picker.',
+  );
+  assert.match(
+    systemAudioErrorMessage(new Error('NotSupportedError: capture not supported'), 'test'),
+    /Electron can capture system audio without a share picker/,
+    'Browser errors should distinguish browser sharing from native Electron loopback.',
+  );
+  globalThis.window = { electronAPI: {} };
+  assert.match(
+    systemAudioErrorMessage(new Error('NotSupportedError: capture not supported'), 'test'),
+    /On Windows, restart the Electron app/,
+    'The actual Electron preload bridge should enable desktop-specific audio guidance.',
+  );
+  assert.match(
+    systemAudioErrorMessage(new Error('Requested device not found'), 'test'),
+    /active display and playback device/,
+    'Missing system-audio devices should provide concrete Windows recovery steps.',
+  );
+} finally {
+  if (originalWindow === undefined) delete globalThis.window;
+  else globalThis.window = originalWindow;
+  if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
+  else delete globalThis.navigator;
+}
 
 assert.equal(adaptiveSilenceTimeoutMs(1800, 0), 1800);
 assert.equal(adaptiveSilenceTimeoutMs(1800, 7999), 1800);
@@ -108,6 +158,53 @@ assert.deepEqual(
   'Retention applies only to Meeting-mode shared history.',
 );
 assert.equal(pruneMeetingRecords(meetingRecords, 'off', fixedNow).length, meetingRecords.length);
+
+assert.equal(supportsSystemAudioCapture('win32'), true, 'Windows supports Electron loopback capture.');
+assert.equal(supportsSystemAudioCapture('darwin', '13.0.0'), true, 'macOS 13 supports native loopback capture.');
+assert.equal(supportsSystemAudioCapture('darwin', '12.7.6'), false, 'macOS versions before 13 require a virtual audio route.');
+assert.equal(supportsSystemAudioCapture('linux', '6.8.0'), false, 'Unsupported platforms fail closed.');
+assert.equal(isAllowedCapturePermission('media'), true, 'Microphone media permissions remain allowed.');
+assert.equal(isAllowedCapturePermission('display-capture'), false, 'Display capture is denied outside the trusted app frame.');
+assert.equal(isAllowedCapturePermission('display-capture', true), true, 'The first-party Meeting page may request display capture.');
+assert.equal(isAllowedCapturePermission('geolocation'), false, 'Unrelated permissions remain denied.');
+assert.ok(
+  packageJson.build.mac.extendInfo.NSAudioCaptureUsageDescription,
+  'Packaged macOS builds must include the system-audio privacy usage description.',
+);
+assert.ok(
+  packageJson.build.mac.extendInfo.NSMicrophoneUsageDescription,
+  'Packaged macOS builds must include the microphone privacy usage description.',
+);
+
+for (const platform of ['win32', 'darwin']) {
+  const source = { id: 'screen-1' };
+  const requestedSources = [];
+  let captureOptions;
+  const handler = createSystemAudioCaptureHandler({
+    platform,
+    systemVersion: platform === 'darwin' ? '14.2.0' : undefined,
+    getSources: async (options) => {
+      requestedSources.push(options);
+      return options.types[0] === 'screen' ? [source] : [];
+    },
+  });
+  await handler({}, (options) => { captureOptions = options; });
+  assert.deepEqual(captureOptions, { video: source, audio: 'loopback' }, `${platform} should receive system loopback audio.`);
+  assert.equal(requestedSources.length, 1, 'A screen source should avoid unnecessary window-source enumeration.');
+}
+
+let unsupportedPlatformCallback;
+let unsupportedPlatformSourceRequested = false;
+await createSystemAudioCaptureHandler({
+  platform: 'darwin',
+  systemVersion: '12.7.6',
+  getSources: async () => {
+    unsupportedPlatformSourceRequested = true;
+    return [];
+  },
+})({}, (options) => { unsupportedPlatformCallback = options; });
+assert.deepEqual(unsupportedPlatformCallback, {});
+assert.equal(unsupportedPlatformSourceRequested, false, 'Unsupported macOS must not request capture sources.');
 
 const savedLocalStorage = globalThis.localStorage;
 const storage = new Map();

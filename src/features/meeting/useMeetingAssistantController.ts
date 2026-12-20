@@ -9,10 +9,8 @@ import {
   type HistorySession,
 } from '../../history/historyService';
 import { MeetingAgentTransport, type MeetingChatMessage, type MeetingChatRequest } from './meetingTransport';
-import {
-  systemAudioErrorMessage,
-  useMeetingAudioSources,
-} from './useMeetingAudioSources';
+import { useMeetingAudioSources } from './useMeetingAudioSources';
+import { systemAudioErrorMessage } from './meetingAudioError';
 import {
   attachMeetingTrackEndHandlers,
   classifySttClientError,

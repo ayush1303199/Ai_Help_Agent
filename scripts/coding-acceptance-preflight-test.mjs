@@ -142,7 +142,7 @@ assert.match(codingPage, /\/api\/coding\/acceptance-preflight/);
 assert.doesNotMatch(codingPage, /if \(!window\.electronAPI\?\.getDeveloperAcceptancePreflight[^]*return;/);
 assert.match(codingWorkspace, /const canSelectProject = isTrustedDesktop \|\| \(/);
 assert.match(codingWorkspace, /\['localhost', '127\.0\.0\.1'\]\.includes\(window\.location\.hostname\)/);
-assert.match(codingWorkspace, /Select project folder/);
+assert.match(codingWorkspace, /Select (?:a )?project folder/);
 assert.match(codingController, /input\.setAttribute\('webkitdirectory', ''\)/);
 assert.match(codingController, /file\.webkitRelativePath/);
 assert.match(codingController, /\/api\/coding\/project-discover/);

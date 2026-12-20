@@ -24,8 +24,11 @@ import {
   type BrowserApprovalRequestEvent,
   type BrowserSubagentFrameEvent,
   type BrowserSubagentStatusEvent,
+  type ChecklistStepItem,
   type CodingDiffPreviewEvent,
   type CodingProviderRecovery,
+  type ThoughtStreamEvent,
+  type WaitStatusEvent,
   type TeamworkEventPayload,
   type TeamworkIntegrityMode,
   type TrustedBrokerApprovalActions,
@@ -257,6 +260,9 @@ export interface CodingMessage {
   performanceEvidence?: Record<string, unknown> | null;
   changedFiles?: Array<{ path: string; additions: number; deletions: number }>;
   attachments?: CodingImageAttachment[];
+  thought?: string;
+  thoughtDurationMs?: number;
+  turnDurationMs?: number;
 }
 
 interface DeveloperSnapshot {
@@ -599,6 +605,12 @@ interface ProjectRunEntry {
   browserSubagentStatus: BrowserSubagentStatusEvent | null;
   browserSubagentFrame: BrowserSubagentFrameEvent | null;
   pendingBrowserApproval: BrowserApprovalRequestEvent | null;
+  workflowChecklist: ChecklistStepItem[];
+  waitStatus: WaitStatusEvent | null;
+  turnStartedAt: number | null;
+  turnDurationMs: number | null;
+  approvalWaitMs: number;
+  approvalWaitStartedAt: number | null;
   clarificationAction: ClarificationActionState | null;
   teamworkState: TeamworkRunUiState | null;
   providerRecovery: CodingProviderRecovery | null;
@@ -653,6 +665,12 @@ function createEmptyRunEntry(
     browserSubagentStatus: null,
     browserSubagentFrame: null,
     pendingBrowserApproval: null,
+    workflowChecklist: [],
+    waitStatus: null,
+    turnStartedAt: null,
+    turnDurationMs: null,
+    approvalWaitMs: 0,
+    approvalWaitStartedAt: null,
     clarificationAction: null,
     teamworkState: null,
     providerRecovery: null,
@@ -928,7 +946,11 @@ export function useCodingAgentController({
     }
     const key = targetRunKey || focusedRunKeyRef.current;
     return new Promise((resolve) => {
-      updateRun(key, (curr) => ({ ...curr, pendingPermissionPrompt: { ...prompt, resolve } }));
+      updateRun(key, (curr) => ({
+        ...curr,
+        pendingPermissionPrompt: { ...prompt, resolve },
+        approvalWaitStartedAt: curr.approvalWaitStartedAt ?? Date.now(),
+      }));
     });
   }, [updateRun]);
   const respondToPermissionPrompt = useCallback((choice: 'allow_once' | 'allow_conversation' | 'allow_workspace' | 'save_rule' | 'deny') => {
@@ -942,7 +964,15 @@ export function useCodingAgentController({
       const updated = allowCommandForWorkspace(projectRootRef.current, prefixOrCmd);
       setExecutionSettings(updated);
     }
-    updateRun(key, (curr) => ({ ...curr, pendingPermissionPrompt: null }));
+    updateRun(key, (curr) => {
+      const addedWait = curr.approvalWaitStartedAt ? Math.max(0, Date.now() - curr.approvalWaitStartedAt) : 0;
+      return {
+        ...curr,
+        pendingPermissionPrompt: null,
+        approvalWaitMs: curr.approvalWaitMs + addedWait,
+        approvalWaitStartedAt: curr.pendingBrowserApproval ? Date.now() : null,
+      };
+    });
     current.resolve(choice);
   }, [updateRun]);
 
@@ -2501,6 +2531,11 @@ export function useCodingAgentController({
           updateTargetRun((curr) => ({
             ...curr,
             activeRunId: requestId,
+            waitStatus: null,
+            turnStartedAt: Date.now(),
+            turnDurationMs: null,
+            approvalWaitMs: 0,
+            approvalWaitStartedAt: null,
             streamingDiffMap: {},
             streamingDiffPreview: null,
             path: scope,
@@ -2542,6 +2577,34 @@ export function useCodingAgentController({
           updateTargetRun((curr) => ({
             ...curr,
             pendingBrowserApproval: evt,
+            approvalWaitStartedAt: curr.approvalWaitStartedAt ?? Date.now(),
+          }));
+        },
+        onChecklistUpdate: (evt) => {
+          updateTargetRun((curr) => ({
+            ...curr,
+            workflowChecklist: evt.steps,
+          }));
+        },
+        onWaitStatus: (evt) => {
+          updateTargetRun((curr) => ({
+            ...curr,
+            waitStatus: evt,
+          }));
+        },
+        onThought: (evt: ThoughtStreamEvent) => {
+          updateTargetRun((curr) => ({
+            ...curr,
+            messages: curr.messages.map((message) => {
+              if (message.requestId !== requestId) return message;
+              const prev = message.thought || '';
+              const needsGap = prev.length > 0 && !prev.endsWith('\n') && (evt.delta.startsWith('**') || (prev.endsWith('.') && /^[A-Z]/.test(evt.delta)));
+              return {
+                ...message,
+                thought: `${prev}${needsGap ? '\n\n' : ''}${evt.delta}`,
+                thoughtDurationMs: evt.durationMs ?? message.thoughtDurationMs,
+              };
+            }),
           }));
         },
         onPermissionApprovalRequired: (prompt) => requestPermissionApproval(prompt, runKey),
@@ -2788,20 +2851,37 @@ export function useCodingAgentController({
           }
           const remainingTokens = tokenQueueRef.current.get(requestId) || '';
           tokenQueueRef.current.delete(requestId);
-          updateTargetRun((curr) => ({
-            ...curr,
-            activity: finalizeCodingActivities(curr.activity, requestId, 'UNVERIFIED'),
-            providerRecovery: null,
-            ...(remainingTokens
-              ? {
-                  messages: curr.messages.map((message) => (
-                    message.requestId === requestId
-                      ? { ...message, content: `${message.content || ''}${remainingTokens}` }
-                      : message
-                  )),
-                }
-              : {}),
-          }));
+          updateTargetRun((curr) => {
+            const addedWait = curr.approvalWaitStartedAt ? Math.max(0, Date.now() - curr.approvalWaitStartedAt) : 0;
+            const totalApprovalWaitMs = curr.approvalWaitMs + addedWait;
+            const rawElapsedMs = typeof result.durationMs === 'number' && result.durationMs > 0
+              ? result.durationMs
+              : (curr.turnStartedAt ? Math.max(1, Date.now() - curr.turnStartedAt) : null);
+            const elapsedMs = rawElapsedMs !== null ? Math.max(1000, rawElapsedMs - totalApprovalWaitMs) : null;
+            const activeSubPhase = curr.browserSubagentStatus?.phase;
+            const finalizedBrowserStatus = curr.browserSubagentStatus && ['started', 'blocked', 'using_browser', 'thinking'].includes(activeSubPhase || '')
+              ? { ...curr.browserSubagentStatus, phase: 'completed' as const }
+              : curr.browserSubagentStatus;
+            return {
+              ...curr,
+              waitStatus: null,
+              pendingBrowserApproval: null,
+              browserSubagentStatus: finalizedBrowserStatus,
+              turnDurationMs: elapsedMs,
+              approvalWaitMs: 0,
+              approvalWaitStartedAt: null,
+              activity: finalizeCodingActivities(curr.activity, requestId, 'UNVERIFIED'),
+              providerRecovery: null,
+              messages: curr.messages.map((message) => {
+                if (message.requestId !== requestId) return message;
+                return {
+                  ...message,
+                  ...(remainingTokens ? { content: `${message.content || ''}${remainingTokens}` } : {}),
+                  ...(elapsedMs !== null ? { turnDurationMs: elapsedMs } : {}),
+                };
+              }),
+            };
+          });
           void (async () => {
             const latestRunEntry = runsByProjectRef.current[runKey];
             const currentProposal = latestRunEntry?.proposal || null;
@@ -3102,6 +3182,11 @@ export function useCodingAgentController({
           turnIdsRef.current.delete(requestId);
           updateTargetRun((curr) => ({
             ...curr,
+            waitStatus: null,
+            pendingBrowserApproval: null,
+            browserSubagentStatus: curr.browserSubagentStatus && ['started', 'blocked', 'using_browser', 'thinking'].includes(curr.browserSubagentStatus.phase)
+              ? { ...curr.browserSubagentStatus, phase: 'stopped' as const }
+              : curr.browserSubagentStatus,
             providerRecovery: recoveryUpdate !== undefined ? recoveryUpdate : curr.providerRecovery,
             activity: finalizeCodingActivities(curr.activity, requestId, 'UNVERIFIED'),
             messages: curr.messages.map((message) => {
@@ -5469,10 +5554,15 @@ export function useCodingAgentController({
     const pending = runsByProjectRef.current[key]?.pendingBrowserApproval;
     if (!pending) return;
     transportRef.current?.sendBrowserApprovalResponse(pending.approvalId, decision, note);
-    updateRun(key, (curr) => ({
-      ...curr,
-      pendingBrowserApproval: null,
-    }));
+    updateRun(key, (curr) => {
+      const addedWait = curr.approvalWaitStartedAt ? Math.max(0, Date.now() - curr.approvalWaitStartedAt) : 0;
+      return {
+        ...curr,
+        pendingBrowserApproval: null,
+        approvalWaitMs: curr.approvalWaitMs + addedWait,
+        approvalWaitStartedAt: curr.pendingPermissionPrompt ? Date.now() : null,
+      };
+    });
   }, [updateRun]);
 
   const stopActiveBrowserSubagent = useCallback(async (runId?: string) => {
@@ -5482,11 +5572,15 @@ export function useCodingAgentController({
     updateRun(key, (curr) => ({
       ...curr,
       pendingBrowserApproval: null,
+      pendingPermissionPrompt: null,
       browserSubagentStatus: curr.browserSubagentStatus
         ? { ...curr.browserSubagentStatus, phase: 'stopped', label: 'Stopped by user.' }
         : null,
     }));
-  }, [updateRun]);
+    if (runsByProjectRef.current[key]?.streaming || runsByProjectRef.current[key]?.busy) {
+      cancelRunByProjectKey(key);
+    }
+  }, [cancelRunByProjectKey, updateRun]);
 
   return {
     workspace: {
@@ -5513,6 +5607,12 @@ export function useCodingAgentController({
       browserSubagentStatus: activeRun.browserSubagentStatus,
       browserSubagentFrame: activeRun.browserSubagentFrame,
       pendingBrowserApproval: activeRun.pendingBrowserApproval,
+      workflowChecklist: activeRun.workflowChecklist,
+      waitStatus: activeRun.waitStatus,
+      turnStartedAt: activeRun.turnStartedAt,
+      turnDurationMs: activeRun.turnDurationMs,
+      approvalWaitMs: activeRun.approvalWaitMs,
+      approvalWaitStartedAt: activeRun.approvalWaitStartedAt,
       onRespondBrowserApproval: respondToBrowserApproval,
       onStopBrowserSubagent: stopActiveBrowserSubagent,
       executionSettings, brokerStatus,

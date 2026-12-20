@@ -47,12 +47,21 @@ assert.match(
   'Final runtime-test messages must include engineering summaries preserved in the receipt.',
 );
 const codingWorkspace = await readFile(new URL('../src/features/coding/CodingAgentWorkspace.tsx', import.meta.url), 'utf8');
-assert.match(codingWorkspace, /Engineering Analysis & Inspected Files/);
-assert.match(codingWorkspace, /open=\{hasEngineeringEvidence \|\| Boolean/);
+const codingServer = await readFile(new URL('../server/src/index.py', import.meta.url), 'utf8');
 assert.match(
   codingWorkspace,
-  /const isAuthorizedForBrowser = isTrustedDesktop\s*\|\|\s*Boolean\(authorizedBrowserRoots\?\.some\(\(r\) => sameProjectRoot\(r, project\.root\)\)\);/,
-  'Browser project switching must require an explicit trusted-desktop authorization entry.',
+  /CodingMarkdown content=\{message\.content\}/,
+  'Formatted engineering receipts are rendered through the chat Markdown component.',
+);
+assert.match(
+  codingWorkspace,
+  /const isAuthorizedForBrowser = isTrustedDesktop\s*\|\|\s*devBrowserAccess\s*\|\|\s*Boolean\(authorizedBrowserRoots\?\.some\(\(r\) => sameProjectRoot\(r, project\.root\)\)\);/,
+  'Browser project switching must require the trusted desktop, explicit dev access, or a registered project root.',
+);
+assert.match(
+  codingServer,
+  /def _is_dev_browser_attach_enabled\(\)(?:\s*->\s*bool)?\s*:\s*return\s+\(\s+os\.environ\.get\("AI_CODING_BROWSER_ACCESS", ""\)\.strip\(\) == "1"\s+and\s+os\.environ\.get\("AI_CODING_DEV_BROWSER_ATTACH", ""\)\.strip\(\) == "1"\s+\)/,
+  'Development browser access must remain disabled unless both explicit opt-in flags are set.',
 );
 assert.match(
   codingController,

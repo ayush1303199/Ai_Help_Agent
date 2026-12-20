@@ -42,7 +42,7 @@ type OverlayState = {
   activeTab?: OverlayTab;
   bounds?: OverlayBounds;
   expandedBounds?: OverlayBounds;
-  agent?: 'assistant' | 'meeting';
+  agent?: 'meeting';
   captureActive?: boolean;
   transcribing?: boolean;
   audioSignalDetected?: boolean;
@@ -236,7 +236,7 @@ function mergeOverlayState(previous: OverlayState, incoming: unknown): OverlaySt
     next.statusStartedAt = incoming.statusStartedAt;
   }
   if (typeof incoming.error === 'string') next.error = incoming.error;
-  if (incoming.agent === 'assistant' || incoming.agent === 'meeting') next.agent = incoming.agent;
+  if (incoming.agent === 'meeting') next.agent = incoming.agent;
   if (typeof incoming.captureActive === 'boolean') next.captureActive = incoming.captureActive;
   if (typeof incoming.transcribing === 'boolean') next.transcribing = incoming.transcribing;
   if (typeof incoming.audioSignalDetected === 'boolean') next.audioSignalDetected = incoming.audioSignalDetected;

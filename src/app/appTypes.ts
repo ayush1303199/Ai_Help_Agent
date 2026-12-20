@@ -1,3 +1,2 @@
-export type AppMode = 'assistant' | 'meeting' | 'developer' | 'general';
-export type AssistantMode = 'direct' | 'langchain';
+export type AppMode = 'meeting' | 'developer';
 export type MeetingAudioMode = 'microphone' | 'system' | 'meeting';

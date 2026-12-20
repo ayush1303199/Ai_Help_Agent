@@ -20,7 +20,6 @@ from starlette.datastructures import UploadFile
 SERVER_SRC = Path(__file__).resolve().parents[1] / "server" / "src"
 sys.path.insert(0, str(SERVER_SRC))
 
-from agent_control_service import AgentControlService  # noqa: E402
 from coding_provider import (  # noqa: E402
     CODING_MAX_COMPLETION_TOKENS,
     _anthropic_request,
@@ -1195,25 +1194,33 @@ class CodingActivityObserverTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AgentWebSocketIsolationTests(unittest.IsolatedAsyncioTestCase):
-    def test_websocket_paths_are_agent_specific(self):
+    def test_only_meeting_websocket_path_is_available(self):
         import index
 
-        self.assertEqual(index.websocket_agent_for_path("/"), "assistant")
-        self.assertEqual(index.websocket_agent_for_path("/assistant"), "assistant")
         self.assertEqual(index.websocket_agent_for_path("/meeting"), "meeting")
-        self.assertEqual(index.websocket_agent_for_path("/general"), "general")
-        with self.assertRaisesRegex(ValueError, "Unknown agent endpoint"):
-            index.websocket_agent_for_path("/coding")
+        for path in ("/", "/assistant", "/general", "/coding"):
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(ValueError, "Unknown agent endpoint"):
+                    index.websocket_agent_for_path(path)
 
-    async def test_agent_endpoints_reject_cross_agent_chat_payloads(self):
+    def test_removed_agent_routes_are_not_registered(self):
+        import index
+
+        route_paths = {route.path for route in index.app.routes}
+        self.assertIn("/ws/meeting", route_paths)
+        for path in ("/ws", "/ws/assistant", "/ws/general", "/api/settings/agent", "/api/agent/activity", "/api/agent/open"):
+            with self.subTest(path=path):
+                self.assertNotIn(path, route_paths)
+
+    async def test_removed_agents_and_modes_are_rejected(self):
         import index
 
         cases = [
-            ({"type": "chat", "mode": "direct", "requestId": "assistant-on-general"}, "general"),
-            ({"type": "chat", "mode": "general", "general": True, "requestId": "general-on-assistant"}, "assistant"),
-            ({"type": "chat", "agent": "assistant", "mode": "direct", "requestId": "assistant-on-meeting"}, "meeting"),
-            ({"type": "chat", "agent": "meeting", "mode": "direct", "requestId": "meeting-on-assistant"}, "assistant"),
-            ({"type": "chat", "agent": "general", "mode": "general", "general": True, "requestId": "general-on-meeting"}, "meeting"),
+            ({"type": "chat", "agent": "assistant", "mode": "direct", "requestId": "assistant"}, "meeting"),
+            ({"type": "chat", "agent": "general", "mode": "general", "general": True, "requestId": "general"}, "meeting"),
+            ({"type": "chat", "agent": "meeting", "mode": "general", "requestId": "general-mode"}, "meeting"),
+            ({"type": "chat", "agent": "meeting", "mode": "direct", "developer": True, "requestId": "developer-flag"}, "meeting"),
+            ({"type": "chat", "agent": "meeting", "mode": "direct", "requestId": "assistant-endpoint"}, "assistant"),
         ]
         for payload, expected_agent in cases:
             sent = []
@@ -1230,67 +1237,27 @@ class AgentWebSocketIsolationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(sent), 1)
             self.assertEqual(sent[0]["type"], "error")
             self.assertEqual(sent[0]["requestId"], payload["requestId"])
-            self.assertIn("endpoint", sent[0]["message"])
+            self.assertIn("Meeting endpoint", sent[0]["message"])
 
-    async def test_dedicated_agent_endpoints_dispatch_matching_payload(self):
+    async def test_meeting_endpoint_dispatches_meeting_payload(self):
         import index
 
-        cases = [
-            ({"type": "chat", "agent": "assistant", "mode": "direct", "requestId": "assistant-request"}, "assistant"),
-            ({"type": "chat", "agent": "meeting", "mode": "direct", "requestId": "meeting-request"}, "meeting"),
-            ({"type": "chat", "mode": "general", "general": True, "requestId": "general-request"}, "general"),
-        ]
-        for payload, expected_agent in cases:
-            state = index.new_connection_state()
+        payload = {"type": "chat", "agent": "meeting", "mode": "direct", "requestId": "meeting-request"}
+        state = index.new_connection_state()
 
-            async def send_json(_message):
-                return None
+        async def send_json(_message):
+            return None
 
-            with patch.object(index, "process_chat_payload", new_callable=AsyncMock) as process:
-                await index.handle_connection_payload(
-                    json.dumps(payload),
-                    send_json,
-                    state,
-                    expected_agent=expected_agent,
-                )
-                await asyncio.sleep(0)
-                process.assert_awaited_once()
-            await index.close_connection_state(state)
-
-
-class AgentControlServiceTests(unittest.TestCase):
-    def test_browser_requires_permission_and_http_url(self):
-        service = AgentControlService()
-
-        with self.assertRaisesRegex(Exception, "permission is disabled"):
-            service.open_target("browser", "https://example.com")
-
-        service.update_permissions({"openBrowser": True})
-        with self.assertRaisesRegex(Exception, "Only http and https URLs"):
-            service.open_target("browser", "file:///tmp/private")
-
-        with patch("agent_control_service.webbrowser.open", return_value=True) as open_browser:
-            service.open_target("browser", "https://example.com")
-
-        open_browser.assert_called_once()
-        self.assertEqual(service.activity[0]["target"], "browser")
-
-    def test_activity_history_is_bounded(self):
-        service = AgentControlService()
-        for index in range(service.MAX_ACTIVITY + 5):
-            service.record_activity(f"target-{index}")
-
-        self.assertEqual(len(service.activity), service.MAX_ACTIVITY)
-        self.assertEqual(service.activity[0]["target"], f"target-{service.MAX_ACTIVITY + 4}")
-
-    def test_only_known_targets_and_permission_keys_are_accepted(self):
-        service = AgentControlService()
-        permissions = service.update_permissions({"openNotepad": True, "openUnknown": True})
-
-        self.assertTrue(permissions["openNotepad"])
-        self.assertNotIn("openUnknown", permissions)
-        with self.assertRaisesRegex(Exception, "Unsupported safe action"):
-            service.open_target("powershell")
+        with patch.object(index, "process_chat_payload", new_callable=AsyncMock) as process:
+            await index.handle_connection_payload(
+                json.dumps(payload),
+                send_json,
+                state,
+                expected_agent="meeting",
+            )
+            await asyncio.sleep(0)
+            process.assert_awaited_once()
+        await index.close_connection_state(state)
 
 
 class SttServiceTests(unittest.TestCase):
@@ -12288,7 +12255,7 @@ class CodingRequestAuthenticationTests(unittest.TestCase):
                 authenticate("/api/settings/providers", trusted_origin, True),
                 authenticate("/api/settings/providers", trusted_origin, False),
                 authenticate("/api/settings/providers", "https://untrusted.example", True),
-                authenticate("/api/settings/agent", trusted_origin, True),
+                authenticate("/api/settings/provider", trusted_origin, True),
             )
 
         with patch.dict("os.environ", {"AI_CODING_BROWSER_ACCESS": "1"}):
@@ -13275,6 +13242,203 @@ class BrowserVerifierTests(unittest.IsolatedAsyncioTestCase):
         frames = [e for e in events if e.get("type") == "browser_subagent_frame"]
         self.assertTrue(any(f.get("loadError") == "ERR_CONNECTION_REFUSED" for f in frames))
 
+    def test_tight_groq_budget_with_browser_tools_never_raises_context_too_large(self) -> None:
+        import coding_provider
+        import coding_websocket
+
+        browser_tools = [
+            t for t in coding_websocket.CODING_TOOLS
+            if t.get("function", {}).get("name") in (
+                "list_directory",
+                "read_file",
+                "browser_test_url",
+                "start_local_preview_server",
+            )
+        ]
+        self.assertEqual(len(browser_tools), 4)
+        oversized_history = [
+            {"role": "system", "content": "System instruction " + ("X" * 9000)},
+            {"role": "system", "content": "Extra system context " + ("Y" * 9000)},
+            {"role": "user", "content": "run the project or browser me test karo"},
+            {"role": "assistant", "content": "Inspecting workspace " + ("Z" * 8000)},
+            {"role": "tool", "tool_call_id": "tc-1", "name": "read_file", "content": "line\n" * 3000},
+        ]
+        fit_msgs, fit_tools = coding_provider._hard_floor_fit_payload(oversized_history, browser_tools, 1800)
+        est_tokens = coding_provider._estimate_tokens(
+            coding_provider._serialized_size({"messages": fit_msgs, "tools": fit_tools})
+        )
+        self.assertLessEqual(est_tokens, 6000)
+        self.assertLessEqual(len([m for m in fit_msgs if m.get("role") == "system"]), 1)
+
+    def test_hallucinated_name_selector_falls_back_to_data_field(self) -> None:
+        import asyncio
+        import browser_verifier
+
+        class _FakeLocator:
+            def __init__(self, sel: str, matched: bool) -> None:
+                self.sel = sel
+                self._matched = matched
+                self.first = self
+
+            async def count(self) -> int:
+                return 1 if self._matched else 0
+
+        class _FakePage:
+            def __init__(self) -> None:
+                self.tried: list[str] = []
+
+            def locator(self, sel: str) -> _FakeLocator:
+                self.tried.append(sel)
+                return _FakeLocator(sel, sel == '[data-field="itemName"]')
+
+            def get_by_label(self, *_args, **_kwargs) -> _FakeLocator:
+                return _FakeLocator("label", False)
+
+            def get_by_placeholder(self, *_args, **_kwargs) -> _FakeLocator:
+                return _FakeLocator("placeholder", False)
+
+            def get_by_text(self, *_args, **_kwargs) -> _FakeLocator:
+                return _FakeLocator("text", False)
+
+        fake_page = _FakePage()
+        loc = asyncio.run(
+            browser_verifier._resolve_fallback_locator(
+                fake_page,
+                'input[name="itemName"]',
+                {"action": "fill", "selector": 'input[name="itemName"]', "value": "Widget"},
+                action_type="fill",
+            )
+        )
+        self.assertEqual(loc.sel, '[data-field="itemName"]')
+        self.assertIn('input[name="itemName"]', fake_page.tried)
+        self.assertIn('[data-field="itemName"]', fake_page.tried)
+
+        self.assertTrue(
+            browser_verifier._extract_validation_errors(
+                {"textExcerpt": "Order\nitems must contain at least one item.", "digest": ""}
+            )
+        )
+        self.assertEqual(
+            browser_verifier._extract_validation_errors(
+                {"textExcerpt": "Order\nSaved successfully.", "digest": ""}
+            ),
+            [],
+        )
+
+    def test_closed_loop_browser_code_repair_unlocks_edit_tools_on_runtime_error(self) -> None:
+        import coding_websocket
+
+        slim_tools = coding_websocket._browser_compact_tool_names(False, can_execute_commands=True)
+        self.assertEqual(
+            slim_tools,
+            {"list_directory", "read_file", "browser_test_url", "start_local_preview_server"},
+        )
+        self.assertFalse(
+            coding_websocket._should_unlock_browser_code_repair(
+                {"ok": True, "consoleErrors": [], "httpErrors": []}
+            )
+        )
+        self.assertTrue(
+            coding_websocket._should_unlock_browser_code_repair(
+                {"ok": False, "consoleErrors": ["TypeError: undefined is not a function"], "httpErrors": []}
+            )
+        )
+        self.assertTrue(
+            coding_websocket._should_unlock_browser_code_repair(
+                {"ok": False, "consoleErrors": [], "httpErrors": [{"url": "http://127.0.0.1:5000/api/orders", "status": 500}]}
+            )
+        )
+        repaired_tools = coding_websocket._browser_compact_tool_names(True, can_execute_commands=True)
+        self.assertTrue({"search_code", "read_file", "edit_file", "write_file", "execute_workspace_commands", "browser_test_url"}.issubset(repaired_tools))
+        self.assertEqual(
+            coding_websocket._activity_status_for_result(
+                "browser_test_url",
+                {"ok": False, "verified": False, "data": {"validationErrors": ["items must contain at least one item."]}},
+            ),
+            "FAILED",
+        )
+
+    def test_add_item_blocked_when_existing_row_present(self) -> None:
+        import asyncio
+        import browser_verifier
+
+        class _FakeBtnLocator:
+            def __init__(self, txt: str = "Add item", count_val: int = 1) -> None:
+                self._txt = txt
+                self._count = count_val
+                self.first = self
+
+            async def count(self) -> int:
+                return self._count
+
+            async def inner_text(self, timeout: int = 1000) -> str:
+                return self._txt
+
+        class _FakePage:
+            def locator(self, sel: str) -> _FakeBtnLocator:
+                if "itemName" in sel:
+                    return _FakeBtnLocator("", 1)
+                return _FakeBtnLocator("Add item", 1)
+
+            def get_by_label(self, *_args, **_kwargs) -> _FakeBtnLocator:
+                return _FakeBtnLocator("Add item", 0)
+
+            def get_by_role(self, *_args, **_kwargs) -> _FakeBtnLocator:
+                return _FakeBtnLocator("Add item", 1)
+
+            def get_by_text(self, *_args, **_kwargs) -> _FakeBtnLocator:
+                return _FakeBtnLocator("Add item", 1)
+
+        res = asyncio.run(
+            browser_verifier._execute_subagent_step(
+                _FakePage(),
+                {"action": "click", "text": "Add item"},
+                5000,
+                None,
+                "run-test-add-item",
+            )
+        )
+        self.assertIn("skipped", res)
+        self.assertIn("already exists", res["skipped"].lower())
+
+    def test_ground_browser_test_summary_rejects_hallucinated_success(self) -> None:
+        import coding_websocket
+
+        hallucinated = 'Status: "Saved successfully." Everything works!'
+        failed_bt = {
+            "ok": False,
+            "verified": False,
+            "data": {
+                "ok": False,
+                "url": "http://127.0.0.1:5000/",
+                "textExcerpt": "Order\nitems[itemName] is required at index 1.",
+                "validationErrors": ["items[itemName] is required at index 1."],
+                "consoleErrors": [],
+                "failedRequests": [{"method": "POST", "url": "http://127.0.0.1:5000/api/orders", "status": 400}],
+            },
+        }
+        grounded = coding_websocket._ground_browser_test_summary(hallucinated, failed_bt, [])
+        self.assertIn("Failed", grounded)
+        self.assertIn("items[itemName] is required at index 1.", grounded)
+        self.assertNotIn('"Saved successfully."', grounded)
+
+        passed_bt = {
+            "ok": True,
+            "verified": True,
+            "data": {
+                "ok": True,
+                "url": "http://127.0.0.1:5000/",
+                "textExcerpt": "Order\nSaved successfully.",
+                "validationErrors": [],
+                "consoleErrors": [],
+                "failedRequests": [],
+            },
+        }
+        grounded_pass = coding_websocket._ground_browser_test_summary("", passed_bt, [{"path": "controllers/orderController.js"}])
+        self.assertIn("Passed", grounded_pass)
+        self.assertIn("Saved successfully.", grounded_pass)
+        self.assertIn("controllers/orderController.js", grounded_pass)
+
 
 class SymbolIndexAndMcpTests(unittest.TestCase):
     def test_symbol_index_extracts_and_skips_ignored_dirs(self) -> None:
@@ -13811,6 +13975,1077 @@ class ToolLoopChunkStreamingTests(unittest.TestCase):
         self.assertGreaterEqual(len(chunk_events), 5)
         self.assertLess(first_chunk_idx, done_idx)
         self.assertEqual("".join(m.get("delta") or "" for m in chunk_events), "Here is a clean summary of your Node.js project.")
+
+
+class GroqPerModelQuotaFallbackTests(unittest.TestCase):
+    def test_groq_429_tpd_rotates_to_fallback_model_without_locking_provider(self):
+        import coding_provider
+
+        coding_provider.clear_coding_provider_quota_block("groq-primary")
+        provider = SimpleNamespace(
+            id="groq-primary",
+            type="groq",
+            model="openai/gpt-oss-20b",
+            base_url="https://api.groq.com/openai/v1",
+            enabled=True,
+            priority=1,
+            configuration_error=None,
+            capabilities=None,
+        )
+        registry = SimpleNamespace(
+            active_provider_id="groq-primary",
+            fallback_enabled=True,
+            get_active_provider=lambda: provider,
+            get_provider=lambda pid: provider if pid == "groq-primary" else None,
+            get_all_providers=lambda: [provider],
+            get_providers=lambda: [provider],
+        )
+
+        attempted_models = []
+
+        def fake_request(cand, api_key, compiled_messages, compiled_tools, require_tool_call, metrics, on_token=None, on_thought=None):
+            attempted_models.append(cand.model)
+            if cand.model == "openai/gpt-oss-20b":
+                raise RuntimeError("Error code: 429 - Rate limit reached for model `openai/gpt-oss-20b` on tokens per day (TPD): Limit 200000")
+            return {"role": "assistant", "content": f"Answered via {cand.model}"}
+
+        try:
+            with patch.object(coding_provider, "resolve_api_key", return_value="gsk_test_key"), patch.object(
+                coding_provider, "_request_provider_completion", side_effect=fake_request
+            ):
+                message, chosen = coding_provider.complete_coding_model(
+                    registry,
+                    Path("provider-config.json"),
+                    [{"role": "user", "content": "hello"}],
+                    request_id="req-groq-per-model-1",
+                )
+            self.assertEqual(attempted_models, ["openai/gpt-oss-20b", "llama-3.3-70b-versatile"])
+            self.assertEqual(chosen.model, "llama-3.3-70b-versatile")
+            self.assertEqual(message["content"], "Answered via llama-3.3-70b-versatile")
+            note = coding_provider.pop_coding_failover_note("req-groq-per-model-1")
+            self.assertIsNotNone(note)
+            self.assertIn("llama-3.3-70b-versatile", note)
+
+            # Second call should skip the quota-blocked openai/gpt-oss-20b and go straight to llama-3.3-70b-versatile
+            attempted_models.clear()
+            with patch.object(coding_provider, "resolve_api_key", return_value="gsk_test_key"), patch.object(
+                coding_provider, "_request_provider_completion", side_effect=fake_request
+            ):
+                message2, chosen2 = coding_provider.complete_coding_model(
+                    registry,
+                    Path("provider-config.json"),
+                    [{"role": "user", "content": "hello again"}],
+                    request_id="req-groq-per-model-2",
+                )
+            self.assertEqual(attempted_models, ["llama-3.3-70b-versatile"])
+            self.assertEqual(chosen2.model, "llama-3.3-70b-versatile")
+            self.assertEqual(message2["content"], "Answered via llama-3.3-70b-versatile")
+        finally:
+            coding_provider.clear_coding_provider_quota_block("groq-primary")
+
+
+class Transient429Tests(unittest.TestCase):
+    def test_transient_rpm_429_does_not_permanently_latch_quota_block(self):
+        import coding_provider
+
+        coding_provider.clear_coding_provider_quota_block("gemini-test")
+        provider = SimpleNamespace(
+            id="gemini-test",
+            type="gemini",
+            model="gemini-2.5-flash",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+            enabled=True,
+            priority=1,
+            configuration_error=None,
+            capabilities=None,
+        )
+        registry = SimpleNamespace(
+            active_provider_id="gemini-test",
+            fallback_enabled=True,
+            get_active_provider=lambda: provider,
+            get_provider=lambda pid: provider if pid == "gemini-test" else None,
+            get_all_providers=lambda: [provider],
+            get_providers=lambda: [provider],
+        )
+        calls = {"n": 0}
+
+        def fake_request(cand, api_key, compiled_messages, compiled_tools, require_tool_call, metrics, on_token=None, on_thought=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("Error code: 429 - Rate limit reached on requests per minute (RPM). Please retry in 2.5s")
+            return {"role": "assistant", "content": "Recovered after RPM backoff"}
+
+        try:
+            with patch.object(coding_provider, "resolve_api_key", return_value="AIzaTestKey1234567890"), patch.object(
+                coding_provider, "_request_provider_completion", side_effect=fake_request
+            ), patch.object(coding_provider.time, "sleep", return_value=None):
+                msg, chosen = coding_provider.complete_coding_model(
+                    registry,
+                    Path("provider-config.json"),
+                    [{"role": "user", "content": "hello"}],
+                    request_id="req-transient-rpm-1",
+                )
+            self.assertEqual(msg["content"], "Recovered after RPM backoff")
+            key = coding_provider._quota_block_key("gemini-test", "gemini-2.5-flash")
+            self.assertNotIn(key, coding_provider._provider_quota_blocks)
+        finally:
+            coding_provider.clear_coding_provider_quota_block("gemini-test")
+
+    def test_add_item_once_and_fill_react_label_inputs(self):
+        import asyncio
+        import browser_verifier
+        from playwright.async_api import async_playwright
+
+        html = """<!doctype html><html><body>
+        <form onsubmit="event.preventDefault(); document.getElementById('status').textContent='Saved successfully.';">
+          <label><span>customerName</span><input name="customerName" type="text"/></label>
+          <div id="rows"></div>
+          <button type="button" onclick="const r=document.createElement('div'); r.className='item-row'; r.innerHTML='<label><span>itemName</span><input type=text></label><label><span>quantity</span><input type=number></label><label><span>price</span><input type=number></label>'; document.getElementById('rows').appendChild(r);">Add item</button>
+          <button type="submit">Submit</button>
+          <p id="status" role="status"></p>
+        </form></body></html>"""
+
+        async def _run():
+            async with async_playwright() as p:
+                b = await p.chromium.launch(headless=True)
+                page = await b.new_page()
+                await page.set_content(html)
+                # 1. Click Add item once with _allowAddItem=True
+                await browser_verifier._execute_subagent_step(
+                    page, {"action": "click", "text": "Add item", "_allowAddItem": True}, 5000, None, "test-run"
+                )
+                # 2. Second Add item without _allowAddItem must be skipped because label:has-text("itemName") input exists
+                skip_res = await browser_verifier._execute_subagent_step(
+                    page, {"action": "click", "text": "Add item"}, 5000, None, "test-run"
+                )
+                self.assertIn("skipped", skip_res)
+                self.assertEqual(await page.locator(".item-row").count(), 1)
+                # 3. _extract_dom_summary must emit label-qualified selectors instead of bare 'input'
+                dom = await browser_verifier._extract_dom_summary(page)
+                item_el = next(
+                    el for el in dom["interactiveElements"]
+                    if el.get("label") == "itemName"
+                )
+                self.assertIn("label:has-text", item_el["selector"])
+                # 4. Fill via extracted selector & submit
+                await browser_verifier._execute_subagent_step(
+                    page, {"action": "fill", "selector": item_el["selector"], "value": "Widget"}, 5000, None, "test-run"
+                )
+                await browser_verifier._execute_subagent_step(
+                    page, {"action": "click", "selector": 'button[type="submit"]'}, 5000, None, "test-run"
+                )
+                self.assertEqual((await page.locator("#status").inner_text()).strip(), "Saved successfully.")
+                await b.close()
+
+        asyncio.run(_run())
+
+
+class AntigravityFivePillarsTests(unittest.TestCase):
+    def test_vision_fallback_and_upload_file_workspace_confinement(self):
+        import asyncio
+        import tempfile
+        import browser_verifier
+        import coding_provider
+
+        # 1. Non-vision model fallback strips image_url cleanly
+        msgs = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Inspect this form"},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"}},
+                ],
+            }
+        ]
+        stripped = coding_provider._strip_vision_parts(msgs)
+        self.assertIsInstance(stripped[0]["content"], str)
+        self.assertIn("Inspect this form", stripped[0]["content"])
+
+        # 2. upload_file rejects traversal / outside workspaceRoot
+        with tempfile.TemporaryDirectory() as ws:
+            with self.assertRaises(ValueError):
+                asyncio.run(
+                    browser_verifier._execute_subagent_step(
+                        SimpleNamespace(),
+                        {"action": "upload_file", "selector": "input[type=file]", "relativePath": "../secret.txt"},
+                        5000,
+                        None,
+                        "run-1",
+                        project_root=ws,
+                    )
+                )
+
+    def test_persistent_profile_outside_repo_and_clear_session(self):
+        import asyncio
+        import embedded_browser
+
+        mgr = embedded_browser.EmbeddedBrowserManager()
+        proj_path = r"C:\Users\Admin\Downloads\Hello"
+        state_path = embedded_browser._project_storage_state_path(proj_path)
+        self.assertNotIn("Ai_Help_Agent\\server", str(state_path))
+        self.assertIn("browser_profiles", str(state_path))
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text('{"cookies":[],"origins":[]}', encoding="utf-8")
+        self.assertTrue(state_path.is_file())
+        res = asyncio.run(mgr.clear_project_session(proj_path))
+        self.assertTrue(res["cleared"])
+        self.assertFalse(state_path.is_file())
+
+    def test_parallel_read_workers_and_cancel(self):
+        import asyncio
+        import tempfile
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as ws:
+            (Path(ws) / "server.js").write_text("console.log('ok');", encoding="utf-8")
+            cancel_ev = asyncio.Event()
+            res = asyncio.run(
+                coding_websocket._run_parallel_read_workers(
+                    ws,
+                    [{"label": "entry", "path": "server.js"}, {"label": "missing", "path": "nope.js"}],
+                    cancel_event=cancel_ev,
+                    max_workers=3,
+                )
+            )
+            self.assertEqual(len(res), 2)
+            self.assertEqual(res[0]["matches"][0]["path"], "server.js")
+
+            cancel_ev.set()
+            res_cancelled = asyncio.run(
+                coding_websocket._run_parallel_read_workers(
+                    ws,
+                    [{"label": "entry", "path": "server.js"}],
+                    cancel_event=cancel_ev,
+                )
+            )
+            self.assertTrue(res_cancelled[0].get("cancelled"))
+
+    def test_missing_browser_binary_guard_error_structure(self):
+        import embedded_browser
+
+        err = embedded_browser.MissingBrowserBinaryError(r"C:\bundled\playwright", "Executable not found")
+        payload = err.to_dict()
+        self.assertTrue(payload["missingBrowserBinary"])
+        self.assertEqual(payload["playwrightBrowsersPath"], r"C:\bundled\playwright")
+        self.assertIn("playwright install chromium", payload["installHint"])
+
+    def test_newer_http_500_replaces_earlier_connection_refused_in_grounded_report(self):
+        import coding_websocket
+
+        conn_refused = {
+            "ok": False,
+            "verified": False,
+            "data": {
+                "url": "http://127.0.0.1:5000/",
+                "connectionError": "ERR_CONNECTION_REFUSED",
+                "error": "ERR_CONNECTION_REFUSED while navigating to http://127.0.0.1:5000/",
+                "consoleErrors": [],
+                "httpErrors": [],
+            },
+        }
+        http_500 = {
+            "ok": False,
+            "verified": False,
+            "data": {
+                "url": "http://127.0.0.1:5000/",
+                "consoleErrors": [],
+                "httpErrors": [{"method": "POST", "url": "http://127.0.0.1:5000/api/orders", "status": 500, "responseBodySnippet": "Pillar4 HTTP 500 bug"}],
+                "failedRequests": [{"method": "POST", "url": "http://127.0.0.1:5000/api/orders", "status": 500, "responseBodySnippet": "Pillar4 HTTP 500 bug"}],
+                "validationErrors": [],
+            },
+        }
+        # Simulate latest result replacing earlier ERR_CONNECTION_REFUSED
+        latest = conn_refused
+        latest = http_500
+        grounded = coding_websocket._ground_browser_test_summary("", latest, [])
+        self.assertIn("HTTP 500", grounded)
+        self.assertIn("Pillar4 HTTP 500 bug", grounded)
+        self.assertNotIn("ERR_CONNECTION_REFUSED", grounded)
+
+    def test_browser_turn_classification_and_resume_preserves_browser_tools(self):
+        import coding_websocket
+
+        eff_req, inc_bv, _cond_heal, is_bt = coding_websocket._classify_browser_turn(
+            "open http://127.0.0.1:5000/ in browser and inspect"
+        )
+        self.assertTrue(inc_bv)
+        self.assertTrue(is_bt)
+        self.assertIn("127.0.0.1:5000", eff_req)
+        tools = coding_websocket._browser_compact_tool_names(False)
+        self.assertIn("browser_test_url", tools)
+        self.assertIn("start_local_preview_server", tools)
+        self.assertTrue(coding_websocket._classify_browser_turn("check UI")[3])
+        self.assertTrue(coding_websocket._classify_browser_turn("visually inspect the URL")[3])
+
+        # Resume carries the saved original objective into the next browser-test turn.
+        original_objective = "open http://127.0.0.1:5000/ in browser and inspect"
+        resumed = coding_websocket._resume_semantic_task(
+            {
+                "originalObjective": original_objective,
+                "turnIntent": {"primary": "BROWSER_TEST"},
+                "providerRecovery": {"state": "WAITING_FOR_PROVIDER"},
+            },
+            {"conversationContext": {"recentMessages": [], "messageCount": 0}},
+            "Continue the saved task using its original objective and confirmed evidence.",
+            "resume-request",
+        )
+        eff_res, inc_res, _cond_res, is_bt_res = coding_websocket._classify_browser_turn(
+            "Continue the saved task using its original objective and confirmed evidence.",
+            explicit_continuation=True,
+            original_objective=resumed["originalObjective"],
+        )
+        self.assertTrue(inc_res)
+        self.assertTrue(is_bt_res)
+        self.assertIn("browser", eff_res.lower())
+        resumed_tools = coding_websocket._browser_compact_tool_names(False)
+        self.assertIn("browser_test_url", resumed_tools)
+        self.assertIn("start_local_preview_server", resumed_tools)
+
+    def test_browser_source_explanation_does_not_trigger_browser_correction(self):
+        import coding_websocket
+
+        request = "Explain the source code implementation of browser_test_url."
+        self.assertFalse(coding_websocket._classify_browser_turn(request)[3])
+        claim = "I do not have a graphical browser interface to visually inspect the rendered page."
+        self.assertFalse(
+            coding_websocket._should_force_browser_correction(
+                claim,
+                is_browser_test_turn=False,
+                has_called_browser_test_url=False,
+                browser_claim_corrected=False,
+                browser_access_denied_or_cancelled=False,
+            )
+        )
+
+    def test_false_no_browser_claim_triggers_single_correction_guard(self):
+        import coding_websocket
+
+        claim = "I do not have a graphical browser interface to visually inspect the rendered page."
+        self.assertTrue(coding_websocket._is_false_no_browser_claim(claim))
+        self.assertIn("browser_test_url", coding_websocket._browser_compact_tool_names(False))
+        self.assertTrue(
+            coding_websocket._should_force_browser_correction(
+                claim,
+                is_browser_test_turn=True,
+                has_called_browser_test_url=False,
+                browser_claim_corrected=False,
+                browser_access_denied_or_cancelled=False,
+            )
+        )
+        # One-shot guard: never re-triggers after browser_claim_corrected=True or if user denied/cancelled or source-only turn
+        self.assertFalse(
+            coding_websocket._should_force_browser_correction(
+                claim,
+                is_browser_test_turn=True,
+                has_called_browser_test_url=False,
+                browser_claim_corrected=True,
+                browser_access_denied_or_cancelled=False,
+            )
+        )
+        self.assertFalse(
+            coding_websocket._should_force_browser_correction(
+                claim,
+                is_browser_test_turn=False,
+                has_called_browser_test_url=False,
+                browser_claim_corrected=False,
+                browser_access_denied_or_cancelled=False,
+            )
+        )
+        self.assertFalse(
+            coding_websocket._should_force_browser_correction(
+                claim,
+                is_browser_test_turn=True,
+                has_called_browser_test_url=False,
+                browser_claim_corrected=False,
+                browser_access_denied_or_cancelled=True,
+            )
+        )
+
+    def test_thought_wait_status_and_browser_substeps_payloads(self):
+        import coding_websocket
+
+        sent_events = []
+
+        async def _send_json(payload):
+            sent_events.append(payload)
+
+        async def _run():
+            await coding_websocket._emit_checklist_update(
+                _send_json,
+                "req-1",
+                [{"id": "bt-srv", "title": "Open & check server", "status": "done"}],
+            )
+            async def _work():
+                await asyncio.sleep(0.01)
+                return "ok"
+            await coding_websocket._with_coding_heartbeat(
+                _send_json,
+                "req-1",
+                _work(),
+                interval=0.05,
+                wait_label="Waiting for Gemini response",
+            )
+
+        asyncio.run(_run())
+        types = [e.get("type") for e in sent_events]
+        self.assertIn("checklist_update", types)
+        self.assertIn("wait_status", types)
+
+        act_payload = coding_websocket._activity_event_payload(
+            {"actionId": "a1", "tool": "browser_test_url", "target": "http://127.0.0.1:5000/"},
+            "req-1",
+            "sess-1",
+            "PASSED",
+            result={
+                "ok": True,
+                "data": {
+                    "ok": True,
+                    "subSteps": ["Navigated to http://127.0.0.1:5000/", "Inspected visual layout (2 issues)"],
+                    "checkpointScreenshots": [{"label": "Initial load", "dataUrl": "data:image/jpeg;base64,AAAA"}],
+                    "visualIssues": [{"severity": "medium", "type": "cramped_spacing", "description": "Controls are cramped"}],
+                },
+            },
+        )
+        res = act_payload.get("result") or {}
+        self.assertEqual(len(res.get("subSteps") or []), 2)
+        self.assertEqual(len(res.get("checkpointScreenshots") or []), 1)
+        self.assertEqual(len(res.get("visualIssues") or []), 1)
+
+    def test_ground_browser_test_summary_includes_visual_issues(self):
+        import coding_websocket
+
+        bt_res = {
+            "ok": True,
+            "verified": True,
+            "data": {
+                "ok": True,
+                "url": "http://127.0.0.1:5000/",
+                "textExcerpt": "Order Saved successfully.",
+                "consoleErrors": [],
+                "httpErrors": [],
+                "visualIssues": [
+                    {
+                        "severity": "medium",
+                        "type": "cramped_spacing",
+                        "area": "customerName / Required",
+                        "description": "Controls \"customerName\" and \"Required\" are touching/cramped (0px horizontal gap).",
+                    }
+                ],
+            },
+        }
+        grounded = coding_websocket._ground_browser_test_summary("The order form saved successfully.", bt_res, [])
+        self.assertIn("Observed Visual & Layout Issues", grounded)
+        self.assertIn("cramped_spacing", grounded)
+
+    def test_agent_overlay_coordinate_payload_and_reset(self):
+        import browser_verifier
+
+        p1 = browser_verifier._build_agent_overlay_payload(
+            active=True,
+            phase="clicking",
+            label='Clicking "Add item"',
+            target_box={"x": 100.25, "y": 240.5, "width": 84.0, "height": 32.0},
+            click_point={"x": 142.25, "y": 256.5},
+            viewport_w=1280,
+            viewport_h=800,
+        )
+        self.assertTrue(p1["active"])
+        self.assertEqual(p1["phase"], "clicking")
+        self.assertEqual(p1["viewportW"], 1280)
+        self.assertEqual(p1["viewportH"], 800)
+        self.assertEqual(p1["targetBox"], {"x": 100.2, "y": 240.5, "width": 84.0, "height": 32.0})
+        self.assertEqual(p1["clickPoint"], {"x": 142.2, "y": 256.5})
+        self.assertIsInstance(p1["seq"], int)
+
+        p2 = browser_verifier._build_agent_overlay_payload(
+            active=True,
+            phase="typing",
+            label='Typing "Widget"',
+            viewport_w=640,
+            viewport_h=480,
+        )
+        self.assertGreater(p2["seq"], p1["seq"])
+
+        reset = browser_verifier._build_agent_overlay_payload(active=False)
+        self.assertFalse(reset["active"])
+        self.assertNotIn("targetBox", reset)
+
+    def test_gemini_thinking_config_and_http_400_fallback(self):
+        import types
+        import httpx
+        import coding_provider
+
+        calls = []
+        thoughts = []
+
+        class _FakeResp:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+                self.text = json.dumps(payload)
+
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise httpx.HTTPStatusError("err", request=httpx.Request("POST", "https://example.test"), response=self)
+
+            def json(self):
+                return self._payload
+
+        def _fake_post(url, headers=None, json=None, timeout=None):
+            import copy
+            calls.append(copy.deepcopy(json or {}))
+            if len(calls) == 1:
+                return _FakeResp(400, {"error": {"message": "Unknown field thinkingConfig"}})
+            return _FakeResp(200, {
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            {"thought": True, "text": "Checking OrderForm fields first."},
+                            {"text": "Final answer ready."},
+                        ]
+                    }
+                }]
+            })
+
+        from unittest.mock import patch
+        prov = types.SimpleNamespace(id="gem-1", type="gemini", model="gemini-3-flash-preview", base_url="https://generativelanguage.googleapis.com/v1beta")
+        with patch.object(httpx, "post", side_effect=_fake_post):
+            res = coding_provider._gemini_request(
+                prov,
+                "fake-key",
+                [{"role": "user", "content": "hello"}],
+                None,
+                on_thought=lambda t: thoughts.append(t),
+            )
+        self.assertEqual(len(calls), 2)
+        self.assertIn("thinkingConfig", calls[0]["generationConfig"])
+        self.assertNotIn("thinkingConfig", calls[1]["generationConfig"])
+        self.assertEqual(thoughts, ["Checking OrderForm fields first."])
+        self.assertEqual(res["content"], "Final answer ready.")
+
+    def test_ground_browser_test_summary_replaces_url_asking_template(self):
+        import coding_websocket
+
+        bt_res = {
+            "ok": True,
+            "verified": True,
+            "data": {
+                "ok": True,
+                "url": "http://127.0.0.1:5000/",
+                "statusText": "Saved successfully.",
+                "textExcerpt": "Order Saved successfully.",
+                "subSteps": ["Navigated to http://127.0.0.1:5000/", 'Clicked "Submit"'],
+                "consoleErrors": [],
+                "httpErrors": [],
+                "visualIssues": [{"severity": "medium", "type": "cramped_spacing", "area": "INPUT / Remove", "description": "0px gap"}],
+            },
+        }
+        template_reply = "To provide an accurate summary, please provide the specific URL or project path you would like me to test."
+        grounded = coding_websocket._ground_browser_test_summary(template_reply, bt_res, [])
+        self.assertNotIn("please provide the specific URL", grounded.lower())
+        self.assertIn("http://127.0.0.1:5000/", grounded)
+        self.assertIn("Saved successfully.", grounded)
+        self.assertIn("Observed Visual & Layout Issues", grounded)
+
+
+class SwarmAndTeamworkParityTests(unittest.TestCase):
+    def test_parallel_swarm_file_ownership_conflict_and_parallel_reads(self):
+        import coding_websocket
+
+        sent_events = []
+
+        async def _send_json(msg):
+            sent_events.append(msg)
+
+        async def _fake_dispatch(*_args, **_kwargs):
+            return None
+
+        async def _fake_wait(_state, _req_id, action_id):
+            return {"ok": True, "data": {"path": "src/app.js", "content": "console.log(1);"}}
+
+        def _fake_complete(registry, config_path, messages, tools, provider_id, stream, req_id, sess_id):
+            sys_txt = str(messages[0].get("content") or "")
+            if "Researcher" in sys_txt:
+                return ({"role": "assistant", "content": "Read src/app.js cleanly."}, provider_id)
+            return ({"role": "assistant", "content": "Staged edit."}, provider_id)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(coding_websocket, "complete_coding_model", side_effect=_fake_complete), patch.object(
+                coding_websocket, "_dispatch_coding_tool", side_effect=_fake_dispatch
+            ), patch.object(coding_websocket, "_wait_for_tool", side_effect=_fake_wait):
+                res = asyncio.run(coding_websocket._execute_parallel_swarm(
+                    state={"cancelled_request_ids": []},
+                    send_json=_send_json,
+                    semantic_task={"taskId": "t1", "turnId": "t1", "actions": []},
+                    registry=SimpleNamespace(providers=[]),
+                    config_path="provider-config.json",
+                    selected_provider_id="p1",
+                    request_id="req-swarm-1",
+                    turn_id="t1",
+                    session_id="s1",
+                    project_root=tmp,
+                    scope={},
+                    parent_tool_call_id="call-1",
+                    arguments={
+                        "goal": "Test parallel ownership",
+                        "tasks": [
+                            {"role": "coder", "task": "Edit app.js part 1", "targetPaths": ["src/app.js"]},
+                            {"role": "coder", "task": "Edit app.js part 2", "targetPaths": ["src/app.js"]},
+                            {"role": "researcher", "task": "Inspect routes"},
+                        ],
+                    },
+                    subagent_read_files={},
+                ))
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["data"]["workerCount"], 3)
+        self.assertEqual(res["data"]["completedCount"], 2)
+        self.assertEqual(res["data"]["failedCount"], 1)
+        failed_worker = [w for w in res["data"]["results"] if not w["ok"]][0]
+        self.assertEqual(failed_worker["index"], 1)
+
+    def test_parallel_swarm_emits_checklist_updates_and_cancels_on_stop(self):
+        import coding_websocket
+
+        sent_events = []
+        cancel_ev = asyncio.Event()
+
+        async def _send_json(msg):
+            sent_events.append(msg)
+
+        def _fake_complete(registry, config_path, messages, tools, provider_id, stream, req_id, sess_id):
+            return ({"role": "assistant", "content": "Done."}, provider_id)
+
+        cancel_ev.set()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(coding_websocket, "complete_coding_model", side_effect=_fake_complete):
+                res = asyncio.run(coding_websocket._execute_parallel_swarm(
+                    state={"cancelled_request_ids": []},
+                    send_json=_send_json,
+                    semantic_task={"taskId": "t2", "turnId": "t2", "actions": []},
+                    registry=SimpleNamespace(providers=[]),
+                    config_path="provider-config.json",
+                    selected_provider_id="p1",
+                    request_id="req-swarm-cancel",
+                    turn_id="t2",
+                    session_id="s2",
+                    project_root=tmp,
+                    scope={},
+                    parent_tool_call_id="call-2",
+                    arguments={
+                        "goal": "Cancelled swarm",
+                        "tasks": [
+                            {"role": "researcher", "task": "Task A"},
+                            {"role": "verifier", "task": "Task B"},
+                        ],
+                    },
+                    subagent_read_files={},
+                    cancel_event=cancel_ev,
+                ))
+
+        checklist_evts = [e for e in sent_events if e.get("type") == "checklist_update"]
+        self.assertGreaterEqual(len(checklist_evts), 2)
+        last_steps = checklist_evts[-1]["steps"]
+        self.assertTrue(all(s["status"] == "skipped" for s in last_steps))
+        self.assertEqual(res["data"]["completedCount"], 0)
+
+    def test_swarm_shared_context_and_429_failover(self):
+        import coding_websocket
+
+        seen_providers = []
+        shared_ctx = {"files": {"server.js": "const port = 5000;"}, "findings": [{"role": "researcher", "summary": "Found port 5000"}]}
+
+        async def _send_json(_msg):
+            pass
+
+        def _fake_complete(registry, config_path, messages, tools, provider_id, stream, req_id, sess_id):
+            seen_providers.append(provider_id)
+            if provider_id == "p1":
+                raise RuntimeError("Error 429: rate limit exceeded")
+            has_shared = any("Shared swarm context" in str(m.get("content") or "") for m in messages)
+            return ({"role": "assistant", "content": f"shared={has_shared}"}, provider_id)
+
+        reg = SimpleNamespace(providers=[
+            SimpleNamespace(id="p1", status="ready"),
+            SimpleNamespace(id="p2", status="ready"),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(coding_websocket, "complete_coding_model", side_effect=_fake_complete):
+                res = asyncio.run(coding_websocket._execute_subagent_delegation(
+                    state={"cancelled_request_ids": []},
+                    send_json=_send_json,
+                    semantic_task={"taskId": "t3", "turnId": "t3", "actions": []},
+                    registry=reg,
+                    config_path="provider-config.json",
+                    selected_provider_id="p1",
+                    request_id="req-failover",
+                    turn_id="t3",
+                    session_id="s3",
+                    project_root=tmp,
+                    scope="",
+                    parent_tool_call_id="call-3",
+                    arguments={"role": "researcher", "task": "Check server.js"},
+                    subagent_read_files={},
+                    swarm_shared_context=shared_ctx,
+                    emit_checklist=False,
+                ))
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(seen_providers, ["p1", "p2"])
+        self.assertIn("shared=True", res["data"]["summary"])
+
+    def test_teamwork_phase2_runs_real_specialist_stages(self):
+        import teamwork_orchestrator
+
+        events = []
+        called_roles = []
+
+        async def _send_json(msg):
+            events.append(msg)
+
+        async def _specialist_runner(spec):
+            called_roles.append(spec["role"])
+            if spec["role"] == "researcher":
+                return {"ok": True, "data": {"filesInspected": ["server.js"], "summary": "Explored server.js"}}
+            if spec["role"] == "coder":
+                return {"ok": True, "data": {"stagedDiffs": [{"filePath": "server.js"}], "summary": "Staged fix"}}
+            return {"ok": True, "data": {"summary": "All diagnostics passed"}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "server.js").write_text("console.log('ok');", encoding="utf-8")
+            run_state = asyncio.run(teamwork_orchestrator.start_teamwork_phase1(
+                request_id="tw-req-1",
+                raw_request="/teamwork Fix server.js",
+                workspace_root=tmp,
+                send_json=_send_json,
+            ))
+            res = asyncio.run(teamwork_orchestrator.execute_teamwork_phase2(
+                run_id=run_state["runId"],
+                approved=True,
+                send_json=_send_json,
+                integrity_mode_override="standard",
+                sandbox_executor=lambda _req: {"ok": True, "exitCode": 0, "hostFallback": "ZERO", "stdout": "TEAMWORK_SANDBOX_OK"},
+                specialist_runner=_specialist_runner,
+            ))
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "COMPLETED")
+        self.assertEqual(called_roles, ["researcher", "coder", "verifier"])
+
+    def test_cancel_event_aborts_complete_coding_model_without_failover(self):
+        import coding_provider
+        import threading
+
+        cancel_ev = threading.Event()
+        attempted = []
+
+        def _fake_request(cand, api_key, compiled_messages, compiled_tools, require_tool_call, metrics, on_token=None, on_thought=None):
+            attempted.append(cand.id)
+            cancel_ev.set()
+            raise RuntimeError("Error 429: rate limit exceeded")
+
+        prov1 = SimpleNamespace(
+            id="p1", type="openai", model="gpt-4o-mini", base_url="https://api.openai.com/v1",
+            enabled=True, priority=1, configuration_error=None, capabilities=None,
+        )
+        prov2 = SimpleNamespace(
+            id="p2", type="openai", model="gpt-4o", base_url="https://api.openai.com/v1",
+            enabled=True, priority=2, configuration_error=None, capabilities=None,
+        )
+        reg = SimpleNamespace(
+            active_provider_id="p1",
+            fallback_enabled=True,
+            get_active_provider=lambda: prov1,
+            get_provider=lambda pid: prov1 if pid == "p1" else prov2,
+            get_all_providers=lambda: [prov1, prov2],
+            get_providers=lambda: [prov1, prov2],
+        )
+        with patch.object(coding_provider, "resolve_api_key", return_value="sk-test"), patch.object(
+            coding_provider, "_request_provider_completion", side_effect=_fake_request
+        ):
+            with self.assertRaises(coding_provider.CodingRequestCancelledError):
+                coding_provider.complete_coding_model(
+                    reg,
+                    Path("provider-config.json"),
+                    [{"role": "user", "content": "hi"}],
+                    request_id="req-cancel-abort",
+                    cancel_event=cancel_ev,
+                )
+        self.assertEqual(attempted, ["p1"])
+
+    def test_non_streaming_httpx_post_aborts_immediately_on_cancel(self):
+        import coding_provider
+        import httpx
+        import threading
+        import time
+
+        cancel_ev = threading.Event()
+
+        def _slow_post(*_args, **_kwargs):
+            time.sleep(2.0)
+            raise AssertionError("Should have aborted before sleep finished")
+
+        prov = SimpleNamespace(
+            id="gem-1", type="gemini", model="gemini-3-flash-preview",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            enabled=True, priority=1, configuration_error=None, capabilities=None,
+        )
+        reg = SimpleNamespace(
+            active_provider_id="gem-1",
+            fallback_enabled=False,
+            get_active_provider=lambda: prov,
+            get_provider=lambda pid: prov if pid == "gem-1" else None,
+            get_all_providers=lambda: [prov],
+            get_providers=lambda: [prov],
+        )
+        threading.Timer(0.1, cancel_ev.set).start()
+        t0 = time.monotonic()
+        with patch.object(coding_provider, "resolve_api_key", return_value="gem-key"), patch.object(
+            httpx, "post", side_effect=_slow_post
+        ):
+            with self.assertRaises(coding_provider.CodingRequestCancelledError):
+                coding_provider.complete_coding_model(
+                    reg,
+                    Path("provider-config.json"),
+                    [{"role": "user", "content": "hi"}],
+                    request_id="req-cancel-post",
+                    cancel_event=cancel_ev,
+                )
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_high_context_provider_gets_expanded_budget_while_groq_stays_low_tpm(self):
+        import coding_provider
+
+        gemini_prov = SimpleNamespace(type="gemini", model="gemini-3-flash-preview")
+        groq_prov = SimpleNamespace(type="groq", model="openai/gpt-oss-20b")
+
+        gemini_tokens, _ = coding_provider._request_context_budget(gemini_prov, strict=False)
+        groq_tokens, _ = coding_provider._request_context_budget(groq_prov, strict=False)
+
+        self.assertGreaterEqual(gemini_tokens, 24000)
+        self.assertEqual(groq_tokens, 6776)
+
+    def test_escalate_from_lite_promotes_non_lite_model_unless_quota_blocked(self):
+        import coding_provider
+
+        lite_prov = SimpleNamespace(id="gem-1", type="gemini", model="gemini-3.1-flash-lite-preview")
+        seen_models = []
+
+        class _FakeReg:
+            def get_active_provider(self):
+                return lite_prov
+
+        def _fake_req(provider, *_args, **_kwargs):
+            seen_models.append(provider.model)
+            return {"role": "assistant", "content": "ok", "tool_calls": []}
+
+        with patch.object(coding_provider, "_candidates", return_value=[lite_prov]), patch.object(
+            coding_provider, "_api_key", return_value="fake-key"
+        ), patch.object(
+            coding_provider, "_request_provider_completion", side_effect=_fake_req
+        ):
+            coding_provider.complete_coding_model(
+                _FakeReg(),
+                Path("."),
+                [{"role": "user", "content": "fix bug"}],
+                execution_context={"escalateFromLite": True},
+            )
+
+        self.assertEqual(seen_models[0], "gemini-3-flash-preview")
+
+    def test_browser_verifier_supports_coordinate_fill_and_iframe_fallback(self):
+        import browser_verifier
+
+        class _FakeLoc:
+            def __init__(self, count_val, tag="frame"):
+                self._count = count_val
+                self.tag = tag
+                self.first = self
+
+            async def count(self):
+                return self._count
+
+        class _FakeScope:
+            def __init__(self, hit=False, frames=None):
+                self._hit = hit
+                self.frames = frames or []
+                self.viewport_size = {"width": 1280, "height": 800}
+
+            def locator(self, _sel):
+                return _FakeLoc(1 if self._hit else 0)
+
+            def get_by_label(self, _pat, exact=False):
+                return _FakeLoc(0)
+
+            def get_by_placeholder(self, _pat, exact=False):
+                return _FakeLoc(0)
+
+            def get_by_role(self, _role, name=None):
+                return _FakeLoc(0)
+
+            def get_by_text(self, _pat, exact=False):
+                return _FakeLoc(0)
+
+        main_frame = _FakeScope(hit=False)
+        child_frame = _FakeScope(hit=True)
+        main_frame.frames = [main_frame, child_frame]
+
+        resolved = asyncio.run(
+            browser_verifier._resolve_fallback_locator(main_frame, "#inside-iframe", {}, action_type="fill")
+        )
+        self.assertEqual(resolved._count, 1)
+
+        mouse_clicks = []
+        typed = []
+
+        class _FakeMouse:
+            async def click(self, x, y):
+                mouse_clicks.append((x, y))
+
+        class _FakeKeyboard:
+            async def type(self, txt):
+                typed.append(txt)
+
+        coord_page = _FakeScope(hit=False)
+        coord_page.mouse = _FakeMouse()
+        coord_page.keyboard = _FakeKeyboard()
+
+        async def _noop(*_args, **_kwargs):
+            return None
+
+        with patch.object(browser_verifier, "_emit_subagent_frame", _noop), patch.object(
+            browser_verifier, "_emit_agent_overlay", _noop
+        ):
+            res = asyncio.run(
+                browser_verifier._execute_subagent_step(
+                    coord_page,
+                    {"action": "fill", "x": 150, "y": 240, "value": "CanvasText"},
+                    5000,
+                    None,
+                    "run-coord-1",
+                )
+            )
+        self.assertEqual(mouse_clicks, [(150.0, 240.0)])
+        self.assertEqual(typed, ["CanvasText"])
+        self.assertEqual(res.get("filled"), "(150,240)")
+
+    def test_ground_browser_test_summary_strips_stray_leading_zero(self):
+        import coding_websocket
+
+        cleaned = coding_websocket._ground_browser_test_summary(
+            "0Project successfully run ho gaya hai. Status: \"Saved successfully.\"",
+            {"verified": True, "data": {"ok": True, "url": "http://127.0.0.1:5000/", "textExcerpt": "Saved successfully."}},
+        )
+        self.assertFalse(cleaned.startswith("0"))
+        self.assertTrue(cleaned.startswith("Project successfully"))
+        self.assertEqual(coding_websocket._strip_stray_leading_zero_prefix("0 errors found"), "0 errors found")
+        self.assertEqual(
+            coding_websocket._strip_stray_leading_zero_prefix("0:00The application is running."),
+            "The application is running.",
+        )
+
+    def test_swarm_message_board_delivers_mid_run_findings(self):
+        import coding_websocket
+
+        async def _run():
+            board = coding_websocket.SwarmMessageBoard()
+            await board.post("worker-a", "api_route", "POST /api/orders in routes/orders.js")
+            msgs = await board.read_recent(limit=5, since_seq=0)
+            self.assertEqual(len(msgs), 1)
+            self.assertEqual(msgs[0]["fromWorker"], "worker-a")
+            self.assertEqual(msgs[0]["topic"], "api_route")
+            self.assertIn("/api/orders", msgs[0]["content"])
+            self.assertEqual(await board.read_recent(limit=5, since_seq=msgs[0]["seq"]), [])
+
+        asyncio.run(_run())
+
+    def test_parallel_swarm_supports_6_readonly_workers_and_coder_conflict(self):
+        import coding_websocket
+
+        async def _send_json(_msg):
+            pass
+
+        def _fake_complete(registry, config_path, messages, tools, provider_id, stream, req_id, sess_id):
+            return ({"role": "assistant", "content": "OK"}, provider_id)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(coding_websocket, "complete_coding_model", side_effect=_fake_complete):
+                res = asyncio.run(coding_websocket._execute_parallel_swarm(
+                    state={"cancelled_request_ids": []},
+                    send_json=_send_json,
+                    semantic_task={"taskId": "t6", "turnId": "t6", "actions": []},
+                    registry=SimpleNamespace(providers=[]),
+                    config_path="provider-config.json",
+                    selected_provider_id="p1",
+                    request_id="req-6w",
+                    turn_id="t6",
+                    session_id="s6",
+                    project_root=tmp,
+                    scope={},
+                    parent_tool_call_id="call-6w",
+                    arguments={
+                        "goal": "6 workers test",
+                        "tasks": [
+                            {"role": "researcher", "task": "R1"},
+                            {"role": "researcher", "task": "R2"},
+                            {"role": "researcher", "task": "R3"},
+                            {"role": "verifier", "task": "V1"},
+                            {"role": "coder", "task": "C1", "targetPaths": ["a.js"]},
+                            {"role": "coder", "task": "C2", "targetPaths": ["a.js"]},
+                        ],
+                    },
+                    subagent_read_files={},
+                ))
+        self.assertEqual(res["data"]["workerCount"], 6)
+        self.assertEqual(res["data"]["completedCount"], 5)
+        self.assertEqual(res["data"]["failedCount"], 1)
+
+    def test_parallel_swarm_use_worktrees_cleans_up_on_cancel(self):
+        import coding_websocket
+
+        removed_dirs = []
+        cancel_ev = asyncio.Event()
+        cancel_ev.set()
+
+        async def _send_json(_msg):
+            pass
+
+        async def _fake_create_wt(_root, wt_id):
+            d = Path(tempfile.gettempdir()) / f"fake-wt-{wt_id}"
+            d.mkdir(parents=True, exist_ok=True)
+            return d
+
+        async def _fake_remove_wt(_root, wt_dir):
+            if wt_dir is not None:
+                removed_dirs.append(wt_dir)
+                shutil.rmtree(wt_dir, ignore_errors=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(coding_websocket, "_create_temp_swarm_worktree", side_effect=_fake_create_wt), patch.object(
+                coding_websocket, "_remove_temp_swarm_worktree", side_effect=_fake_remove_wt
+            ):
+                res = asyncio.run(coding_websocket._execute_parallel_swarm(
+                    state={"cancelled_request_ids": []},
+                    send_json=_send_json,
+                    semantic_task={"taskId": "twt", "turnId": "twt", "actions": []},
+                    registry=SimpleNamespace(providers=[]),
+                    config_path="provider-config.json",
+                    selected_provider_id="p1",
+                    request_id="req-wt-cancel",
+                    turn_id="twt",
+                    session_id="swt",
+                    project_root=tmp,
+                    scope={},
+                    parent_tool_call_id="call-wt",
+                    arguments={
+                        "goal": "Worktree cancel test",
+                        "useWorktrees": True,
+                        "tasks": [{"role": "coder", "task": "Edit file"}],
+                    },
+                    subagent_read_files={},
+                    cancel_event=cancel_ev,
+                ))
+        self.assertEqual(res["data"]["completedCount"], 0)
 
 
 if __name__ == "__main__":

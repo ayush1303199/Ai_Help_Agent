@@ -49,11 +49,6 @@ assert.equal(shouldFocusMeetingAnswer(
   { agent: 'meeting', status: 'ready', answer: '' },
   { agent: 'meeting', status: 'answer', answer: '  ' },
 ), false);
-assert.equal(shouldFocusMeetingAnswer(
-  { agent: 'assistant', status: 'answer', answer: '' },
-  { agent: 'assistant', status: 'answer', answer: 'Assistant answer' },
-), false);
-
 assert.equal(meetingOverlayStage('listening'), 'listening');
 assert.equal(meetingOverlayStage('transcribing'), 'transcribing');
 assert.equal(meetingOverlayStage('thinking'), 'answering');
@@ -68,14 +63,6 @@ assert.equal(shouldAcceptOverlayAgentState(
   { agent: 'meeting', meetingActive: true, version: 8, updatedAt: 100 },
   { agent: 'meeting', meetingActive: true, version: 7, updatedAt: 200 },
 ), false, 'older Meeting state must not replace newer state');
-assert.equal(shouldAcceptOverlayAgentState(
-  { agent: 'assistant' },
-  { agent: 'meeting', meetingActive: false },
-), false, 'inactive Meeting state must not replace Assistant overlay content');
-assert.equal(shouldAcceptOverlayAgentState(
-  { agent: 'meeting', meetingActive: false },
-  { agent: 'assistant' },
-), true, 'mode switch back to Assistant must be accepted');
 assert.equal(shouldAcceptOverlayAgentState(
   { agent: 'meeting', meetingActive: true, version: 5, updatedAt: 100 },
   { agent: 'meeting', meetingActive: true, version: 5, updatedAt: 99 },

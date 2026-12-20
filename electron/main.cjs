@@ -13,7 +13,6 @@ const { createAntigravityTerminalRunner } = require('./coding-pipeline/antigravi
 const developerIndex = require('./developerIndex.cjs');
 const developerContext = require('./developerContext.cjs');
 const developerBenchmark = require('./developerBenchmark.cjs');
-const generalAgent = require('./generalAgent.cjs');
 const {
   classifyTaskIntent,
   PROCESSING_LEVELS,
@@ -25,6 +24,10 @@ const { TrustedLocalDesktopBroker } = require('./coding-pipeline/trustedLocalDes
 const { createInlineWorkflowApprovalBroker } = require('./coding-pipeline/inlineWorkflowApproval.cjs');
 const { taskActivityService } = require('./coding-pipeline/taskActivityService.cjs');
 const { loadElectronE2eTestMode } = require('./electronE2eTestMode.cjs');
+const {
+  createSystemAudioCaptureHandler,
+  isAllowedCapturePermission,
+} = require('./meetingSystemAudio.cjs');
 const { isAllowedBrowserUrl, isAllowedBrowserPreviewUrl } = require('./inAppBrowser.cjs');
 const {
   projectProcessIsolationStatus,
@@ -270,7 +273,6 @@ let isQuitting = false;
 let mainWindow = null;
 let overlayWindow = null;
 const developerIndexCaches = new Map();
-const generalSessionRenderers = new Set();
 let developerMutationIpcReady = false;
 const verificationRepairChainsByRoot = new Map();
 const verificationRepairChainsByToken = new Map();
@@ -1963,17 +1965,6 @@ async function verificationConfigHash(root) {
   return crypto.createHash('sha256').update(JSON.stringify(configuration)).digest('hex');
 }
 
-function registerGeneralRenderer(event) {
-  const ownerId = event.sender.id;
-  if (generalSessionRenderers.has(ownerId)) return ownerId;
-  generalSessionRenderers.add(ownerId);
-  event.sender.once('destroyed', () => {
-    generalAgent.releaseSession(ownerId);
-    generalSessionRenderers.delete(ownerId);
-  });
-  return ownerId;
-}
-
 const OVERLAY_STATE_PATH = path.join(app.getPath('userData'), 'overlay-state.json');
 const OVERLAY_VISIBILITY_VALUES = new Set(['VISIBLE', 'MINIMIZED', 'HIDDEN']);
 const OVERLAY_TAB_VALUES = new Set(['answer', 'analysis', 'summary', 'action-items', 'search', 'history']);
@@ -2074,10 +2065,22 @@ async function startPackagedBackend() {
   const backendExecutable = process.platform === 'win32'
     ? path.join(process.resourcesPath, 'backend', 'ai-help-agent-backend.exe')
     : path.join(process.resourcesPath, 'backend', 'ai-help-agent-backend');
+  const bundledPlaywrightDirs = [
+    path.join(process.resourcesPath, 'playwright-browsers'),
+    path.join(process.resourcesPath, 'resources', 'playwright-browsers'),
+  ];
+  const resolvedPlaywrightBrowsersPath = bundledPlaywrightDirs.find((dir) => {
+    try {
+      return fs.existsSync(dir) && fs.readdirSync(dir).length > 0;
+    } catch {
+      return false;
+    }
+  });
   backendProcess = spawn(backendExecutable, [], {
     cwd: path.dirname(backendExecutable),
     env: {
       ...process.env,
+      ...(resolvedPlaywrightBrowsersPath ? { PLAYWRIGHT_BROWSERS_PATH: resolvedPlaywrightBrowsersPath } : {}),
       AI_CODING_AUTH_TOKEN: codingAuthToken,
       AI_CODING_MUTATION_HANDSHAKE_SECRET: codingMutationHandshakeSecret,
       AI_CODING_BROWSER_ACCESS: '0',
@@ -2088,7 +2091,7 @@ async function startPackagedBackend() {
   });
   backendProcess.once('exit', (code) => {
     if (code && !isQuitting) {
-      dialog.showErrorBox('AI Assistant backend stopped', `The backend exited before the application was ready (code ${code}).`);
+      dialog.showErrorBox('AI Help Agent backend stopped', `The backend exited before the application was ready (code ${code}).`);
     }
     backendProcess = null;
   });
@@ -2911,7 +2914,7 @@ app.whenReady().then(async () => {
   try {
     await startPackagedBackend();
   } catch (error) {
-    dialog.showErrorBox('AI Assistant backend unavailable', `The Python backend could not start.\n\n${error.message}`);
+    dialog.showErrorBox('AI Help Agent backend unavailable', `The Python backend could not start.\n\n${error.message}`);
     app.quit();
     return;
   }
@@ -6152,82 +6155,24 @@ app.whenReady().then(async () => {
       deleteConfirmed: payload.deleteConfirmed === true,
     });
   });
-  ipcMain.handle('general:session', (event) => {
-    registerGeneralRenderer(event);
-    return generalAgent.getPublicSession(event.sender.id);
+  const isFirstPartyMainFrame = (webContents, details) => Boolean(
+    webContents
+    && mainWindow
+    && webContents.id === mainWindow.webContents.id
+    && details?.isMainFrame === true
+    && isAllowedMainNavigationUrl(details.requestingUrl),
+  );
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    callback(isAllowedCapturePermission(permission, isFirstPartyMainFrame(webContents, details)));
   });
-  ipcMain.handle('general:task-create', (event, input) => { registerGeneralRenderer(event); return generalAgent.createTask(event.sender.id, input || {}); });
-  ipcMain.handle('general:task-get', (event, taskId) => { registerGeneralRenderer(event); return generalAgent.getTask(taskId, event.sender.id); });
-  ipcMain.handle('general:task-start', (event, taskId) => { registerGeneralRenderer(event); return generalAgent.startTask(taskId, event.sender.id); });
-  ipcMain.handle('general:browser-session-create', (event, taskId) => { registerGeneralRenderer(event); return generalAgent.createExecutionBrowserSession(taskId, event.sender.id); });
-  ipcMain.handle('general:browser-operation', (event, taskId, operation, target) => { registerGeneralRenderer(event); return generalAgent.performBrowserOperation(taskId, event.sender.id, operation, target || {}); });
-  ipcMain.handle('general:execution-plan', (event, taskId, input) => { registerGeneralRenderer(event); return generalAgent.planExecutionAction(taskId, event.sender.id, input || {}); });
-  ipcMain.handle('general:execution-get', (event, taskId, actionId) => { registerGeneralRenderer(event); return generalAgent.getExecutionAction(taskId, event.sender.id, actionId); });
-  ipcMain.handle('general:execution-validate', (event, taskId, actionId) => { registerGeneralRenderer(event); return generalAgent.validateExecutionAction(taskId, event.sender.id, actionId); });
-  ipcMain.handle('general:execution-confirmation', (event, taskId, actionId) => { registerGeneralRenderer(event); return generalAgent.requestExecutionConfirmation(taskId, event.sender.id, actionId); });
-  ipcMain.handle('general:execution-confirm', (event, taskId, actionId, confirmationId) => { registerGeneralRenderer(event); return generalAgent.confirmExecutionAction(taskId, event.sender.id, actionId, confirmationId); });
-  ipcMain.handle('general:execution-execute', (event, taskId, actionId) => { registerGeneralRenderer(event); return generalAgent.executeExecutionAction(taskId, event.sender.id, actionId); });
-  ipcMain.handle('general:execution-observe', (event, taskId, actionId) => { registerGeneralRenderer(event); return generalAgent.observeExecutionAction(taskId, event.sender.id, actionId); });
-  ipcMain.handle('general:execution-verify', (event, taskId, actionId, evidence) => { registerGeneralRenderer(event); return generalAgent.verifyExecutionAction(taskId, event.sender.id, actionId, evidence || {}); });
-  ipcMain.handle('general:execution-recover', (event, taskId, actionId, options) => { registerGeneralRenderer(event); return generalAgent.recoverExecutionAction(taskId, event.sender.id, actionId, options || {}); });
-  ipcMain.handle('general:execution-cancel', (event, taskId, actionId, reason) => { registerGeneralRenderer(event); return generalAgent.cancelExecutionAction(taskId, event.sender.id, actionId, reason); });
-  ipcMain.handle('general:task-replan', (event, taskId, input) => { registerGeneralRenderer(event); return generalAgent.replanTask(taskId, event.sender.id, input || {}); });
-  ipcMain.handle('general:task-handoff-developer', (event, taskId) => { registerGeneralRenderer(event); return generalAgent.prepareDeveloperHandoff(taskId, event.sender.id); });
-  ipcMain.handle('general:capabilities', () => generalAgent.getCapabilityCatalog());
-  ipcMain.handle('general:task-stop', (event, taskId) => { registerGeneralRenderer(event); return generalAgent.stopTask(taskId, event.sender.id); });
-  ipcMain.handle('general:task-pause', (event, taskId) => { registerGeneralRenderer(event); return generalAgent.pauseTask(taskId, event.sender.id); });
-  ipcMain.handle('general:task-resume', (event, taskId) => { registerGeneralRenderer(event); return generalAgent.resumeTask(taskId, event.sender.id); });
-  ipcMain.handle('general:task-recover', (event, taskId) => { registerGeneralRenderer(event); return generalAgent.recoverTask(taskId, event.sender.id); });
-  ipcMain.handle('general:observe', (event, taskId, observation) => { registerGeneralRenderer(event); return generalAgent.observe(taskId, event.sender.id, observation || {}); });
-  ipcMain.handle('general:model-response', (event, taskId, input) => { registerGeneralRenderer(event); return generalAgent.recordModelResponse(taskId, event.sender.id, input || {}); });
-  ipcMain.handle('general:prepare-action', (event, taskId, name, args) => { registerGeneralRenderer(event); return generalAgent.prepareAction(taskId, event.sender.id, name, args || {}); });
-  ipcMain.handle('general:begin-action', (event, taskId) => { registerGeneralRenderer(event); return generalAgent.beginAction(taskId, event.sender.id); });
-  ipcMain.handle('general:confirm-action', (event, taskId, confirmationId) => { registerGeneralRenderer(event); return generalAgent.confirmAction(taskId, event.sender.id, confirmationId); });
-  ipcMain.handle('general:complete-action', (event, taskId, result) => { registerGeneralRenderer(event); return generalAgent.completeAction(taskId, event.sender.id, result || {}); });
-  ipcMain.handle('general:verify-action', (event, taskId, evidence) => { registerGeneralRenderer(event); return generalAgent.verifyAction(taskId, event.sender.id, evidence || {}); });
-  ipcMain.handle('general:login-required', (event, taskId, reason) => { registerGeneralRenderer(event); return generalAgent.requestLogin(taskId, event.sender.id, reason); });
-  ipcMain.handle('general:login-status', (event, taskId, status) => { registerGeneralRenderer(event); return generalAgent.completeLogin(taskId, event.sender.id, status); });
-  ipcMain.handle('general:task-complete', (event, taskId, status, evidence) => { registerGeneralRenderer(event); return generalAgent.finishTask(taskId, event.sender.id, status, evidence); });
-  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
-    callback(['media'].includes(permission));
+  session.defaultSession.setPermissionCheckHandler((webContents, permission, _origin, details) => {
+    return isAllowedCapturePermission(permission, isFirstPartyMainFrame(webContents, details));
   });
-  session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
-    return ['media'].includes(permission);
-  });
-  session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
-    if (process.platform !== 'win32') {
-      // Electron does not provide a general system-output loopback stream on
-      // macOS/Linux. Those platforms require a supported virtual audio route.
-      callback({});
-      return;
-    }
-
-    try {
-      const screenSources = await desktopCapturer.getSources({
-        types: ['screen'],
-        thumbnailSize: { width: 1, height: 1 },
-      });
-      const windowSources = screenSources.length > 0
-        ? []
-        : await desktopCapturer.getSources({
-          types: ['window'],
-          thumbnailSize: { width: 1, height: 1 },
-        });
-      const source = screenSources[0] || windowSources[0];
-      if (!source) {
-        callback({});
-        return;
-      }
-
-      // Chromium's Windows loopback captures the selected display/window
-      // output, not the physical microphone. The renderer discards the video
-      // track and records only the loopback audio track.
-      callback({ video: source, audio: 'loopback' });
-    } catch (error) {
-      console.error('[AUDIO] System-audio source setup failed:', error);
-      callback({});
-    }
-  });
+  session.defaultSession.setDisplayMediaRequestHandler(createSystemAudioCaptureHandler({
+    platform: process.platform,
+    systemVersion: process.platform === 'darwin' ? app.getSystemVersion?.() : undefined,
+    getSources: desktopCapturer.getSources.bind(desktopCapturer),
+  }));
 
   try {
     session.defaultSession.webRequest.onHeadersReceived((details, callback) => {

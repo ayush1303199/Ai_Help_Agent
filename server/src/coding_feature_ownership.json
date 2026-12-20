@@ -10,14 +10,6 @@
       "server/src/coding_provider.py",
       "server/src/coding_websocket.py"
     ],
-    "general": [
-      "src/features/general",
-      "electron/generalAgent.cjs",
-      "electron/generalAgentCapabilities.cjs",
-      "electron/generalAgentElectronBrowser.cjs",
-      "electron/generalAgentExecution.cjs",
-      "electron/generalAgentPlanner.cjs"
-    ],
     "meeting": [
       "src/features/meeting",
       "src/audio",

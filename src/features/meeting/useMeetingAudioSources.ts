@@ -10,6 +10,7 @@ import type { MeetingAudioMode } from '../../app/appTypes';
 import { runtimeConfig } from '../../config/runtimeConfig';
 import { classifySttClientError, logSttTrace } from './meetingCaptureLifecycle';
 import { resolveMeetingMicrophoneInventory } from './meetingAudioDeviceState';
+import { systemAudioErrorMessage } from './meetingAudioError';
 
 const {
   voiceHighPassHz: VOICE_HIGH_PASS_HZ,
@@ -17,18 +18,6 @@ const {
   voiceCompressorThresholdDb: VOICE_COMPRESSOR_THRESHOLD_DB,
   voiceCompressorRatio: VOICE_COMPRESSOR_RATIO,
 } = runtimeConfig.audio;
-
-export function systemAudioErrorMessage(error: unknown, action: 'capture' | 'test') {
-  const message = error instanceof Error ? error.message : String(error);
-  const isElectron = typeof navigator !== 'undefined' && /Electron/i.test(navigator.userAgent);
-  if (/not supported/i.test(message)) {
-    if (!isElectron) {
-      return `System audio ${action} needs the Electron desktop app on Windows. Start it with "npm run electron:dev"; the plain Vite browser session cannot provide Windows loopback audio.`;
-    }
-    return `System audio ${action} is not supported by this platform configuration. On Windows, restart the Electron app and select a playback source. On macOS, route meeting audio through a supported virtual device such as BlackHole.`;
-  }
-  return `System audio ${action} failed: ${message}`;
-}
 
 export interface MeetingAudioCapture {
   stream: MediaStream;
@@ -150,14 +139,23 @@ export function useMeetingAudioSources({
 
   const requestSystemAudioStream = async (): Promise<MediaStream> => {
     if (!navigator.mediaDevices?.getDisplayMedia) {
-      throw new Error(/Electron/i.test(navigator.userAgent)
-        ? 'System audio capture is unavailable in this Electron build.'
-        : 'System audio capture requires the Electron desktop app on Windows.');
+      const isElectron = typeof window !== 'undefined' && Boolean(window.electronAPI);
+      throw new Error(isElectron
+        ? 'System audio capture is not supported in this Electron build.'
+        : 'Browser screen-audio capture is not supported.');
     }
     const displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
-    const audioTracks = displayStream.getAudioTracks().filter((track) => track.readyState === 'live');
+    const availableAudioTracks = displayStream.getAudioTracks();
+    const audioTracks = availableAudioTracks.filter((track) => track.readyState === 'live');
     if (audioTracks.length === 0) {
       displayStream.getTracks().forEach((track) => track.stop());
+      const userAgent = navigator.userAgent;
+      if (/Electron/i.test(userAgent) && /Macintosh|Mac OS X/i.test(userAgent) && availableAudioTracks.length > 0) {
+        throw new Error('macOS returned an inactive system-audio track. Allow System Audio Recording in Privacy & Security and restart the app.');
+      }
+      if (/Electron/i.test(userAgent) && /Windows/i.test(userAgent)) {
+        throw new Error('Windows did not provide a live loopback track. Play audio through an active output device and retry.');
+      }
       throw new Error('No system audio source selected. Choose a tab, window, or screen and enable Share audio.');
     }
     displayStream.getVideoTracks().forEach((track) => track.stop());

@@ -10,10 +10,10 @@ export interface AgentProviderOption {
   status?: string;
 }
 
-const storageKey = (agentId: string) => `ai-help-agent-provider-selection:${agentId}`;
+const storageKey = (agentId: 'meeting') => `ai-help-agent-provider-selection:${agentId}`;
 
 export function useAgentProviderSelection(
-  agentId: string,
+  agentId: 'meeting',
   providers: AgentProviderOption[],
   onStorageError?: (message: string) => void,
 ) {

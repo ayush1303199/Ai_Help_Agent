@@ -69,6 +69,7 @@ assert.equal((previewAppSource.match(/onClick=/g) || []).length, 1);
 assert.match(previewAppSource, /disabled/);
 assert.doesNotMatch(fixtureSource, /^\s*(?:import|export\s+\{)/m);
 assert.doesNotMatch(fixtureSource, /\b(?:fetch|WebSocket|localStorage|sessionStorage|window|process)\b/);
+assert.doesNotMatch(fixtureSource, /id:\s*['"](?:assistant|general)['"]/i);
 assert.match(fixtureSource, /Sample provider/);
 assert.match(fixtureSource, /Example only/);
 
@@ -102,6 +103,7 @@ const backendAuth = await readText(path.join(repoRoot, 'server', 'src', 'index.p
 assert.match(backendAuth, /hmac\.compare_digest\(supplied_token, CODING_AUTH_TOKEN\)/);
 const isolationModule = await readText(path.join(repoRoot, 'electron', 'coding-pipeline', 'projectProcessIsolation.cjs'));
 assert.match(isolationModule, /function requireProjectProcessIsolation\(operation,/);
-assert.match(isolationModule, /if \(process\.platform === 'win32' \|\| !status\.available \|\| !status\.verified\)/);
+assert.match(isolationModule, /if \(process\.platform === 'win32' && status\.available && status\.verified\)/);
+assert.match(isolationModule, /if \(!suitable\) \{[\s\S]*?throw executionGateError\(label, 'BLOCKED', 'NOT_ESTABLISHED', reason\)/);
 
 console.log('UI preview static boundary checks passed.');

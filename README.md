@@ -7,12 +7,12 @@ and send grounded questions to a configured AI provider.
 
 The application also supports resume and job-description context, reusable
 candidate profiles, interview domain/background configuration, an always-on-top
-answer overlay, document Q&A, developer workflows, and General Agent
-capabilities.
+answer overlay, document Q&A, and guarded Developer Agent workflows.
 
 ## Features
 
-- **Direct and LangChain modes** for AI chat requests.
+- **Meeting and interview question answering** grounded in transcript and
+  configured context.
 - **Voice-to-text interview flow** with silence detection, transcript cleanup,
   continuation handling, duplicate suppression, and question detection.
 - **Three audio capture modes**:
@@ -37,27 +37,19 @@ capabilities.
   - Visibility, minimize, auto-hide, bounds, and always-on-top preferences.
 - **Runtime provider registry** with provider ordering, enable/disable controls,
   self-tests, and bounded fallback/retry behavior.
-- **Developer Agent and General Agent** workflows with guarded desktop/browser
-  actions and confirmation gates.
+- **Developer Agent** workflows with project-scoped tools, approval gates, and
+  verification.
 
 ## Application Modes
 
-The top-level mode selector keeps assistant, developer, and General Agent state
-separate:
+The top-level mode selector provides separate Meeting and Developer workspaces:
 
 | Mode | Purpose |
 | --- | --- |
-| **Assistant** | Ask questions by text or voice, use interview context, stream answers, and send results to the overlay. |
+| **Meeting** | Ask questions by text or voice, use interview context, transcribe meetings, and send answers to the overlay. |
 | **Developer** | Inspect a user-selected project, search code, understand repository structure, run approved verification scripts, and create guarded change proposals. |
-| **General Agent** | Research or prepare bounded browser/computer tasks through a capability registry, login handoff, confirmation, and verification lifecycle. |
 
-Assistant mode has two request paths:
-
-- **Direct** sends a grounded request through the local provider boundary.
-- **LangChain** uses the LangChain-compatible request path when that mode is
-  selected in the UI.
-
-Developer mode is deliberately scoped to the selected project root. Its
+The Developer workspace is deliberately scoped to the selected project root. Its
 read/search tools include directory listing, file reading, code search, symbol
 search, repository mapping, reference lookup, and bounded context assembly.
 Verification commands are selected from the project's declared scripts and are
@@ -71,14 +63,6 @@ H2 support uses the project's H2 JDBC driver JAR (or `H2_JAR`) and works with
 file-based databases and H2 TCP servers. H2 in-memory databases are scoped to
 the Java application's JVM and cannot be inspected from the separate agent
 process.
-
-General Agent tasks use explicit phases such as planning, researching,
-preparing, waiting for login, waiting for confirmation, executing, verifying,
-recovering, completed, blocked, failed, and cancelled. Read-only research can
-continue without an external-action confirmation. External communication,
-financial actions, account changes, destructive actions, form submission,
-orders, bookings, and payments require a user-controlled handoff or explicit
-confirmation.
 
 ## Architecture
 
@@ -102,7 +86,7 @@ Python FastAPI service
   ├─ PDF extraction
   ├─ audio transcription
   ├─ provider registry and self-tests
-  └─ Direct/General/Developer request handling
+  └─ Meeting request handling
 ```
 
 ## Request and Audio Flow
@@ -129,7 +113,7 @@ microphone/system audio
   -> POST /api/transcribe-audio
   -> transcript cleanup and technical-term normalization
   -> continuation joining and question detection
-  -> complete question sent to the assistant
+  -> complete question sent to the Meeting Assistant
 ```
 
 Partial speech, repeated noise, and transcripts that are not a complete
@@ -263,8 +247,6 @@ Runtime credentials remain outside source control.
 | `AI_MAX_INPUT_CHARS` | `14000` | Maximum compacted model input size. |
 | `AI_MAX_MESSAGE_CHARS` | `1800` | Maximum individual message size. |
 | `AI_MAX_SYSTEM_CHARS` | `13000` | Maximum system-prompt size. |
-| `AI_GENERAL_CONTEXT_CHARS` | `18000` | General Agent context budget. |
-| `AI_GENERAL_MESSAGE_CHARS` | `2200` | General Agent message budget. |
 | `AI_CODING_CONTEXT_BUDGET_TOKENS` | `6000` | Coding Agent application context ceiling. The complete serialized provider request is preflighted using a conservative UTF-8 byte estimate, a 35% safety margin, and the output reservation; a configured provider input limit or declared model context window can lower it. |
 | `AI_CODING_PROVIDER_INPUT_LIMIT_TOKENS` | `0` (unset) | Optional configured provider input limit, used separately from the model context window. |
 | `AI_PROVIDER_CONFIG_PATH` | `~/.ai-help-agent/provider-config.json` | Override the provider metadata path. |
@@ -287,7 +269,7 @@ and packaged launches do not need API URLs or client limits hardcoded in
 | `VITE_MAX_PDF_SIZE_BYTES` | `20971520` | Maximum client-side PDF size. |
 | `VITE_PDF_CONTEXT_BUDGET_RATIO` | `0.65` | Fraction of context budget available to extracted PDF text. |
 | `VITE_PDF_UPLOAD_TIMEOUT_MS` | `20000` | PDF upload timeout. |
-| `VITE_SYSTEM_AUDIO_SILENCE_MS` | `1800` | Silence after speech before an utterance is submitted to STT and the AI assistant. |
+| `VITE_SYSTEM_AUDIO_SILENCE_MS` | `1800` | Silence after speech before an utterance is submitted to STT and the Meeting Assistant. |
 | `VITE_SYSTEM_AUDIO_LEVEL_THRESHOLD` | `2` | System-audio level threshold. |
 | `VITE_AUDIO_CONTINUATION_TIMEOUT_MS` | `3000` | Maximum wait for speech that continues an incomplete or short transcript. |
 | `VITE_AUDIO_CONTINUATION_MAX_CHARS` | `240` | Maximum incomplete transcript length eligible for continuation. |
@@ -342,8 +324,11 @@ npm run web:dev
 ```
 
 This starts a browser-only Vite session. It is useful for UI work, but it does
-not provide Electron's Windows system-audio loopback handler. Use
-`npm run dev` to test internal audio.
+not provide Electron's native system-audio loopback handler. Browser audio
+capture requires a user-selected source in the browser picker. To avoid sharing
+the whole screen, select the Chrome tab playing audio and enable **Share with
+tab audio**. Use `npm run dev` for native system-wide loopback without a share
+picker.
 
 ### Start the Python service directly
 
@@ -375,8 +360,10 @@ Open **Meetings** and choose an audio source:
 
 1. **Microphone** — captures the selected microphone from
    **Context → Audio → Microphone**.
-2. **System / Internal Audio** — captures computer playback through Electron's
-   display-media loopback.
+2. **System / Internal Audio** — in a browser, captures audio from a selected
+   tab/window/screen through the browser's display-media picker. Selecting a
+   tab avoids sharing the whole screen. Electron provides native system-wide
+   loopback without a share picker.
 3. **Microphone + System / Internal Audio** — mixes both sources into one
    recording stream.
 
@@ -399,17 +386,24 @@ dates.
 
 For system audio:
 
-- Run the Electron desktop app, not only the browser renderer.
+- In a browser, select the tab playing audio and enable **Share with tab audio**
+  to avoid sharing the whole screen. Browser security requires a source
+  selection; audio capture without a share picker is not available to websites.
+- For native system-wide loopback, run the Electron desktop app.
 - Make sure the meeting, browser, or other playback source is producing sound.
 - Use **Test Audio** before **Start Listening**.
 - In the capture permission flow, allow audio sharing.
 - On Windows, the app uses the selected display/window playback source and
   records the loopback audio track; the video track is discarded.
-
-On macOS or Linux, system-audio capture depends on the platform and an
-available virtual audio route. A tool such as BlackHole or a comparable
-loopback device may be required. The application does not install or configure
-third-party audio drivers.
+- On macOS 13 or later, the Electron app uses native system-audio loopback.
+  macOS 14.2 or later also requires **System Audio Recording** permission in
+  **System Settings → Privacy & Security**. The packaged app includes the
+  required usage description. When developing from a terminal or IDE, macOS
+  may attribute this permission to that parent app, which must also provide the
+  usage description; otherwise, test with a packaged app.
+- macOS versions before 13 and Linux do not use the native loopback path. A
+  virtual audio input such as BlackHole may be needed on supported older
+  setups; the application does not install or configure third-party drivers.
 
 If a requested system-audio source cannot be opened, the app reports the
 failure instead of silently claiming that system audio is connected.
@@ -492,34 +486,8 @@ Available project operations include:
 
 The Developer Agent rejects path traversal, unsafe command syntax, arbitrary
 shell commands, access outside the selected root, and attempts to expose
-credentials. The agent state and context are isolated from Assistant and
-General Agent modes.
-
-## General Agent
-
-General Agent capability categories include:
-
-- Web research, navigation, extraction, comparison, and summarization.
-- Product, grocery, food, travel, flight, train, bus, hotel, taxi, and price
-  research.
-- Shopping, orders, returns, tracking, commerce, and payment handoff.
-- Email, messaging, social media, comments, notifications, calendar, meetings,
-  reminders, and tasks.
-- Documents, PDF, spreadsheet, forms, and file management.
-- Isolated browser tasks and allow-listed desktop/development applications.
-- Account workflows and authenticated workflows through user-controlled login
-  handoff.
-
-The default capability registry separates provider availability from capability
-definition. The implemented browser provider is an isolated, task-scoped
-Electron browser context that does not import personal cookies. Other provider
-slots explicitly report when they require login, permission, or future
-implementation.
-
-Sensitive values such as passwords, one-time codes, payment card data, tokens,
-cookies, credentials, and API keys are redacted from task observations and
-handoff summaries. The agent stops or waits for the user when a task requires
-login, confirmation, payment entry, or an unsupported capability.
+credentials. The Developer Agent state and context are isolated from the
+Meeting workspace.
 
 ## Persistence and Local Data
 
@@ -552,20 +520,17 @@ The Python service exposes these main endpoints:
 | `DELETE /api/settings/providers/{provider_id}` | Remove a provider. |
 | `POST /api/settings/providers/reorder` | Change provider priority. |
 | `POST /api/settings/providers/self-test` | Test provider connectivity/capabilities. |
-| `POST /api/settings/agent` | Update local agent permission settings. |
 | `POST /api/extract-pdf` | Extract text from a PDF upload. |
 | `POST /api/transcribe-audio` | Transcribe a recorded audio segment. |
-| `GET /api/agent/activity` | Read local agent activity. |
-| `POST /api/agent/open` | Request an allow-listed local action. |
 
 The chat WebSocket endpoint is:
 
 ```text
-ws://localhost:3002/ws
+ws://localhost:3002/meeting
 ```
 
-The renderer sends chat payloads over WebSocket and receives token, done, tool,
-and error events. The service keeps provider diagnostics bounded and does not
+The Meeting renderer sends chat payloads over WebSocket and receives token,
+done, and error events. The service keeps provider diagnostics bounded and does not
 include microphone device IDs in prompts or provider metadata.
 
 ## Important Project Files
@@ -578,9 +543,7 @@ electron/
 src/
   App.tsx                   Shared app shell, provider/context services, navigation, and history
   features/
-    assistant/              Assistant page, conversation UI, controller, and transport
     meeting/                 Meeting page, audio/STT controller, and transport
-    general/                 General page, task controller, and transport
     coding/                  Coding page, workspace, and Developer pipeline controller
   Overlay.tsx               Answer overlay UI
   audio/transcriptUtils.ts  Transcript cleanup and question detection
@@ -594,7 +557,6 @@ server/src/
 
 scripts/
   test-all.mjs              Aggregate regression suite
-  assistant-smoke-test.mjs  Assistant and audio-path assertions
   interview-context-test.mjs
                             Context and microphone selection tests
   configuration-ui-test.mjs
@@ -608,7 +570,8 @@ scripts/
 Run the focused checks:
 
 ```bash
-npm run test:assistant-smoke
+npm run test:meeting-ui
+npm run test:meeting-audio
 npm run test:interview-context
 python scripts/interview-context-backend-test.py
 ```
@@ -679,19 +642,6 @@ exercise the browser-fetch transport and actual broker-to-Developer-Agent
 materialization path with the same isolated workspace and test-only approval
 adapter.
 
-Run the General Agent checks:
-
-```bash
-npm run test:general-agent-runtime
-npm run test:general-agent-context
-npm run test:general-agent-provider-compatibility
-npm run test:general-agent-capability
-npm run test:general-agent-benchmark
-npm run test:general-agent-execution
-npm run test:general-agent-execution-integration
-npm run test:general-agent-electron-browser
-```
-
 Run protocol and provider compatibility checks:
 
 ```bash
@@ -717,9 +667,12 @@ offline test pass:
 
 ```bash
 npm run validate:provider-live-e2e
-npm run validate:general-agent-real
-npm run validate:general-agent-provider-browser
 ```
+
+The provider live check uses the Meeting WebSocket and the authenticated Coding
+WebSocket separately. Set `AI_CODING_AUTH_TOKEN` to the same ephemeral value
+when starting the backend and when running the check; do not store it in source
+control.
 
 The live Electron audio path should be verified manually by testing each
 source mode:
@@ -790,7 +743,8 @@ Confirm that ports 3001 and 3002 are not owned by an unrelated process.
 - Provider diagnostics use bounded metadata and redact sensitive error fields.
 - Microphone device IDs are retained only for local device selection and are
   not sent to the AI provider.
-- Agent desktop actions are allow-listed and require local permission gates.
+- Developer Agent actions are project-scoped and require the existing approval
+  gates.
 - Uploaded documents and chat history are handled locally by the application
   unless their content is included in an AI request.
 - The development service listens on `0.0.0.0` for local Electron coordination;

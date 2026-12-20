@@ -23,7 +23,7 @@ const EXACT_KEYS = new Set([
 function isAllowedAppStateKey(key: string): boolean {
   return EXACT_KEYS.has(key)
     || /^coding-agent-(?:sessions|preferences)-v\d+$/.test(key)
-    || /^ai-help-agent-provider-selection:(?:assistant|general|meeting)$/.test(key)
+    || /^ai-help-agent-provider-selection:meeting$/.test(key)
     || /^screen-reading-[a-z0-9-]+$/.test(key);
 }
 

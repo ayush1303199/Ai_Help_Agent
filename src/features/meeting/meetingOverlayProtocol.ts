@@ -1,5 +1,5 @@
 export interface VersionedMeetingOverlayState {
-  agent?: 'assistant' | 'meeting';
+  agent?: 'meeting';
   meetingActive?: boolean;
   version?: number;
   updatedAt?: number;
@@ -63,12 +63,7 @@ export function shouldAcceptOverlayAgentState(
   current: VersionedMeetingOverlayState,
   incoming: VersionedMeetingOverlayState,
 ) {
-  if (incoming.agent === 'meeting'
-    && incoming.meetingActive === false
-    && current.agent === 'assistant') return false;
-  if (incoming.agent === 'assistant'
-    && current.agent === 'meeting'
-    && current.meetingActive === true) return false;
+  if (incoming.agent !== undefined && incoming.agent !== 'meeting') return false;
   if (incoming.agent === 'meeting' && current.agent === 'meeting'
     && typeof incoming.version === 'number'
     && typeof current.version === 'number'

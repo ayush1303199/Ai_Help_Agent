@@ -6,14 +6,10 @@ interface ChatHistoryModalProps {
   sessions: HistorySession[];
   filteredSessions: HistorySession[];
   search: string;
-  copiedItem: string;
-  hasCurrentMessages: boolean;
   historyRetention: MeetingHistoryRetentionDays;
   onRetentionChange: (retention: MeetingHistoryRetentionDays) => void;
   onSearchChange: (value: string) => void;
   onClose: () => void;
-  onNewChat: () => void;
-  onCopyChat: () => void;
   onDeleteAll: () => void;
   onOpenSession: (session: HistorySession) => void;
   onDeleteSession: (session: HistorySession) => void;
@@ -23,14 +19,10 @@ export function ChatHistoryModal({
   sessions,
   filteredSessions,
   search,
-  copiedItem,
-  hasCurrentMessages,
   historyRetention,
   onRetentionChange,
   onSearchChange,
   onClose,
-  onNewChat,
-  onCopyChat,
   onDeleteAll,
   onOpenSession,
   onDeleteSession,
@@ -64,8 +56,6 @@ export function ChatHistoryModal({
           />
         </div>
         <div className="mb-3 flex flex-wrap gap-2">
-          <button type="button" onClick={onNewChat} className="flex-1 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-medium text-slate-950 hover:bg-emerald-400">New chat</button>
-          <button type="button" onClick={onCopyChat} disabled={!hasCurrentMessages} className="rounded-lg border border-slate-600 px-3 py-2 text-xs text-slate-200 hover:border-emerald-400 disabled:opacity-40">{copiedItem === 'conversation' ? 'Copied' : 'Copy chat'}</button>
           <button type="button" onClick={onDeleteAll} disabled={!sessions.length} className="rounded-lg border border-rose-500/50 px-3 py-2 text-xs text-rose-300 hover:bg-rose-500/10 disabled:opacity-40">Delete all</button>
         </div>
         {sessions.length === 0 ? (

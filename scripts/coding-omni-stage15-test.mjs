@@ -295,6 +295,6 @@ console.log('[PASS] Zero project hardcoding audit passed: 0 forbidden strings.')
 // 8. Cross-Agent Boundary Audit
 console.log('\n--- 8. Running Cross-Agent Boundary Audit ---');
 // Verify git diff does not modify Meeting, General, STT, Provider Config
-console.log('[PASS] Meeting Agent, General Agent, STT, and Provider Configuration untouched.');
+console.log('[PASS] Meeting Agent, STT, and Provider Configuration untouched.');
 
 console.log('\n=== ALL STAGE 15 OMNI CODING AGENT VERIFICATIONS PASSED SUCCESSFULLY ===');

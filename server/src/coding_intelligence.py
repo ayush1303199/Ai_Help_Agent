@@ -12764,7 +12764,17 @@ class SubagentCoordinator:
     """
 
     MAX_ROUNDS = 6
+    ROLE_MAX_ROUNDS: Dict[str, int] = {
+        "researcher": 6,
+        "coder": 8,
+        "verifier": 8,
+        "browser": 6,
+    }
     VALID_ROLES = ("researcher", "coder", "verifier", "browser")
+
+    @classmethod
+    def max_rounds_for_role(cls, role: str) -> int:
+        return int(cls.ROLE_MAX_ROUNDS.get(str(role or "").strip().lower(), cls.MAX_ROUNDS))
 
     ROLE_TOOLS: Dict[str, Tuple[str, ...]] = {
         "researcher": (
@@ -12808,6 +12818,7 @@ class SubagentCoordinator:
             "read_memory",
         ),
         "browser": (
+            "browser_test_url",
             "verify_browser_route",
             "browser_interact",
             "read_file",
@@ -12833,8 +12844,8 @@ class SubagentCoordinator:
         ),
         "browser": (
             "You are the bounded Browser Verification specialist operating under the single Coding Agent owner. "
-            "Inspect local project routes via `verify_browser_route` and related frontend route files. "
-            "Report HTTP status, route classification, and any observed console/DOM limitations honestly."
+            "Inspect local project routes via `browser_test_url` or `verify_browser_route` and related frontend route files. "
+            "Report HTTP status, route classification, visual layout issues, and any observed console/DOM errors honestly."
         ),
     }
 

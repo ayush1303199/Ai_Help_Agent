@@ -1,5 +1,6 @@
 """Provider adapter owned exclusively by the Coding Agent pipeline."""
 
+import copy
 import json
 import logging
 import math
@@ -30,6 +31,47 @@ from backend_config import (
 )
 _CODING_ATTEMPT_TIMEOUT_SECONDS = min(float(MODEL_REQUEST_TIMEOUT_SECONDS), 25.0)
 from coding_intelligence import SecretTransformer
+
+_active_cancel_local = threading.local()
+
+
+class CodingRequestCancelledError(RuntimeError):
+    """Raised when an in-flight coding model request is cancelled by Stop."""
+
+
+def _is_active_request_cancelled() -> bool:
+    ev = getattr(_active_cancel_local, "cancel_event", None)
+    return bool(ev is not None and callable(getattr(ev, "is_set", None)) and ev.is_set())
+
+
+def _raise_if_cancelled() -> None:
+    if _is_active_request_cancelled():
+        raise CodingRequestCancelledError("Coding request cancelled by user.")
+
+
+def _httpx_post_cancellable(url: str, *, headers: Dict[str, str], json_body: Dict[str, Any], timeout: float) -> Any:
+    _raise_if_cancelled()
+    ev = getattr(_active_cancel_local, "cancel_event", None)
+    if ev is None:
+        return httpx.post(url, headers=headers, json=json_body, timeout=timeout)
+    result_box: Dict[str, Any] = {}
+    done_ev = threading.Event()
+
+    def _do_post() -> None:
+        try:
+            result_box["response"] = httpx.post(url, headers=headers, json=json_body, timeout=timeout)
+        except BaseException as exc:
+            result_box["error"] = exc
+        finally:
+            done_ev.set()
+
+    threading.Thread(target=_do_post, daemon=True).start()
+    while not done_ev.wait(timeout=0.05):
+        _raise_if_cancelled()
+    _raise_if_cancelled()
+    if "error" in result_box:
+        raise result_box["error"]
+    return result_box["response"]
 
 
 OPENAI_COMPATIBLE = {
@@ -237,10 +279,70 @@ class CodingProviderQuotaBlocked(RuntimeError):
         }
 
 
-def clear_coding_provider_quota_block(provider_id: str) -> None:
+def _quota_block_key(provider_id: str, model: Optional[str] = None) -> str:
+    pid = str(provider_id or "").strip()
+    mdl = str(model or "").strip().lower()
+    return f"{pid}::{mdl}" if mdl else pid
+
+
+_SAME_PROVIDER_FALLBACK_MODELS: Dict[str, List[str]] = {
+    "groq": [
+        "openai/gpt-oss-20b",
+        "llama-3.3-70b-versatile",
+        "openai/gpt-oss-120b",
+        "qwen/qwen3.8-27b",
+        "llama-3.1-8b-instant",
+        "qwen/qwen3-32b",
+    ],
+    "gemini": [
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-3.6-flash",
+    ],
+}
+
+
+def _expand_same_provider_candidates(candidates: List[Any]) -> List[Any]:
+    expanded: List[Any] = []
+    seen: set[tuple[str, str]] = set()
+    for cand in candidates:
+        pid = str(getattr(cand, "id", "") or "")
+        ptype = str(getattr(cand, "type", "") or "").lower()
+        cur_model = str(getattr(cand, "model", "") or "").strip()
+        if (pid, cur_model.lower()) not in seen:
+            expanded.append(cand)
+            seen.add((pid, cur_model.lower()))
+        fallback_models = _SAME_PROVIDER_FALLBACK_MODELS.get(ptype) or []
+        for fb_model in fallback_models:
+            key = (pid, fb_model.lower())
+            if key in seen:
+                continue
+            clone = copy.copy(cand)
+            clone.model = fb_model
+            expanded.append(clone)
+            seen.add(key)
+    return expanded
+
+
+def clear_coding_provider_quota_block(provider_id: str, model: Optional[str] = None) -> None:
     """Clear a quota block only after an explicit user-confirmed recovery action."""
+    pid = str(provider_id or "").strip()
     with _provider_quota_blocks_lock:
-        _provider_quota_blocks.pop(str(provider_id), None)
+        if model:
+            _provider_quota_blocks.pop(_quota_block_key(pid, model), None)
+        else:
+            prefix = f"{pid}::"
+            for key in [k for k in _provider_quota_blocks if k == pid or k.startswith(prefix)]:
+                _provider_quota_blocks.pop(key, None)
+    with _provider_cooldowns_lock:
+        if model:
+            _provider_cooldowns.pop(_quota_block_key(pid, model), None)
+        else:
+            prefix = f"{pid}::"
+            for key in [k for k in _provider_cooldowns if k == pid or k.startswith(prefix)]:
+                _provider_cooldowns.pop(key, None)
 
 
 class CodingContextTooLargeError(RuntimeError):
@@ -299,10 +401,17 @@ def _hard_floor_fit_payload(
     if len(keep_indices) < len(fitted_msgs):
         fitted_msgs = [fitted_msgs[i] for i in sorted(keep_indices)]
 
-    # Shrink system prompts to core <= 600 chars
-    for m in fitted_msgs:
-        if m.get("role") == "system" and isinstance(m.get("content"), str) and len(m["content"]) > 600:
-            m["content"] = _middle_truncate_text(m["content"], 600)
+    # Collapse multiple system messages into a single compact system prompt
+    sys_parts = [
+        m.get("content", "").strip()
+        for m in fitted_msgs
+        if m.get("role") == "system" and isinstance(m.get("content"), str) and m.get("content", "").strip()
+    ]
+    non_sys = [m for m in fitted_msgs if m.get("role") != "system"]
+    if len(sys_parts) > 1 or (sys_parts and len(sys_parts[0]) > 450):
+        merged_sys = "\n".join(sys_parts)
+        max_sys_chars = 240 if target_tokens <= 2000 else 450
+        fitted_msgs = [{"role": "system", "content": _middle_truncate_text(merged_sys, max_sys_chars)}, *non_sys]
 
     # Iteratively middle-truncate largest string content until payload fits target_tokens
     for _ in range(16):
@@ -310,7 +419,7 @@ def _hard_floor_fit_payload(
         if cur_tok <= target_tokens:
             break
         largest_idx = max(
-            (i for i, m in enumerate(fitted_msgs) if isinstance(m.get("content"), str) and len(m["content"]) > 96),
+            (i for i, m in enumerate(fitted_msgs) if isinstance(m.get("content"), str) and len(m["content"]) > 64),
             key=lambda i: len(fitted_msgs[i]["content"]),
             default=None,
         )
@@ -318,10 +427,35 @@ def _hard_floor_fit_payload(
             break
         cur_len = len(fitted_msgs[largest_idx]["content"])
         ratio = max(0.25, min(0.75, (target_tokens / max(1, cur_tok)) * 0.85))
-        next_len = max(64, int(cur_len * ratio))
+        next_len = max(48, int(cur_len * ratio))
         if next_len >= cur_len:
-            next_len = max(64, cur_len - 128)
+            next_len = max(48, cur_len - 128)
         fitted_msgs[largest_idx]["content"] = _middle_truncate_text(fitted_msgs[largest_idx]["content"], next_len)
+
+    # If still over budget (e.g. tool_calls + tool schemas), shed to single system + latest user and compact tool schemas further
+    if _current_tokens() > target_tokens:
+        sys_msg = next((m for m in fitted_msgs if m.get("role") == "system"), None)
+        usr_msg = next((m for m in reversed(fitted_msgs) if m.get("role") == "user"), None)
+        minimal_msgs: List[Dict[str, Any]] = []
+        if sys_msg:
+            minimal_msgs.append({"role": "system", "content": _middle_truncate_text(str(sys_msg.get("content") or ""), 200)})
+        if usr_msg:
+            minimal_msgs.append({"role": "user", "content": _middle_truncate_text(str(usr_msg.get("content") or ""), 300)})
+        fitted_msgs = minimal_msgs or fitted_msgs[-1:]
+    if _current_tokens() > target_tokens and fitted_tools:
+        stub_tools: List[Dict[str, Any]] = []
+        for t in fitted_tools:
+            fn = t.get("function") if isinstance(t, dict) else None
+            if isinstance(fn, dict) and fn.get("name"):
+                stub_tools.append({
+                    "type": "function",
+                    "function": {
+                        "name": fn["name"],
+                        "description": "",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                })
+        fitted_tools = stub_tools or None
     return fitted_msgs, fitted_tools
 
 
@@ -333,11 +467,17 @@ def _estimate_tokens(serialized_bytes: int) -> int:
     return math.ceil(max(0, serialized_bytes) / max(1, CODING_CONTEXT_BYTES_PER_TOKEN))
 
 
+_HIGH_CONTEXT_PROVIDER_TYPES = {
+    "gemini", "openai", "anthropic", "deepseek", "openrouter", "mistral", "xai",
+}
+
+
 def _context_window_tokens(provider: Any) -> Optional[int]:
-    declared = provider_model_context_window_tokens(
-        str(getattr(provider, "type", "") or ""),
-        str(getattr(provider, "model", "") or ""),
-    )
+    ptype = str(getattr(provider, "type", "") or "").lower()
+    pmodel = str(getattr(provider, "model", "") or "")
+    declared = provider_model_context_window_tokens(ptype, pmodel)
+    if declared is None and ptype in _HIGH_CONTEXT_PROVIDER_TYPES:
+        declared = 128000
     runtime_value = getattr(provider, "context_window_tokens", None)
     if isinstance(runtime_value, int) and not isinstance(runtime_value, bool) and runtime_value > 0:
         declared = min(declared, runtime_value) if declared else runtime_value
@@ -1481,12 +1621,13 @@ def _request_provider_completion(
     require_tool_call: bool,
     context_metrics: Optional[Dict[str, Any]] = None,
     on_token: Optional[Callable[[str], None]] = None,
+    on_thought: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     provider_type = str(provider.type or "").lower()
     if provider_type == "cohere" and tools:
         raise RuntimeError("The configured Cohere model cannot run Coding Agent read tools.")
     if provider_type == "anthropic":
-        result = _anthropic_request(provider, api_key, messages, tools, require_tool_call, context_metrics, on_token=on_token)
+        result = _anthropic_request(provider, api_key, messages, tools, require_tool_call, context_metrics, on_token=on_token, on_thought=on_thought)
         if not tools and _is_empty_provider_response(result):
             if context_metrics is not None:
                 context_metrics["emptyResponseRetryCount"] = 1
@@ -1498,10 +1639,11 @@ def _request_provider_completion(
                 require_tool_call,
                 context_metrics,
                 on_token=on_token,
+                on_thought=on_thought,
             )
         return result
     if provider_type == "gemini" and not provider.base_url.rstrip("/").endswith("/openai"):
-        result = _gemini_request(provider, api_key, messages, tools, require_tool_call, context_metrics, on_token=on_token)
+        result = _gemini_request(provider, api_key, messages, tools, require_tool_call, context_metrics, on_token=on_token, on_thought=on_thought)
         if not tools and _is_empty_provider_response(result):
             if context_metrics is not None:
                 context_metrics["emptyResponseRetryCount"] = 1
@@ -1513,6 +1655,7 @@ def _request_provider_completion(
                 require_tool_call,
                 context_metrics,
                 on_token=on_token,
+                on_thought=on_thought,
             )
         return result
     if provider_type not in OPENAI_COMPATIBLE and provider_type != "gemini":
@@ -1523,7 +1666,11 @@ def _request_provider_completion(
         "messages": _openai_messages(messages),
         "tools": tools or None,
         "temperature": 0.2,
-        "max_tokens": CODING_MAX_COMPLETION_TOKENS,
+        "max_tokens": (
+            min(CODING_MAX_COMPLETION_TOKENS, 450)
+            if (tools and "qwen3.8-27b" in str(provider.model or "").lower())
+            else CODING_MAX_COMPLETION_TOKENS
+        ),
     }
     if tools:
         request["tool_choice"] = "required" if require_tool_call else "auto"
@@ -1533,6 +1680,7 @@ def _request_provider_completion(
         api_key=api_key,
         base_url=provider.base_url or None,
         timeout=_CODING_ATTEMPT_TIMEOUT_SECONDS,
+        max_retries=0,
     )
     if on_token is not None:
         streamed_parts: List[str] = []
@@ -1542,12 +1690,19 @@ def _request_provider_completion(
             _record_provider_dispatch(context_metrics)
             stream_resp = client.chat.completions.create(**{**request, "stream": True})
             for chunk in stream_resp:
+                _raise_if_cancelled()
                 choices = getattr(chunk, "choices", None) or []
                 if not choices:
                     continue
                 delta = getattr(choices[0], "delta", None)
                 if delta is None:
                     continue
+                delta_thought = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+                if isinstance(delta_thought, str) and delta_thought and on_thought is not None:
+                    try:
+                        on_thought(delta_thought)
+                    except Exception:
+                        pass
                 delta_text = getattr(delta, "content", None)
                 if isinstance(delta_text, str) and delta_text:
                     streamed_parts.append(delta_text)
@@ -1591,9 +1746,23 @@ def _request_provider_completion(
                     return _normalize({"role": "assistant", "content": joined, "tool_calls": ordered_calls})
             if joined.strip():
                 return _normalize({"role": "assistant", "content": joined})
-        except Exception:
+        except CodingRequestCancelledError:
+            raise
+        except Exception as stream_err:
             if emitted_any and streamed_parts and not tool_calls_by_index:
                 return _normalize({"role": "assistant", "content": "".join(streamed_parts)})
+            stream_err_lower = str(stream_err).lower()
+            if (
+                not emitted_any
+                and (
+                    "429" in stream_err_lower
+                    or "404" in stream_err_lower
+                    or "401" in stream_err_lower
+                    or "403" in stream_err_lower
+                    or _is_context_size_error(stream_err)
+                )
+            ):
+                raise
     json_text_retry = False
     try:
         _record_provider_dispatch(context_metrics)
@@ -1913,6 +2082,7 @@ def _anthropic_request(
     require_tool_call: bool = False,
     context_metrics: Optional[Dict[str, Any]] = None,
     on_token: Optional[Callable[[str], None]] = None,
+    on_thought: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     system_parts = []
     converted = []
@@ -2000,8 +2170,12 @@ def _anthropic_request(
                 json={**body, "stream": True},
                 timeout=_CODING_ATTEMPT_TIMEOUT_SECONDS,
             ) as stream_res:
+                if isinstance(getattr(stream_res, "status_code", None), int) and stream_res.status_code >= 400:
+                    err_body = stream_res.read().decode("utf-8", "replace")
+                    print(f"[GEMINI_SSE_HTTP_ERR] model={provider.model} status={stream_res.status_code} body={err_body[:800]}", flush=True)
                 stream_res.raise_for_status()
                 for line in stream_res.iter_lines():
+                    _raise_if_cancelled()
                     if not line or not line.startswith("data:"):
                         continue
                     raw_data = line[5:].strip()
@@ -2013,7 +2187,13 @@ def _anthropic_request(
                         continue
                     if evt.get("type") == "content_block_delta":
                         delta_obj = evt.get("delta") or {}
-                        if delta_obj.get("type") == "text_delta" and isinstance(delta_obj.get("text"), str) and delta_obj["text"]:
+                        if delta_obj.get("type") == "thinking_delta" and isinstance(delta_obj.get("thinking"), str) and delta_obj["thinking"]:
+                            if on_thought is not None:
+                                try:
+                                    on_thought(delta_obj["thinking"])
+                                except Exception:
+                                    pass
+                        elif delta_obj.get("type") == "text_delta" and isinstance(delta_obj.get("text"), str) and delta_obj["text"]:
                             stream_parts.append(delta_obj["text"])
                             emitted_any = True
                             try:
@@ -2022,15 +2202,27 @@ def _anthropic_request(
                                 pass
             if stream_parts:
                 return {"role": "assistant", "content": "".join(stream_parts)}
+        except CodingRequestCancelledError:
+            raise
         except Exception:
             if emitted_any and stream_parts:
                 return {"role": "assistant", "content": "".join(stream_parts)}
-    response = httpx.post(
+    response = _httpx_post_cancellable(
         f"{provider.base_url.rstrip('/')}/messages",
         headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-        json=body,
+        json_body=body,
         timeout=_CODING_ATTEMPT_TIMEOUT_SECONDS,
     )
+    if isinstance(getattr(response, "status_code", None), int) and response.status_code == 400 and "thinkingConfig" in (body.get("generationConfig") or {}):
+        body["generationConfig"].pop("thinkingConfig", None)
+        response = _httpx_post_cancellable(
+            f"{provider.base_url.rstrip('/')}/models/{provider.model}:generateContent",
+            headers={"x-goog-api-key": api_key, "content-type": "application/json"},
+            json_body=body,
+            timeout=_CODING_ATTEMPT_TIMEOUT_SECONDS,
+        )
+    if isinstance(getattr(response, "status_code", None), int) and response.status_code >= 400:
+        print(f"[GEMINI_POST_HTTP_ERR] model={provider.model} status={response.status_code} body={response.text[:800]}", flush=True)
     response.raise_for_status()
     payload = response.json()
     text_parts = []
@@ -2053,6 +2245,8 @@ def _gemini_request(
     require_tool_call: bool = False,
     context_metrics: Optional[Dict[str, Any]] = None,
     on_token: Optional[Callable[[str], None]] = None,
+    on_thought: Optional[Callable[[str], None]] = None,
+    _allow_thinking_cfg: bool = True,
 ) -> Dict[str, Any]:
     system = []
     contents = []
@@ -2108,6 +2302,8 @@ def _gemini_request(
                 thought_signature = call.get("thought_signature") or call.get("thoughtSignature")
                 if isinstance(thought_signature, str) and thought_signature:
                     function_part["thoughtSignature"] = thought_signature
+                elif "gemini-3" in str(getattr(provider, "model", "") or "").lower():
+                    function_part["thoughtSignature"] = "skip_thought_signature_validator"
                 append("model", function_part)
         elif role == "tool":
             call_id = str(item.get("tool_call_id") or "")
@@ -2119,12 +2315,20 @@ def _gemini_request(
             if not isinstance(result, dict):
                 result = {"value": result}
             append("user", {"functionResponse": {"name": name, "response": result}})
+    model_lower = str(getattr(provider, "model", "") or "").lower()
+    supports_thinking_cfg = any(tok in model_lower for tok in ("gemini-2.5", "gemini-3"))
+    gen_cfg: Dict[str, Any] = {
+        "maxOutputTokens": CODING_MAX_COMPLETION_TOKENS,
+        "temperature": 0.2,
+    }
+    if supports_thinking_cfg and _allow_thinking_cfg:
+        gen_cfg["thinkingConfig"] = {
+            "includeThoughts": True,
+            "thinkingBudget": 1024,
+        }
     body: Dict[str, Any] = {
         "contents": contents,
-        "generationConfig": {
-            "maxOutputTokens": CODING_MAX_COMPLETION_TOKENS,
-            "temperature": 0.2,
-        },
+        "generationConfig": gen_cfg,
     }
     system_text = "\n\n".join(part for part in system if part)
     if system_text:
@@ -2135,11 +2339,16 @@ def _gemini_request(
                 return [sanitize_schema(item) for item in schema]
             if not isinstance(schema, dict):
                 return schema
-            return {
-                key: sanitize_schema(value)
-                for key, value in schema.items()
-                if key not in {"additionalProperties", "$schema"}
-            }
+            cleaned: Dict[str, Any] = {}
+            for key, value in schema.items():
+                if key in {"additionalProperties", "$schema"}:
+                    continue
+                if key == "type" and isinstance(value, list):
+                    non_null = [str(v) for v in value if str(v).lower() != "null"]
+                    cleaned[key] = non_null[0] if non_null else "string"
+                else:
+                    cleaned[key] = sanitize_schema(value)
+            return cleaned
 
         body["tools"] = [{
             "functionDeclarations": [{
@@ -2168,8 +2377,12 @@ def _gemini_request(
                 json=body,
                 timeout=_CODING_ATTEMPT_TIMEOUT_SECONDS,
             ) as stream_res:
+                if isinstance(getattr(stream_res, "status_code", None), int) and stream_res.status_code >= 400:
+                    err_body = stream_res.read().decode("utf-8", "replace")
+                    print(f"[GEMINI_SSE_HTTP_ERR] model={provider.model} status={stream_res.status_code} body={err_body[:800]}", flush=True)
                 stream_res.raise_for_status()
                 for line in stream_res.iter_lines():
+                    _raise_if_cancelled()
                     if not line or not line.startswith("data:"):
                         continue
                     raw_data = line[5:].strip()
@@ -2182,7 +2395,13 @@ def _gemini_request(
                     parts = (chunk_payload.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
                     for idx_p, part in enumerate(parts):
                         txt = part.get("text")
-                        if isinstance(txt, str) and txt:
+                        if part.get("thought") is True and isinstance(txt, str) and txt:
+                            if on_thought is not None:
+                                try:
+                                    on_thought(txt)
+                                except Exception:
+                                    pass
+                        elif isinstance(txt, str) and txt:
                             stream_parts.append(txt)
                             emitted_any = True
                             try:
@@ -2191,34 +2410,73 @@ def _gemini_request(
                                 pass
                         fn = part.get("functionCall") or {}
                         if fn.get("name"):
-                            stream_tool_calls.append({
+                            tc_item: Dict[str, Any] = {
                                 "id": str(fn.get("id") or f"coding-gemini-{len(stream_tool_calls) + idx_p + 1}"),
                                 "type": "function",
                                 "function": {
                                     "name": str(fn["name"]),
                                     "arguments": json.dumps(fn.get("args") or {}),
                                 },
-                            })
+                            }
+                            thought_sig = part.get("thoughtSignature") or part.get("thought_signature")
+                            if isinstance(thought_sig, str) and thought_sig:
+                                tc_item["thought_signature"] = thought_sig
+                            stream_tool_calls.append(tc_item)
             if stream_tool_calls:
                 return {"role": "assistant", "content": "".join(stream_parts), "tool_calls": stream_tool_calls}
             if stream_parts:
                 return {"role": "assistant", "content": "".join(stream_parts)}
+        except httpx.HTTPStatusError as stream_http_exc:
+            if emitted_any and stream_parts and not stream_tool_calls:
+                return {"role": "assistant", "content": "".join(stream_parts)}
+            if stream_http_exc.response is not None and stream_http_exc.response.status_code == 400 and "thinkingConfig" in (body.get("generationConfig") or {}):
+                return _gemini_request(
+                    provider,
+                    api_key,
+                    messages,
+                    tools,
+                    require_tool_call=require_tool_call,
+                    context_metrics=context_metrics,
+                    on_token=on_token,
+                    on_thought=on_thought,
+                    _allow_thinking_cfg=False,
+                )
+            if stream_http_exc.response is not None and stream_http_exc.response.status_code in (400, 401, 403, 404, 429):
+                raise
+        except CodingRequestCancelledError:
+            raise
         except Exception:
             if emitted_any and stream_parts and not stream_tool_calls:
                 return {"role": "assistant", "content": "".join(stream_parts)}
-    response = httpx.post(
+    response = _httpx_post_cancellable(
         f"{provider.base_url.rstrip('/')}/models/{provider.model}:generateContent",
         headers={"x-goog-api-key": api_key, "content-type": "application/json"},
-        json=body,
+        json_body=body,
         timeout=_CODING_ATTEMPT_TIMEOUT_SECONDS,
     )
+    if isinstance(getattr(response, "status_code", None), int) and response.status_code == 400 and "thinkingConfig" in (body.get("generationConfig") or {}):
+        body["generationConfig"].pop("thinkingConfig", None)
+        response = _httpx_post_cancellable(
+            f"{provider.base_url.rstrip('/')}/models/{provider.model}:generateContent",
+            headers={"x-goog-api-key": api_key, "content-type": "application/json"},
+            json_body=body,
+            timeout=_CODING_ATTEMPT_TIMEOUT_SECONDS,
+        )
+    if isinstance(getattr(response, "status_code", None), int) and response.status_code >= 400:
+        print(f"[GEMINI_POST_HTTP_ERR] model={provider.model} status={response.status_code} body={response.text[:800]}", flush=True)
     response.raise_for_status()
     payload = response.json()
     text_parts = []
     tool_calls = []
     parts = (payload.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
     for index, part in enumerate(parts):
-        if part.get("text"):
+        if part.get("thought") is True and part.get("text"):
+            if on_thought is not None:
+                try:
+                    on_thought(str(part["text"]))
+                except Exception:
+                    pass
+        elif part.get("text"):
             text_parts.append(str(part["text"]))
         function = part.get("functionCall") or {}
         if function.get("name"):
@@ -2245,6 +2503,9 @@ def complete_coding_model(
     session_id: Optional[str] = None,
     execution_context: Optional[Dict[str, Any]] = None,
     on_token: Optional[Callable[[str], None]] = None,
+    on_thought: Optional[Callable[[str], None]] = None,
+    on_status: Optional[Callable[[str], None]] = None,
+    cancel_event: Optional[Any] = None,
 ) -> tuple[Dict[str, Any], Any]:
     """Run Coding-only provider selection and response adaptation."""
     if isinstance(execution_context, dict) and execution_context.get("mode") == "BENCHMARK":
@@ -2256,30 +2517,66 @@ def complete_coding_model(
             "Benchmark live inference is BLOCKED: Python provider dispatch lacks an "
             "authenticated IPC / verification boundary (Stage 1 not established)."
         )
-    candidates = _candidates(registry, provider_id)
+    candidates = _expand_same_provider_candidates(_candidates(registry, provider_id))
     if not candidates:
         raise RuntimeError("No provider is configured for the Coding Agent.")
     errors = []
     last_provider_error = None
     last_provider_id = None
     context_failure = None
+    context_failed_provider_ids: set[str] = set()
     failover_reason: Optional[str] = None
+    best_tpm_retry: Optional[tuple[float, Any]] = None
     now_mono = time.monotonic()
     non_cooled = []
     cooled = []
     for cand in candidates:
         cid = str(getattr(cand, "id", "") or "")
+        cmodel = str(getattr(cand, "model", "") or "")
+        ckey = _quota_block_key(cid, cmodel)
         with _provider_cooldowns_lock:
-            exp = _provider_cooldowns.get(cid, 0.0)
+            exp = max(_provider_cooldowns.get(ckey, 0.0), _provider_cooldowns.get(cid, 0.0))
         if exp > now_mono:
             cooled.append(cand)
         else:
             non_cooled.append(cand)
     ordered_candidates = [*non_cooled, *cooled] if non_cooled else candidates
+    escalate_from_lite = bool(isinstance(execution_context, dict) and execution_context.get("escalateFromLite"))
+    if escalate_from_lite and len(ordered_candidates) > 1:
+        def _is_lite_model(cand: Any) -> bool:
+            m_name = str(getattr(cand, "model", "") or "").lower()
+            return "flash-lite" in m_name or m_name.endswith("-lite")
+
+        if _is_lite_model(ordered_candidates[0]):
+            preferred_non_lite = []
+            remaining_cands = []
+            for cand in ordered_candidates:
+                cid = str(getattr(cand, "id", "") or "")
+                cmodel = str(getattr(cand, "model", "") or "")
+                bkey = _quota_block_key(cid, cmodel)
+                with _provider_quota_blocks_lock:
+                    is_q_blocked = bool(_provider_quota_blocks.get(bkey) or _provider_quota_blocks.get(cid))
+                with _provider_cooldowns_lock:
+                    is_cooled = max(_provider_cooldowns.get(bkey, 0.0), _provider_cooldowns.get(cid, 0.0)) > now_mono
+                if not _is_lite_model(cand) and not is_q_blocked and not is_cooled:
+                    preferred_non_lite.append(cand)
+                else:
+                    remaining_cands.append(cand)
+            if preferred_non_lite:
+                ordered_candidates = [*preferred_non_lite, *remaining_cands]
     for provider in ordered_candidates:
+        if cancel_event is not None and cancel_event.is_set():
+            raise CodingRequestCancelledError("Coding request cancelled by user.")
         provider_id = str(getattr(provider, "id", "") or "")
+        if provider_id in context_failed_provider_ids:
+            continue
+        provider_model = str(getattr(provider, "model", "") or "")
+        block_key = _quota_block_key(provider_id, provider_model)
         with _provider_quota_blocks_lock:
-            blocked_classification = _provider_quota_blocks.get(provider_id)
+            blocked_classification = (
+                _provider_quota_blocks.get(block_key)
+                or _provider_quota_blocks.get(provider_id)
+            )
         if blocked_classification and len(ordered_candidates) > 1:
             failover_reason = failover_reason or "quota exhausted (429)"
             last_provider_error = CodingProviderQuotaBlocked(
@@ -2366,7 +2663,7 @@ def complete_coding_model(
                     context_failure = error
                     retry_reason = "preflight_budget"
                     continue
-                target_fit_tokens = max(512, int(metrics["contextBudgetTokens"]) - 128)
+                target_fit_tokens = max(512, int(metrics["contextBudgetTokens"]) - 256)
                 compiled_messages, compiled_tools = _hard_floor_fit_payload(
                     compiled_messages,
                     compiled_tools,
@@ -2379,15 +2676,20 @@ def complete_coding_model(
                     with _last_failover_notes_lock:
                         _last_failover_notes[request_id] = "Compacted context to fit model window"
             try:
-                message = _request_provider_completion(
-                    provider,
-                    api_key,
-                    compiled_messages,
-                    compiled_tools,
-                    require_tool_call,
-                    metrics,
-                    on_token=on_token,
-                )
+                _active_cancel_local.cancel_event = cancel_event
+                try:
+                    message = _request_provider_completion(
+                        provider,
+                        api_key,
+                        compiled_messages,
+                        compiled_tools,
+                        require_tool_call,
+                        metrics,
+                        on_token=on_token,
+                        on_thought=on_thought,
+                    )
+                finally:
+                    _active_cancel_local.cancel_event = None
                 message = normalize_model_output(
                     message,
                     provider=provider_type,
@@ -2398,12 +2700,15 @@ def complete_coding_model(
                 if failover_reason and request_id:
                     with _last_failover_notes_lock:
                         _last_failover_notes[request_id] = (
-                            f"Switched provider to {provider_type} ({provider.model}) after {failover_reason}"
+                            f"Switched model to {provider.model} ({provider_type}) after {failover_reason}"
                         )
                 return message, provider
             except CodingContextTooLargeError as error:
                 if compaction_stage == 6 and int(metrics.get("contextBudgetTokens") or 0) >= 256:
-                    target_fit_tokens = max(128, int(metrics["contextBudgetTokens"]) - 128)
+                    prev_bytes = metrics.get("previousProviderPayloadBytes")
+                    target_fit_tokens = max(256, int(metrics["contextBudgetTokens"]) - 256)
+                    if isinstance(prev_bytes, int) and prev_bytes > 0:
+                        target_fit_tokens = min(target_fit_tokens, max(384, int(_estimate_tokens(prev_bytes) * 0.45)))
                     fit_msgs, fit_tools = _hard_floor_fit_payload(compiled_messages, compiled_tools, target_fit_tokens)
                     metrics["previousProviderPayloadBytes"] = None
                     try:
@@ -2415,6 +2720,7 @@ def complete_coding_model(
                             require_tool_call,
                             metrics,
                             on_token=on_token,
+                            on_thought=on_thought,
                         )
                         return normalize_model_output(
                             message,
@@ -2430,6 +2736,8 @@ def complete_coding_model(
                 retry_reason = "complete_payload_preflight"
                 continue
             except Exception as error:
+                if isinstance(error, CodingRequestCancelledError) or (cancel_event is not None and cancel_event.is_set()):
+                    raise CodingRequestCancelledError("Coding request cancelled by user.") from error
                 if _is_context_size_error(error):
                     metrics["providerFailureClassification"] = "CONTEXT_TOO_LARGE"
                     context_failure = CodingContextTooLargeError(dict(metrics))
@@ -2499,18 +2807,61 @@ def complete_coding_model(
                     or "timeout" in err_lower
                     or "timed out" in err_lower
                 )
+                is_model_missing = (
+                    "model_not_found" in err_lower
+                    or "does not exist or you do not have access" in err_lower
+                    or ("404" in err_lower and "model" in err_lower)
+                    or (provider_type == "gemini" and "404" in err_lower)
+                )
+                is_daily_quota = (
+                    "tokens per day" in err_lower
+                    or "tpd" in err_lower
+                    or "requests per day" in err_lower
+                    or "per_day" in err_lower
+                    or "free_tier_requests" in err_lower
+                    or "billing" in err_lower
+                )
+                is_transient_rpm_or_tpm = (
+                    ("429" in err_lower or (classification and classification.get("category") in ("RATE_LIMITED", "PROVIDER_QUOTA_EXHAUSTED")))
+                    and not is_daily_quota
+                )
                 if (
                     classification
-                    and classification.get("category") == "PROVIDER_QUOTA_EXHAUSTED"
+                    and (
+                        classification.get("category") == "PROVIDER_QUOTA_EXHAUSTED"
+                        or is_daily_quota
+                    )
                     and provider_id
+                    and not is_transient_rpm_or_tpm
                 ):
                     with _provider_quota_blocks_lock:
-                        _provider_quota_blocks[provider_id] = dict(classification)
-                if is_transient_failover and provider_id:
+                        _provider_quota_blocks[block_key] = dict(classification)
+                if (is_transient_failover or is_model_missing) and provider_id:
+                    is_tpm_limit = (
+                        "tokens per minute" in err_lower
+                        or "tpm" in err_lower
+                        or "itpm" in err_lower
+                        or is_transient_rpm_or_tpm
+                    ) and not is_daily_quota
+                    cooldown_secs = 3600.0 if (is_model_missing or is_daily_quota) else 60.0
+                    if is_tpm_limit:
+                        retry_hdr = classification.get("retryAfterSeconds") if isinstance(classification, dict) else None
+                        m_wait = re.search(r"retry in\s+([\d.]+)\s*(ms|s)", err_lower)
+                        wait_s = 6.0
+                        if retry_hdr is not None:
+                            wait_s = float(retry_hdr)
+                        elif m_wait:
+                            val = float(m_wait.group(1))
+                            wait_s = (val / 1000.0) if m_wait.group(2) == "ms" else val
+                        wait_s = max(2.0, min(20.0, wait_s))
+                        cooldown_secs = wait_s
+                        if best_tpm_retry is None or wait_s < best_tpm_retry[0]:
+                            best_tpm_retry = (wait_s, provider)
                     with _provider_cooldowns_lock:
-                        _provider_cooldowns[provider_id] = time.monotonic() + 60.0
+                        _provider_cooldowns[block_key] = time.monotonic() + cooldown_secs
                     failover_reason = (
-                        "rate limit (429)" if "429" in err_lower or (classification and classification.get("category") == "PROVIDER_QUOTA_EXHAUSTED")
+                        "model unavailable (404)" if is_model_missing
+                        else "rate limit (429)" if "429" in err_lower or (classification and classification.get("category") == "PROVIDER_QUOTA_EXHAUSTED")
                         else "gateway error (502/503)" if ("502" in err_lower or "503" in err_lower)
                         else "timeout (25s)"
                     )
@@ -2519,15 +2870,69 @@ def complete_coding_model(
                             _last_failover_notes[request_id] = (
                                 f"Model busy ({failover_reason}), retrying on next provider..."
                             )
+                    if on_status is not None:
+                        try:
+                            if is_tpm_limit:
+                                on_status(f"Rate limit (429) — retrying in {int(round(cooldown_secs))}s / switching model")
+                            else:
+                                on_status(f"{failover_reason.capitalize()} — switching to fallback model")
+                        except Exception:
+                            pass
                 last_provider_error = error
                 last_provider_id = provider_id
                 errors.append(f"{provider.type}: {str(error)[:240]}")
                 if is_transient_failover:
+                    context_failure = None
                     break
                 context_failure = None
                 break
+        if context_failure is not None and provider_id:
+            context_failed_provider_ids.add(provider_id)
     if context_failure:
         raise context_failure
+    if best_tpm_retry is not None:
+        wait_s, tpm_provider = best_tpm_retry
+        tpm_candidates = [tpm_provider] + [
+            c for c in ordered_candidates
+            if str(getattr(c, "model", "") or "").lower() != str(getattr(tpm_provider, "model", "") or "").lower()
+            and not _provider_quota_blocks.get(_quota_block_key(str(getattr(c, "id", "") or ""), str(getattr(c, "model", "") or "")))
+        ]
+        for tpm_attempt, cand_tpm in enumerate(tpm_candidates[:2]):
+            sleep_for = min(20.0, max(2.0, wait_s if tpm_attempt == 0 else wait_s * 2.0))
+            if request_id:
+                with _last_failover_notes_lock:
+                    _last_failover_notes[request_id] = (
+                        f"Rate limit (TPM) reached; waiting {int(math.ceil(sleep_for))}s and retrying {cand_tpm.model}..."
+                    )
+            time.sleep(sleep_for)
+            tpm_pid = str(getattr(cand_tpm, "id", "") or "")
+            tpm_key = _quota_block_key(tpm_pid, str(getattr(cand_tpm, "model", "") or ""))
+            with _provider_cooldowns_lock:
+                _provider_cooldowns.pop(tpm_key, None)
+            try:
+                tpm_api_key = resolve_api_key(config_path, tpm_pid)
+                if tpm_api_key:
+                    retry_msgs, retry_tools, retry_metrics = compile_coding_context(
+                        messages, tools, cand_tpm, strict=True, compaction_pass=6,
+                    )
+                    retry_msgs, retry_tools = _hard_floor_fit_payload(
+                        retry_msgs, retry_tools, min(2400, max(512, int(retry_metrics["contextBudgetTokens"]) - 256))
+                    )
+                    retry_msg = _request_provider_completion(
+                        cand_tpm, tpm_api_key, retry_msgs, retry_tools, require_tool_call, retry_metrics, on_token=on_token
+                    )
+                    return normalize_model_output(
+                        retry_msg,
+                        provider=str(cand_tpm.type or "").lower(),
+                        model=cand_tpm.model,
+                        request_id=request_id,
+                        session_id=session_id,
+                    ), cand_tpm
+            except Exception as tpm_err:
+                last_provider_error = tpm_err
+                errors.append(f"{cand_tpm.type} (TPM retry): {str(tpm_err)[:200]}")
+                if "429" not in str(tpm_err).lower():
+                    break
     failure_message = "Coding Agent provider request failed. " + " | ".join(errors)
     if last_provider_error is not None:
         raise CodingProviderRequestError(

@@ -122,6 +122,7 @@ export interface CodingTransportResult {
   fallback?: boolean;
   verificationAttempt?: { attemptNumber: number; maxAttempts: number; label: string } | null;
   changedFiles?: Array<{ path: string; additions: number; deletions: number }>;
+  durationMs?: number;
 }
 
 export interface CodingProviderRecovery {
@@ -272,6 +273,22 @@ export interface BrowserSubagentStatusEvent {
   label: string;
   url?: string;
   origin?: string;
+  stepDetail?: string;
+  subSteps?: string[];
+}
+
+export interface WaitStatusEvent {
+  type: 'wait_status';
+  requestId?: string;
+  label: string;
+  startedAt: number;
+}
+
+export interface ThoughtStreamEvent {
+  type: 'thought';
+  requestId?: string;
+  delta: string;
+  durationMs?: number;
 }
 
 export interface BrowserSubagentFrameEvent {
@@ -284,6 +301,20 @@ export interface BrowserSubagentFrameEvent {
   viewport: { width: number; height: number };
   cursor: { x: number; y: number; label?: string } | null;
   loadError: string | null;
+}
+
+export interface ChecklistStepItem {
+  id: string;
+  title: string;
+  workerLabel?: string;
+  status: 'pending' | 'running' | 'done' | 'failed' | 'skipped';
+  elapsedMs?: number;
+}
+
+export interface ChecklistUpdateEvent {
+  type: 'checklist_update';
+  requestId?: string;
+  steps: ChecklistStepItem[];
 }
 
 export interface BrowserApprovalRequestEvent {
@@ -305,6 +336,9 @@ interface CodingHandlers {
   onBrowserSubagentStatus?: (event: BrowserSubagentStatusEvent) => void;
   onBrowserSubagentFrame?: (event: BrowserSubagentFrameEvent) => void;
   onBrowserApprovalRequest?: (event: BrowserApprovalRequestEvent) => void;
+  onChecklistUpdate?: (event: ChecklistUpdateEvent) => void;
+  onThought?: (event: ThoughtStreamEvent) => void;
+  onWaitStatus?: (event: WaitStatusEvent) => void;
   onToken: (content: string) => void;
   onDiffPreview?: (preview: CodingDiffPreviewEvent) => void;
   onDone: (result: CodingTransportResult) => void;
@@ -1651,7 +1685,7 @@ export class CodingAgentTransport {
       }));
     }
     try {
-      await codingFetch('/api/coding/browser-subagent/stop', {
+      await codingFetch(new URL('/api/coding/browser-subagent/stop', runtimeConfig.services.http.baseUrl), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(runId ? { runId } : {}),
@@ -1704,6 +1738,42 @@ export class CodingAgentTransport {
     if (message.type === 'heartbeat' || message.type === 'progress' || message.type === 'approval_waiting' || message.type === 'status') {
       return;
     }
+    if (message.type === 'wait_status') {
+      const label = typeof message.label === 'string' ? message.label.trim() : '';
+      if (label) {
+        request.handlers.onWaitStatus?.({
+          type: 'wait_status',
+          requestId,
+          label,
+          startedAt: typeof message.startedAt === 'number' ? message.startedAt : Date.now(),
+        });
+      }
+      return;
+    }
+    if (message.type === 'checklist_update') {
+      const rawSteps = Array.isArray(message.steps) ? message.steps : [];
+      const steps: ChecklistStepItem[] = rawSteps
+        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+        .map((s, idx) => {
+          const st = String(s.status || 'pending').toLowerCase();
+          const status: ChecklistStepItem['status'] = (
+            st === 'pending' || st === 'running' || st === 'done' || st === 'failed' || st === 'skipped'
+          ) ? st : 'pending';
+          return {
+            id: String(s.id || `step-${idx + 1}`),
+            title: String(s.title || ''),
+            workerLabel: typeof s.workerLabel === 'string' ? s.workerLabel : undefined,
+            status,
+            elapsedMs: typeof s.elapsedMs === 'number' ? s.elapsedMs : undefined,
+          };
+        });
+      request.handlers.onChecklistUpdate?.({
+        type: 'checklist_update',
+        requestId,
+        steps,
+      });
+      return;
+    }
     if (message.type === 'browser_subagent_status') {
       const phaseRaw = String(message.phase || 'using_browser').toLowerCase();
       const phase: BrowserSubagentStatusEvent['phase'] = (
@@ -1723,6 +1793,8 @@ export class CodingAgentTransport {
         label: String(message.label || ''),
         url: typeof message.url === 'string' ? message.url : undefined,
         origin: typeof message.origin === 'string' ? message.origin : undefined,
+        stepDetail: typeof message.stepDetail === 'string' ? message.stepDetail : undefined,
+        subSteps: Array.isArray(message.subSteps) ? message.subSteps.map((s) => String(s)) : undefined,
       });
       return;
     }
@@ -1821,6 +1893,15 @@ export class CodingAgentTransport {
       if (activity && activity.executionId === requestId) {
         request.handlers.onActivity(activity);
       }
+      return;
+    }
+    if (message.type === 'thought' && typeof message.delta === 'string' && message.delta) {
+      request.handlers.onThought?.({
+        type: 'thought',
+        requestId,
+        delta: message.delta,
+        durationMs: typeof message.durationMs === 'number' ? message.durationMs : undefined,
+      });
       return;
     }
     if (message.type === 'activity' || message.type === 'thought') {
@@ -2384,6 +2465,9 @@ export class CodingAgentTransport {
           : undefined,
         providerId: typeof message.providerId === 'string' ? message.providerId : null,
         provider: typeof message.provider === 'string' ? message.provider : null,
+        durationMs: typeof (message as Record<string, unknown>).durationMs === 'number'
+          ? ((message as Record<string, unknown>).durationMs as number)
+          : undefined,
         model: typeof message.model === 'string' ? message.model : null,
         configuredProviderId: typeof message.configuredProviderId === 'string' ? message.configuredProviderId : null,
         fallback: message.fallback === true,
