@@ -13331,7 +13331,7 @@ class BrowserVerifierTests(unittest.IsolatedAsyncioTestCase):
         slim_tools = coding_websocket._browser_compact_tool_names(False, can_execute_commands=True)
         self.assertEqual(
             slim_tools,
-            {"list_directory", "read_file", "browser_test_url", "start_local_preview_server"},
+            {"list_directory", "read_file", "search_code", "search_symbols", "browser_test_url", "start_local_preview_server"},
         )
         self.assertFalse(
             coding_websocket._should_unlock_browser_code_repair(
@@ -14301,6 +14301,109 @@ class AntigravityFivePillarsTests(unittest.TestCase):
         self.assertIn("browser_test_url", resumed_tools)
         self.assertIn("start_local_preview_server", resumed_tools)
 
+    def test_think_first_browser_turn_keeps_inspection_tools_on_round_zero(self):
+        import coding_websocket
+
+        tools = coding_websocket._browser_compact_tool_names(False)
+        for required_tool in (
+            "list_directory",
+            "read_file",
+            "search_code",
+            "search_symbols",
+            "browser_test_url",
+            "start_local_preview_server",
+        ):
+            self.assertIn(required_tool, tools)
+
+        self.assertFalse(
+            coding_websocket._should_force_browser_test_on_round(
+                is_browser_test_turn=True,
+                has_called_browser_test_url=False,
+                proposal_required=False,
+                repair_awaiting_edit=False,
+                last_browser_conn_refused=False,
+                has_started_preview_server=False,
+                round_number=0,
+            )
+        )
+        self.assertFalse(
+            coding_websocket._should_force_browser_test_on_round(
+                is_browser_test_turn=True,
+                has_called_browser_test_url=False,
+                proposal_required=False,
+                repair_awaiting_edit=False,
+                last_browser_conn_refused=False,
+                has_started_preview_server=False,
+                round_number=2,
+            )
+        )
+        self.assertTrue(
+            coding_websocket._should_force_browser_test_on_round(
+                is_browser_test_turn=True,
+                has_called_browser_test_url=False,
+                proposal_required=False,
+                repair_awaiting_edit=False,
+                last_browser_conn_refused=False,
+                has_started_preview_server=False,
+                round_number=3,
+            )
+        )
+        prompt = coding_websocket._build_think_first_browser_system_prompt()
+        self.assertIn("UNDERSTAND FIRST", prompt)
+        self.assertIn("execute_sql", prompt)
+        self.assertIn("browser_test_url", prompt)
+
+    def test_generic_webroot_detection_and_cold_start_goto_retry(self):
+        import tempfile
+        import browser_verifier
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app_dir = Path(tmpdir) / "htdocs" / "portal" / "sample_app"
+            (app_dir / "web").mkdir(parents=True, exist_ok=True)
+            (app_dir / "web" / "index.php").write_text("<?php echo 'ok';", encoding="utf-8")
+
+            # Live port 80 + HTTP 200 -> returns http://localhost/portal/sample_app/web/
+            live = browser_verifier._detect_already_live_webroot_url(
+                str(app_dir),
+                port_probe=lambda p, _t=0.2: p == 80,
+                http_probe=lambda u: u.endswith("/portal/sample_app/web/"),
+            )
+            self.assertEqual(live, "http://localhost/portal/sample_app/web/")
+
+            # Port 80 closed -> returns None cleanly (falls back to php -S 127.0.0.1:8080 -t web)
+            closed = browser_verifier._detect_already_live_webroot_url(
+                str(app_dir),
+                port_probe=lambda _p, _t=0.2: False,
+                http_probe=lambda _u: True,
+            )
+            self.assertIsNone(closed)
+
+        # Cold-start goto retries once on ERR_CONNECTION_TIMED_OUT with >= 20000ms timeout
+        calls = []
+
+        class _FakePage:
+            async def goto(self, url, wait_until="domcontentloaded", timeout=10000):
+                calls.append((url, timeout))
+                if len(calls) == 1:
+                    raise RuntimeError("Page.goto: net::ERR_CONNECTION_TIMED_OUT at http://127.0.0.1:8080/")
+
+        asyncio.run(browser_verifier._goto_with_cold_start_retry(_FakePage(), "http://127.0.0.1:8080/", 10000))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][1], 20000)
+
+        prompt_live = coding_websocket._build_think_first_browser_system_prompt(
+            already_live_url="http://localhost/portal/sample_app/web/"
+        )
+        self.assertIn("http://localhost/portal/sample_app/web/", prompt_live)
+        self.assertIn("SELECT ... LIMIT 1", prompt_live)
+
+        prompt_need_srv = coding_websocket._build_think_first_browser_system_prompt(
+            server_already_listening=False,
+            hint_port=8080,
+        )
+        self.assertIn("call `start_local_preview_server(command, port)` FIRST", prompt_need_srv)
+
     def test_browser_source_explanation_does_not_trigger_browser_correction(self):
         import coding_websocket
 
@@ -15046,6 +15149,791 @@ class SwarmAndTeamworkParityTests(unittest.TestCase):
                     cancel_event=cancel_ev,
                 ))
         self.assertEqual(res["data"]["completedCount"], 0)
+
+    def test_browser_verifier_hardening_actions_security_and_validation(self):
+        import browser_verifier
+
+        for act in ("hover", "select_option", "check", "uncheck", "scroll", "back", "forward"):
+            self.assertIn(act, browser_verifier.SUBAGENT_ACTIONS)
+
+        # Windows metacharacter rejection (%, ^, !, (, ))
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad_s in ("node %OS%.js", "node ^foo.js", "node !var!.js", "node (test).js"):
+                bad_cmd = asyncio.run(browser_verifier.start_local_preview_server(tmp, bad_s, 5099))
+                self.assertFalse(bad_cmd["ok"], f"Expected rejection for {bad_s}")
+                self.assertIn("metacharacters", bad_cmd["error"].lower())
+
+        # Foreign listener portConflict
+        import socketserver, threading
+        class _QuietH(socketserver.BaseRequestHandler):
+            def handle(self):
+                pass
+        srv = socketserver.TCPServer(("127.0.0.1", 0), _QuietH)
+        foreign_port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                conflict = asyncio.run(
+                    browser_verifier.start_local_preview_server(tmp, "node server.js", foreign_port, restart=False)
+                )
+                self.assertFalse(conflict["ok"])
+                self.assertTrue(conflict.get("portConflict"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Stale "Saved successfully." must NOT mask explicit alertErrors
+        errs = browser_verifier._extract_validation_errors({
+            "textExcerpt": "Saved successfully.",
+            "fullTextForValidation": "Saved successfully.\nitemName is required at index 0",
+            "alertErrors": ["itemName is required at index 0"],
+        })
+        self.assertTrue(any("itemName is required" in e for e in errs))
+
+        # External redirect guard rejects non-localhost URLs
+        class _ExtPage:
+            url = "https://evil.example.com/phish"
+        with self.assertRaises(ValueError):
+            browser_verifier._ensure_localhost_after_nav(_ExtPage())
+
+    def test_browser_verifier_preview_cleanup_on_hung_timeout(self):
+        import os
+        import browser_verifier
+
+        class _HungProc:
+            pid = 999912
+            returncode = None
+            stdout = None
+            def poll(self):
+                return None
+            def terminate(self):
+                self.returncode = -15
+            def wait(self, timeout=None):
+                return -15
+            def kill(self):
+                self.returncode = -9
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            browser_verifier.subprocess, "Popen", return_value=_HungProc()
+        ), patch.object(browser_verifier.subprocess, "run") as mock_taskkill:
+            res = asyncio.run(
+                browser_verifier.start_local_preview_server(tmp, "node server.js", 59991, timeout_s=2.0)
+            )
+            self.assertFalse(res["ok"])
+            key = browser_verifier._norm_root_key(tmp)
+            self.assertFalse(browser_verifier._PREVIEW_SERVERS.get(key))
+            if os.name == "nt":
+                mock_taskkill.assert_called()
+
+
+class FinalSixParityGapsTests(unittest.TestCase):
+    def test_delete_and_rename_safety_and_ownership(self):
+        import os
+        import coding_websocket
+        from teamwork_orchestrator import FileOwnershipRegistry, FileOwnershipConflictError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            (root / ".git" / "config").write_text("secret", encoding="utf-8")
+            (root / "nonempty").mkdir()
+            (root / "nonempty" / "a.txt").write_text("hi", encoding="utf-8")
+            (root / "target.txt").write_text("hello", encoding="utf-8")
+
+            ok1, r1 = coding_websocket._validate_destructive_file_op("delete_file", {"path": "../outside.txt"}, tmp)
+            self.assertFalse(ok1)
+            self.assertEqual(r1.get("code"), "PATH_OUTSIDE_WORKSPACE")
+
+            ok2, r2 = coding_websocket._validate_destructive_file_op("delete_file", {"path": ".git/config"}, tmp)
+            self.assertFalse(ok2)
+            self.assertEqual(r2.get("code"), "PATH_OUTSIDE_WORKSPACE")
+
+            ok3, r3 = coding_websocket._validate_destructive_file_op("delete_file", {"path": "nonempty"}, tmp)
+            self.assertFalse(ok3)
+            self.assertEqual(r3.get("code"), "DIRECTORY_NOT_EMPTY")
+
+            ok4, _ = coding_websocket._validate_destructive_file_op("delete_file", {"path": "nonempty", "allowDirectory": True}, tmp)
+            self.assertTrue(ok4)
+
+            ok5, _ = coding_websocket._validate_destructive_file_op("rename_file", {"oldPath": "target.txt", "newPath": "renamed.txt"}, tmp)
+            self.assertTrue(ok5)
+
+            ok_root, r_root = coding_websocket._validate_destructive_file_op("delete_file", {"path": "."}, tmp)
+            self.assertFalse(ok_root)
+            self.assertEqual(r_root.get("code"), "PATH_OUTSIDE_WORKSPACE")
+
+            (root / "existing.txt").write_text("keep", encoding="utf-8")
+            ok_ow, r_ow = coding_websocket._validate_destructive_file_op(
+                "rename_file", {"oldPath": "target.txt", "newPath": "existing.txt", "overwrite": False}, tmp
+            )
+            self.assertFalse(ok_ow)
+            self.assertEqual(r_ow.get("code"), "TARGET_ALREADY_EXISTS")
+
+            with tempfile.TemporaryDirectory() as outside_dir:
+                outside_file = Path(outside_dir) / "outside.txt"
+                outside_file.write_text("ext", encoding="utf-8")
+                sym_path = root / "escape_link.txt"
+                try:
+                    os.symlink(outside_file, sym_path)
+                    ok_sym, r_sym = coding_websocket._validate_destructive_file_op("delete_file", {"path": "escape_link.txt"}, tmp)
+                    self.assertFalse(ok_sym)
+                    self.assertEqual(r_sym.get("code"), "PATH_OUTSIDE_WORKSPACE")
+                except (OSError, NotImplementedError):
+                    pass
+
+        reg = FileOwnershipRegistry()
+        reg.claim("coder-1", ["src/a.ts"])
+        with self.assertRaises(FileOwnershipConflictError):
+            reg.claim("coder-2", ["src/a.ts"])
+
+    def test_background_command_manager_lifecycle(self):
+        import coding_websocket
+
+        mgr = coding_websocket.BackgroundCommandManager()
+        written = []
+        killed = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            s1 = mgr.register_session(
+                session_id="bg-1",
+                project_root=tmp,
+                command="npm run dev",
+                approved=True,
+                stdin_writer=None,
+                terminator=lambda: killed.append("bg-1"),
+            )
+            self.assertTrue(s1["ok"])
+            mgr.append_output("bg-1", "Authorization: Bearer sk-secret-token-1234567890")
+            st = asyncio.run(mgr.get_status("bg-1", tmp))
+            self.assertTrue(st["ok"])
+            self.assertEqual(st["status"], "running")
+            self.assertNotIn("sk-secret-token-1234567890", st["outputTail"])
+
+            inp_unsupported = mgr.send_input("bg-1", tmp, "hello")
+            self.assertFalse(inp_unsupported["ok"])
+            self.assertTrue(inp_unsupported.get("interactiveStdinUnsupported"))
+
+            s2 = mgr.register_session(
+                session_id="bg-2",
+                project_root=tmp,
+                command="node repl.js",
+                approved=True,
+                stdin_writer=lambda txt: written.append(txt),
+            )
+            self.assertTrue(s2["ok"])
+            inp_ok = mgr.send_input("bg-2", tmp, "1+1")
+            self.assertTrue(inp_ok["ok"])
+            self.assertEqual(written, ["1+1\n"])
+
+            mgr.register_session(session_id="bg-3", project_root=tmp, command="node w3.js", approved=True)
+            with self.assertRaises(RuntimeError):
+                mgr.register_session(session_id="bg-4", project_root=tmp, command="node w4.js", approved=True)
+
+            term = mgr.terminate("bg-1", tmp)
+            self.assertTrue(term["ok"])
+            self.assertEqual(term["status"], "killed")
+            self.assertEqual(killed, ["bg-1"])
+            cleaned = mgr.cleanup_project(tmp)
+            self.assertEqual(cleaned, 2)
+            st_after = asyncio.run(mgr.get_status("bg-2", tmp))
+            self.assertFalse(st_after["ok"])
+            self.assertEqual(st_after.get("code"), "SESSION_NOT_FOUND")
+
+    def test_project_checkpoint_manager_restore_and_cap(self):
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as tmp_store, tempfile.TemporaryDirectory() as ws:
+            mgr = coding_websocket.ProjectCheckpointManager(root_dir=Path(tmp_store))
+            ws_path = Path(ws)
+            f_edit = ws_path / "app.txt"
+            f_edit.write_text("v1", encoding="utf-8")
+
+            ckpt = mgr.create_checkpoint(ws, label="Pre-edit", paths=["app.txt"])
+            self.assertIsNotNone(ckpt)
+            cid = ckpt["checkpointId"]
+
+            f_edit.unlink()
+            prev = mgr.preview_checkpoint(ws, cid)
+            self.assertTrue(prev["ok"])
+            self.assertIn("app.txt", prev["willRestore"])
+
+            rest = mgr.restore_checkpoint(ws, cid)
+            self.assertTrue(rest["ok"])
+            self.assertEqual(f_edit.read_text(encoding="utf-8"), "v1")
+
+            for i in range(25):
+                f_edit.write_text(f"v{i}", encoding="utf-8")
+                mgr.create_checkpoint(ws, label=f"step-{i}", paths=["app.txt"])
+            self.assertLessEqual(len(mgr.list_checkpoints(ws)), 20)
+
+    def test_project_scheduler_validation_overlap_and_shutdown(self):
+        import scheduler as sched_mod
+
+        with tempfile.TemporaryDirectory() as tmp_state, tempfile.TemporaryDirectory() as ws:
+            store_path = Path(tmp_state) / "schedules.json"
+            s = sched_mod.ProjectScheduler(store_path=store_path)
+            with self.assertRaises(ValueError):
+                s.create_job(project_root=ws, name="bad", schedule_expr="every 10s", prompt="check tests", approved=True)
+
+            with self.assertRaises(ValueError):
+                s.create_job(project_root=ws, name="unapproved", schedule_expr="every 5m", prompt="check tests", approved=False)
+
+            job = s.create_job(project_root=ws, name="nightly", schedule_expr="09:30", prompt="check status", approved=True)
+            jid = job["id"]
+            self.assertTrue(store_path.exists())
+            self.assertFalse(str(store_path).startswith(str(Path(ws).resolve())))
+
+            self.assertTrue(s.pause_job(jid)["ok"])
+            self.assertEqual(s.list_jobs(ws)[0]["status"], "paused")
+            self.assertTrue(s.resume_job(jid)["ok"])
+            self.assertEqual(s.list_jobs(ws)[0]["status"], "active")
+
+            async def _mock_exec(_job):
+                return {"ok": True, "summary": "Ran with sk-live-secret-token-9988776655"}
+
+            s.set_executor(_mock_exec)
+            for _ in range(22):
+                run_res = asyncio.run(s.run_now(jid))
+                self.assertTrue(run_res["ok"])
+                self.assertNotIn("sk-live-secret-token-9988776655", run_res["run"]["summary"])
+            hist = s.get_history(jid)
+            self.assertTrue(hist["ok"])
+            self.assertEqual(len(hist["history"]), 20)
+
+            self.assertTrue(s.delete_job(jid)["ok"])
+            self.assertEqual(len(s.list_jobs(ws)), 0)
+            s.shutdown()
+
+    def test_image_gen_guards_and_honest_fallback(self):
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as ws:
+            bad_trav = coding_websocket._validate_image_gen_path("../evil.png", ws)
+            self.assertFalse(bad_trav[0])
+            bad_ext = coding_websocket._validate_image_gen_path("icon.svg", ws)
+            self.assertFalse(bad_ext[0])
+            self.assertEqual(bad_ext[1].get("code"), "INVALID_IMAGE_EXTENSION")
+
+            unconf = coding_websocket._execute_image_gen(
+                {"prompt": "logo", "outputPath": "assets/logo.png"},
+                ws,
+                registry=None,
+                config_path=Path(ws) / "missing.json",
+                approved=True,
+            )
+            self.assertFalse(unconf["ok"])
+            self.assertTrue(unconf.get("imageGenUnavailable"))
+
+            with patch("coding_provider.generate_coding_image", return_value={
+                "ok": True,
+                "imageBytes": b"\x89PNG\r\n\x1a\nMOCK",
+                "mimeType": "image/png",
+                "providerType": "openai",
+                "model": "gpt-image-1",
+            }):
+                staged_res = coding_websocket._execute_image_gen(
+                    {"prompt": "logo", "outputPath": "assets/staged.png"},
+                    ws,
+                    registry=None,
+                    config_path=Path(ws) / "missing.json",
+                    approved=False,
+                )
+                self.assertTrue(staged_res["ok"])
+                self.assertTrue(staged_res.get("staged"))
+                self.assertTrue(staged_res.get("requiresApproval"))
+                self.assertFalse((Path(ws) / "assets" / "staged.png").exists())
+
+                ok_res = coding_websocket._execute_image_gen(
+                    {"prompt": "logo", "outputPath": "assets/logo.png"},
+                    ws,
+                    registry=None,
+                    config_path=Path(ws) / "missing.json",
+                    approved=True,
+                )
+                self.assertTrue(ok_res["ok"])
+                self.assertTrue((Path(ws) / "assets" / "logo.png").exists())
+
+            with patch("coding_provider.generate_coding_image", return_value={
+                "ok": True,
+                "imageBytes": b"x" * (10 * 1024 * 1024 + 1),
+                "mimeType": "image/png",
+                "providerType": "openai",
+                "model": "gpt-image-1",
+            }):
+                big_res = coding_websocket._execute_image_gen(
+                    {"prompt": "logo", "outputPath": "assets/too_big.png"},
+                    ws,
+                    registry=None,
+                    config_path=Path(ws) / "missing.json",
+                    approved=True,
+                )
+                self.assertFalse(big_res["ok"])
+                self.assertEqual(big_res.get("code"), "IMAGE_TOO_LARGE")
+
+    def test_semantic_vector_index_fallback_and_invalidation(self):
+        import coding_intelligence
+
+        with tempfile.TemporaryDirectory() as db_dir, tempfile.TemporaryDirectory() as ws:
+            ws_path = Path(ws)
+            (ws_path / "alpha.py").write_text("def compute_tax(amount):\n    return amount * 0.1\n", encoding="utf-8")
+            idx = coding_intelligence.SemanticVectorIndex(db_dir=db_dir)
+            idx.bind_project_root(ws)
+            with patch.dict("sys.modules", {"fastembed": None}):
+                idx.index_file("alpha.py", "def compute_tax(amount):\n    return amount * 0.1\n", [{"name": "compute_tax", "signature": "def compute_tax(amount)"}], "hash1")
+            st = idx.get_status()
+            self.assertEqual(st["embeddingMode"], "lexical_fallback")
+            self.assertEqual(st["indexedFiles"], 1)
+
+            idx.remove_file("alpha.py")
+            st2 = idx.get_status()
+            self.assertEqual(st2["indexedFiles"], 0)
+
+            import types
+
+            class _FakeTextEmbedding:
+                def __init__(self, model_name="", cache_dir=None):
+                    self.model_name = model_name
+                    self.cache_dir = cache_dir
+
+                def embed(self, texts):
+                    return [[0.1, 0.2, 0.3, 0.4] for _ in texts]
+
+            fake_mod = types.ModuleType("fastembed")
+            fake_mod.TextEmbedding = _FakeTextEmbedding
+            idx_neural = coding_intelligence.SemanticVectorIndex(db_dir=db_dir)
+            idx_neural.bind_project_root(ws)
+            with patch.dict("sys.modules", {"fastembed": fake_mod}):
+                idx_neural.index_file("alpha.py", "def compute_tax(amount):\n    return amount * 0.1\n", [{"name": "compute_tax", "signature": "def compute_tax(amount)"}], "hash2")
+            st_neural = idx_neural.get_status()
+            self.assertEqual(st_neural["embeddingMode"], "neural")
+            self.assertIsNone(st_neural["fallbackReason"])
+
+    def test_browser_verifier_project_root_forwarding_and_preview_port_tracking(self):
+        import browser_verifier
+
+        # 1) Detected port updates server_entry["port"] & early exit removes dead entry
+        class _EarlyExitProc:
+            pid = 888111
+            returncode = 1
+            stdout = None
+            def poll(self):
+                return 1
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            browser_verifier.subprocess, "Popen", return_value=_EarlyExitProc()
+        ):
+            early = asyncio.run(browser_verifier.start_local_preview_server(tmp, "node server.js", 59992, timeout_s=2.0))
+            self.assertFalse(early["ok"])
+            self.assertFalse(browser_verifier._PREVIEW_SERVERS.get(browser_verifier._norm_root_key(tmp)))
+
+        import socketserver, threading
+        class _QuietH(socketserver.BaseRequestHandler):
+            def handle(self):
+                pass
+        srv = socketserver.TCPServer(("127.0.0.1", 0), _QuietH)
+        actual_port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            class _RedirectPortProc:
+                pid = 888222
+                returncode = None
+                stdout = [f"Listening on http://127.0.0.1:{actual_port}/\n"]
+                def poll(self):
+                    return None
+                def terminate(self):
+                    self.returncode = 0
+                def wait(self, timeout=None):
+                    return 0
+                def kill(self):
+                    self.returncode = -9
+
+            with tempfile.TemporaryDirectory() as tmp, patch.object(
+                browser_verifier.subprocess, "Popen", return_value=_RedirectPortProc()
+            ):
+                ok_res = asyncio.run(browser_verifier.start_local_preview_server(tmp, "node server.js", 59993, timeout_s=3.0))
+                try:
+                    self.assertTrue(ok_res["ok"])
+                    self.assertEqual(ok_res["port"], actual_port)
+                    entries = browser_verifier._PREVIEW_SERVERS.get(browser_verifier._norm_root_key(tmp)) or []
+                    self.assertEqual(len(entries), 1)
+                    self.assertEqual(entries[0]["port"], actual_port)
+                finally:
+                    browser_verifier.stop_local_preview_servers(tmp)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 2) project_root forwarded in actions_hint and auto "Add item"
+        seen_roots = []
+        async def _fake_exec(page, step, timeout_ms, on_event, run_id, project_root=None):
+            seen_roots.append((step.get("text") or step.get("action"), project_root))
+            return {"ok": True}
+
+        async def _fake_dom(_page):
+            return {
+                "title": "Order",
+                "url": "http://127.0.0.1:5000/",
+                "textExcerpt": "items[itemName] is required at index 0",
+                "digest": "items[itemName] is required at index 0",
+                "interactiveElements": [{"tag": "button", "text": "Add item"}],
+            }
+
+        class _FakePage:
+            url = "http://127.0.0.1:5000/"
+            viewport_size = {"width": 1280, "height": 800}
+            def set_default_timeout(self, _ms): pass
+            def on(self, _ev, _fn): pass
+            def remove_listener(self, _ev, _fn): pass
+            async def goto(self, *_a, **_kw): pass
+            async def wait_for_load_state(self, *_a, **_kw): pass
+            async def screenshot(self, **_kw): return b"jpg"
+            async def title(self): return "Order"
+
+        async def _noop_cb(*_a): return {"action": "finish"}
+        async def _noop(*_a, **_kw): return None
+        async def _empty_vis(*_a, **_kw): return []
+
+        with patch.object(browser_verifier, "_execute_subagent_step", side_effect=_fake_exec), patch.object(
+            browser_verifier, "_extract_dom_summary", side_effect=_fake_dom
+        ), patch.object(browser_verifier, "_inspect_dom_layout_issues", side_effect=_empty_vis), patch.object(
+            browser_verifier, "_emit_agent_overlay", side_effect=_noop
+        ), patch.object(
+            browser_verifier, "_capture_compressed_screenshot_b64", return_value="data:image/jpeg;base64,AA=="
+        ), patch("embedded_browser.EMBEDDED_BROWSER") as mock_eb:
+            class _Tab:
+                page = _FakePage()
+            async def _run_on_loop(coro):
+                return await coro
+            mock_eb.acquire_agent_tab = AsyncMock(return_value=(object(), _Tab()))
+            mock_eb.release_agent_tab = AsyncMock(return_value=None)
+            mock_eb.run_on_loop = _run_on_loop
+            asyncio.run(browser_verifier.run_browser_tester_subagent(
+                url="http://127.0.0.1:5000/",
+                actions_hint=[{"action": "wait", "ms": 50}],
+                step_callback=_noop_cb,
+                project_root="C:\\repo\\demo",
+            ))
+        self.assertIn(("wait", "C:\\repo\\demo"), seen_roots)
+        self.assertTrue(any(r == "C:\\repo\\demo" and "Add item" in str(k) for k, r in seen_roots))
+
+    def test_browser_verifier_listener_detach_timeout_substeps_and_favicon(self):
+        import browser_verifier
+
+        removed_events = []
+        listeners = {}
+        class _FakePage:
+            url = "http://127.0.0.1:5000/"
+            viewport_size = {"width": 1280, "height": 800}
+            def set_default_timeout(self, _ms): pass
+            def on(self, ev, fn): listeners[ev] = fn
+            def remove_listener(self, ev, _fn): removed_events.append(ev)
+            async def goto(self, *_a, **_kw): pass
+            async def wait_for_load_state(self, *_a, **_kw): pass
+            async def screenshot(self, **_kw): return b"jpg"
+            async def title(self): return "Demo"
+
+        class _FakeCtx:
+            async def new_page(self): return _FakePage()
+            async def close(self): pass
+
+        class _FakeBrowser:
+            async def new_context(self, **_kw): return _FakeCtx()
+            async def close(self): pass
+
+        class _FakePW:
+            async def __aenter__(self):
+                class _P:
+                    class chromium:
+                        @staticmethod
+                        async def launch(**_kw): return _FakeBrowser()
+                return _P()
+            async def __aexit__(self, *_a): pass
+
+        async def _dom_ok(_p):
+            return {"title": "Demo", "url": "http://127.0.0.1:5000/", "textExcerpt": "Hello", "interactiveElements": [{"tag": "button", "text": "Ok"}], "digest": "OK"}
+
+        async def _cancel_overlay(*_a, **_kw):
+            raise asyncio.CancelledError()
+
+        async def _empty_vis(_p):
+            return []
+
+        # 1) CancelledError in _emit_agent_overlay still detaches console/pageerror/response
+        with patch("playwright.async_api.async_playwright", return_value=_FakePW()), patch.object(
+            browser_verifier, "_extract_dom_summary", side_effect=_dom_ok
+        ), patch.object(browser_verifier, "_inspect_dom_layout_issues", side_effect=_empty_vis), patch.object(
+            browser_verifier, "_emit_agent_overlay", side_effect=_cancel_overlay
+        ), patch.object(
+            browser_verifier, "_capture_compressed_screenshot_b64", return_value="data:image/jpeg;base64,AA=="
+        ):
+            try:
+                asyncio.run(browser_verifier.run_browser_tester_subagent(url="http://127.0.0.1:5000/"))
+            except asyncio.CancelledError:
+                pass
+        self.assertEqual(set(removed_events), {"console", "pageerror", "response"})
+
+        # 2) Deadline expiry sets timedOut=True and ok=False
+        async def _noop_ov(*_a, **_kw): return None
+        real_mono = browser_verifier.time.monotonic
+        mono_offset = 0.0
+        def _fake_monotonic():
+            return real_mono() + mono_offset
+        async def _slow_hint(*_a, **_kw):
+            nonlocal mono_offset
+            mono_offset = 1000.0
+            return {"ok": True}
+        with patch("playwright.async_api.async_playwright", return_value=_FakePW()), patch.object(
+            browser_verifier, "_extract_dom_summary", side_effect=_dom_ok
+        ), patch.object(browser_verifier, "_inspect_dom_layout_issues", side_effect=_empty_vis), patch.object(
+            browser_verifier, "_emit_agent_overlay", side_effect=_noop_ov
+        ), patch.object(
+            browser_verifier, "_capture_compressed_screenshot_b64", return_value="data:image/jpeg;base64,AA=="
+        ), patch.object(browser_verifier, "_execute_subagent_step", side_effect=_slow_hint), patch.object(
+            browser_verifier.time, "monotonic", side_effect=_fake_monotonic
+        ):
+            res_to = asyncio.run(browser_verifier.run_browser_tester_subagent(
+                url="http://127.0.0.1:5000/",
+                actions_hint=[{"action": "wait", "ms": 50}, {"action": "wait", "ms": 50}],
+                overall_timeout_s=5.0,
+            ))
+        self.assertTrue(res_to["timedOut"])
+        self.assertFalse(res_to["ok"])
+
+        # 3) sub_step_logs marks skipped/failed, preserves steps on early stop, and /favicon.ico 404 lands in assetWarnings
+        ev_stop = asyncio.Event()
+        step_calls = 0
+        async def _exec_mix(_p, st, *_a, **_kw):
+            nonlocal step_calls
+            step_calls += 1
+            if step_calls == 1:
+                return {"skipped": "Skipped destructive button"}
+            if step_calls == 2:
+                ev_stop.set()
+                return {"ok": False, "error": "boom"}
+            return {"ok": True}
+
+        async def _emit_favicon_404():
+            if "response" in listeners:
+                class _Req: method = "GET"
+                class _Resp:
+                    status = 404
+                    status_text = "Not Found"
+                    url = "http://127.0.0.1:5000/favicon.ico"
+                    request = _Req()
+                listeners["response"](_Resp())
+
+        class _FavPage(_FakePage):
+            async def goto(self, *_a, **_kw):
+                await _emit_favicon_404()
+
+        class _FavCtx(_FakeCtx):
+            async def new_page(self): return _FavPage()
+        class _FavBrowser(_FakeBrowser):
+            async def new_context(self, **_kw): return _FavCtx()
+        class _FavPW(_FakePW):
+            async def __aenter__(self):
+                class _P:
+                    class chromium:
+                        @staticmethod
+                        async def launch(**_kw): return _FavBrowser()
+                return _P()
+
+        with patch("playwright.async_api.async_playwright", return_value=_FavPW()), patch.object(
+            browser_verifier, "_extract_dom_summary", side_effect=_dom_ok
+        ), patch.object(browser_verifier, "_inspect_dom_layout_issues", side_effect=_empty_vis), patch.object(
+            browser_verifier, "_emit_agent_overlay", side_effect=_noop_ov
+        ), patch.object(
+            browser_verifier, "_capture_compressed_screenshot_b64", return_value="data:image/jpeg;base64,AA=="
+        ), patch.object(browser_verifier, "_execute_subagent_step", side_effect=_exec_mix):
+            res_stop = asyncio.run(browser_verifier.run_browser_tester_subagent(
+                url="http://127.0.0.1:5000/",
+                actions_hint=[
+                    {"action": "click", "text": "Delete"},
+                    {"action": "click", "text": "Broken"},
+                    {"action": "click", "text": "NeverRuns"},
+                ],
+                cancel_event=ev_stop,
+            ))
+        self.assertTrue(res_stop["stopped"])
+        self.assertTrue(any("Skipped:" in s for s in res_stop["subSteps"]))
+        self.assertTrue(any("Failed click:" in s for s in res_stop["subSteps"]))
+        self.assertEqual(len(res_stop["httpErrors"]), 0)
+        self.assertEqual(len(res_stop["assetWarnings"]), 1)
+        self.assertIn("favicon.ico", res_stop["assetWarnings"][0]["url"])
+
+    def test_browser_verifier_live_dom_status_priority_and_layout_heuristics(self):
+        import http.server, socketserver, threading
+        import browser_verifier
+
+        HTML = b"""<!doctype html><html><body style="margin:0;padding:16px">
+        <p>Intro paragraph one</p><p>Intro paragraph two</p><p>Intro paragraph three</p><p>Intro paragraph four</p>
+        <div role="status">Explicit Status Toast</div>
+        <button style="width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Very long truncated button text</button>
+        <div style="display:flex;gap:12px">
+          <input id="c1" style="width:120px" value="A"><input id="c2" style="width:120px" value="B"><input id="c3" style="width:120px" value="C">
+        </div>
+        </body></html>"""
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(HTML)
+            def log_message(self, *_a): pass
+
+        srv = socketserver.TCPServer(("127.0.0.1", 0), _H)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            res = asyncio.run(browser_verifier.run_browser_tester_subagent(url=f"http://127.0.0.1:{port}/"))
+            self.assertTrue(res["ok"])
+            self.assertIn("Explicit Status Toast", res["digest"])
+            issue_types = {v.get("type") for v in (res.get("visualIssues") or [])}
+            self.assertNotIn("clipped_text", issue_types)
+            self.assertNotIn("alignment_glitch", issue_types)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+    def test_stray_thought_and_zero_prefix_sanitization(self):
+        import coding_provider
+        import coding_websocket
+
+        self.assertEqual(
+            coding_provider._strip_stray_thought_prefix("thought The application is running."),
+            "The application is running.",
+        )
+        self.assertEqual(
+            coding_provider._strip_stray_thought_prefix("thought\nAll checks passed."),
+            "All checks passed.",
+        )
+        self.assertEqual(
+            coding_provider._strip_stray_thought_prefix("thought about this carefully."),
+            "thought about this carefully.",
+        )
+        self.assertEqual(
+            coding_websocket._strip_stray_leading_zero_prefix("thought The app works."),
+            "The app works.",
+        )
+        self.assertEqual(
+            coding_websocket._strip_stray_leading_zero_prefix("0Project started."),
+            "Project started.",
+        )
+        self.assertEqual(
+            coding_websocket._strip_stray_leading_zero_prefix("0 errors found."),
+            "0 errors found.",
+        )
+        self.assertEqual(
+            coding_provider._strip_stray_thought_prefix('{"type":"text","text":"The app is running."}'),
+            "The app is running.",
+        )
+        self.assertEqual(
+            coding_websocket._strip_stray_leading_zero_prefix('{"type":"text","text":"The app is running.'),
+            "The app is running.",
+        )
+
+
+    def test_windows_reserved_device_names_safe_relpath_and_architecture(self):
+        import os
+        import tempfile
+        import unittest.mock as mock
+        import coding_intelligence
+        import coding_websocket
+
+        self.assertTrue(coding_intelligence._is_windows_reserved_device_name("nul"))
+        self.assertTrue(coding_intelligence._is_windows_reserved_device_name("CON.txt"))
+        self.assertFalse(coding_intelligence._is_windows_reserved_device_name("index.php"))
+        self.assertIsNone(coding_intelligence._safe_relpath("C:\\proj\\nul", "C:\\proj"))
+        self.assertIsNone(coding_intelligence._safe_relpath("D:\\other\\file.php", "C:\\proj"))
+        self.assertEqual(coding_intelligence._safe_relpath("C:\\proj\\src\\app.php", "C:\\proj"), "src/app.php")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_walk = [(tmp, ["src"], ["nul", "index.php"]), (os.path.join(tmp, "src"), [], ["con", "main.js"])]
+            with mock.patch("os.walk", return_value=fake_walk):
+                arch = coding_websocket.detect_project_architecture(tmp)
+            self.assertIn("index.php", arch.get("entryPoints") or [])
+
+    def test_detect_project_preview_config_universal_stacks(self):
+        import os
+        import tempfile
+        import unittest.mock as mock
+        import browser_verifier
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Node / Vite
+            with open(os.path.join(tmp, "package.json"), "w", encoding="utf-8") as f:
+                f.write('{"scripts":{"dev":"vite"}}')
+            cfg_node = browser_verifier.detect_project_preview_config(tmp)
+            self.assertEqual(cfg_node["stack"], "node")
+            self.assertEqual(cfg_node["port"], 5173)
+            os.remove(os.path.join(tmp, "package.json"))
+
+            # 2. PHP / Yii2 (web/index.php)
+            os.makedirs(os.path.join(tmp, "web"), exist_ok=True)
+            with open(os.path.join(tmp, "web", "index.php"), "w", encoding="utf-8") as f:
+                f.write("<?php echo 'ok';")
+            with mock.patch.object(browser_verifier, "_resolve_php_executable", return_value="C:\\xampp\\php\\php.exe"):
+                cfg_yii = browser_verifier.detect_project_preview_config(tmp)
+            self.assertEqual(cfg_yii["stack"], "php-yii2")
+            self.assertEqual(cfg_yii["command"], "php -S 127.0.0.1:8080 -t web")
+            self.assertEqual(cfg_yii["port"], 8080)
+            os.remove(os.path.join(tmp, "web", "index.php"))
+            os.rmdir(os.path.join(tmp, "web"))
+
+            # 3. Static dist/index.html
+            os.makedirs(os.path.join(tmp, "dist"), exist_ok=True)
+            with open(os.path.join(tmp, "dist", "index.html"), "w", encoding="utf-8") as f:
+                f.write("<h1>ok</h1>")
+            cfg_static = browser_verifier.detect_project_preview_config(tmp)
+            self.assertEqual(cfg_static["stack"], "static")
+            self.assertIn("--directory dist", cfg_static["command"])
+
+    def test_db_config_scan_skips_assets_runtime_and_finds_php_db(self):
+        import os
+        import tempfile
+        import coding_intelligence
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "config"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "runtime"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "assets"), exist_ok=True)
+            with open(os.path.join(tmp, "config", "db.php"), "w", encoding="utf-8") as f:
+                f.write("<?php return ['dsn' => 'mysql:host=127.0.0.1;dbname=app_db', 'username' => 'root'];")
+            with open(os.path.join(tmp, "runtime", "app.log"), "w", encoding="utf-8") as f:
+                f.write("mysql:host=stale;dbname=ignored")
+            with open(os.path.join(tmp, "assets", "logo.png"), "wb") as f:
+                f.write(b"\x89PNG\r\n")
+
+            res = coding_intelligence.ConfigurationSymbolResolver.inspect_project_database_configuration(tmp)
+            self.assertTrue(res.get("discovered"))
+            self.assertEqual(res.get("configFile"), "config/db.php")
+
+    def test_background_tasks_preview_server_listing_sanitized(self):
+        import tempfile
+        import browser_verifier
+
+        with tempfile.TemporaryDirectory() as tmp:
+            key = browser_verifier._norm_root_key(tmp)
+            fake_proc = type("_P", (), {"poll": lambda self: None})()
+            browser_verifier._PREVIEW_SERVERS[key] = [{
+                "proc": fake_proc,
+                "pid": 42424,
+                "port": 5055,
+                "command": "npm run dev",
+            }]
+            try:
+                items = browser_verifier.list_local_preview_servers(tmp)
+                self.assertEqual(len(items), 1)
+                self.assertEqual(items[0]["port"], 5055)
+                self.assertEqual(items[0]["status"], "running")
+                self.assertEqual(items[0]["command"], "npm run dev")
+            finally:
+                browser_verifier._PREVIEW_SERVERS.pop(key, None)
 
 
 if __name__ == "__main__":

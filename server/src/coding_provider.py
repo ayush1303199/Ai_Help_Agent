@@ -299,7 +299,6 @@ _SAME_PROVIDER_FALLBACK_MODELS: Dict[str, List[str]] = {
         "gemini-3.1-flash-lite-preview",
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
-        "gemini-3.6-flash",
     ],
 }
 
@@ -2369,6 +2368,7 @@ def _gemini_request(
         stream_parts: List[str] = []
         stream_tool_calls: List[Dict[str, Any]] = []
         emitted_any = False
+        pending_thought_prefix = ""
         try:
             with httpx.stream(
                 "POST",
@@ -2402,6 +2402,16 @@ def _gemini_request(
                                 except Exception:
                                     pass
                         elif isinstance(txt, str) and txt:
+                            if not stream_parts:
+                                if pending_thought_prefix:
+                                    txt = pending_thought_prefix + txt
+                                    pending_thought_prefix = ""
+                                elif txt.strip() == "thought":
+                                    pending_thought_prefix = txt
+                                    continue
+                                txt = _strip_stray_thought_prefix(txt)
+                                if not txt:
+                                    continue
                             stream_parts.append(txt)
                             emitted_any = True
                             try:
@@ -2423,12 +2433,12 @@ def _gemini_request(
                                 tc_item["thought_signature"] = thought_sig
                             stream_tool_calls.append(tc_item)
             if stream_tool_calls:
-                return {"role": "assistant", "content": "".join(stream_parts), "tool_calls": stream_tool_calls}
+                return {"role": "assistant", "content": _strip_stray_thought_prefix("".join(stream_parts)), "tool_calls": stream_tool_calls}
             if stream_parts:
-                return {"role": "assistant", "content": "".join(stream_parts)}
+                return {"role": "assistant", "content": _strip_stray_thought_prefix("".join(stream_parts))}
         except httpx.HTTPStatusError as stream_http_exc:
             if emitted_any and stream_parts and not stream_tool_calls:
-                return {"role": "assistant", "content": "".join(stream_parts)}
+                return {"role": "assistant", "content": _strip_stray_thought_prefix("".join(stream_parts))}
             if stream_http_exc.response is not None and stream_http_exc.response.status_code == 400 and "thinkingConfig" in (body.get("generationConfig") or {}):
                 return _gemini_request(
                     provider,
@@ -2489,7 +2499,34 @@ def _gemini_request(
             if isinstance(thought_signature, str) and thought_signature:
                 tool_call["thought_signature"] = thought_signature
             tool_calls.append(tool_call)
-    return {"role": "assistant", "content": "".join(text_parts) or None, **({"tool_calls": tool_calls} if tool_calls else {})}
+    final_text = _strip_stray_thought_prefix("".join(text_parts)) if text_parts else ""
+    return {"role": "assistant", "content": final_text or None, **({"tool_calls": tool_calls} if tool_calls else {})}
+
+
+def _strip_stray_thought_prefix(text: str) -> str:
+    """Strip a leaked leading 'thought ' / 'thought\\n' marker or accidental {\"type\":\"text\",\"text\":...} JSON wrapper."""
+    if not text:
+        return text
+    cleaned = re.sub(r"^thought(?:\s*\n+|\s+(?=[A-Z\"'\(\[\*#-]))", "", text)
+    stripped = cleaned.strip()
+    if stripped.startswith(("{", "[")) and '"type"' in stripped[:60] and '"text"' in stripped[:80]:
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict) and parsed.get("type") == "text" and isinstance(parsed.get("text"), str):
+                return parsed["text"]
+            if isinstance(parsed, list):
+                parts = [p["text"] for p in parsed if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)]
+                if parts:
+                    return "\n".join(parts)
+        except Exception:
+            pass
+        m = re.match(r'^\s*\{\s*"type"\s*:\s*"text"\s*,\s*"text"\s*:\s*"', cleaned)
+        if m:
+            inner = cleaned[m.end():]
+            if inner.endswith('"}'):
+                inner = inner[:-2]
+            return inner.replace('\\n', '\n').replace('\\"', '"')
+    return cleaned
 
 
 def complete_coding_model(
@@ -2541,7 +2578,14 @@ def complete_coding_model(
         else:
             non_cooled.append(cand)
     ordered_candidates = [*non_cooled, *cooled] if non_cooled else candidates
-    escalate_from_lite = bool(isinstance(execution_context, dict) and execution_context.get("escalateFromLite"))
+    escalate_from_lite = bool(
+        isinstance(execution_context, dict)
+        and (
+            execution_context.get("escalateFromLite")
+            or execution_context.get("preferStrongModel")
+            or str(execution_context.get("complexity") or "").lower() == "high"
+        )
+    )
     if escalate_from_lite and len(ordered_candidates) > 1:
         def _is_lite_model(cand: Any) -> bool:
             m_name = str(getattr(cand, "model", "") or "").lower()
@@ -2941,3 +2985,155 @@ def complete_coding_model(
             provider_id=last_provider_id,
         ) from last_provider_error
     raise RuntimeError(failure_message)
+
+
+def generate_coding_image(
+    registry: Any,
+    config_path: Path,
+    prompt: str,
+    size: str = "1024x1024",
+    style: Optional[str] = None,
+    cancel_event: Any = None,
+) -> Dict[str, Any]:
+    """Generate an image using a configured OpenAI or Gemini provider key, or return an honest unavailable payload."""
+    import base64
+
+    clean_prompt = str(prompt or "").strip()
+    if not clean_prompt:
+        return {
+            "ok": False,
+            "imageGenUnavailable": True,
+            "error": "Image generation prompt cannot be empty.",
+            "suggestion": "Provide a descriptive prompt or use SVG/CSS assets.",
+        }
+    full_prompt = f"{clean_prompt}\nStyle: {style.strip()}" if isinstance(style, str) and style.strip() else clean_prompt
+    allowed_sizes = {"1024x1024", "1024x1536", "1536x1024", "512x512"}
+    safe_size = size if size in allowed_sizes else "1024x1024"
+
+    providers: List[Any] = []
+    if registry is not None:
+        if hasattr(registry, "get_eligible_providers"):
+            try:
+                providers.extend(list(registry.get_eligible_providers() or []))
+            except Exception:
+                pass
+        if not providers:
+            try:
+                providers.extend(_candidates(registry))
+            except Exception:
+                pass
+
+    image_providers = [
+        p for p in providers
+        if getattr(p, "enabled", True) and str(getattr(p, "type", "") or "").lower() in {"openai", "gemini"}
+    ]
+    if not image_providers:
+        return {
+            "ok": False,
+            "imageGenUnavailable": True,
+            "error": "No image-capable provider (OpenAI or Gemini) is configured.",
+            "suggestion": "Configure an image-capable provider key in Configuration -> AI Providers, or use SVG/CSS assets.",
+        }
+
+    prev_cancel = getattr(_active_cancel_local, "cancel_event", None)
+    _active_cancel_local.cancel_event = cancel_event
+    errors: List[str] = []
+    try:
+        for provider in image_providers:
+            _raise_if_cancelled()
+            ptype = str(getattr(provider, "type", "") or "").lower()
+            try:
+                api_key = _api_key(registry, provider, config_path)
+            except Exception:
+                api_key = ""
+            if not api_key:
+                errors.append(f"{ptype}: missing API key")
+                continue
+
+            if ptype == "openai":
+                base_url = str(getattr(provider, "base_url", "") or "https://api.openai.com/v1").rstrip("/")
+                url = f"{base_url}/images/generations"
+                headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+                for model_name in ("gpt-image-1", "dall-e-3"):
+                    body: Dict[str, Any] = {
+                        "model": model_name,
+                        "prompt": full_prompt,
+                        "size": safe_size,
+                        "n": 1,
+                    }
+                    if model_name == "dall-e-3":
+                        body["response_format"] = "b64_json"
+                    try:
+                        resp = _httpx_post_cancellable(url, headers=headers, json_body=body, timeout=45.0)
+                        if resp.status_code >= 400:
+                            errors.append(f"openai/{model_name}: HTTP {resp.status_code}")
+                            continue
+                        payload = resp.json()
+                        data_items = payload.get("data") if isinstance(payload, dict) else None
+                        b64_val = data_items[0].get("b64_json") if isinstance(data_items, list) and data_items and isinstance(data_items[0], dict) else None
+                        if isinstance(b64_val, str) and b64_val:
+                            raw = base64.b64decode(b64_val)
+                            if len(raw) > 10 * 1024 * 1024:
+                                return {
+                                    "ok": False,
+                                    "imageGenUnavailable": True,
+                                    "error": "Generated image exceeded 10 MB size cap.",
+                                    "suggestion": "Use a smaller size or SVG/CSS assets.",
+                                }
+                            return {
+                                "ok": True,
+                                "imageBytes": raw,
+                                "mimeType": "image/png",
+                                "providerId": getattr(provider, "id", ""),
+                                "providerType": "openai",
+                                "model": model_name,
+                            }
+                    except CodingRequestCancelledError:
+                        raise
+                    except Exception as exc:
+                        errors.append(f"openai/{model_name}: {str(exc)[:140]}")
+            elif ptype == "gemini":
+                url = "https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict"
+                headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+                body = {
+                    "instances": [{"prompt": full_prompt}],
+                    "parameters": {"sampleCount": 1},
+                }
+                try:
+                    resp = _httpx_post_cancellable(url, headers=headers, json_body=body, timeout=45.0)
+                    if resp.status_code >= 400:
+                        errors.append(f"gemini/imagen-3.0: HTTP {resp.status_code}")
+                        continue
+                    payload = resp.json()
+                    preds = payload.get("predictions") if isinstance(payload, dict) else None
+                    b64_val = preds[0].get("bytesBase64Encoded") if isinstance(preds, list) and preds and isinstance(preds[0], dict) else None
+                    if isinstance(b64_val, str) and b64_val:
+                        raw = base64.b64decode(b64_val)
+                        if len(raw) > 10 * 1024 * 1024:
+                            return {
+                                "ok": False,
+                                "imageGenUnavailable": True,
+                                "error": "Generated image exceeded 10 MB size cap.",
+                                "suggestion": "Use a smaller size or SVG/CSS assets.",
+                            }
+                        return {
+                            "ok": True,
+                            "imageBytes": raw,
+                            "mimeType": "image/png",
+                            "providerId": getattr(provider, "id", ""),
+                            "providerType": "gemini",
+                            "model": "imagen-3.0-generate-002",
+                        }
+                except CodingRequestCancelledError:
+                    raise
+                except Exception as exc:
+                    errors.append(f"gemini/imagen-3.0: {str(exc)[:140]}")
+    finally:
+        _active_cancel_local.cancel_event = prev_cancel
+
+    return {
+        "ok": False,
+        "imageGenUnavailable": True,
+        "error": "; ".join(errors) if errors else "Image generation unavailable for configured providers.",
+        "suggestion": "Configure an image-capable provider key in Configuration -> AI Providers, or use SVG/CSS assets.",
+    }

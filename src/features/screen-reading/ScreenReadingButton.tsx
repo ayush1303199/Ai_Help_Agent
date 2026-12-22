@@ -16,9 +16,10 @@ export function ScreenReadingButton({
       type="button"
       onClick={onReadScreen}
       disabled={!enabled || screenReading || chatStreaming}
-      className="ui-button mt-3 w-full border border-cyan-500/40 text-xs text-cyan-300 hover:bg-cyan-500/10 disabled:opacity-40"
+      aria-label="Read shared screen"
+      className="ui-button shrink-0 border border-cyan-500/40 px-3 text-xs text-cyan-300 hover:bg-cyan-500/10 disabled:opacity-40"
     >
-      {screenReading ? 'Reading shared screen...' : enabled ? 'Read screen and answer (Ctrl + Shift + R)' : 'Screen reading is OFF — enable it in the header'}
+      {screenReading ? 'Reading screen...' : 'Read screen'}
     </button>
   );
 }

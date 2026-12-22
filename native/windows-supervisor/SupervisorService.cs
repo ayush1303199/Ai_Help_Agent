@@ -12,6 +12,7 @@ using System.Configuration.Install;
 using System.Text;
 using System.Threading;
 using System.Security.Cryptography;
+using Microsoft.Win32;
 
 namespace AiHelpAgent.NativeSupervisor
 {
@@ -6398,6 +6399,13 @@ namespace AiHelpAgent.NativeSupervisor
                 return true;
             }
 
+            // Revoke loopback exemption before deleting the profile so the SID mapping is still intact and never leaks.
+            if (worker.LoopbackExemptionApplied && !worker.LoopbackExemptionRevoked)
+            {
+                string revokeReason;
+                TryRevokeLoopbackExemption(worker, out revokeReason);
+            }
+
             int hr = NativeMethods.DeleteAppContainerProfile(worker.AppContainerProfileName);
             if (hr == 0)
             {
@@ -7017,43 +7025,31 @@ namespace AiHelpAgent.NativeSupervisor
                         return false;
                     }
 
-                    int structSize = Marshal.SizeOf(typeof(NativeMethods.SID_AND_ATTRIBUTES));
-                    List<NativeMethods.SID_AND_ATTRIBUTES> updated = new List<NativeMethods.SID_AND_ATTRIBUTES>();
-                    bool alreadyPresent = false;
-                    for (uint i = 0; i < numPublicAppCs; i++)
-                    {
-                        IntPtr entryPtr = new IntPtr(pExistingSids.ToInt64() + (long)i * structSize);
-                        NativeMethods.SID_AND_ATTRIBUTES entry = (NativeMethods.SID_AND_ATTRIBUTES)Marshal.PtrToStructure(
-                            entryPtr,
-                            typeof(NativeMethods.SID_AND_ATTRIBUTES));
-                        if (entry.Sid != IntPtr.Zero)
-                        {
-                            try
-                            {
-                                if (new SecurityIdentifier(entry.Sid).Equals(targetSid))
-                                {
-                                    alreadyPresent = true;
-                                }
-                            }
-                            catch
-                            {
-                            }
-                        }
-                        updated.Add(entry);
-                    }
+                    bool alreadyPresent;
+                    bool prunedOrphaned;
+                    List<NativeMethods.SID_AND_ATTRIBUTES> updated = BuildSanitizedLoopbackEntries(
+                        pExistingSids,
+                        numPublicAppCs,
+                        targetSid,
+                        null,
+                        out alreadyPresent,
+                        out prunedOrphaned);
 
-                    if (!alreadyPresent)
+                    if (!alreadyPresent || prunedOrphaned)
                     {
-                        pTargetSid = Marshal.AllocHGlobal(sidBytes.Length);
-                        Marshal.Copy(sidBytes, 0, pTargetSid, sidBytes.Length);
-                        NativeMethods.SID_AND_ATTRIBUTES added = new NativeMethods.SID_AND_ATTRIBUTES();
-                        added.Sid = pTargetSid;
-                        added.Attributes = 0;
-                        updated.Add(added);
+                        if (!alreadyPresent)
+                        {
+                            pTargetSid = Marshal.AllocHGlobal(sidBytes.Length);
+                            Marshal.Copy(sidBytes, 0, pTargetSid, sidBytes.Length);
+                            NativeMethods.SID_AND_ATTRIBUTES added = new NativeMethods.SID_AND_ATTRIBUTES();
+                            added.Sid = pTargetSid;
+                            added.Attributes = 0;
+                            updated.Add(added);
+                        }
 
                         uint setErr = NativeMethods.NetworkIsolationSetAppContainerConfig(
                             (uint)updated.Count,
-                            updated.ToArray());
+                            updated.Count > 0 ? updated.ToArray() : new NativeMethods.SID_AND_ATTRIBUTES[0]);
                         if (setErr != 0)
                         {
                             worker.LoopbackExemptionApplied = false;
@@ -7076,6 +7072,105 @@ namespace AiHelpAgent.NativeSupervisor
                     if (pExistingSids != IntPtr.Zero) NativeMethods.HeapFree(NativeMethods.GetProcessHeap(), 0, pExistingSids);
                 }
             }
+        }
+
+        private static bool IsOrphanedAiHelpAgentLoopbackSid(SecurityIdentifier sid, SecurityIdentifier keepSid)
+        {
+            if (sid == null)
+            {
+                return true;
+            }
+            if (keepSid != null && sid.Equals(keepSid))
+            {
+                return false;
+            }
+            try
+            {
+                string keyPath = @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings\" + sid.Value;
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(keyPath, false))
+                {
+                    if (key == null)
+                    {
+                        return false;
+                    }
+                    string moniker = key.GetValue("Moniker") as string;
+                    if (!string.IsNullOrEmpty(moniker) &&
+                        moniker.StartsWith("aihelpagent.sandbox.worker-wsb-", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        private static List<NativeMethods.SID_AND_ATTRIBUTES> BuildSanitizedLoopbackEntries(
+            IntPtr pExistingSids,
+            uint numPublicAppCs,
+            SecurityIdentifier keepSid,
+            SecurityIdentifier revokeSid,
+            out bool keepSidPresent,
+            out bool removedAny)
+        {
+            int structSize = Marshal.SizeOf(typeof(NativeMethods.SID_AND_ATTRIBUTES));
+            List<NativeMethods.SID_AND_ATTRIBUTES> sanitized = new List<NativeMethods.SID_AND_ATTRIBUTES>();
+            HashSet<string> seenSids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            keepSidPresent = false;
+            removedAny = false;
+
+            for (uint i = 0; i < numPublicAppCs; i++)
+            {
+                IntPtr entryPtr = new IntPtr(pExistingSids.ToInt64() + (long)i * structSize);
+                NativeMethods.SID_AND_ATTRIBUTES entry = (NativeMethods.SID_AND_ATTRIBUTES)Marshal.PtrToStructure(
+                    entryPtr,
+                    typeof(NativeMethods.SID_AND_ATTRIBUTES));
+                if (entry.Sid == IntPtr.Zero)
+                {
+                    removedAny = true;
+                    continue;
+                }
+
+                SecurityIdentifier sid;
+                try
+                {
+                    sid = new SecurityIdentifier(entry.Sid);
+                }
+                catch
+                {
+                    removedAny = true;
+                    continue;
+                }
+
+                if (revokeSid != null && sid.Equals(revokeSid))
+                {
+                    removedAny = true;
+                    continue;
+                }
+
+                if (IsOrphanedAiHelpAgentLoopbackSid(sid, keepSid))
+                {
+                    removedAny = true;
+                    continue;
+                }
+
+                if (!seenSids.Add(sid.Value))
+                {
+                    removedAny = true;
+                    continue;
+                }
+
+                if (keepSid != null && sid.Equals(keepSid))
+                {
+                    keepSidPresent = true;
+                }
+
+                sanitized.Add(entry);
+            }
+
+            return sanitized;
         }
 
         private bool TryRevokeLoopbackExemption(WorkerRecord worker, out string reason)
@@ -7106,35 +7201,15 @@ namespace AiHelpAgent.NativeSupervisor
                         return false;
                     }
 
-                    int structSize = Marshal.SizeOf(typeof(NativeMethods.SID_AND_ATTRIBUTES));
-                    List<NativeMethods.SID_AND_ATTRIBUTES> filtered = new List<NativeMethods.SID_AND_ATTRIBUTES>();
-                    bool removedAny = false;
-                    for (uint i = 0; i < numPublicAppCs; i++)
-                    {
-                        IntPtr entryPtr = new IntPtr(pExistingSids.ToInt64() + (long)i * structSize);
-                        NativeMethods.SID_AND_ATTRIBUTES entry = (NativeMethods.SID_AND_ATTRIBUTES)Marshal.PtrToStructure(
-                            entryPtr,
-                            typeof(NativeMethods.SID_AND_ATTRIBUTES));
-                        bool isTarget = false;
-                        if (entry.Sid != IntPtr.Zero)
-                        {
-                            try
-                            {
-                                isTarget = new SecurityIdentifier(entry.Sid).Equals(targetSid);
-                            }
-                            catch
-                            {
-                            }
-                        }
-                        if (isTarget)
-                        {
-                            removedAny = true;
-                        }
-                        else
-                        {
-                            filtered.Add(entry);
-                        }
-                    }
+                    bool dummyKeepPresent;
+                    bool removedAny;
+                    List<NativeMethods.SID_AND_ATTRIBUTES> filtered = BuildSanitizedLoopbackEntries(
+                        pExistingSids,
+                        numPublicAppCs,
+                        null,
+                        targetSid,
+                        out dummyKeepPresent,
+                        out removedAny);
 
                     if (removedAny)
                     {

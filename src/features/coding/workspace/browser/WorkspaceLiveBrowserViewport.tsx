@@ -148,8 +148,13 @@ export function WorkspaceLiveBrowserViewport({
           const msg = JSON.parse(String(evt.data || '{}')) as Record<string, unknown>;
           if (msg.type === 'tabs_state' && Array.isArray(msg.tabs)) {
             const nextTabs = msg.tabs as EmbeddedBrowserTabInfo[];
+            const nextActiveId = typeof msg.activeTabId === 'string' ? msg.activeTabId : null;
             setTabs(nextTabs);
-            setActiveTabId(typeof msg.activeTabId === 'string' ? msg.activeTabId : null);
+            setActiveTabId(nextActiveId);
+            const activeTab = nextTabs.find((t) => (nextActiveId ? t.tabId === nextActiveId : t.active)) || nextTabs[0];
+            if (activeTab) {
+              onUrlChange(activeTab.url || 'about:blank', activeTab.title || 'New Tab');
+            }
           } else if (msg.type === 'frame') {
             const nextFrame: EmbeddedFramePayload = {
               tabId: String(msg.tabId || ''),
@@ -161,9 +166,7 @@ export function WorkspaceLiveBrowserViewport({
               controlledByAgent: Boolean(msg.controlledByAgent),
             };
             setLiveFrame(nextFrame);
-            if (nextFrame.url && nextFrame.url !== 'about:blank') {
-              onUrlChange(nextFrame.url, nextFrame.title || undefined);
-            }
+            onUrlChange(nextFrame.url || 'about:blank', nextFrame.title || (nextFrame.url && nextFrame.url !== 'about:blank' ? undefined : 'New Tab'));
           } else if (msg.type === 'agent_overlay') {
             if (msg.active === false) {
               setAgentOverlay(null);

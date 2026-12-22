@@ -274,6 +274,16 @@ async def _app_lifespan(_fastapi_app: FastAPI):
             await EMBEDDED_BROWSER.close_all_browsers()
         except Exception:
             pass
+        try:
+            from coding_websocket import BACKGROUND_COMMAND_MANAGER
+            BACKGROUND_COMMAND_MANAGER.cleanup_project()
+        except Exception:
+            pass
+        try:
+            from scheduler import PROJECT_SCHEDULER
+            PROJECT_SCHEDULER.shutdown()
+        except Exception:
+            pass
 
 
 app = FastAPI(title="AI Help Agent Backend", lifespan=_app_lifespan)
@@ -2241,6 +2251,112 @@ async def clear_browser_session_endpoint(request: Request, payload: Optional[Dic
     from embedded_browser import EMBEDDED_BROWSER
     project_root = (payload or {}).get("projectRoot") if isinstance(payload, dict) else None
     return await EMBEDDED_BROWSER.clear_project_session(str(project_root).strip() if isinstance(project_root, str) and project_root.strip() else None)
+
+
+@app.get("/api/coding/background-tasks")
+def list_coding_background_tasks(request: Request, projectRoot: Optional[str] = None) -> Dict[str, Any]:
+    require_loopback(request)
+    from browser_verifier import list_local_preview_servers
+    root = str(projectRoot).strip() if isinstance(projectRoot, str) and projectRoot.strip() else None
+    return {"ok": True, "tasks": list_local_preview_servers(root)}
+
+
+@app.post("/api/coding/background-tasks/stop")
+def stop_coding_background_tasks(request: Request, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    require_loopback(request)
+    from browser_verifier import stop_local_preview_servers
+    root = (payload or {}).get("projectRoot") if isinstance(payload, dict) else None
+    return {"ok": True, **stop_local_preview_servers(str(root).strip() if isinstance(root, str) and root.strip() else None)}
+
+
+@app.get("/api/coding/checkpoints")
+async def list_coding_checkpoints_endpoint(request: Request, projectRoot: str = "") -> Dict[str, Any]:
+    require_loopback(request)
+    from coding_websocket import PROJECT_CHECKPOINT_MANAGER
+    return {"ok": True, "checkpoints": PROJECT_CHECKPOINT_MANAGER.list_checkpoints(projectRoot)}
+
+
+@app.post("/api/coding/checkpoints/preview")
+async def preview_coding_checkpoint_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    require_loopback(request)
+    from coding_websocket import PROJECT_CHECKPOINT_MANAGER
+    return PROJECT_CHECKPOINT_MANAGER.preview_checkpoint(
+        str(payload.get("projectRoot") or ""),
+        str(payload.get("checkpointId") or ""),
+    )
+
+
+@app.post("/api/coding/checkpoints/restore")
+async def restore_coding_checkpoint_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    require_loopback(request)
+    from coding_websocket import PROJECT_CHECKPOINT_MANAGER
+    if not payload.get("confirm"):
+        return {"ok": False, "code": "CONFIRMATION_REQUIRED", "error": "Explicit user confirmation is required to restore a checkpoint."}
+    return PROJECT_CHECKPOINT_MANAGER.restore_checkpoint(
+        str(payload.get("projectRoot") or ""),
+        str(payload.get("checkpointId") or ""),
+    )
+
+
+@app.get("/api/coding/schedules")
+async def list_coding_schedules_endpoint(request: Request, projectRoot: str = "") -> Dict[str, Any]:
+    require_loopback(request)
+    from scheduler import PROJECT_SCHEDULER
+    return {"ok": True, "schedules": PROJECT_SCHEDULER.list_jobs(projectRoot or None)}
+
+
+@app.post("/api/coding/schedules")
+async def create_coding_schedule_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    require_loopback(request)
+    from scheduler import PROJECT_SCHEDULER
+    try:
+        job = PROJECT_SCHEDULER.create_job(
+            project_root=str(payload.get("projectRoot") or ""),
+            prompt=str(payload.get("prompt") or ""),
+            schedule_expr=str(payload.get("scheduleExpr") or ""),
+            name=str(payload.get("name") or ""),
+            approved=bool(payload.get("approved")),
+            read_only=bool(payload.get("readOnly", True)),
+            one_shot=bool(payload.get("oneShot", False)),
+        )
+        return {"ok": True, "job": job}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@app.post("/api/coding/schedules/{job_id}/pause")
+async def pause_coding_schedule_endpoint(request: Request, job_id: str) -> Dict[str, Any]:
+    require_loopback(request)
+    from scheduler import PROJECT_SCHEDULER
+    return PROJECT_SCHEDULER.pause_job(job_id)
+
+
+@app.post("/api/coding/schedules/{job_id}/resume")
+async def resume_coding_schedule_endpoint(request: Request, job_id: str) -> Dict[str, Any]:
+    require_loopback(request)
+    from scheduler import PROJECT_SCHEDULER
+    return PROJECT_SCHEDULER.resume_job(job_id)
+
+
+@app.post("/api/coding/schedules/{job_id}/run-now")
+async def run_now_coding_schedule_endpoint(request: Request, job_id: str) -> Dict[str, Any]:
+    require_loopback(request)
+    from scheduler import PROJECT_SCHEDULER
+    return await PROJECT_SCHEDULER.run_now(job_id)
+
+
+@app.delete("/api/coding/schedules/{job_id}")
+async def delete_coding_schedule_endpoint(request: Request, job_id: str) -> Dict[str, Any]:
+    require_loopback(request)
+    from scheduler import PROJECT_SCHEDULER
+    return PROJECT_SCHEDULER.delete_job(job_id)
+
+
+@app.get("/api/coding/schedules/{job_id}/history")
+async def history_coding_schedule_endpoint(request: Request, job_id: str) -> Dict[str, Any]:
+    require_loopback(request)
+    from scheduler import PROJECT_SCHEDULER
+    return PROJECT_SCHEDULER.get_history(job_id)
 
 
 @app.post("/api/coding/project-detach")

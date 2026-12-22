@@ -21,7 +21,6 @@ import { codingFetch, type AgentTerminalEntry, type BrowserApprovalDecision, typ
 import type { DeveloperDiffFile } from './codingDiff';
 import { TeamworkProgressPanel, type TeamworkRunUiState } from './TeamworkProgressPanel';
 import { InlineProposalActionCard } from './InlineProposalActionCard';
-import { CodingExecutionSettingsControl } from './CodingExecutionSettingsControl';
 import type { CodingExecutionSettings } from './codingExecutionSettings';
 import { evictProjectFileTreeCache, ProjectFileTreeExplorer, prewarmWorkspaceFileTrees } from './ProjectFileTreeExplorer';
 import { openProjectInExplorer } from './workspaceProjectApi';
@@ -812,6 +811,22 @@ function CodingActivityEntry({
                     alt={result.checkpointScreenshots[selectedReplayIndex].label}
                     className="max-h-48 w-full rounded border border-slate-800 object-contain bg-slate-900"
                   />
+                  {result.checkpointScreenshots.length > 1 && (
+                    <input
+                      type="range"
+                      min={0}
+                      max={result.checkpointScreenshots.length - 1}
+                      value={selectedReplayIndex}
+                      onChange={(e) => {
+                        e.stopPropagation();
+                        setSelectedReplayIndex(Number(e.target.value));
+                      }}
+                      onClick={(e) => e.stopPropagation()}
+                      aria-label="Replay step scrubber"
+                      data-testid="browser-replay-scrubber"
+                      className="w-full accent-sky-400 cursor-pointer h-1.5"
+                    />
+                  )}
                 </div>
               )}
             </div>
@@ -1397,9 +1412,7 @@ export function CodingAgentWorkspace({
   projectRoot,
   projectStatus,
   appliedPatchLog = [],
-  executionSettings,
   brokerStatus,
-  onExecutionSettingsChange,
   onSynchronizeBroker,
   directory,
   path,
@@ -1523,6 +1536,55 @@ export function CodingAgentWorkspace({
   const [mergeBusy, setMergeBusy] = useState(false);
   const [mergeError, setMergeError] = useState<string | null>(null);
   const [memoryCount, setMemoryCount] = useState<number>(0);
+  const [livePreviewTasks, setLivePreviewTasks] = useState<Array<{
+    id: string;
+    projectRoot: string;
+    command: string;
+    port: number;
+    status: 'running' | 'stopped';
+  }>>([]);
+  const refreshLivePreviewTasks = useCallback(async () => {
+    try {
+      const qs = projectRoot ? `?projectRoot=${encodeURIComponent(projectRoot)}` : '';
+      const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/background-tasks${qs}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as { tasks?: Array<{ id: string; projectRoot: string; command: string; port: number; status: string }> };
+      if (Array.isArray(data.tasks)) {
+        setLivePreviewTasks(
+          data.tasks.map((t) => ({
+            id: String(t.id || ''),
+            projectRoot: String(t.projectRoot || ''),
+            command: String(t.command || 'Preview server'),
+            port: Number(t.port || 0),
+            status: t.status === 'running' ? 'running' : 'stopped',
+          })),
+        );
+      }
+    } catch {
+      // Ignore transient offline/unauthenticated background poll
+    }
+  }, [projectRoot]);
+  const stopLivePreviewTask = useCallback(async (targetRoot?: string) => {
+    try {
+      await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/background-tasks/stop`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectRoot: targetRoot || projectRoot || undefined }),
+      });
+    } catch {
+      // Ignore stop error
+    } finally {
+      void refreshLivePreviewTasks();
+    }
+  }, [projectRoot, refreshLivePreviewTasks]);
+  useEffect(() => {
+    void refreshLivePreviewTasks();
+    if (workspaceLayout.isCollapsed) return undefined;
+    const timer = window.setInterval(() => {
+      void refreshLivePreviewTasks();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [refreshLivePreviewTasks, workspaceLayout.isCollapsed, busy, streaming]);
   const [terminalSessions, setTerminalSessions] = useState<Array<{ id: string; name: string }>>([
     { id: 'term-1', name: '1: powershell' },
   ]);
@@ -2689,6 +2751,15 @@ export function CodingAgentWorkspace({
   const [headerActionsOpen, setHeaderActionsOpen] = useState(false);
   const headerActionsRef = useRef<HTMLDivElement | null>(null);
   const [usingBrowserPopoverOpen, setUsingBrowserPopoverOpen] = useState(false);
+  const [checkpointsPopoverOpen, setCheckpointsPopoverOpen] = useState(false);
+  const [checkpointItems, setCheckpointItems] = useState<Array<{ checkpointId: string; label: string; fileCount: number; affectedPaths: string[] }>>([]);
+  const [checkpointPreview, setCheckpointPreview] = useState<{ checkpointId: string; willRestore: string[]; willRemove: string[] } | null>(null);
+  const [fileCheckpointNotice, setFileCheckpointNotice] = useState<string | null>(null);
+  const [schedulesPopoverOpen, setSchedulesPopoverOpen] = useState(false);
+  const [scheduleItems, setScheduleItems] = useState<Array<{ id: string; name: string; status: string; actionPolicy?: string; schedule?: { expr?: string } }>>([]);
+  const [scheduleExprInput, setScheduleExprInput] = useState('every 30m');
+  const [schedulePromptInput, setSchedulePromptInput] = useState('');
+  const [scheduleNotice, setScheduleNotice] = useState<string | null>(null);
   useEffect(() => {
     const el = chatHeaderRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return undefined;
@@ -4340,7 +4411,7 @@ export function CodingAgentWorkspace({
                     </span>
                   </div>
                 )}
-                {projectStatus && projectStatus !== 'NO_PROJECT' && (
+                {!isNarrowHeader && projectStatus && projectStatus !== 'NO_PROJECT' && (
                   <span className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-mono font-semibold uppercase tracking-wider ${
                     projectStatus === 'PROJECT_ATTACHED'
                       ? 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
@@ -4780,6 +4851,44 @@ export function CodingAgentWorkspace({
                       {workflowChecklist.some((s) => s.status === 'running') ? 'Running' : 'Completed'}
                     </span>
                   </summary>
+                  {workflowChecklist.some((s) => Boolean(s.workerLabel)) && (
+                    <div
+                      data-testid="multi-subagent-cards"
+                      className="mt-1.5 flex flex-wrap items-center gap-1.5 border-t border-slate-800/70 pt-1.5"
+                    >
+                      {workflowChecklist
+                        .filter((s) => Boolean(s.workerLabel))
+                        .map((worker) => (
+                          <span
+                            key={`worker-${worker.id}`}
+                            data-testid="subagent-status-card"
+                            className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[10px] ${
+                              worker.status === 'running'
+                                ? 'border-sky-500/40 bg-sky-950/40 text-sky-200'
+                                : worker.status === 'failed'
+                                  ? 'border-rose-500/40 bg-rose-950/40 text-rose-200'
+                                  : 'border-emerald-500/30 bg-emerald-950/30 text-emerald-200'
+                            }`}
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                worker.status === 'running'
+                                  ? 'bg-sky-400 animate-pulse'
+                                  : worker.status === 'failed'
+                                    ? 'bg-rose-400'
+                                    : 'bg-emerald-400'
+                              }`}
+                            />
+                            <span className="font-medium">{worker.workerLabel}</span>
+                            <span className="font-mono text-[9px] opacity-80">
+                              {typeof worker.elapsedMs === 'number' && worker.elapsedMs > 0
+                                ? `${(worker.elapsedMs / 1000).toFixed(1)}s`
+                                : worker.status}
+                            </span>
+                          </span>
+                        ))}
+                    </div>
+                  )}
                   <ul className="mt-1.5 space-y-1 border-t border-slate-800/70 pt-1.5">
                     {workflowChecklist.map((step) => (
                       <li key={step.id} className="flex items-center justify-between gap-2 text-[11px]">
@@ -5534,6 +5643,203 @@ export function CodingAgentWorkspace({
           )}
         </div>
       )}
+      {projectRoot && (
+        <div className="relative mx-auto mb-1 flex w-full max-w-3xl flex-wrap items-center justify-end gap-1.5">
+          <button
+            type="button"
+            data-testid="checkpoints-popover-trigger"
+            onClick={async () => {
+              const next = !checkpointsPopoverOpen;
+              setCheckpointsPopoverOpen(next);
+              setSchedulesPopoverOpen(false);
+              if (next) {
+                setCheckpointPreview(null);
+                setFileCheckpointNotice(null);
+                try {
+                  const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/checkpoints?projectRoot=${encodeURIComponent(projectRoot)}`);
+                  const json = await res.json();
+                  if (json?.ok && Array.isArray(json.checkpoints)) setCheckpointItems(json.checkpoints);
+                } catch {
+                  setCheckpointItems([]);
+                }
+              }
+            }}
+            className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-[#111520] px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+          >
+            Checkpoints
+          </button>
+          <button
+            type="button"
+            data-testid="schedules-popover-trigger"
+            onClick={async () => {
+              const next = !schedulesPopoverOpen;
+              setSchedulesPopoverOpen(next);
+              setCheckpointsPopoverOpen(false);
+              if (next) {
+                setScheduleNotice(null);
+                try {
+                  const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/schedules?projectRoot=${encodeURIComponent(projectRoot)}`);
+                  const json = await res.json();
+                  if (json?.ok && Array.isArray(json.schedules)) setScheduleItems(json.schedules);
+                } catch {
+                  setScheduleItems([]);
+                }
+              }
+            }}
+            className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-[#111520] px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+          >
+            Schedules
+          </button>
+          {checkpointsPopoverOpen && (
+            <div
+              data-testid="checkpoints-popover"
+              className="absolute bottom-full right-0 z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#10131c] p-2.5 text-[11px] shadow-2xl space-y-2"
+            >
+              <div className="flex items-center justify-between border-b border-slate-800 pb-1">
+                <span className="font-semibold text-slate-200">File Checkpoints</span>
+                <button type="button" onClick={() => setCheckpointsPopoverOpen(false)} className="text-slate-400 hover:text-white cursor-pointer">×</button>
+              </div>
+              {fileCheckpointNotice && <div className="rounded bg-emerald-500/10 px-2 py-1 text-[10px] text-emerald-300">{fileCheckpointNotice}</div>}
+              {checkpointPreview && (
+                <div className="rounded border border-amber-500/40 bg-amber-500/10 p-2 text-[10px] space-y-1">
+                  <div className="font-semibold text-amber-200">Confirm Restore?</div>
+                  <div className="text-slate-300">
+                    Restore: {checkpointPreview.willRestore.length} · Remove: {checkpointPreview.willRemove.length}
+                  </div>
+                  <div className="flex gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      data-testid="checkpoint-restore-btn"
+                      onClick={async () => {
+                        const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/checkpoints/restore`, {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ projectRoot, checkpointId: checkpointPreview.checkpointId, confirm: true }),
+                        });
+                        const data = await res.json();
+                        setCheckpointPreview(null);
+                        setFileCheckpointNotice(data?.ok ? `Restored ${data.restored?.length || 0} file(s).` : (data?.error || 'Restore failed.'));
+                      }}
+                      className="rounded bg-amber-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-amber-500 cursor-pointer"
+                    >
+                      Confirm Restore
+                    </button>
+                    <button type="button" onClick={() => setCheckpointPreview(null)} className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-300 cursor-pointer">Cancel</button>
+                  </div>
+                </div>
+              )}
+              <div className="max-h-44 overflow-y-auto space-y-1">
+                {checkpointItems.length === 0 ? (
+                  <div className="text-[10px] text-slate-500">No checkpoints recorded yet.</div>
+                ) : checkpointItems.slice(0, 8).map((chk) => (
+                  <div key={chk.checkpointId} className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/60 px-2 py-1 text-[10px]">
+                    <span className="truncate text-slate-200">{chk.label}</span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/checkpoints/preview`, {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ projectRoot, checkpointId: chk.checkpointId }),
+                        });
+                        const pv = await res.json();
+                        if (pv?.ok) setCheckpointPreview(pv);
+                      }}
+                      className="shrink-0 rounded border border-slate-700 px-1.5 py-0.5 text-[9px] text-sky-300 hover:bg-slate-800 cursor-pointer"
+                    >
+                      Restore
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          {schedulesPopoverOpen && (
+            <div
+              data-testid="schedules-popover"
+              className="absolute bottom-full right-0 z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#10131c] p-2.5 text-[11px] shadow-2xl space-y-2"
+            >
+              <div className="flex items-center justify-between border-b border-slate-800 pb-1">
+                <span className="font-semibold text-slate-200">Project Schedules (Read-Only Default)</span>
+                <button type="button" onClick={() => setSchedulesPopoverOpen(false)} className="text-slate-400 hover:text-white cursor-pointer">×</button>
+              </div>
+              {scheduleNotice && <div className="rounded bg-sky-500/10 px-2 py-1 text-[10px] text-sky-300">{scheduleNotice}</div>}
+              <div className="flex gap-1">
+                <input
+                  type="text"
+                  value={scheduleExprInput}
+                  onChange={(e) => setScheduleExprInput(e.target.value)}
+                  placeholder="every 30m"
+                  className="w-24 rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] text-slate-200"
+                />
+                <input
+                  type="text"
+                  value={schedulePromptInput}
+                  onChange={(e) => setSchedulePromptInput(e.target.value)}
+                  placeholder="Verify tests..."
+                  className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px] text-slate-200"
+                />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!schedulePromptInput.trim()) return;
+                    const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/schedules`, {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ projectRoot, scheduleExpr: scheduleExprInput, prompt: schedulePromptInput, approved: true, readOnly: true }),
+                    });
+                    const data = await res.json();
+                    if (data?.ok && data.job) {
+                      setScheduleItems((prev) => [...prev, data.job]);
+                      setSchedulePromptInput('');
+                      setScheduleNotice('Schedule created.');
+                    } else {
+                      setScheduleNotice(data?.error || 'Failed to create schedule.');
+                    }
+                  }}
+                  className="shrink-0 rounded bg-sky-600 px-2 py-1 text-[10px] font-semibold text-white hover:bg-sky-500 cursor-pointer"
+                >
+                  Add
+                </button>
+              </div>
+              <div className="max-h-40 overflow-y-auto space-y-1">
+                {scheduleItems.length === 0 ? (
+                  <div className="text-[10px] text-slate-500">No schedules yet.</div>
+                ) : scheduleItems.map((job) => (
+                  <div key={job.id} className="flex items-center justify-between gap-1.5 rounded border border-slate-800 bg-slate-950/60 px-2 py-1 text-[10px]">
+                    <span className="truncate text-slate-200">{job.name} ({job.schedule?.expr})</span>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const ep = job.status === 'active' ? 'pause' : 'resume';
+                          const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/schedules/${job.id}/${ep}`, { method: 'POST' });
+                          const d = await res.json();
+                          if (d?.ok && d.job) setScheduleItems((prev) => prev.map((x) => x.id === job.id ? d.job : x));
+                        }}
+                        className="rounded border border-slate-700 px-1 py-0.5 text-[9px] text-slate-300 cursor-pointer"
+                      >
+                        {job.status === 'active' ? 'Pause' : 'Resume'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/schedules/${job.id}`, { method: 'DELETE' });
+                          const d = await res.json();
+                          if (d?.ok) setScheduleItems((prev) => prev.filter((x) => x.id !== job.id));
+                        }}
+                        className="rounded border border-rose-500/40 px-1 py-0.5 text-[9px] text-rose-300 cursor-pointer"
+                      >
+                        Del
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
       <div className="relative mx-auto flex w-full max-w-3xl flex-col gap-1.5 rounded-lg border border-slate-700/80 bg-[#111520] p-2">
         {slashMenuOpen && !mentionMenuOpen && (
           <div
@@ -5819,6 +6125,81 @@ export function CodingAgentWorkspace({
             onSelectTab={workspaceLayout.setActiveTab}
             onOpenMcpSettings={onOpenMcpSettings}
             activeTaskCount={inboxTasks.length}
+            recentTasks={inboxTasks.slice(0, 5).map((t) => t.title || t.projectName || 'Coding task')}
+            subagentTasks={[
+              ...(browserSubagentStatus && browserSubagentStatus.phase !== 'stopped'
+                ? [{
+                    id: `live-browser-${browserSubagentStatus.runId}`,
+                    title: browserSubagentStatus.label || browserSubagentStatus.url || 'Browser Tester',
+                    status: (browserSubagentStatus.phase === 'completed' ? 'completed' : browserSubagentStatus.phase === 'error' ? 'failed' : 'running') as 'running' | 'completed' | 'failed',
+                    targetTab: 'browser' as const,
+                  }]
+                : []),
+              ...workflowChecklist
+                .filter((w) => Boolean(w.workerLabel))
+                .map((w) => ({
+                  id: `wf-${w.id}`,
+                  title: `${w.workerLabel}: ${w.title}`,
+                  status: (w.status === 'running' ? 'running' : w.status === 'failed' ? 'failed' : 'completed') as 'running' | 'completed' | 'failed',
+                  targetTab: 'browser' as const,
+                })),
+              ...activity
+                .filter((a) => 'action' in a && Boolean(a.action) && (a.action.tool === 'browser_test_url' || a.action.tool === 'delegate_subagent' || a.action.tool === 'parallel_swarm'))
+                .slice(-8)
+                .reverse()
+                .map((a, idx) => {
+                  const ev = a as Extract<CodingActivity, { action: unknown }>;
+                  return {
+                    id: `act-sub-${ev.executionId || idx}-${idx}`,
+                    title: ev.action.target || ev.action.reason || ev.action.tool,
+                    status: (ev.status === 'STARTED' ? 'running' : ev.status === 'FAILED' ? 'failed' : 'completed') as 'running' | 'completed' | 'failed',
+                    targetTab: 'browser' as const,
+                  };
+                }),
+            ]}
+            backgroundTasks={[
+              ...livePreviewTasks.map((srv) => ({
+                id: srv.id,
+                title: srv.command || 'Preview server',
+                subtitle: srv.port ? `:${srv.port}` : undefined,
+                status: srv.status,
+                targetTab: 'browser' as const,
+                onStop: srv.status === 'running' ? () => { void stopLivePreviewTask(srv.projectRoot); } : undefined,
+              })),
+              ...terminalSessions.map((term) => ({
+                id: `term-${term.id}`,
+                title: term.name,
+                subtitle: 'Terminal',
+                status: 'running' as const,
+                targetTab: 'terminal' as const,
+                onClick: () => {
+                  setActiveTerminalId(term.id);
+                  workspaceLayout.setActiveTab('terminal');
+                },
+              })),
+              ...activity
+                .filter((a) => 'action' in a && Boolean(a.action) && (a.action.tool === 'start_local_preview_server' || a.action.tool === 'execute_workspace_commands'))
+                .slice(-12)
+                .reverse()
+                .map((a, idx) => {
+                  const ev = a as Extract<CodingActivity, { action: unknown }>;
+                  return {
+                    id: `act-bg-${ev.executionId || idx}-${idx}`,
+                    title: ev.action.target || ev.action.reason || ev.action.tool,
+                    status: (ev.status === 'STARTED' ? 'running' : ev.status === 'FAILED' ? 'failed' : 'completed') as 'running' | 'completed' | 'failed',
+                    targetTab: 'terminal' as const,
+                  };
+                }),
+              ...inboxTasks.map((t) => ({
+                id: `inbox-${t.id}`,
+                title: t.title || t.projectName || 'Coding task',
+                subtitle: t.projectName,
+                status: (t.status === 'running' ? 'running' : t.status === 'failed' ? 'failed' : 'completed') as 'running' | 'completed' | 'failed',
+                targetTab: 'history' as const,
+                onClick: () => onFocusInboxTask?.(t),
+                onStop: t.status === 'running' && onCancelRunByProjectKey ? () => onCancelRunByProjectKey(t.runKey) : undefined,
+              })),
+            ]}
             terminalTabs={terminalSessions}
             activeTerminalId={activeTerminalId}
             onSelectTerminal={(id) => setActiveTerminalId(id)}
@@ -6195,18 +6576,69 @@ export function CodingAgentWorkspace({
                     </div>
                   </section>
                 )}
-                <TaskActivityPanel
-                  projectRoot={projectRoot}
-                  activeTaskId={proposal?.id}
-                />
-                <CodingExecutionSettingsControl
-                  settings={executionSettings}
-                  brokerStatus={brokerStatus}
-                  projectRoot={projectRoot}
-                  disabled={busy || streaming}
-                  onChange={onExecutionSettingsChange}
-                  onSynchronize={onSynchronizeBroker}
-                />
+                <section className="space-y-2" data-testid="background-tasks-history">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-semibold text-sky-300">
+                      Background Tasks ({inboxTasks.length})
+                    </h4>
+                    <span className="text-[10px] text-slate-400">
+                      Active & recent tasks
+                    </span>
+                  </div>
+                  {inboxTasks.length === 0 ? (
+                    <p className="rounded-lg border border-slate-800/80 bg-slate-950/40 px-3 py-2 text-[11px] text-slate-500">
+                      No background tasks recorded yet.
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5 max-h-72 overflow-y-auto">
+                      {inboxTasks.map((task) => (
+                        <div
+                          key={task.id}
+                          onClick={() => onFocusInboxTask?.(task)}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-1.5 text-[11px] hover:border-slate-700 hover:bg-slate-900/70 cursor-pointer transition-colors"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="font-medium text-slate-200 truncate">{task.title || 'Coding task'}</p>
+                            <p className="text-[10px] text-slate-500 truncate">{task.projectName}</p>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span
+                              className={`rounded px-1.5 py-0.5 font-mono text-[9px] uppercase ${
+                                task.status === 'running'
+                                  ? 'bg-sky-500/20 text-sky-300'
+                                  : task.status === 'failed'
+                                    ? 'bg-rose-500/20 text-rose-300'
+                                    : task.status === 'needs_approval' || task.status === 'ready_for_review'
+                                      ? 'bg-amber-500/20 text-amber-300'
+                                      : 'bg-emerald-500/20 text-emerald-300'
+                              }`}
+                            >
+                              {task.status.replace(/_/g, ' ')}
+                            </span>
+                            {task.status === 'running' && onCancelRunByProjectKey && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onCancelRunByProjectKey(task.runKey);
+                                }}
+                                className="rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 text-[9px] text-rose-200 hover:bg-rose-500/20"
+                              >
+                                Stop
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+                {typeof window !== 'undefined' && Boolean(window.electronAPI?.listDeveloperTaskHistory) && (
+                  <TaskActivityPanel
+                    projectRoot={projectRoot}
+                    activeTaskId={proposal?.id}
+                  />
+                )}
               </div>
             }
             previewContent={

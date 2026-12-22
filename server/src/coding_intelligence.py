@@ -33,6 +33,31 @@ from typing import Callable, Dict, List, Any, Optional, Set, Tuple
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+_WINDOWS_RESERVED_DEVICE_NAMES: Set[str] = {
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+}
+
+
+def _is_windows_reserved_device_name(name: str) -> bool:
+    """Return True for Windows reserved DOS device names (with or without extension) that break relpath/open."""
+    if not name:
+        return False
+    stem = str(name).split(".", 1)[0].strip().casefold()
+    return stem in _WINDOWS_RESERVED_DEVICE_NAMES
+
+
+def _safe_relpath(path: str, start: str) -> Optional[str]:
+    """Compute normalized forward-slash relpath, returning None on Windows reserved-device mount mismatches."""
+    try:
+        base_name = os.path.basename(str(path).rstrip("\\/"))
+        if _is_windows_reserved_device_name(base_name):
+            return None
+        return os.path.relpath(path, start).replace("\\", "/")
+    except (ValueError, OSError):
+        return None
+
 try:
     import numpy as _np
 except Exception:
@@ -274,6 +299,14 @@ class SemanticVectorIndex:
         self._chunks_by_file: Dict[str, List[Dict[str, Any]]] = {}
         self._fastembed_model: Any = None
         self._fastembed_checked = False
+        self._embedding_model = os.getenv("FAST_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
+        self._embedding_mode = "lexical_fallback"
+        self._fallback_reason: Optional[str] = "fastembed not loaded"
+        self._embedding_cache_dir = os.path.join(
+            os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+            "Ai_Help_Agent",
+            "embedding_cache",
+        )
         self._matrix_dirty = True
         self._chunk_refs: List[Dict[str, Any]] = []
         self._dense_matrix: Any = None
@@ -316,26 +349,70 @@ class SemanticVectorIndex:
             except Exception:
                 self._db_path = None
 
+    def get_status(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "embeddingMode": self._embedding_mode,
+                "embeddingModel": self._embedding_model,
+                "fallbackReason": self._fallback_reason,
+                "cacheDir": self._embedding_cache_dir,
+                "indexedFiles": len(self._chunks_by_file),
+            }
+
+    def remove_file(self, rel_path: str) -> None:
+        clean = str(rel_path or "").replace("\\", "/").lstrip("./")
+        if not clean:
+            return
+        with self._lock:
+            removed = self._chunks_by_file.pop(clean, None)
+            if removed is not None:
+                self._matrix_dirty = True
+            if self._db_path:
+                try:
+                    with contextlib.closing(sqlite3.connect(self._db_path)) as conn:
+                        with conn:
+                            conn.execute("DELETE FROM vector_chunks WHERE file_path = ?", (clean,))
+                except Exception:
+                    pass
+
     def _try_fastembed(self, text: str) -> Optional[List[float]]:
         if self._fastembed_checked and self._fastembed_model is None:
             return None
         if not self._fastembed_checked:
             self._fastembed_checked = True
             try:
+                import concurrent.futures
                 from fastembed import TextEmbedding  # type: ignore[import-not-found]
-                model_name = os.getenv("FAST_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
-                self._fastembed_model = TextEmbedding(model_name=model_name)
-            except Exception:
+                model_name = self._embedding_model
+                os.makedirs(self._embedding_cache_dir, exist_ok=True)
+
+                def _init_model() -> Any:
+                    try:
+                        return TextEmbedding(model_name=model_name, cache_dir=self._embedding_cache_dir)
+                    except TypeError:
+                        return TextEmbedding(model_name=model_name)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    fut = pool.submit(_init_model)
+                    self._fastembed_model = fut.result(timeout=8.0)
+                self._embedding_mode = "neural"
+                self._fallback_reason = None
+            except Exception as exc:
                 self._fastembed_model = None
+                self._embedding_mode = "lexical_fallback"
+                self._fallback_reason = f"fastembed unavailable ({type(exc).__name__}: {str(exc)[:120]})"
                 return None
         try:
             vec_iter = self._fastembed_model.embed([text])
             first = next(iter(vec_iter))
             vals = [float(v) for v in first]
             if vals:
+                self._embedding_mode = "neural"
+                self._fallback_reason = None
                 return vals
-        except Exception:
-            pass
+        except Exception as exc:
+            self._embedding_mode = "lexical_fallback"
+            self._fallback_reason = f"fastembed embed error ({type(exc).__name__}: {str(exc)[:120]})"
         return None
 
     def _load_cached_file_locked(self, rel_path: str, file_hash: str) -> Optional[List[Dict[str, Any]]]:
@@ -729,13 +806,21 @@ class IncrementalRepositoryIndex:
         scan_complete = True
 
         for root, dirs, files in os.walk(self.project_root):
-            dirs[:] = [d for d in dirs if d not in self.IGNORED_DIRS and not d.startswith(".")]
+            dirs[:] = [
+                d for d in dirs
+                if d not in self.IGNORED_DIRS and not d.startswith(".") and not _is_windows_reserved_device_name(d)
+            ]
             for f in files:
+                if _is_windows_reserved_device_name(f):
+                    continue
                 ext = os.path.splitext(f)[1].lower()
                 if ext not in self.INDEXABLE_EXTS:
                     continue
                 full_path = os.path.join(root, f)
-                rel_path = os.path.normpath(os.path.relpath(full_path, self.project_root)).replace("\\", "/")
+                rel_raw = _safe_relpath(full_path, self.project_root)
+                if rel_raw is None:
+                    continue
+                rel_path = os.path.normpath(rel_raw).replace("\\", "/")
                 seen_paths.add(rel_path)
 
                 try:
@@ -1147,6 +1232,13 @@ class IncrementalRepositoryIndex:
             outlines,
             file_hash=self._file_hashes.get(rel_path, ""),
         )
+
+    def invalidate_file(self, rel_path: str) -> None:
+        with self._lock:
+            self._vector_index.remove_file(rel_path)
+
+    def get_embedding_status(self) -> Dict[str, Any]:
+        return self._vector_index.get_status()
 
     def semantic_search(
         self,
@@ -5055,14 +5147,24 @@ class ConfigurationSymbolResolver:
         ignored_directories = {
             ".git", "node_modules", "vendor", "dist", "build", "target",
             ".venv", "venv", "__pycache__", ".next", ".nuxt",
+            "runtime", "storage", "cache", "logs", "uploads", "assets", ".idea", ".vscode",
+        }
+        ignored_binary_exts = {
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
+            ".woff", ".woff2", ".ttf", ".eot", ".otf",
+            ".pdf", ".zip", ".gz", ".tar", ".exe", ".dll", ".map", ".lock",
         }
         count = 0
         for current, directories, filenames in os.walk(root):
             directories[:] = [
                 name for name in directories
-                if name.casefold() not in ignored_directories
+                if name.casefold() not in ignored_directories and not _is_windows_reserved_device_name(name)
             ]
             for filename in filenames:
+                if _is_windows_reserved_device_name(filename):
+                    continue
+                if os.path.splitext(filename)[1].casefold() in ignored_binary_exts:
+                    continue
                 candidate = Path(current) / filename
                 try:
                     if candidate.stat().st_size > 150_000:
@@ -12805,6 +12907,8 @@ class SubagentCoordinator:
             "get_type_info",
             "fast_diagnostics",
             "edit_file",
+            "delete_file",
+            "rename_file",
             "read_memory",
             "save_memory",
         ),

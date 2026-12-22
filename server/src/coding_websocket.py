@@ -1,6 +1,7 @@
 """Coding-only WebSocket protocol and read-only decision loop."""
 
 import asyncio
+import base64
 import copy
 import difflib
 import errno
@@ -13,6 +14,7 @@ import math
 import os
 import re
 import secrets
+import socket
 import stat
 import subprocess
 import sys
@@ -45,10 +47,12 @@ from backend_config import (
     CODING_TOOL_WAIT_TIMEOUT_SECONDS,
 )
 from browser_verifier import (
+    _probe_loopback_url,
     extract_url_origin,
     request_browser_subagent_stop,
     run_browser_tester_subagent,
     start_local_preview_server,
+    detect_project_preview_config,
     verify_in_browser as _verify_in_browser_impl,
 )
 from symbol_index import build_codebase_context as _build_codebase_context
@@ -95,6 +99,8 @@ from coding_intelligence import (
     DatabaseState,
     SelfDebugController,
     FailureClassification,
+    _is_windows_reserved_device_name,
+    _safe_relpath,
     TaskExecutionContract,
     ExecutionContractBuilder,
     NoSuggestionGuard,
@@ -762,6 +768,73 @@ CODING_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "command_status",
+            "description": "Inspect status and redacted output tail of a tracked background command session.",
+            "parameters": {
+                "type": "object",
+                "required": ["sessionId"],
+                "properties": {
+                    "sessionId": {"type": "string", "description": "Background command session ID."},
+                    "tailLines": {"type": "integer", "minimum": 1, "maximum": 400, "description": "Max trailing output lines (default 100)."},
+                    "waitMs": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "Optional wait in ms before reading status (default 0)."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_command_input",
+            "description": "Send bounded stdin input to an active interactive isolated command session.",
+            "parameters": {
+                "type": "object",
+                "required": ["sessionId", "inputText"],
+                "properties": {
+                    "sessionId": {"type": "string", "description": "Background command session ID."},
+                    "inputText": {"type": "string", "description": "Text to send to stdin (bounded)."},
+                    "appendNewline": {"type": "boolean", "description": "Append newline after inputText (default true)."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "terminate_command",
+            "description": "Terminate a tracked background command session and clean up its process tree.",
+            "parameters": {
+                "type": "object",
+                "required": ["sessionId"],
+                "properties": {
+                    "sessionId": {"type": "string", "description": "Background command session ID."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "image_gen",
+            "description": "Generate an image asset using a configured image-capable provider key and stage it for workspace write approval.",
+            "parameters": {
+                "type": "object",
+                "required": ["prompt", "outputPath"],
+                "properties": {
+                    "prompt": {"type": "string", "description": "Detailed image generation prompt."},
+                    "outputPath": {"type": "string", "description": "Workspace-relative output path (.png, .jpg, .jpeg, .webp)."},
+                    "size": {"type": "string", "description": "Optional image size (1024x1024, 1024x1536, 1536x1024, 512x512)."},
+                    "style": {"type": "string", "description": "Optional visual style hint."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "semantic_search",
             "description": "Perform semantic vector/embedding code search across the project to find relevant functions, classes, and logic by conceptual meaning or natural language intent.",
             "parameters": {
@@ -820,6 +893,41 @@ CODING_TOOLS = [
                 "properties": {
                     "relativePath": {"type": "string", "description": "Project-relative file path to write."},
                     "content": {"type": "string", "description": "Full file content to write."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_file",
+            "description": "Delete a file (or directory when allowDirectory=true) within the attached project root, after auto-checkpoint and user approval.",
+            "parameters": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": {"type": "string", "description": "Project-relative file or directory path to delete."},
+                    "allowDirectory": {"type": "boolean", "description": "Must be true to delete a non-empty directory."},
+                    "reason": {"type": "string", "description": "Brief rationale for deletion."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rename_file",
+            "description": "Rename or move a file within the attached project root, after auto-checkpoint and user approval.",
+            "parameters": {
+                "type": "object",
+                "required": ["oldPath", "newPath"],
+                "properties": {
+                    "oldPath": {"type": "string", "description": "Current project-relative file path."},
+                    "newPath": {"type": "string", "description": "New project-relative destination path."},
+                    "overwrite": {"type": "boolean", "description": "Whether to overwrite if destination exists (default false)."},
+                    "reason": {"type": "string", "description": "Brief rationale for rename/move."},
                 },
                 "additionalProperties": False,
             },
@@ -1372,6 +1480,11 @@ TOOL_ALIASES: Dict[str, str] = {
     "propose_edit": "edit_file",
     "write_file": "write_file",
     "create_file": "write_file",
+    "delete_file": "delete_file",
+    "remove_file": "delete_file",
+    "unlink": "delete_file",
+    "rename_file": "rename_file",
+    "move_file": "rename_file",
     "delegate_subagent": "delegate_subagent",
     "subagent": "delegate_subagent",
     "delegate": "delegate_subagent",
@@ -1425,6 +1538,11 @@ TOOL_ALIASES: Dict[str, str] = {
     "run_command": "run_verification",
     "verify": "run_verification",
     "execute_workspace_commands": "execute_workspace_commands",
+    "command_status": "command_status",
+    "send_command_input": "send_command_input",
+    "terminate_command": "terminate_command",
+    "image_gen": "image_gen",
+    "generate_image": "image_gen",
     "execute_commands": "execute_workspace_commands",
     "run_workspace_commands": "execute_workspace_commands",
     "run_project": "execute_workspace_commands",
@@ -2758,11 +2876,12 @@ def detect_project_architecture(project_root: str, scope: str = ".") -> Dict[str
         for current, directories, filenames in os.walk(effective_root):
             directories[:] = [
                 name for name in directories
-                if name.casefold() not in ignored_directories
+                if name.casefold() not in ignored_directories and not _is_windows_reserved_device_name(name)
             ]
-            relative_directory = os.path.relpath(current, effective_root)
+            relative_directory = _safe_relpath(current, effective_root)
+            if relative_directory is None:
+                continue
             if relative_directory != ".":
-                relative_directory = relative_directory.replace("\\", "/")
                 arch["directories"].append(relative_directory)
                 directory_name = os.path.basename(current).casefold()
                 if directory_name in ("src", "app", "controllers", "models", "views", "routes", "lib", "services", "handlers", "server", "client"):
@@ -2772,8 +2891,12 @@ def detect_project_architecture(project_root: str, scope: str = ".") -> Dict[str
                 elif directory_name in ("config", "etc", "conf"):
                     arch["configFiles"].append(relative_directory)
             for filename in filenames:
+                if _is_windows_reserved_device_name(filename):
+                    continue
                 file_path = os.path.join(current, filename)
-                relative_file = os.path.relpath(file_path, effective_root).replace("\\", "/")
+                relative_file = _safe_relpath(file_path, effective_root)
+                if relative_file is None:
+                    continue
                 discovered_files.append((filename, file_path, relative_file))
     except OSError:
         return arch
@@ -3140,7 +3263,13 @@ class TaskSessionStore:
             parts.append("Disproven / rejected hypotheses:\n" + "\n".join(f"- {h['hypothesis']}: {h['reason']}" for h in session["rejectedHypotheses"][:5]))
         return "\n".join(parts)
 
-    def save_checkpoint(self, session_id: str, label: str = "") -> Dict[str, Any]:
+    def save_checkpoint(
+        self,
+        session_id: str,
+        label: str = "",
+        project_root: Optional[str] = None,
+        paths: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
         session = self.get_or_create(session_id)
         if "checkpoints" not in session:
             session["checkpoints"] = []
@@ -3161,6 +3290,16 @@ class TaskSessionStore:
         session["checkpoints"].append(checkpoint)
         session["updatedAt"] = time.time()
         self._trim_history(session)
+        if project_root and paths:
+            try:
+                PROJECT_CHECKPOINT_MANAGER.create_checkpoint(
+                    project_root,
+                    label=checkpoint["label"],
+                    paths=paths,
+                    session_id=session_id,
+                )
+            except Exception:
+                pass
         return checkpoint
 
     def restore_checkpoint(self, session_id: str, checkpoint_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -8240,9 +8379,40 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
                 )
         normalized_args["rationale"] = str(arguments.get("rationale") or arguments.get("reason") or "").strip()[:CODING_MAX_PATH_CHARS]
         normalized_args["reason"] = normalized_args["rationale"]
+    elif canonical_name == "command_status":
+        normalized_args["sessionId"] = str(arguments.get("sessionId") or "").strip()[:120]
+        tail = arguments.get("tailLines", 100)
+        normalized_args["tailLines"] = max(1, min(400, int(tail))) if isinstance(tail, int) and not isinstance(tail, bool) else 100
+        wait_ms = arguments.get("waitMs", 0)
+        normalized_args["waitMs"] = max(0, min(10000, int(wait_ms))) if isinstance(wait_ms, int) and not isinstance(wait_ms, bool) else 0
+    elif canonical_name == "send_command_input":
+        normalized_args["sessionId"] = str(arguments.get("sessionId") or "").strip()[:120]
+        normalized_args["inputText"] = str(arguments.get("inputText") or "")[:2000]
+        normalized_args["appendNewline"] = bool(arguments.get("appendNewline", True))
+    elif canonical_name == "terminate_command":
+        normalized_args["sessionId"] = str(arguments.get("sessionId") or "").strip()[:120]
+    elif canonical_name == "image_gen":
+        normalized_args["prompt"] = str(arguments.get("prompt") or "").strip()[:2000]
+        normalized_args["outputPath"] = str(arguments.get("outputPath") or arguments.get("path") or "").strip()[:CODING_MAX_PATH_CHARS]
+        if arguments.get("size"):
+            normalized_args["size"] = str(arguments.get("size") or "").strip()[:32]
+        if arguments.get("style"):
+            normalized_args["style"] = str(arguments.get("style") or "").strip()[:200]
     elif canonical_name == "semantic_search":
         raw_q = arguments.get("query") or arguments.get("pattern") or arguments.get("q") or arguments.get("term") or arguments.get("text") or ""
         normalized_args["query"] = str(raw_q).strip()[:CODING_MAX_PATH_CHARS]
+    elif canonical_name == "delete_file":
+        raw_path = arguments.get("path") or arguments.get("relativePath") or ""
+        normalized_args["path"] = str(raw_path).strip()[:CODING_MAX_PATH_CHARS]
+        normalized_args["allowDirectory"] = bool(arguments.get("allowDirectory"))
+        if arguments.get("reason"):
+            normalized_args["reason"] = str(arguments.get("reason") or "").strip()[:300]
+    elif canonical_name == "rename_file":
+        normalized_args["oldPath"] = str(arguments.get("oldPath") or arguments.get("sourcePath") or "").strip()[:CODING_MAX_PATH_CHARS]
+        normalized_args["newPath"] = str(arguments.get("newPath") or arguments.get("targetPath") or "").strip()[:CODING_MAX_PATH_CHARS]
+        normalized_args["overwrite"] = bool(arguments.get("overwrite"))
+        if arguments.get("reason"):
+            normalized_args["reason"] = str(arguments.get("reason") or "").strip()[:300]
         if "scope" in arguments:
             normalized_args["scope"] = str(arguments["scope"]).strip()[:CODING_MAX_PATH_CHARS]
     elif canonical_name == "fast_diagnostics":
@@ -8560,6 +8730,10 @@ async def _complete_coding_model_streaming(
                     "startedAt": int(time.time() * 1000),
                 })
                 continue
+            if not emitted_chunks and chunk:
+                chunk = _strip_stray_leading_zero_prefix(chunk)
+                if not chunk:
+                    continue
             emitted_chunks.append(chunk)
             await _send(send_json, {
                 "type": "chunk",
@@ -8858,10 +9032,30 @@ async def _emit_checklist_update(
 
 
 def _strip_stray_leading_zero_prefix(text: str) -> str:
-    """Remove a stray leading '0' or '0:00' token leaked before prose (without touching numbers like '0.5' or '0 errors')."""
+    """Remove a stray leading '0' / '0:00', leaked 'thought ', or accidental {\"type\":\"text\",\"text\":...} wrapper."""
     if not text:
         return text
-    return re.sub(r"^(?:0(?::0+)?)(?=[A-Za-z])", "", text)
+    cleaned = re.sub(r"^(?:0(?::0+)?)(?=[A-Za-z])", "", text)
+    cleaned = re.sub(r"^thought(?:\s*\n+|\s+(?=[A-Z\"'\(\[\*#-]))", "", cleaned)
+    stripped = cleaned.strip()
+    if stripped.startswith(("{", "[")) and '"type"' in stripped[:60] and '"text"' in stripped[:80]:
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict) and parsed.get("type") == "text" and isinstance(parsed.get("text"), str):
+                return parsed["text"]
+            if isinstance(parsed, list):
+                parts = [p["text"] for p in parsed if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)]
+                if parts:
+                    return "\n".join(parts)
+        except Exception:
+            pass
+        m = re.match(r'^\s*\{\s*"type"\s*:\s*"text"\s*,\s*"text"\s*:\s*"', cleaned)
+        if m:
+            inner = cleaned[m.end():]
+            if inner.endswith('"}'):
+                inner = inner[:-2]
+            return inner.replace('\\n', '\n').replace('\\"', '"')
+    return cleaned
 
 
 def _ground_browser_test_summary(
@@ -8982,7 +9176,7 @@ def _should_unlock_browser_code_repair(bt_data: Dict[str, Any]) -> bool:
 
 
 _BROWSER_INTENT_RE = re.compile(
-    r"(?:browser_test_url|start_local_preview_server|\b(?:browser|ui|frontend|verify|playwright|localhost|page|render|preview|127\.0\.0\.1)\b|\b(?:open|inspect|visually\s+inspect|view|check)\b.*\b(?:ui|url|app|site|server|http://|https://))",
+    r"(?:browser_test_url|start_local_preview_server|\b(?:browser|ui|frontend|verify|playwright|localhost|page|render|preview|127\.0\.0\.1|login|log\s*in|signin|sign\s*in|signup|sign\s*up)\b|\b(?:open|kholo|chalao|inspect|visually\s+inspect|view|check)\b.*\b(?:ui|url|app|site|project|server|http://|https://))",
     re.I,
 )
 _SOURCE_ONLY_BROWSER_QUESTION_RE = re.compile(
@@ -8990,8 +9184,8 @@ _SOURCE_ONLY_BROWSER_QUESTION_RE = re.compile(
     re.I,
 )
 _LIVE_BROWSER_ACTION_RE = re.compile(
-    r"\b(?:open|inspect|visually\s+inspect|view|check|test|verify|render|click|fill)\b"
-    r".{0,100}\b(?:browser|ui|url|app|site|page|server|http://|https://|localhost|127\.0\.0\.1)\b",
+    r"(?:\b(?:login|log\s*in|signin|sign\s*in|signup|sign\s*up)\b|\b(?:open|kholo|chalao|inspect|visually\s+inspect|view|check|test|verify|render|click|fill)\b"
+    r".{0,100}\b(?:browser|ui|url|app|site|project|page|server|http://|https://|localhost|127\.0\.0\.1)\b)",
     re.I,
 )
 _NO_BROWSER_CLAIM_RE = re.compile(
@@ -9071,21 +9265,86 @@ def _browser_compact_tool_names(
     can_execute_commands: bool = True,
     awaiting_edit: bool = False,
 ) -> set[str]:
-    """Return slim browser-test tools initially, expanding to code-repair tools on runtime failure."""
+    """Return browser-test + codebase-inspection tools, expanding to code-repair tools on runtime failure."""
     base = {
         "list_directory",
         "read_file",
+        "search_code",
+        "search_symbols",
         "browser_test_url",
         "start_local_preview_server",
     }
     if not repair_unlocked:
         return base
     if awaiting_edit:
-        return {"list_directory", "search_code", "read_file", "edit_file", "write_file"}
-    expanded = set(base) | {"search_code", "edit_file", "write_file"}
+        return {"list_directory", "search_code", "search_symbols", "read_file", "edit_file", "write_file", "delete_file", "rename_file"}
+    expanded = set(base) | {"edit_file", "write_file", "delete_file", "rename_file"}
     if can_execute_commands:
         expanded.add("execute_workspace_commands")
     return expanded
+
+
+def _should_force_browser_test_on_round(
+    *,
+    is_browser_test_turn: bool,
+    has_called_browser_test_url: bool,
+    proposal_required: bool,
+    repair_awaiting_edit: bool,
+    last_browser_conn_refused: bool,
+    has_started_preview_server: bool,
+    round_number: int,
+) -> bool:
+    """Allow initial codebase/DB inspection rounds before forcing browser_test_url."""
+    return (
+        is_browser_test_turn
+        and not has_called_browser_test_url
+        and not proposal_required
+        and not repair_awaiting_edit
+        and (
+            (last_browser_conn_refused and not has_started_preview_server)
+            or round_number >= 3
+        )
+    )
+
+
+def _build_think_first_browser_system_prompt(
+    pkg_hint: str = "",
+    hint_clause: str = "",
+    already_live_url: str = "",
+    server_already_listening: bool = False,
+    hint_port: int = 0,
+) -> str:
+    """Build a human-like inspect-then-act browser testing prompt without guessing URLs."""
+    live_clause = (
+        f"\n- An already-running local web server is reachable at `{already_live_url}` — you can inspect routes/controllers "
+        "and navigate directly to that base URL (appending the discovered route) in ONE `browser_test_url` call without starting a duplicate preview server."
+        if already_live_url
+        else (
+            f"\n- Local port `{hint_port}` is ALREADY listening — after inspecting routes/controllers, call `browser_test_url` directly in ONE shot."
+            if (server_already_listening and hint_port)
+            else (
+                f"\n- No local server is currently listening on port `{hint_port}`: after inspecting routes/auth, call `start_local_preview_server(command, port)` FIRST, "
+                "and THEN call `browser_test_url(url, goal, actions_hint)` once with the exact discovered route (do NOT call `browser_test_url` before the server is started)."
+                if hint_port
+                else ""
+            )
+        )
+    )
+    return (
+        "Browser testing & app-verification mode (Think & Inspect First):\n"
+        "1) UNDERSTAND FIRST: Do NOT stop after only listing directories or reading `composer.json`/`package.json`. "
+        "Before calling `browser_test_url`, use `search_code` and `read_file` to inspect root entry points, route definitions, "
+        "and the actual auth/login controller or view (and use `execute_sql` with `SELECT ... LIMIT 1` if real user credentials are needed and not in code/config) to determine:\n"
+        "   - How the app is served (already-running local server vs. a local preview command + docroot/port),\n"
+        "   - The exact target URL and route path (e.g., `/`, `/login`, `/index.php/site/login`),\n"
+        "   - Real form fields, buttons, or real test credentials/flow needed (never guess `'admin'` or `'Test Item'` when real users exist in code/DB)."
+        + live_clause
+        + "\n2) SERVE IF NEEDED: Only call `start_local_preview_server(command, port)` if the target URL is not already reachable or needs a local preview process. "
+        "Do NOT guess `localhost:3000` blindly and do NOT run server commands in `execute_workspace_commands`."
+        + (f" Optional fallback hint:{hint_clause}" if hint_clause else "")
+        + (f"{pkg_hint}" if pkg_hint else "")
+        + "\n3) EXECUTE & VERIFY: Call `browser_test_url(url, goal, actions_hint)` with your reasoned URL and concrete step-by-step `actions_hint` / goal."
+    )
 
 
 def _activity_status_for_result(tool: str, result: Any) -> str:
@@ -9510,7 +9769,7 @@ def _activity_event_payload(
                 ]
             if isinstance(data.get("checkpointScreenshots"), list) and data["checkpointScreenshots"]:
                 safe_shots: List[Dict[str, str]] = []
-                for sh in data["checkpointScreenshots"][:3]:
+                for sh in data["checkpointScreenshots"][:6]:
                     if isinstance(sh, dict) and isinstance(sh.get("dataUrl"), str) and sh["dataUrl"].startswith("data:image/"):
                         safe_shots.append({
                             "label": _redact_activity_text(str(sh.get("label") or "Checkpoint"), 60),
@@ -10358,11 +10617,26 @@ async def _execute_subagent_delegation(
                 if sub_name in ("save_memory", "read_memory"):
                     await _publish_activity_event(send_json, sub_action, request_id, session_id, "STARTED")
                     sub_result = _execute_coding_memory_tool(sub_name, sub_args, project_root)
-                elif sub_name == "edit_file":
-                    edit_target = str(sub_args.get("relativePath") or sub_args.get("path") or "").strip()
-                    if ownership_registry is not None and worker_id and edit_target:
+                elif sub_name in ("edit_file", "delete_file", "rename_file"):
+                    if sub_name == "delete_file":
+                        edit_target = str(sub_args.get("path") or sub_args.get("relativePath") or "").strip()
+                        claim_targets = [edit_target] if edit_target else []
+                    elif sub_name == "rename_file":
+                        old_t = str(sub_args.get("oldPath") or "").strip()
+                        new_t = str(sub_args.get("newPath") or "").strip()
+                        claim_targets = [p for p in (old_t, new_t) if p]
+                        edit_target = old_t or new_t
+                    else:
+                        edit_target = str(sub_args.get("relativePath") or sub_args.get("path") or "").strip()
+                        claim_targets = [edit_target] if edit_target else []
+                    if sub_name in ("delete_file", "rename_file"):
+                        v_ok, v_info = _validate_destructive_file_op(sub_name, sub_args, project_root)
+                        if not v_ok:
+                            sub_result = v_info
+                            edit_target = ""
+                    if ownership_registry is not None and worker_id and claim_targets and edit_target:
                         try:
-                            ownership_registry.claim(worker_id, [edit_target])
+                            ownership_registry.claim(worker_id, claim_targets)
                         except FileOwnershipConflictError as own_err:
                             sub_result = {
                                 "ok": False,
@@ -10370,7 +10644,14 @@ async def _execute_subagent_delegation(
                                 "error": str(own_err),
                             }
                             edit_target = ""
-                    if sub_name == "edit_file" and (ownership_registry is None or not worker_id or edit_target):
+                    if edit_target or (ownership_registry is None and sub_name == "edit_file"):
+                        if sub_name in ("delete_file", "rename_file"):
+                            CODING_TASK_STORE.save_checkpoint(
+                                session_id,
+                                label=f"Pre-{sub_name}: {edit_target}",
+                                project_root=project_root,
+                                paths=claim_targets,
+                            )
                         if write_lock is not None:
                             async with write_lock:
                                 await _dispatch_coding_tool(
@@ -10739,6 +11020,561 @@ async def _execute_parallel_swarm(
     }
 
 
+class ProjectCheckpointManager:
+    """Persistent, workspace-confined file snapshot checkpoints stored outside the Git repo."""
+
+    MAX_CHECKPOINTS_PER_PROJECT = 20
+    MAX_FILE_BYTES = 262_144  # 256 KB per file
+    EXCLUDED_DIRS = {".git", "node_modules", "dist", "build", "playwright-browsers", "__pycache__"}
+
+    def __init__(self, root_dir: Optional[Path] = None) -> None:
+        self._lock = threading.Lock()
+        self._root_dir = root_dir
+
+    def _checkpoints_root(self) -> Path:
+        if self._root_dir is not None:
+            return self._root_dir
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(local_app) / "Ai_Help_Agent" / "checkpoints"
+
+    @staticmethod
+    def _norm_root(project_root: str) -> Path:
+        return Path(project_root).resolve()
+
+    def _store_path(self, project_root: str) -> Path:
+        norm = os.path.normcase(os.path.abspath(str(project_root)))
+        digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
+        return self._checkpoints_root() / f"{digest}.json"
+
+    def _load_list_locked(self, project_root: str) -> List[Dict[str, Any]]:
+        sp = self._store_path(project_root)
+        if not sp.is_file():
+            return []
+        try:
+            data = json.loads(sp.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _save_list_locked(self, project_root: str, items: List[Dict[str, Any]]) -> None:
+        sp = self._store_path(project_root)
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        tmp = sp.with_suffix(".tmp")
+        tmp.write_text(json.dumps(items[-self.MAX_CHECKPOINTS_PER_PROJECT:], ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, sp)
+
+    @classmethod
+    def _safe_rel_path(cls, root_resolved: Path, rel_path: str) -> Optional[Path]:
+        rel = str(rel_path or "").strip()
+        if not rel:
+            return None
+        p_raw = Path(rel)
+        if p_raw.is_absolute() or ".." in p_raw.parts:
+            return None
+        if any(part in cls.EXCLUDED_DIRS for part in p_raw.parts):
+            return None
+        resolved = (root_resolved / rel).resolve()
+        try:
+            resolved.relative_to(root_resolved)
+        except ValueError:
+            return None
+        if resolved == root_resolved:
+            return None
+        return resolved
+
+    def create_checkpoint(
+        self,
+        project_root: Optional[str],
+        label: str = "",
+        paths: Optional[List[str]] = None,
+        session_id: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        if not project_root or not Path(project_root).is_dir():
+            return None
+        root_resolved = self._norm_root(project_root)
+        files_manifest: Dict[str, Dict[str, Any]] = {}
+        total_bytes = 0
+        for raw_rel in (paths or [])[:25]:
+            rel_norm = str(raw_rel or "").strip().replace("\\", "/").lstrip("./")
+            target = self._safe_rel_path(root_resolved, rel_norm)
+            if target is None:
+                continue
+            if target.is_file():
+                try:
+                    raw_bytes = target.read_bytes()
+                    if len(raw_bytes) <= self.MAX_FILE_BYTES:
+                        total_bytes += len(raw_bytes)
+                        files_manifest[rel_norm] = {
+                            "exists": True,
+                            "contentB64": base64.b64encode(raw_bytes).decode("ascii"),
+                            "size": len(raw_bytes),
+                        }
+                except Exception:
+                    pass
+            elif not target.exists():
+                files_manifest[rel_norm] = {"exists": False, "contentB64": None, "size": 0}
+
+        chk_id = f"chk_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+        record = {
+            "checkpointId": chk_id,
+            "sessionId": session_id,
+            "label": SecretProtector.redact_text(label or f"Checkpoint at {time.strftime('%Y-%m-%d %H:%M:%S')}")[:160],
+            "timestamp": time.time(),
+            "fileCount": len(files_manifest),
+            "affectedPaths": list(files_manifest.keys()),
+            "totalBytes": total_bytes,
+            "files": files_manifest,
+        }
+        with self._lock:
+            items = self._load_list_locked(str(root_resolved))
+            items.append(record)
+            if len(items) > self.MAX_CHECKPOINTS_PER_PROJECT:
+                items = items[-self.MAX_CHECKPOINTS_PER_PROJECT:]
+            self._save_list_locked(str(root_resolved), items)
+        return {k: v for k, v in record.items() if k != "files"}
+
+    def list_checkpoints(self, project_root: Optional[str]) -> List[Dict[str, Any]]:
+        if not project_root or not Path(project_root).is_dir():
+            return []
+        root_resolved = self._norm_root(project_root)
+        with self._lock:
+            items = self._load_list_locked(str(root_resolved))
+        return [{k: v for k, v in item.items() if k != "files"} for item in reversed(items)]
+
+    def preview_checkpoint(self, project_root: Optional[str], checkpoint_id: str) -> Dict[str, Any]:
+        if not project_root or not Path(project_root).is_dir():
+            return {"ok": False, "error": "Invalid projectRoot."}
+        root_resolved = self._norm_root(project_root)
+        with self._lock:
+            items = self._load_list_locked(str(root_resolved))
+        target_chk = next((c for c in items if c.get("checkpointId") == checkpoint_id), None)
+        if not target_chk:
+            return {"ok": False, "error": f"Checkpoint '{checkpoint_id}' not found."}
+        will_restore: List[str] = []
+        will_remove: List[str] = []
+        unmodified: List[str] = []
+        for rel, snap in (target_chk.get("files") or {}).items():
+            resolved = self._safe_rel_path(root_resolved, rel)
+            if resolved is None:
+                continue
+            if snap.get("exists"):
+                expected = base64.b64decode(snap.get("contentB64") or "")
+                current = resolved.read_bytes() if resolved.is_file() else None
+                if current == expected:
+                    unmodified.append(rel)
+                else:
+                    will_restore.append(rel)
+            else:
+                if resolved.exists():
+                    will_remove.append(rel)
+                else:
+                    unmodified.append(rel)
+        return {
+            "ok": True,
+            "checkpointId": checkpoint_id,
+            "label": target_chk.get("label"),
+            "willRestore": will_restore,
+            "willRemove": will_remove,
+            "unmodified": unmodified,
+        }
+
+    def restore_checkpoint(self, project_root: Optional[str], checkpoint_id: str) -> Dict[str, Any]:
+        if not project_root or not Path(project_root).is_dir():
+            return {"ok": False, "error": "Invalid projectRoot."}
+        root_resolved = self._norm_root(project_root)
+        with self._lock:
+            items = self._load_list_locked(str(root_resolved))
+        target_chk = next((c for c in items if c.get("checkpointId") == checkpoint_id), None)
+        if not target_chk:
+            return {"ok": False, "error": f"Checkpoint '{checkpoint_id}' not found."}
+        restored: List[str] = []
+        removed: List[str] = []
+        for rel, snap in (target_chk.get("files") or {}).items():
+            resolved = self._safe_rel_path(root_resolved, rel)
+            if resolved is None:
+                return {"ok": False, "error": f"Checkpoint path rejected outside workspaceRoot: {rel}"}
+            if snap.get("exists"):
+                resolved.parent.mkdir(parents=True, exist_ok=True)
+                resolved.write_bytes(base64.b64decode(snap.get("contentB64") or ""))
+                restored.append(rel)
+            else:
+                if resolved.is_file():
+                    resolved.unlink()
+                    removed.append(rel)
+        return {
+            "ok": True,
+            "checkpointId": checkpoint_id,
+            "restored": restored,
+            "removed": removed,
+        }
+
+
+PROJECT_CHECKPOINT_MANAGER = ProjectCheckpointManager()
+
+
+class BackgroundCommandManager:
+    """Bounded, project-scoped registry for isolated background command sessions."""
+
+    MAX_CONCURRENT_PER_PROJECT = 3
+    MAX_BUFFER_LINES = 400
+    IDLE_TTL_SECONDS = 900.0
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._sessions: Dict[str, Dict[str, Any]] = {}
+
+    @staticmethod
+    def _norm_root(project_root: Optional[str]) -> str:
+        return os.path.normcase(os.path.abspath(str(project_root or ""))) if project_root else ""
+
+    def _prune_expired_locked(self) -> None:
+        now = time.time()
+        expired = [
+            sid for sid, rec in self._sessions.items()
+            if rec.get("status") != "running" and (now - float(rec.get("updatedAt", now))) > self.IDLE_TTL_SECONDS
+        ]
+        for sid in expired:
+            self._sessions.pop(sid, None)
+
+    def register_session(
+        self,
+        *,
+        session_id: str,
+        project_root: Optional[str],
+        command: str,
+        approved: bool = True,
+        stdin_writer: Optional[Callable[[str], Any]] = None,
+        status_reader: Optional[Callable[[], Dict[str, Any]]] = None,
+        terminator: Optional[Callable[[], Any]] = None,
+    ) -> Dict[str, Any]:
+        norm_root = self._norm_root(project_root)
+        with self._lock:
+            self._prune_expired_locked()
+            active_for_proj = sum(
+                1 for r in self._sessions.values()
+                if r.get("normRoot") == norm_root and r.get("status") == "running"
+            )
+            if active_for_proj >= self.MAX_CONCURRENT_PER_PROJECT:
+                raise RuntimeError(f"Max concurrent background jobs ({self.MAX_CONCURRENT_PER_PROJECT}) reached for project.")
+            now = time.time()
+            rec = {
+                "sessionId": session_id,
+                "normRoot": norm_root,
+                "projectRoot": str(project_root or ""),
+                "command": SecretProtector.redact_text(str(command or ""))[:300],
+                "approved": bool(approved),
+                "status": "running",
+                "exitCode": None,
+                "lines": [],
+                "truncated": False,
+                "startedAt": now,
+                "updatedAt": now,
+                "stdin_writer": stdin_writer,
+                "status_reader": status_reader,
+                "terminator": terminator,
+            }
+            self._sessions[session_id] = rec
+            return {"ok": True, "sessionId": session_id, "status": "running"}
+
+    def append_output(self, session_id: str, text: str) -> None:
+        with self._lock:
+            rec = self._sessions.get(session_id)
+            if not rec:
+                return
+            redacted = SecretProtector.redact_text(str(text or ""))
+            new_lines = redacted.splitlines()
+            buf = rec["lines"]
+            buf.extend(new_lines)
+            if len(buf) > self.MAX_BUFFER_LINES:
+                rec["truncated"] = True
+                del buf[:-self.MAX_BUFFER_LINES]
+            rec["updatedAt"] = time.time()
+
+    async def get_status(
+        self,
+        session_id: str,
+        project_root: Optional[str],
+        tail_lines: int = 100,
+        wait_ms: int = 0,
+    ) -> Dict[str, Any]:
+        if wait_ms > 0:
+            await asyncio.sleep(min(wait_ms, 10000) / 1000.0)
+        norm_root = self._norm_root(project_root)
+        with self._lock:
+            rec = self._sessions.get(session_id)
+            if not rec or (norm_root and rec.get("normRoot") != norm_root):
+                return {"ok": False, "code": "SESSION_NOT_FOUND", "error": f"Background session '{session_id}' not found."}
+            reader = rec.get("status_reader")
+        if callable(reader):
+            try:
+                live = reader()
+                if isinstance(live, dict):
+                    with self._lock:
+                        rec = self._sessions.get(session_id)
+                        if rec:
+                            if live.get("output"):
+                                self.append_output(session_id, str(live["output"]))
+                            if live.get("status") in ("running", "exited", "killed", "timed_out"):
+                                rec["status"] = live["status"]
+                            if "exitCode" in live:
+                                rec["exitCode"] = live["exitCode"]
+                            rec["updatedAt"] = time.time()
+            except Exception:
+                pass
+        with self._lock:
+            rec = self._sessions.get(session_id)
+            if not rec:
+                return {"ok": False, "code": "SESSION_NOT_FOUND", "error": f"Background session '{session_id}' not found."}
+            n = max(1, min(self.MAX_BUFFER_LINES, int(tail_lines)))
+            tail = "\n".join(rec["lines"][-n:])
+            return {
+                "ok": True,
+                "sessionId": session_id,
+                "command": rec["command"],
+                "status": rec["status"],
+                "exitCode": rec["exitCode"],
+                "outputTail": SecretProtector.redact_text(tail),
+                "elapsedMs": int((time.time() - float(rec["startedAt"])) * 1000),
+                "truncated": bool(rec.get("truncated")),
+            }
+
+    def send_input(
+        self,
+        session_id: str,
+        project_root: Optional[str],
+        input_text: str,
+        append_newline: bool = True,
+    ) -> Dict[str, Any]:
+        if len(input_text) > 2000:
+            return {"ok": False, "code": "INPUT_TOO_LARGE", "error": "Input payload exceeds 2000 chars."}
+        norm_root = self._norm_root(project_root)
+        with self._lock:
+            rec = self._sessions.get(session_id)
+            if not rec or (norm_root and rec.get("normRoot") != norm_root):
+                return {"ok": False, "code": "SESSION_NOT_FOUND", "error": f"Background session '{session_id}' not found."}
+            if not rec.get("approved"):
+                return {"ok": False, "code": "UNAPPROVED_SESSION", "error": "Cannot write stdin to unapproved session."}
+            if rec.get("status") != "running":
+                return {"ok": False, "code": "SESSION_CLOSED", "error": f"Session '{session_id}' is not running ({rec.get('status')})."}
+            writer = rec.get("stdin_writer")
+            if not callable(writer):
+                return {
+                    "ok": False,
+                    "interactiveStdinUnsupported": True,
+                    "code": "INTERACTIVE_STDIN_UNSUPPORTED",
+                    "error": "Active isolated session has no interactive stdin pipe attached; host shell fallback is disabled.",
+                }
+        payload = input_text + ("\n" if append_newline and not input_text.endswith("\n") else "")
+        try:
+            writer(payload)
+            with self._lock:
+                if session_id in self._sessions:
+                    self._sessions[session_id]["updatedAt"] = time.time()
+            return {"ok": True, "sessionId": session_id, "bytesWritten": len(payload.encode("utf-8"))}
+        except Exception as exc:
+            return {"ok": False, "code": "STDIN_WRITE_FAILED", "error": SecretProtector.redact_text(str(exc))[:300]}
+
+    def terminate(self, session_id: str, project_root: Optional[str] = None) -> Dict[str, Any]:
+        norm_root = self._norm_root(project_root)
+        with self._lock:
+            rec = self._sessions.get(session_id)
+            if not rec or (norm_root and rec.get("normRoot") != norm_root):
+                return {"ok": False, "code": "SESSION_NOT_FOUND", "error": f"Background session '{session_id}' not found."}
+            term_fn = rec.get("terminator")
+        if callable(term_fn):
+            try:
+                term_fn()
+            except Exception:
+                pass
+        with self._lock:
+            rec = self._sessions.pop(session_id, None)
+        return {"ok": True, "sessionId": session_id, "status": "killed", "terminated": bool(rec)}
+
+    def cleanup_project(self, project_root: Optional[str] = None) -> int:
+        norm_root = self._norm_root(project_root)
+        with self._lock:
+            targets = [
+                sid for sid, rec in self._sessions.items()
+                if not norm_root or rec.get("normRoot") == norm_root
+            ]
+        count = 0
+        for sid in targets:
+            res = self.terminate(sid, project_root=None)
+            if res.get("terminated"):
+                count += 1
+        return count
+
+
+BACKGROUND_COMMAND_MANAGER = BackgroundCommandManager()
+
+
+_IMAGE_GEN_ALLOWED_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def _validate_image_gen_path(output_path: str, project_root: Optional[str]) -> tuple[bool, Dict[str, Any]]:
+    """Confine image_gen outputPath strictly inside workspaceRoot with allowed image extensions."""
+    if not project_root or not Path(project_root).is_dir():
+        return False, {"ok": False, "code": "INVALID_WORKSPACE", "error": "Active workspaceRoot is required."}
+    rel = str(output_path or "").strip()
+    if not rel:
+        return False, {"ok": False, "code": "INVALID_PATH", "error": "outputPath is required."}
+    p_raw = Path(rel)
+    if p_raw.is_absolute() or ".." in p_raw.parts:
+        return False, {"ok": False, "code": "PATH_OUTSIDE_WORKSPACE", "error": f"Rejected absolute or traversal path: {rel}"}
+    norm_parts = [pt.lower() for pt in p_raw.parts if pt not in (".", "")]
+    if not norm_parts or norm_parts[0] == ".git":
+        return False, {"ok": False, "code": "PATH_OUTSIDE_WORKSPACE", "error": "Invalid or forbidden outputPath."}
+    ext = p_raw.suffix.lower()
+    if ext not in _IMAGE_GEN_ALLOWED_EXTS:
+        return False, {
+            "ok": False,
+            "code": "INVALID_IMAGE_EXTENSION",
+            "error": f"Unsupported image extension '{ext}'. Allowed: .png, .jpg, .jpeg, .webp.",
+        }
+    root_resolved = Path(project_root).resolve()
+    resolved = (root_resolved / rel).resolve()
+    try:
+        resolved.relative_to(root_resolved)
+    except ValueError:
+        return False, {"ok": False, "code": "PATH_OUTSIDE_WORKSPACE", "error": f"Path escapes workspaceRoot: {rel}"}
+    if resolved == root_resolved:
+        return False, {"ok": False, "code": "INVALID_PATH", "error": "outputPath cannot be workspaceRoot."}
+    return True, {"outputPath": rel, "resolved": str(resolved), "ext": ext}
+
+
+def _execute_image_gen(
+    arguments: Dict[str, Any],
+    project_root: Optional[str],
+    registry: Any,
+    config_path: Path,
+    cancel_event: Any = None,
+    approved: bool = False,
+) -> Dict[str, Any]:
+    """Validate path, call configured image provider honestly, and stage/write only with approval."""
+    from coding_provider import generate_coding_image
+
+    output_path = str(arguments.get("outputPath") or arguments.get("path") or "").strip()
+    v_ok, v_info = _validate_image_gen_path(output_path, project_root)
+    if not v_ok:
+        return v_info
+    img_res = generate_coding_image(
+        registry,
+        config_path,
+        str(arguments.get("prompt") or ""),
+        size=str(arguments.get("size") or "1024x1024"),
+        style=arguments.get("style"),
+        cancel_event=cancel_event,
+    )
+    if not img_res.get("ok"):
+        return img_res
+    raw_bytes = img_res.get("imageBytes") or b""
+    if len(raw_bytes) > 10 * 1024 * 1024:
+        return {"ok": False, "code": "IMAGE_TOO_LARGE", "error": "Generated image exceeds 10 MB limit."}
+    resolved_target = Path(v_info["resolved"])
+    if project_root and resolved_target.exists():
+        PROJECT_CHECKPOINT_MANAGER.create_checkpoint(
+            project_root,
+            label=f"Pre-image_gen: {output_path}",
+            paths=[output_path],
+        )
+    if not approved:
+        stage_dir = Path(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")) / "Ai_Help_Agent" / "image_staging"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        stage_name = f"{hashlib.sha256(output_path.encode('utf-8')).hexdigest()[:12]}_{int(time.time())}{v_info['ext']}"
+        staged_path = stage_dir / stage_name
+        staged_path.write_bytes(raw_bytes)
+        return {
+            "ok": True,
+            "staged": True,
+            "requiresApproval": True,
+            "outputPath": output_path,
+            "mimeType": img_res.get("mimeType", "image/png"),
+            "bytes": len(raw_bytes),
+            "providerType": img_res.get("providerType"),
+            "model": img_res.get("model"),
+            "stagedPath": str(staged_path),
+            "message": f"Image generated and staged for '{output_path}'. Explicit user approval is required before writing to workspace.",
+        }
+    resolved_target.parent.mkdir(parents=True, exist_ok=True)
+    resolved_target.write_bytes(raw_bytes)
+    return {
+        "ok": True,
+        "staged": False,
+        "outputPath": output_path,
+        "mimeType": img_res.get("mimeType", "image/png"),
+        "bytes": len(raw_bytes),
+        "providerType": img_res.get("providerType"),
+        "model": img_res.get("model"),
+    }
+
+
+def _validate_destructive_file_op(
+    name: str,
+    arguments: Dict[str, Any],
+    project_root: Optional[str],
+) -> tuple[bool, Dict[str, Any]]:
+    """Confine delete_file / rename_file strictly inside workspaceRoot and enforce safety guards."""
+    if not project_root or not Path(project_root).is_dir():
+        return False, {"ok": False, "code": "INVALID_WORKSPACE", "error": "Active workspaceRoot is required."}
+    root_resolved = Path(project_root).resolve()
+
+    def _confine(raw_rel: str) -> tuple[Optional[Path], Optional[str]]:
+        rel = str(raw_rel or "").strip()
+        if not rel:
+            return None, "Path is required."
+        p_raw = Path(rel)
+        if p_raw.is_absolute() or ".." in p_raw.parts:
+            return None, f"Rejected absolute or traversal path: {rel}"
+        norm_parts = [pt.lower() for pt in p_raw.parts if pt not in (".", "")]
+        if not norm_parts:
+            return None, "Cannot operate on workspace root itself."
+        if norm_parts[0] == ".git":
+            return None, "Operations inside .git/** are forbidden."
+        resolved = (root_resolved / rel).resolve()
+        try:
+            resolved.relative_to(root_resolved)
+        except ValueError:
+            return None, f"Path escapes workspaceRoot via symlink or resolution: {rel}"
+        if resolved == root_resolved:
+            return None, "Cannot operate on workspace root itself."
+        return resolved, None
+
+    if name == "delete_file":
+        rel_path = str(arguments.get("path") or arguments.get("relativePath") or "").strip()
+        target, err = _confine(rel_path)
+        if err or target is None:
+            return False, {"ok": False, "code": "PATH_OUTSIDE_WORKSPACE", "error": err or "Invalid path"}
+        if not target.exists():
+            return False, {"ok": False, "code": "NOT_FOUND", "error": f"Target does not exist: {rel_path}"}
+        if target.is_dir():
+            allow_dir = bool(arguments.get("allowDirectory"))
+            has_children = any(target.iterdir())
+            if has_children and not allow_dir:
+                return False, {
+                    "ok": False,
+                    "code": "DIRECTORY_NOT_EMPTY",
+                    "error": f"Directory '{rel_path}' is non-empty. Pass allowDirectory=true to request explicit approval.",
+                }
+        return True, {"path": rel_path, "resolved": str(target), "isDirectory": target.is_dir()}
+
+    if name == "rename_file":
+        old_rel = str(arguments.get("oldPath") or "").strip()
+        new_rel = str(arguments.get("newPath") or "").strip()
+        old_target, old_err = _confine(old_rel)
+        if old_err or old_target is None:
+            return False, {"ok": False, "code": "PATH_OUTSIDE_WORKSPACE", "error": old_err or "Invalid oldPath"}
+        new_target, new_err = _confine(new_rel)
+        if new_err or new_target is None:
+            return False, {"ok": False, "code": "PATH_OUTSIDE_WORKSPACE", "error": new_err or "Invalid newPath"}
+        if not old_target.exists():
+            return False, {"ok": False, "code": "NOT_FOUND", "error": f"Source does not exist: {old_rel}"}
+        if new_target.exists() and not bool(arguments.get("overwrite")):
+            return False, {"ok": False, "code": "TARGET_ALREADY_EXISTS", "error": f"Destination already exists: {new_rel}"}
+        return True, {"oldPath": old_rel, "newPath": new_rel}
+
+    return False, {"ok": False, "code": "UNSUPPORTED", "error": f"Unsupported op: {name}"}
+
+
 async def _dispatch_coding_tool(
     send_json,
     action: Dict[str, Any],
@@ -10918,7 +11754,7 @@ async def _wait_for_tool(
     future = loop.create_future()
     state["pending"][key] = future
     approval_wait_map = state.setdefault("approval_waiting", {})
-    is_command_tool = tool_name in ("execute_workspace_commands", "edit_file", "write_file")
+    is_command_tool = tool_name in ("execute_workspace_commands", "edit_file", "write_file", "delete_file", "rename_file")
     human_wait_ceiling = 900.0
     base_timeout = max(float(CODING_TOOL_WAIT_TIMEOUT_SECONDS), 30.0)
     elapsed = 0.0
@@ -11101,6 +11937,10 @@ async def handle_coding_payload(raw: str, send_json, state: Dict[str, Any], regi
             state["cancelled_request_ids"].append(request_id)
             del state["cancelled_request_ids"][:-256]
         task.cancel()
+        try:
+            BACKGROUND_COMMAND_MANAGER.cleanup_project(state.get("project_root"))
+        except Exception:
+            pass
         for key, future in list(state["pending"].items()):
             if key.startswith(f"{request_id}:"):
                 if not future.done():
@@ -11311,9 +12151,32 @@ async def handle_coding_payload(raw: str, send_json, state: Dict[str, Any], regi
 async def _run_coding_turn(payload: Dict[str, Any], send_json, state: Dict[str, Any], registry: Any, config_path: Any) -> None:
     request_id = str(payload.get("requestId") or "")
     context_preexisted = get_coding_request_context(request_id) is not None
+    stop_heartbeat = asyncio.Event()
+
+    async def _heartbeat_loop() -> None:
+        while not stop_heartbeat.is_set():
+            try:
+                await asyncio.wait_for(stop_heartbeat.wait(), timeout=20.0)
+                break
+            except asyncio.TimeoutError:
+                pass
+            if not request_id:
+                continue
+            try:
+                await _send(send_json, {"type": "heartbeat", "requestId": request_id})
+            except Exception:
+                break
+
+    heartbeat_task = asyncio.create_task(_heartbeat_loop())
     try:
         await _run_coding_turn_impl(payload, send_json, state, registry, config_path)
     finally:
+        stop_heartbeat.set()
+        heartbeat_task.cancel()
+        try:
+            await heartbeat_task
+        except BaseException:
+            pass
         if not context_preexisted:
             clear_coding_request_context(request_id)
 
@@ -11357,6 +12220,45 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         or state.get("project_attached")
         or _active_backend_project.get("status") == "PROJECT_ATTACHED"
     )
+    if re.match(r"^\s*/schedule(?:\s+|$)", str(raw_request or ""), re.I):
+        from scheduler import PROJECT_SCHEDULER
+        sched_body = re.sub(r"^\s*/schedule\b", "", str(raw_request or ""), count=1, flags=re.I).strip()
+        if not sched_body or sched_body.lower() == "list":
+            jobs = PROJECT_SCHEDULER.list_jobs(project_root)
+            if not jobs:
+                reply = "No scheduled jobs for this project yet. Open the **Schedules** button above the composer or run `/schedule every 15m | <read-only prompt>`."
+            else:
+                lines = ["### Project Schedules"] + [
+                    f"- `{j['id']}` **{j['name']}** (`{(j.get('schedule') or {}).get('expr')}`) — `{j['status']}` (`{j.get('actionPolicy', 'read_only')}`)"
+                    for j in jobs
+                ]
+                reply = "\n".join(lines)
+        elif "|" in sched_body:
+            expr_part, prompt_part = [p.strip() for p in sched_body.split("|", 1)]
+            try:
+                job = PROJECT_SCHEDULER.create_job(
+                    project_root=project_root,
+                    prompt=prompt_part,
+                    schedule_expr=expr_part,
+                    approved=True,
+                    read_only=True,
+                )
+                reply = f"Created read-only schedule `{job['id']}` (`{expr_part}`): `{job['prompt']}`. Use the **Schedules** panel to pause, run now, or delete."
+            except Exception as sched_err:
+                reply = f"Could not create schedule: {sched_err}"
+        else:
+            reply = "Usage: `/schedule list` or `/schedule every 15m | Run npm test`"
+        await _send(send_json, {
+            "type": "done",
+            "requestId": request_id,
+            "content": reply,
+            "status": "COMPLETED",
+            "readOnly": True,
+            "writeRequired": False,
+            "proposalRequired": False,
+            "applyRequired": False,
+        })
+        return
     if is_teamwork_command(raw_request):
         workspace_root = str(
             payload.get("projectRoot")
@@ -12239,6 +13141,32 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             })
             return
         database_routed_to_code = bool(db_det.get("route_to_code"))
+    _browser_turn_kind, _, _, _ = _classify_browser_turn(raw_request or "")
+    _is_login_or_browser_action = bool(
+        _browser_turn_kind == "BROWSER_TEST"
+        or re.search(r"\b(?:login|log\s*in|signin|sign\s*in|signup|sign\s*up)\b", raw_request or "", re.I)
+        or (
+            re.search(r"\b(?:open|kholo|run|chalao|test)\b", raw_request or "", re.I)
+            and re.search(r"\b(?:project|app|site|page|browser|ui|url|http://|https://)\b", raw_request or "", re.I)
+        )
+    )
+    _has_explicit_db_req = bool(
+        re.search(r"\b(?:database|db|sql|table|tables|schema|query|select|mysql|postgres|sqlite|mongodb|rows?|records?|connection|user)\b", raw_request or "", re.I)
+    )
+    if not database_routed_to_code and _is_login_or_browser_action:
+        database_routed_to_code = True
+        prev_sem = dict(db_det.get("semanticTask") or {}) if isinstance(db_det, dict) else {}
+        if _has_explicit_db_req:
+            res_list = list(prev_sem.get("resolvedResources") or [])
+            if "DATABASE" not in res_list:
+                res_list.append("DATABASE")
+            prev_sem["resolvedResources"] = res_list
+        db_det = {
+            "is_deterministic": False,
+            "route_to_code": True,
+            "resolved_by_model": False,
+            "semanticTask": prev_sem or None,
+        }
     selected_semantics = db_det.get("semanticTask") if isinstance(db_det, dict) else None
     selected_intent = str((selected_semantics or {}).get("intent") or "").upper()
     if db_det.get("is_deterministic") and proposal_required:
@@ -14747,14 +15675,24 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 "start_local_preview_server",
             }
             browser_tools_list = ["verify_in_browser", "browser_test_url", "start_local_preview_server"] if include_browser_verifier else []
-            compact_core_tools = _browser_compact_tool_names(
-                browser_code_repair_unlocked,
-                can_execute_commands=can_execute_commands,
-                awaiting_edit=bool(browser_code_repair_unlocked and not browser_edit_since_preview and not applied_file_changes),
+            _browser_needs_sql = bool(
+                "DATABASE" in semantic_task.get("resolvedResources", [])
+                or re.search(r"\b(?:login|log\s*in|signin|sign\s*in|user|auth|database|db|sql)\b", raw_request or "", re.I)
+            )
+            compact_core_tools = (
+                _browser_compact_tool_names(
+                    browser_code_repair_unlocked,
+                    can_execute_commands=can_execute_commands,
+                    awaiting_edit=bool(browser_code_repair_unlocked and not browser_edit_since_preview and not applied_file_changes),
+                )
+                | ({"execute_sql"} if _browser_needs_sql else set())
             ) if is_browser_test_turn else {
                 "list_directory",
                 "read_file",
                 "execute_workspace_commands",
+                "command_status",
+                "send_command_input",
+                "terminate_command",
                 *browser_tools_list,
             } if loop_mode == "RUN_COMMAND" else {
                 "list_directory",
@@ -14772,6 +15710,9 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 "search_code",
                 "edit_file",
                 "write_file",
+                "delete_file",
+                "rename_file",
+                "image_gen",
                 "save_project_memory",
                 *(["load_skill"] if discovered_skills else []),
                 *browser_tools_list,
@@ -14784,8 +15725,14 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 "fast_diagnostics",
                 "edit_file",
                 "write_file",
+                "delete_file",
+                "rename_file",
+                "image_gen",
                 "save_project_memory",
                 "execute_workspace_commands",
+                "command_status",
+                "send_command_input",
+                "terminate_command",
                 *(["load_skill"] if discovered_skills else []),
                 *browser_tools_list,
                 *(["call_mcp_tool"] if discovered_mcp_tools else []),
@@ -14821,6 +15768,26 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         "Do NOT emit a unified diff proposal, do NOT edit files on disk, and do NOT say you could not identify a safe change to propose."
                     ),
                 })
+            elif round_number == 0 and is_browser_test_turn:
+                preview_hint = detect_project_preview_config(project_root or "") if project_root else {}
+                hint_cmd = str(preview_hint.get("command") or "")
+                hint_port = int(preview_hint.get("port") or 5000)
+                hint_stack = str(preview_hint.get("stack") or "")
+                already_live_url = str(preview_hint.get("alreadyLiveUrl") or "")
+                port_live = bool(has_started_preview_server or (hint_port and _probe_loopback_url(hint_port, timeout=0.12)))
+                hint_clause = (
+                    f" Detected stack `{hint_stack}` -> suggested preview `command=\"{hint_cmd}\"`, `port={hint_port}`."
+                    if hint_cmd else ""
+                )
+                conversation.append({
+                    "role": "system",
+                    "content": _build_think_first_browser_system_prompt(
+                        hint_clause=hint_clause,
+                        already_live_url=already_live_url,
+                        server_already_listening=port_live,
+                        hint_port=hint_port,
+                    ),
+                })
             elif round_number == 0 and loop_mode == "READ_ONLY" and mentions_project_context:
                 conversation.append({
                     "role": "system",
@@ -14836,18 +15803,6 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     "content": (
                         "Edit-and-verify mode: inspect the target file(s) with `read_file` first, then apply the requested change "
                         "directly on disk using `edit_file` or `write_file` within the project root instead of pasting raw code blocks in chat."
-                    ),
-                })
-            elif round_number == 0 and is_browser_test_turn:
-                conversation.append({
-                    "role": "system",
-                    "content": (
-                        "Browser testing mode: inspect `package.json` (if the app port is unknown), then call "
-                        "`browser_test_url(url, goal)` directly on `http://127.0.0.1:<port>/` (this triggers the user URL permission gate). "
-                        "Do NOT run npm/node commands in `execute_workspace_commands`. "
-                        "If `browser_test_url` returns `ERR_CONNECTION_REFUSED` or `ERR_CONNECTION_TIMED_OUT`, "
-                        "call `start_local_preview_server(command, port)` to ask the user to start the loopback preview server, "
-                        "then re-call `browser_test_url` to test the live UI end-to-end."
                     ),
                 })
             elif round_number == 0 and loop_mode == "RUN_COMMAND" and can_execute_commands:
@@ -14932,11 +15887,14 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 and action.get("status") == "SUCCESS"
                 for action in semantic_task.get("actions", [])
             )
-            should_force_browser_test = (
-                is_browser_test_turn
-                and not has_called_browser_test_url
-                and not proposal_required
-                and not (browser_code_repair_unlocked and not browser_edit_since_preview and not applied_file_changes)
+            should_force_browser_test = _should_force_browser_test_on_round(
+                is_browser_test_turn=is_browser_test_turn,
+                has_called_browser_test_url=has_called_browser_test_url,
+                proposal_required=proposal_required,
+                repair_awaiting_edit=bool(browser_code_repair_unlocked and not browser_edit_since_preview and not applied_file_changes),
+                last_browser_conn_refused=last_browser_conn_refused,
+                has_started_preview_server=has_started_preview_server,
+                round_number=round_number,
             )
             if evidence_sufficiency["sufficient"] and (
                 (
@@ -15005,7 +15963,12 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 if use_compact_toolset:
                     allowed_tool_names = allowed_tool_names & compact_core_tools
                 if loop_mode == "READ_ONLY":
-                    allowed_tool_names = allowed_tool_names & read_only_tool_names
+                    _ro_allowed = set(read_only_tool_names)
+                    if "DATABASE" in semantic_task.get("resolvedResources", []):
+                        _ro_allowed.add("execute_sql")
+                    if include_browser_verifier:
+                        _ro_allowed.update({"browser_test_url", "start_local_preview_server"})
+                    allowed_tool_names = allowed_tool_names & _ro_allowed
                 inspection_tools = [
                     tool for tool in CODING_TOOLS
                     if tool["function"]["name"] in allowed_tool_names
@@ -15014,6 +15977,21 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 inspection_tools,
                 semantic_task,
             )
+            _ensure_tools: List[str] = []
+            if "DATABASE" in semantic_task.get("resolvedResources", []) or (
+                is_browser_test_turn and re.search(r"\b(?:login|log\s*in|signin|sign\s*in|user|auth)\b", raw_request or "", re.I)
+            ):
+                _ensure_tools.append("execute_sql")
+            if include_browser_verifier and not (_SOURCE_ONLY_BROWSER_QUESTION_RE.search(raw_request or "") and not _LIVE_BROWSER_ACTION_RE.search(raw_request or "")):
+                _ensure_tools.extend(["browser_test_url", "start_local_preview_server"])
+            for _tname in _ensure_tools:
+                if not any((t.get("function") or {}).get("name") == _tname for t in inspection_tools):
+                    _tdef = next(
+                        (t for t in CODING_TOOLS if (t.get("function") or {}).get("name") == _tname),
+                        None,
+                    )
+                    if _tdef:
+                        inspection_tools.append(_tdef)
             if can_execute_commands:
                 has_exec_tool = any(
                     (t.get("function") or {}).get("name") == "execute_workspace_commands"
@@ -15320,9 +16298,9 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         "gemini", "openai", "anthropic", "deepseek", "openrouter", "mistral", "xai",
                     }
                     tail_window = (
-                        (-14 if _is_high_context_provider else -10)
+                        (-16 if _is_high_context_provider else -10)
                         if browser_code_repair_unlocked
-                        else (-8 if _is_high_context_provider else -4)
+                        else (-12 if _is_high_context_provider else -6)
                     )
                     tail_msgs = [m for m in non_sys_msgs[tail_window:] if m is not first_user_msg]
                     repair_prompt = (
@@ -15365,10 +16343,11 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                     "3) After edit_file succeeds, call browser_test_url on the same URL to restart and verify zero errors."
                                 )
                                 if browser_code_repair_unlocked
-                                else (
-                                    "You are a Browser Tester agent. Call browser_test_url(url, goal) directly to test the live UI, "
-                                    "or start_local_preview_server(command, port) if the server is not running. "
-                                    "Never write manual instructions." + pkg_hint
+                                else _build_think_first_browser_system_prompt(
+                                    pkg_hint=pkg_hint,
+                                    already_live_url=str((detect_project_preview_config(project_root or "") if project_root else {}).get("alreadyLiveUrl") or ""),
+                                    server_already_listening=bool(has_started_preview_server),
+                                    hint_port=int((detect_project_preview_config(project_root or "") if project_root else {}).get("port") or 0),
                                 )
                             ),
                         },
@@ -16476,6 +17455,23 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         has_called_browser_test_url = True
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         target_url = str(arguments.get("url") or "")
+                        if (
+                            project_root
+                            and not has_started_preview_server
+                            and "3000" not in (raw_request or "")
+                            and re.match(r"^https?://(?:localhost|127\.0\.0\.1):3000(?:/|$)", target_url, re.I)
+                        ):
+                            _det_bt = detect_project_preview_config(project_root)
+                            _det_port = int(_det_bt.get("port") or 0)
+                            if _det_port and _det_port != 3000:
+                                try:
+                                    with socket.create_connection(("127.0.0.1", 3000), timeout=0.15):
+                                        _p3000_open = True
+                                except OSError:
+                                    _p3000_open = False
+                                if not _p3000_open:
+                                    target_url = f"http://127.0.0.1:{_det_port}/"
+                                    arguments["url"] = target_url
                         if has_started_preview_server and expected_preview_url:
                             try:
                                 if extract_url_origin(target_url) != extract_url_origin(expected_preview_url):
@@ -16893,6 +17889,17 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         srv_cmd = str(arguments.get("command") or "").strip()
                         srv_port = int(arguments.get("port") or 0)
+                        if (
+                            project_root
+                            and not (Path(project_root) / "package.json").is_file()
+                            and re.match(r"^(?:npm|npx|pnpm|yarn|node)\b", srv_cmd, re.I)
+                        ):
+                            _det_srv = detect_project_preview_config(project_root)
+                            if _det_srv.get("command"):
+                                srv_cmd = str(_det_srv["command"])
+                                srv_port = int(_det_srv.get("port") or srv_port or 8080)
+                                arguments["command"] = srv_cmd
+                                arguments["port"] = srv_port
                         want_restart = bool(arguments.get("restart")) or browser_edit_since_preview
                         preview_key = (os.path.normcase(os.path.abspath(str(project_root or ""))), srv_cmd.lower())
                         cached_preview = started_preview_commands.get(preview_key)
@@ -17063,6 +18070,92 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     elif name in ("save_memory", "read_memory"):
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         result = _execute_coding_memory_tool(name, arguments, project_root)
+                    elif name == "command_status":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = await BACKGROUND_COMMAND_MANAGER.get_status(
+                            str(arguments.get("sessionId") or ""),
+                            project_root,
+                            tail_lines=int(arguments.get("tailLines") or 100),
+                            wait_ms=int(arguments.get("waitMs") or 0),
+                        )
+                    elif name == "send_command_input":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = BACKGROUND_COMMAND_MANAGER.send_input(
+                            str(arguments.get("sessionId") or ""),
+                            project_root,
+                            str(arguments.get("inputText") or ""),
+                            append_newline=bool(arguments.get("appendNewline", True)),
+                        )
+                    elif name == "terminate_command":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = BACKGROUND_COMMAND_MANAGER.terminate(
+                            str(arguments.get("sessionId") or ""),
+                            project_root,
+                        )
+                    elif name == "image_gen":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = await asyncio.to_thread(
+                            _execute_image_gen,
+                            arguments,
+                            project_root,
+                            registry,
+                            config_path,
+                            cancel_event,
+                            False,
+                        )
+                    elif name in ("delete_file", "rename_file"):
+                        v_ok, v_info = _validate_destructive_file_op(name, arguments, project_root)
+                        if not v_ok:
+                            result = v_info
+                        else:
+                            ckpt_paths = (
+                                [str(arguments.get("path") or arguments.get("relativePath") or "")]
+                                if name == "delete_file"
+                                else [str(arguments.get("oldPath") or ""), str(arguments.get("newPath") or "")]
+                            )
+                            CODING_TASK_STORE.save_checkpoint(
+                                session_id,
+                                label=f"Pre-{name}: {ckpt_paths[0]}",
+                                project_root=project_root,
+                                paths=[p for p in ckpt_paths if p],
+                            )
+                            await _dispatch_coding_tool(
+                                send_json,
+                                action,
+                                request_id,
+                                str(payload.get("turnId") or request_id),
+                                session_id,
+                                tool_call_id,
+                                name,
+                                arguments,
+                            )
+                            result = await _wait_for_tool(state, request_id, tool_call_id, send_json=send_json, tool_name=name)
+                            if isinstance(result, dict) and result.get("ok"):
+                                for _inv_p in ckpt_paths:
+                                    if _inv_p:
+                                        UNIVERSAL_INDEX.invalidate_file(_inv_p)
+                    elif name in ("edit_file", "write_file"):
+                        target_rel = str(arguments.get("relativePath") or arguments.get("path") or "").strip()
+                        if target_rel and project_root:
+                            CODING_TASK_STORE.save_checkpoint(
+                                session_id,
+                                label=f"Pre-{name}: {target_rel}",
+                                project_root=project_root,
+                                paths=[target_rel],
+                            )
+                        await _dispatch_coding_tool(
+                            send_json,
+                            action,
+                            request_id,
+                            str(payload.get("turnId") or request_id),
+                            session_id,
+                            tool_call_id,
+                            name,
+                            arguments,
+                        )
+                        result = await _wait_for_tool(state, request_id, tool_call_id, send_json=send_json, tool_name=name)
+                        if target_rel and isinstance(result, dict) and result.get("ok"):
+                            UNIVERSAL_INDEX.invalidate_file(target_rel)
                     else:
                         _cmd_started_at = time.monotonic()
                         if name == "execute_workspace_commands":
@@ -18310,7 +19403,15 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 }
         if is_browser_test_turn and last_browser_test_result is not None and not browser_heal_cycles:
             _bt_d = last_browser_test_result.get("data") if isinstance(last_browser_test_result.get("data"), dict) else last_browser_test_result
-            if not _bt_d.get("connectionError"):
+            if _bt_d.get("connectionError") or _bt_d.get("loadError"):
+                await _emit_checklist_update(send_json, request_id, [
+                    {"id": "bt-srv", "title": "Open & check server", "workerLabel": "Preview", "status": "failed" if _bt_d.get("connectionError") else "done"},
+                    {"id": "bt-launch", "title": "Launch Browser Tester", "workerLabel": "Browser", "status": "failed"},
+                    {"id": "bt-dom", "title": "Inspect DOM + visual layout", "workerLabel": "Vision", "status": "skipped"},
+                    {"id": "bt-net", "title": "Verify console/network", "workerLabel": "DevTools", "status": "skipped"},
+                    {"id": "bt-sum", "title": "Summarize findings", "workerLabel": "Agent", "status": "done"},
+                ])
+            else:
                 await _emit_checklist_update(send_json, request_id, [
                     {"id": "bt-srv", "title": "Open & check server", "workerLabel": "Preview", "status": "done"},
                     {"id": "bt-launch", "title": "Launch Browser Tester", "workerLabel": "Browser", "status": "done"},
@@ -18604,6 +19705,10 @@ async def close_coding_connection(state: Dict[str, Any]) -> None:
     all_tasks = list(state["tasks"]) + teamwork_tasks
     for task in all_tasks:
         task.cancel()
+        try:
+            BACKGROUND_COMMAND_MANAGER.cleanup_project(state.get("project_root"))
+        except Exception:
+            pass
     if all_tasks:
         await asyncio.gather(*all_tasks, return_exceptions=True)
     if "teamwork_tasks" in state:
@@ -18611,6 +19716,10 @@ async def close_coding_connection(state: Dict[str, Any]) -> None:
     for future in state["pending"].values():
         if not future.done():
             future.cancel()
+    try:
+        BACKGROUND_COMMAND_MANAGER.cleanup_project(state.get("project_root"))
+    except Exception:
+        pass
 
 
 def check_websocket_browser_development_access(

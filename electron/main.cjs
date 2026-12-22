@@ -49,6 +49,11 @@ const devServerUrl = `http://${services.devServer.host}:${services.devServer.por
 
 const gpuDisabledByFlag = process.env.AI_DISABLE_GPU === '1'
   || process.argv.includes('--disable-gpu');
+const noSandboxByFlag = process.env.AI_NO_SANDBOX === '1'
+  || process.argv.includes('--no-sandbox');
+if (noSandboxByFlag) {
+  app.commandLine?.appendSwitch?.('no-sandbox');
+}
 
 function clearStaleGpuShaderCaches() {
   try {
@@ -74,10 +79,7 @@ if (gpuDisabledByFlag) {
     app.disableHardwareAcceleration();
   }
   app.commandLine?.appendSwitch?.('disable-gpu');
-  app.commandLine?.appendSwitch?.('disable-gpu-compositing');
   app.commandLine?.appendSwitch?.('disable-gpu-sandbox');
-  app.commandLine?.appendSwitch?.('disable-software-rasterizer');
-  app.commandLine?.appendSwitch?.('in-process-gpu');
 }
 
 let gpuCrashCount = 0;
@@ -117,10 +119,7 @@ app.on?.('child-process-gone', (_event, details) => {
         ].includes(arg));
         relaunchArgs.push(
           '--disable-gpu',
-          '--disable-gpu-compositing',
           '--disable-gpu-sandbox',
-          '--disable-software-rasterizer',
-          '--in-process-gpu',
         );
         app.relaunch({
           args: relaunchArgs,
@@ -2631,6 +2630,39 @@ function createWindow() {
   } else {
     window.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
   }
+  window.webContents.on('console-message', (_event, level, message, line, sourceId) => {
+    if (Number(level) >= 2 || String(level).toLowerCase() === 'error') {
+      console.error(`[RENDERER][ERROR] ${message} (${sourceId || 'unknown'}:${line || 0})`);
+    }
+  });
+  window.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (isMainFrame === false) return;
+    console.error(`[ELECTRON][LOAD_FAIL] ${errorDescription} (${errorCode}) url=${validatedURL}`);
+  });
+  window.webContents.on('render-process-gone', (_event, details) => {
+    console.error(`[ELECTRON][RENDERER_GONE] reason=${details?.reason || 'unknown'} exitCode=${details?.exitCode ?? 'n/a'}`);
+    if (
+      details?.reason === 'crashed'
+      && !isQuitting
+      && !noSandboxByFlag
+      && !electronE2eTestMode
+    ) {
+      console.warn('[ELECTRON][SANDBOX] Renderer crashed; retrying with --no-sandbox fallback.');
+      if (process.env.AI_ELECTRON_DEV_LAUNCHER === '1') {
+        app.exit(87);
+        return;
+      }
+      if (typeof app.relaunch === 'function') {
+        const relaunchArgs = process.argv.slice(1).filter((arg) => arg !== '--no-sandbox');
+        relaunchArgs.push('--no-sandbox');
+        app.relaunch({
+          args: relaunchArgs,
+          env: { ...process.env, AI_NO_SANDBOX: '1' },
+        });
+        app.exit(0);
+      }
+    }
+  });
   window.webContents.once('did-finish-load', () => {
     const warmOverlayTimer = setTimeout(() => {
       if (window !== mainWindow) return;
@@ -3919,6 +3951,78 @@ app.whenReady().then(async () => {
           stagedDiff,
           beforeHash: originalFile?.hash || null,
           diagnostics: stagedDiagnostics,
+        },
+      };
+    }
+    if (name === 'delete_file' || name === 'rename_file') {
+      if (name === 'delete_file') {
+        const relativePath = developerFiles.normalizeScopedProjectPath(root, scope, args.path || args.relativePath);
+        const allowDirectory = Boolean(args.allowDirectory);
+        const targetAbs = path.resolve(root, relativePath);
+        if (!targetAbs.startsWith(path.resolve(root)) || targetAbs === path.resolve(root) || relativePath.split(/[\\/]/)[0] === '.git') {
+          return { ok: false, tool: name, error: { code: 'PATH_OUTSIDE_WORKSPACE', message: `Rejected delete target: ${relativePath}` } };
+        }
+        const stat = fs.existsSync(targetAbs) ? fs.statSync(targetAbs) : null;
+        if (!stat) {
+          return { ok: false, tool: name, error: { code: 'NOT_FOUND', message: `Target does not exist: ${relativePath}` } };
+        }
+        if (stat.isDirectory()) {
+          if (fs.readdirSync(targetAbs).length > 0 && !allowDirectory) {
+            return { ok: false, tool: name, error: { code: 'DIRECTORY_NOT_EMPTY', message: `Directory "${relativePath}" is non-empty; allowDirectory=true is required.` } };
+          }
+          return {
+            ok: true,
+            tool: name,
+            data: {
+              staged: true,
+              operation: 'delete_directory',
+              filePath: relativePath,
+              stagedDiff: `*** Delete Directory: ${relativePath}`,
+              requiresDeleteConfirmation: true,
+              message: `Staged directory delete for "${relativePath}". Proceed with standard proposal creation and user approval before apply.`,
+            },
+          };
+        }
+        const orig = await developerFiles.readFile(relativePath, event.sender.id);
+        const lineCount = String(orig?.content || '').split('\n').length;
+        const delLines = String(orig?.content || '').split('\n').map((l) => `-${l}`).join('\n');
+        return {
+          ok: true,
+          tool: name,
+          data: {
+            staged: true,
+            operation: 'delete',
+            filePath: relativePath,
+            beforeHash: orig?.hash || null,
+            requiresDeleteConfirmation: true,
+            stagedDiff: `--- a/${relativePath}\n+++ /dev/null\n@@ -1,${lineCount} +0,0 @@\n${delLines}`,
+            message: `Staged delete for "${relativePath}". Proceed with standard proposal creation and user approval before apply.`,
+          },
+        };
+      }
+      const oldRel = developerFiles.normalizeScopedProjectPath(root, scope, args.oldPath || args.sourcePath);
+      const newRel = developerFiles.normalizeScopedProjectPath(root, scope, args.newPath || args.targetPath);
+      const oldAbs = path.resolve(root, oldRel);
+      const newAbs = path.resolve(root, newRel);
+      if (!oldAbs.startsWith(path.resolve(root)) || !newAbs.startsWith(path.resolve(root)) || oldRel.split(/[\\/]/)[0] === '.git' || newRel.split(/[\\/]/)[0] === '.git') {
+        return { ok: false, tool: name, error: { code: 'PATH_OUTSIDE_WORKSPACE', message: 'Rejected rename path outside workspace or inside .git.' } };
+      }
+      if (!fs.existsSync(oldAbs)) {
+        return { ok: false, tool: name, error: { code: 'NOT_FOUND', message: `Source does not exist: ${oldRel}` } };
+      }
+      if (fs.existsSync(newAbs) && !args.overwrite) {
+        return { ok: false, tool: name, error: { code: 'TARGET_ALREADY_EXISTS', message: `Destination already exists: ${newRel}` } };
+      }
+      return {
+        ok: true,
+        tool: name,
+        data: {
+          staged: true,
+          operation: 'rename',
+          sourcePath: oldRel,
+          filePath: newRel,
+          stagedDiff: `--- a/${oldRel}\n+++ b/${newRel}\nrename from ${oldRel}\nrename to ${newRel}`,
+          message: `Staged rename "${oldRel}" -> "${newRel}". Proceed with standard proposal creation and user approval before apply.`,
         },
       };
     }

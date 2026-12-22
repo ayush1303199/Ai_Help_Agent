@@ -202,6 +202,8 @@ try {
   assert.match(setupMarkup, /Start Listening/, 'The meeting setup screen must expose audio capture.');
   assert.match(setupMarkup, /Test Microphone/, 'The setup screen must preserve microphone testing.');
   assert.match(setupMarkup, /Speech, Screen &amp; History Settings/, 'The setup screen must expose its collapsed settings control.');
+  assert.doesNotMatch(setupMarkup, /Read screen/, 'Screen reading should not add a duplicate action to setup.');
+  assert.doesNotMatch(setupMarkup, /Waiting for speech|Waiting for the next detected question|No answer yet/, 'Empty Meeting state should not show placeholder copy.');
   assert.doesNotMatch(setupMarkup, /Review transcript before sending/, 'Collapsed audio settings must not render their hidden controls.');
   assert.equal(baseProps.reviewBeforeSend, false, 'Hands-free behavior should remain the default.');
   assert.doesNotMatch(setupMarkup, /Clear saved Meeting data/, 'History controls should not appear before a meeting session.');
@@ -238,6 +240,7 @@ try {
     sessionActive: true,
     transcriptOpen: true,
     historyRetentionDays: 'date:2099-12-31',
+    answeredSegments: [{ question: 'Saved question?', answer: 'Saved answer.' }],
   }));
   assert.match(scheduledDeletionMarkup, /aria-label="Delete all saved history on date"/);
   assert.match(scheduledDeletionMarkup, /All saved history will be deleted on 2099-12-31/);
@@ -273,11 +276,29 @@ try {
   assert.match(activeMarkup, /Clear saved Meeting data/, 'The history view must expose the Meeting-only clear control.');
   assert.match(activeMarkup, /role="status" aria-live="polite" aria-atomic="true"/, 'Active capture and retry states must be announced to assistive technology.');
   assert.match(activeMarkup, /Questions &amp; answers/, 'Questions and their answers should share one conversation area.');
+  assert.doesNotMatch(activeMarkup, /Read screen/, 'The screen-read action should stay hidden until the header toggle enables it.');
   assert.doesNotMatch(activeMarkup, /Earlier answers/, 'Q&A history should not be split into a separate earlier-answers panel.');
+  const enabledScreenReadMarkup = renderToStaticMarkup(createElement(MeetingAssistantWorkspace, {
+    ...baseProps,
+    sessionActive: true,
+    screenReadingEnabled: true,
+  }));
+  assert.equal((enabledScreenReadMarkup.match(/aria-label="Read shared screen"/g) || []).length, 1, 'An enabled Meeting session should expose one contextual screen-read action.');
+  const screenQuestionMarkup = renderToStaticMarkup(createElement(AnswerSessionView, {
+    lastQuestion: 'Question from the shared screen',
+    lastAnswer: '',
+    answeredSegments: [],
+  }));
+  assert.match(screenQuestionMarkup, /Question from the shared screen/);
+  assert.doesNotMatch(screenQuestionMarkup, /Read the visible question on my shared meeting screen|No answer yet|Generating answer/);
+  assert.equal(renderToStaticMarkup(createElement(AnswerSessionView, {
+    lastQuestion: '',
+    lastAnswer: '',
+    answeredSegments: [],
+  })), '', 'An empty conversation should not render filler text or an empty panel.');
   const conversationMarkup = renderToStaticMarkup(createElement(AnswerSessionView, {
     lastQuestion: 'Latest question?',
     lastAnswer: 'Latest answer.',
-    isThinking: false,
     answeredSegments: [
       { question: 'First question?', answer: 'First answer.' },
       { question: 'Latest question?', answer: 'Latest answer.' },

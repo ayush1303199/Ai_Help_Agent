@@ -47,13 +47,14 @@ The top-level mode selector provides separate Meeting and Developer workspaces:
 | Mode | Purpose |
 | --- | --- |
 | **Meeting** | Ask questions by text or voice, use interview context, transcribe meetings, and send answers to the overlay. |
-| **Developer** | Inspect a user-selected project, search code, understand repository structure, run approved verification scripts, and create guarded change proposals. |
+| **Developer** | Inspect a user-selected project, search code, understand repository structure, plan/gate verification scripts (fail-closed without a verified OS sandbox), and create guarded change proposals. |
 
 The Developer workspace is deliberately scoped to the selected project root. Its
 read/search tools include directory listing, file reading, code search, symbol
 search, repository mapping, reference lookup, and bounded context assembly.
-Verification commands are selected from the project's declared scripts and are
-run with output limits and environment redaction. Change proposals use content
+Verification commands are selected from the project's declared scripts and remain
+fail-closed in `projectProcessIsolation.cjs` when no verified OS sandbox runner is
+configured (see [coding-agent-mutation-enforcement.md](docs/coding-agent-mutation-enforcement.md)). Change proposals use content
 snapshots so a proposal cannot silently overwrite a file that changed after it
 was reviewed.
 
@@ -479,7 +480,7 @@ Available project operations include:
 - Build a deterministic repository map with languages, frameworks, entry points,
   source directories, test directories, and configuration files.
 - Assemble bounded code context for an AI request.
-- Run approved project verification scripts.
+- Plan and gate approved project verification scripts (fail-closed without a verified OS sandbox).
 - Request a change proposal from searched files.
 - Approve and apply a proposal only after content snapshots still match.
 - Inspect task state, progress, verification results, and audit events.
@@ -750,6 +751,16 @@ Confirm that ports 3001 and 3002 are not owned by an unrelated process.
 - The development service listens on `0.0.0.0` for local Electron coordination;
   do not expose ports 3001 or 3002 directly to the public internet. Use a
   firewall or bind to a restricted interface for shared environments.
+
+## Optional Neural Semantic Search (`fastembed`)
+
+Dense neural embeddings for `semantic_search` are **strictly optional** so offline and packaged builds stay lightweight. By default, `SemanticVectorIndex` uses `lexical_fallback` mode. To enable local neural embeddings, install the pinned optional dependency in your Python environment:
+
+```text
+pip install -r server/requirements-semantic.txt
+```
+
+Model weights are cached outside the repository under `%LOCALAPPDATA%\Ai_Help_Agent\embedding_cache`.
 
 ## License
 

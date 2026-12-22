@@ -52,6 +52,10 @@ function isGpuFatalExitCode(code) {
   return code === 86 || code === 2147483651 || code === -2147483645 || code === 3221225477 || code === -1073741819;
 }
 
+function isSandboxCrashExitCode(code) {
+  return code === 87;
+}
+
 async function stopChild(child) {
   if (!child || child.exitCode !== null || child.killed) return;
 
@@ -177,25 +181,46 @@ try {
   ]);
   const softwareGpuArgs = [
     '--disable-gpu',
-    '--disable-gpu-compositing',
     '--disable-gpu-sandbox',
-    '--disable-software-rasterizer',
-    '--in-process-gpu',
   ];
   const initialGpuDisabled = process.env.AI_DISABLE_GPU === '1';
+  const initialNoSandbox = process.env.AI_NO_SANDBOX === '1';
+  const initialArgs = ['electron/main.cjs'];
+  if (initialGpuDisabled) initialArgs.push(...softwareGpuArgs);
+  if (initialNoSandbox) initialArgs.push('--no-sandbox');
   let electron = start(
     electronCommand,
-    initialGpuDisabled ? ['electron/main.cjs', ...softwareGpuArgs] : ['electron/main.cjs'],
+    initialArgs,
     { ...codingAuthEnvironment, AI_ELECTRON_DEV_LAUNCHER: '1' },
     { exitOnFailure: false },
   );
   let electronExit = await new Promise((resolve) => electron.once('exit', (code, signal) => resolve({ code: code ?? 0, signal })));
-  if (!shuttingDown && !initialGpuDisabled && electronExit.code !== 0 && isGpuFatalExitCode(electronExit.code)) {
-    console.warn(`[DEV] Electron GPU process exited (code=${electronExit.code}); retrying with software rendering (AI_DISABLE_GPU=1)...`);
+  if (!shuttingDown && electronExit.code !== 0 && (isGpuFatalExitCode(electronExit.code) || isSandboxCrashExitCode(electronExit.code))) {
+    const useNoSandbox = initialNoSandbox || isSandboxCrashExitCode(electronExit.code);
+    const useNoGpu = initialGpuDisabled || isGpuFatalExitCode(electronExit.code);
+    const retryArgs = ['electron/main.cjs'];
+    if (useNoGpu) retryArgs.push(...softwareGpuArgs);
+    if (useNoSandbox) retryArgs.push('--no-sandbox');
+    console.warn(`[DEV] Electron child exited (code=${electronExit.code}); retrying with${useNoGpu ? ' AI_DISABLE_GPU=1' : ''}${useNoSandbox ? ' --no-sandbox' : ''}...`);
     electron = start(
       electronCommand,
-      ['electron/main.cjs', ...softwareGpuArgs],
-      { ...codingAuthEnvironment, AI_ELECTRON_DEV_LAUNCHER: '1', AI_DISABLE_GPU: '1' },
+      retryArgs,
+      {
+        ...codingAuthEnvironment,
+        AI_ELECTRON_DEV_LAUNCHER: '1',
+        ...(useNoGpu ? { AI_DISABLE_GPU: '1' } : {}),
+        ...(useNoSandbox ? { AI_NO_SANDBOX: '1' } : {}),
+      },
+      { exitOnFailure: false },
+    );
+    electronExit = await new Promise((resolve) => electron.once('exit', (code, signal) => resolve({ code: code ?? 0, signal })));
+  }
+  if (!shuttingDown && electronExit.code !== 0 && (isGpuFatalExitCode(electronExit.code) || isSandboxCrashExitCode(electronExit.code))) {
+    console.warn(`[DEV] Electron exited again (code=${electronExit.code}); retrying with both AI_DISABLE_GPU=1 and --no-sandbox...`);
+    electron = start(
+      electronCommand,
+      ['electron/main.cjs', ...softwareGpuArgs, '--no-sandbox'],
+      { ...codingAuthEnvironment, AI_ELECTRON_DEV_LAUNCHER: '1', AI_DISABLE_GPU: '1', AI_NO_SANDBOX: '1' },
       { exitOnFailure: false },
     );
     electronExit = await new Promise((resolve) => electron.once('exit', (code, signal) => resolve({ code: code ?? 0, signal })));

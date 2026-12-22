@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -31,9 +33,16 @@ ALLOWED_ACTIONS = ("click", "fill", "wait_for_selector", "press")
 SUBAGENT_ACTIONS = (
     "navigate",
     "reload",
+    "back",
+    "forward",
     "click",
     "fill",
     "press",
+    "hover",
+    "select_option",
+    "check",
+    "uncheck",
+    "scroll",
     "wait",
     "upload_file",
     "drag_and_drop",
@@ -42,6 +51,7 @@ SUBAGENT_ACTIONS = (
 )
 
 _ACTIVE_BROWSER_SUBAGENTS: Dict[str, asyncio.Event] = {}
+_ACTIVE_BROWSER_SUBAGENT_ROOTS: Dict[str, str] = {}
 
 
 def extract_url_origin(url: str) -> str:
@@ -53,22 +63,99 @@ def extract_url_origin(url: str) -> str:
     return f"{host}:{port}"
 
 
-def register_browser_subagent_cancel(run_id: str) -> asyncio.Event:
+async def _goto_with_cold_start_retry(
+    target_page: Any,
+    target_url: str,
+    action_timeout_ms: int,
+) -> None:
+    """Navigate with a generous initial timeout and one cold-start timeout retry."""
+    initial_timeout = max(int(action_timeout_ms or 10000), 20000)
+    try:
+        await target_page.goto(target_url, wait_until="domcontentloaded", timeout=initial_timeout)
+    except Exception as exc:
+        if _classify_navigation_error(exc) != "ERR_CONNECTION_TIMED_OUT":
+            raise
+        await asyncio.sleep(0.6)
+        await target_page.goto(target_url, wait_until="domcontentloaded", timeout=initial_timeout)
+
+
+def _probe_http_ok(url: str, timeout: float = 0.6) -> bool:
+    """Return True when a local HTTP URL responds with status < 400."""
+    import urllib.request
+    import urllib.error
+
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return int(getattr(resp, "status", 200) or 200) < 400
+    except urllib.error.HTTPError as err:
+        return int(getattr(err, "code", 500) or 500) < 400
+    except Exception:
+        return False
+
+
+def _detect_already_live_webroot_url(
+    project_root: str,
+    port_probe: Any = None,
+    http_probe: Any = None,
+) -> Optional[str]:
+    """Detect if project_root sits under an htdocs/www root and is already live on localhost:80."""
+    root_path = Path(str(project_root or "").strip())
+    if not root_path.is_dir():
+        return None
+    parts = root_path.parts
+    rel_parts: Optional[tuple[str, ...]] = None
+    for idx, seg in enumerate(parts):
+        if seg.lower() in ("htdocs", "www") and idx + 1 < len(parts):
+            rel_parts = parts[idx + 1 :]
+    if not rel_parts:
+        return None
+    check_port = port_probe or _probe_loopback_url
+    if not check_port(80, 0.2):
+        return None
+    rel_url = "/".join(seg.strip("/") for seg in rel_parts if seg.strip("/"))
+    if not rel_url:
+        return None
+    candidates: List[str] = []
+    for doc_sub in ("web", "public"):
+        if (root_path / doc_sub / "index.php").is_file() or (root_path / doc_sub / "index.html").is_file():
+            candidates.append(f"http://localhost/{rel_url}/{doc_sub}/")
+    candidates.append(f"http://localhost/{rel_url}/")
+    check_http = http_probe or _probe_http_ok
+    for cand in candidates:
+        if check_http(cand):
+            return cand
+    return None
+
+
+def register_browser_subagent_cancel(run_id: str, project_root: Optional[str] = None) -> asyncio.Event:
     ev = asyncio.Event()
     _ACTIVE_BROWSER_SUBAGENTS[run_id] = ev
+    if project_root:
+        _ACTIVE_BROWSER_SUBAGENT_ROOTS[run_id] = _norm_root_key(project_root)
     return ev
 
 
 def unregister_browser_subagent_cancel(run_id: str) -> None:
     _ACTIVE_BROWSER_SUBAGENTS.pop(run_id, None)
+    _ACTIVE_BROWSER_SUBAGENT_ROOTS.pop(run_id, None)
 
 
-def request_browser_subagent_stop(run_id: Optional[str] = None) -> Dict[str, Any]:
-    """Signal one or all active browser tester subagents to stop immediately."""
+def request_browser_subagent_stop(
+    run_id: Optional[str] = None,
+    project_root: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Signal one, project-scoped, or all active browser tester subagents to stop immediately."""
     stopped_ids: List[str] = []
     if run_id and run_id in _ACTIVE_BROWSER_SUBAGENTS:
         _ACTIVE_BROWSER_SUBAGENTS[run_id].set()
         stopped_ids.append(run_id)
+    elif project_root:
+        target_key = _norm_root_key(project_root)
+        for rid, ev in list(_ACTIVE_BROWSER_SUBAGENTS.items()):
+            if _ACTIVE_BROWSER_SUBAGENT_ROOTS.get(rid) == target_key:
+                ev.set()
+                stopped_ids.append(rid)
     elif not run_id:
         for rid, ev in list(_ACTIVE_BROWSER_SUBAGENTS.items()):
             ev.set()
@@ -100,6 +187,14 @@ def _save_temp_screenshot(png_bytes: bytes) -> str:
     artifact_dir.mkdir(parents=True, exist_ok=True)
     file_path = artifact_dir / f"verify_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.png"
     file_path.write_bytes(png_bytes)
+    try:
+        now = time.time()
+        existing = sorted(artifact_dir.glob("verify_*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for idx, old_file in enumerate(existing):
+            if idx >= 30 or (now - old_file.stat().st_mtime) > 86400:
+                old_file.unlink(missing_ok=True)
+    except Exception:
+        pass
     return str(file_path)
 
 
@@ -187,7 +282,7 @@ async def _run_browser_session(
             page.on("pageerror", _on_pageerror)
             page.on("response", _on_response)
 
-            await page.goto(url, wait_until="domcontentloaded", timeout=action_timeout_ms)
+            await _goto_with_cold_start_retry(page, url, action_timeout_ms)
             try:
                 await page.wait_for_load_state("networkidle", timeout=min(4000, action_timeout_ms))
             except Exception:
@@ -313,10 +408,21 @@ async def _extract_dom_summary(page: Any) -> Dict[str, Any]:
                     .filter(Boolean)
                     .slice(0, 4)
                     .map(t => t.slice(0, 60));
-                const statusNodes = Array.from(document.querySelectorAll('[role="status"], [role="alert"], .status, .alert, .message, p'))
+                const explicitStatuses = Array.from(document.querySelectorAll('[role="status"], [role="alert"], .status, .alert, .toast, .message, .error, .invalid-feedback'))
                     .map(n => (n.innerText || '').trim())
-                    .filter(t => t && t.length <= 120)
-                    .slice(0, 4);
+                    .filter(t => t && t.length <= 160);
+                const paraStatuses = Array.from(document.querySelectorAll('p'))
+                    .map(n => (n.innerText || '').trim())
+                    .filter(t => t && t.length <= 120);
+                const statusNodes = [];
+                for (const s of [...explicitStatuses, ...paraStatuses]) {
+                    if (!statusNodes.includes(s)) statusNodes.push(s);
+                    if (statusNodes.length >= 5) break;
+                }
+                const alertErrors = Array.from(document.querySelectorAll('[role="alert"], [aria-invalid="true"], .error, .invalid-feedback'))
+                    .map(n => (n.innerText || n.getAttribute('aria-errormessage') || '').trim())
+                    .filter(Boolean)
+                    .slice(0, 6);
                 const interactive = [];
                 const lines = [];
                 const rawEls = Array.from(document.querySelectorAll('input, textarea, select, button, a, [role="button"], [role="tab"], canvas, iframe'));
@@ -349,8 +455,19 @@ async def _extract_dom_summary(page: Any) -> Dict[str, Any]:
                     const dataScalar = el.getAttribute('data-scalar') || '';
                     const placeholder = el.getAttribute('placeholder') || '';
                     const ariaLabel = el.getAttribute('aria-label') || '';
-                    const labelEl = el.closest('label');
-                    const labelText = labelEl ? ((labelEl.innerText || '').split('\n')[0] || '').trim().slice(0, 32) : '';
+                    const esc = (s) => String(s || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]+/g, ' ').trim();
+                    let labelEl = el.closest('label');
+                    if (!labelEl && id) {
+                        try { labelEl = document.querySelector('label[for="' + esc(id) + '"]'); } catch (_) {}
+                    }
+                    let labelText = labelEl ? ((labelEl.innerText || '').split('\n')[0] || '').trim().slice(0, 32) : '';
+                    if (!labelText) {
+                        const labelledBy = el.getAttribute('aria-labelledby') || '';
+                        if (labelledBy) {
+                            const refEl = document.getElementById(labelledBy.split(/\s+/)[0]);
+                            if (refEl) labelText = (refEl.innerText || '').trim().slice(0, 32);
+                        }
+                    }
                     const text = ((el.innerText || el.value || '') + '').trim().slice(0, 50);
                     const href = el.getAttribute('href') || '';
                     const isField = tag === 'input' || tag === 'textarea' || tag === 'select';
@@ -358,9 +475,9 @@ async def _extract_dom_summary(page: Any) -> Dict[str, Any]:
                     if (id) {
                         exactSelector = '#' + id;
                     } else if (name) {
-                        exactSelector = tag + '[name="' + name + '"]';
+                        exactSelector = tag + '[name="' + esc(name) + '"]';
                     } else if (dataField) {
-                        const baseSel = tag + '[data-field="' + dataField + '"]';
+                        const baseSel = tag + '[data-field="' + esc(dataField) + '"]';
                         const matches = document.querySelectorAll(baseSel);
                         if (matches.length > 1) {
                             const idx = Array.from(matches).indexOf(el);
@@ -369,15 +486,22 @@ async def _extract_dom_summary(page: Any) -> Dict[str, Any]:
                             exactSelector = baseSel;
                         }
                     } else if (dataScalar) {
-                        exactSelector = tag + '[data-scalar="' + dataScalar + '"]';
+                        exactSelector = tag + '[data-scalar="' + esc(dataScalar) + '"]';
                     } else if (isField && labelText) {
-                        exactSelector = 'label:has-text("' + labelText.replace(/"/g, '\\"') + '") ' + tag;
+                        const baseLblSel = 'label:has-text("' + esc(labelText) + '") ' + tag;
+                        const lblMatches = Array.from(document.querySelectorAll('label')).filter(l => (l.innerText || '').includes(labelText));
+                        if (lblMatches.length > 1 && labelEl) {
+                            const idx = lblMatches.indexOf(labelEl);
+                            exactSelector = baseLblSel + ' (row ' + Math.max(0, idx) + ')';
+                        } else {
+                            exactSelector = baseLblSel;
+                        }
                     } else if (isField && placeholder) {
-                        exactSelector = tag + '[placeholder="' + placeholder.replace(/"/g, '\\"') + '"]';
+                        exactSelector = tag + '[placeholder="' + esc(placeholder) + '"]';
                     } else if (tag === 'button' && type === 'submit') {
                         exactSelector = 'button[type="submit"]';
                     } else if (tag === 'button' && text) {
-                        exactSelector = 'button:has-text("' + text.replace(/"/g, '\\"') + '")';
+                        exactSelector = 'button:has-text("' + esc(text) + '")';
                     }
                     const rawVal = isField ? String(el.value || '').trim() : '';
                     const valNote = isField ? (rawVal ? ('val="' + rawVal.slice(0, 24) + '"') : 'EMPTY') : '';
@@ -395,7 +519,9 @@ async def _extract_dom_summary(page: Any) -> Dict[str, Any]:
                     ].filter(Boolean).join(' ');
                     lines.push(exactSelector + (meta ? (' [' + meta + ']') : '') + (!isField && text ? (' "' + text + '"') : ''));
                 }
-                const text = (document.body && document.body.innerText ? document.body.innerText : '').trim().slice(0, 600);
+                const fullBodyText = (document.body && document.body.innerText ? document.body.innerText : '').trim();
+                const text = fullBodyText.slice(0, 600);
+                const fullTextForValidation = fullBodyText.slice(0, 6000);
                 const digestParts = [
                     title ? `Title: ${title}` : '',
                     `URL: ${url}`,
@@ -404,7 +530,7 @@ async def _extract_dom_summary(page: Any) -> Dict[str, Any]:
                     lines.length ? `Interactive:\n${lines.join('\n')}` : '',
                 ].filter(Boolean);
                 const digest = digestParts.join('\n').slice(0, 1400);
-                return { title, url, textExcerpt: text, statusText: statusNodes.join(' | '), interactiveElements: interactive, digest };
+                return { title, url, textExcerpt: text, fullTextForValidation, alertErrors, statusText: statusNodes.join(' | '), interactiveElements: interactive, digest };
             }"""
         )
         if isinstance(summary, dict):
@@ -534,13 +660,14 @@ async def _emit_subagent_frame(
     raw_u = str(getattr(page, "url", "") or "")
     if raw_u.startswith("chrome-error://"):
         raw_u = ""
+    vw_frame, vh_frame = _page_viewport_dims(page)
     await on_event({
         "type": "browser_subagent_frame",
         "runId": run_id,
         "url": raw_u,
         "title": title,
         "imageBase64": b64,
-        "viewport": {"width": 1280, "height": 800},
+        "viewport": {"width": vw_frame, "height": vh_frame},
         "cursor": cursor,
         "loadError": load_error,
     })
@@ -652,18 +779,20 @@ async def _resolve_fallback_locator(
 
 
 def _extract_validation_errors(dom_summary: Dict[str, Any]) -> List[str]:
-    """Detect unresolved visible validation/error messages when no success indicator is present."""
-    text_excerpt = str(dom_summary.get("textExcerpt") or "")
-    digest = str(dom_summary.get("digest") or "")
-    combined = f"{text_excerpt}\n{digest}"
-    if "saved successfully" in combined.lower():
-        return []
+    """Detect unresolved visible validation/error messages even if stale success text also appears."""
+    alert_errors = [str(e).strip() for e in (dom_summary.get("alertErrors") or []) if str(e).strip()]
+    full_text = str(dom_summary.get("fullTextForValidation") or dom_summary.get("textExcerpt") or "")
     val_re = re.compile(
         r"(?:\bis\s+required\b|\bmust\s+contain\b|\bmust\s+be\b|\bcannot\s+be\s+empty\b|\bfailed\s+to\b|\bvalidation\s+error\b|\binvalid\s+(?:input|value|number|field)\b)",
         re.I,
     )
     found: List[str] = []
-    for raw_line in text_excerpt.splitlines():
+    for err in alert_errors:
+        if err not in found:
+            found.append(err[:200])
+            if len(found) >= 5:
+                return found
+    for raw_line in full_text.splitlines():
         line = raw_line.strip()
         if line and val_re.search(line) and line not in found:
             found.append(line[:200])
@@ -690,6 +819,7 @@ async def _inspect_dom_layout_issues(page: Any) -> List[Dict[str, str]]:
             r"""() => {
                 const found = [];
                 const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+                const vh = window.innerHeight || document.documentElement.clientHeight || 800;
                 const docW = document.documentElement.scrollWidth || vw;
                 if (docW > vw + 8) {
                     found.push({
@@ -699,7 +829,15 @@ async def _inspect_dom_layout_issues(page: Any) -> List[Dict[str, str]]:
                         description: `Page scrollWidth (${docW}px) exceeds viewport width (${vw}px).`,
                     });
                 }
-                const nodes = Array.from(document.querySelectorAll('h1, h2, h3, button, input, select, textarea, a, [role="button"]')).slice(0, 40);
+                const rawNodes = Array.from(document.querySelectorAll('h1, h2, h3, button, input, select, textarea, a, [role="button"]'));
+                rawNodes.sort((a, b) => {
+                    const ra = a.getBoundingClientRect();
+                    const rb = b.getBoundingClientRect();
+                    const inA = ra.top >= 0 && ra.top <= vh ? 0 : 1;
+                    const inB = rb.top >= 0 && rb.top <= vh ? 0 : 1;
+                    return inA - inB;
+                });
+                const nodes = rawNodes.slice(0, 110);
                 const boxes = [];
                 for (const el of nodes) {
                     const style = window.getComputedStyle(el);
@@ -715,7 +853,8 @@ async def _inspect_dom_layout_issues(page: Any) -> List[Dict[str, str]]:
                             description: `Element "${label}" is positioned off-screen (${Math.round(r.left)}, ${Math.round(r.top)}).`,
                         });
                     }
-                    if ((style.overflow === 'hidden' || style.overflowX === 'hidden' || style.overflow === 'clip') && (el.scrollWidth > el.clientWidth + 6 || el.scrollHeight > el.clientHeight + 6)) {
+                    const isIntentionalEllipsis = style.textOverflow === 'ellipsis' && style.whiteSpace === 'nowrap';
+                    if (!isIntentionalEllipsis && (style.overflow === 'hidden' || style.overflowX === 'hidden' || style.overflow === 'clip') && (el.scrollWidth > el.clientWidth + 6 || el.scrollHeight > el.clientHeight + 6)) {
                         found.push({
                             severity: 'high',
                             type: 'clipped_text',
@@ -742,7 +881,8 @@ async def _inspect_dom_layout_issues(page: Any) -> List[Dict[str, str]]:
                         }
                         if (oy > 6) {
                             const hGap = Math.max(a.r.left, b.r.left) - Math.min(a.r.right, b.r.right);
-                            if (hGap >= -2 && hGap <= 2) {
+                            const sharedGroup = a.el.closest('.input-group, .btn-group, [role="group"]') && a.el.closest('.input-group, .btn-group, [role="group"]') === b.el.closest('.input-group, .btn-group, [role="group"]');
+                            if (hGap >= -2 && hGap <= 2 && !(sharedGroup && hGap >= 0)) {
                                 found.push({
                                     severity: 'medium',
                                     type: 'cramped_spacing',
@@ -755,14 +895,23 @@ async def _inspect_dom_layout_issues(page: Any) -> List[Dict[str, str]]:
                 }
                 const inputs = boxes.filter((b) => ['INPUT', 'SELECT', 'TEXTAREA'].includes(b.el.tagName));
                 if (inputs.length >= 2 && found.length < 8) {
-                    const lefts = inputs.map((b) => Math.round(b.r.left));
-                    const uniqueLefts = new Set(lefts);
-                    if (uniqueLefts.size >= 3) {
+                    const rowTopBuckets = new Map();
+                    for (const inp of inputs) {
+                        const tBucket = Math.round(inp.r.top / 8) * 8;
+                        rowTopBuckets.set(tBucket, (rowTopBuckets.get(tBucket) || 0) + 1);
+                    }
+                    const hasMultiColRows = Array.from(rowTopBuckets.values()).some((c) => c >= 2);
+                    const leftBuckets = [];
+                    for (const inp of inputs) {
+                        const l = Math.round(inp.r.left);
+                        if (!leftBuckets.some((b) => Math.abs(b - l) <= 10)) leftBuckets.push(l);
+                    }
+                    if (!hasMultiColRows && leftBuckets.length >= 3) {
                         found.push({
                             severity: 'medium',
                             type: 'alignment_glitch',
                             area: 'form_inputs',
-                            description: `Form inputs are unevenly aligned across ${uniqueLefts.size} horizontal offsets (wrapping/inline crowding).`,
+                            description: `Form inputs are unevenly aligned across ${leftBuckets.length} horizontal offsets (wrapping/inline crowding).`,
                         });
                     }
                 }
@@ -772,6 +921,12 @@ async def _inspect_dom_layout_issues(page: Any) -> List[Dict[str, str]]:
         return [i for i in (issues or []) if isinstance(i, dict)]
     except Exception:
         return []
+
+
+def _ensure_localhost_after_nav(page: Any) -> None:
+    cur_url = str(getattr(page, "url", "") or "").strip()
+    if cur_url and cur_url != "about:blank" and not cur_url.startswith("chrome-error://"):
+        validate_localhost_url(cur_url)
 
 
 async def _execute_subagent_step(
@@ -809,7 +964,8 @@ async def _execute_subagent_step(
                 "phase": "using_browser",
                 "label": f"Navigate to {nav_url}...",
             })
-        await page.goto(nav_url, wait_until="domcontentloaded", timeout=action_timeout_ms)
+        await _goto_with_cold_start_retry(page, nav_url, action_timeout_ms)
+        _ensure_localhost_after_nav(page)
         await _emit_subagent_frame(page, on_event, run_id)
         return {"navigated": nav_url}
 
@@ -822,8 +978,29 @@ async def _execute_subagent_step(
                 "label": "Reloading page...",
             })
         await page.reload(wait_until="domcontentloaded", timeout=action_timeout_ms)
+        _ensure_localhost_after_nav(page)
         await _emit_subagent_frame(page, on_event, run_id)
         return {"reloaded": True}
+
+    if action_type == "back":
+        await page.go_back(wait_until="domcontentloaded", timeout=action_timeout_ms)
+        _ensure_localhost_after_nav(page)
+        await _emit_subagent_frame(page, on_event, run_id)
+        return {"navigatedBack": True}
+
+    if action_type == "forward":
+        await page.go_forward(wait_until="domcontentloaded", timeout=action_timeout_ms)
+        _ensure_localhost_after_nav(page)
+        await _emit_subagent_frame(page, on_event, run_id)
+        return {"navigatedForward": True}
+
+    if action_type == "scroll":
+        dx = float(step.get("deltaX") or step.get("x") or 0)
+        dy = float(step.get("deltaY") or step.get("y") or 400)
+        await page.mouse.wheel(dx, dy)
+        await asyncio.sleep(0.12)
+        await _emit_subagent_frame(page, on_event, run_id)
+        return {"scrolled": {"dx": dx, "dy": dy}}
 
     if action_type == "wait":
         ms = max(50, min(5000, int(step.get("ms") or 500)))
@@ -931,6 +1108,7 @@ async def _execute_subagent_step(
                 viewport_h=vh,
             ))
             await asyncio.sleep(0.18 if "add item" not in btn_txt else 0.25)
+        _ensure_localhost_after_nav(page)
         await _emit_subagent_frame(page, on_event, run_id)
         return {"clicked": label_hint or "coordinates"}
 
@@ -997,11 +1175,12 @@ async def _execute_subagent_step(
         try:
             await locator.evaluate(
                 """(el, v) => {
+                    if (el.value === v) return;
                     const proto = el.tagName === 'TEXTAREA'
                         ? window.HTMLTextAreaElement?.prototype
                         : window.HTMLInputElement?.prototype;
                     const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                    if (setter && el.value !== v) setter.call(el, v);
+                    if (setter) setter.call(el, v);
                     el.dispatchEvent(new Event('input', { bubbles: true }));
                     el.dispatchEvent(new Event('change', { bubbles: true }));
                 }""",
@@ -1019,10 +1198,45 @@ async def _execute_subagent_step(
         ))
         return {"filled": label_hint}
 
+    if action_type == "select_option":
+        val = str(step.get("value") or step.get("label") or "")
+        locator = await _resolve_fallback_locator(page, selector, step, action_type="fill")
+        await locator.select_option(val, timeout=action_timeout_ms)
+        await _emit_subagent_frame(page, on_event, run_id)
+        return {"selected": val}
+
+    if action_type == "check":
+        locator = await _resolve_fallback_locator(page, selector, step, action_type="click")
+        await locator.check(timeout=action_timeout_ms)
+        await _emit_subagent_frame(page, on_event, run_id)
+        return {"checked": label_hint}
+
+    if action_type == "uncheck":
+        locator = await _resolve_fallback_locator(page, selector, step, action_type="click")
+        await locator.uncheck(timeout=action_timeout_ms)
+        await _emit_subagent_frame(page, on_event, run_id)
+        return {"unchecked": label_hint}
+
     if action_type == "press":
         key = str(step.get("key") or step.get("value") or "Enter")
         if selector:
-            await page.press(selector, key, timeout=action_timeout_ms)
+            locator = await _resolve_fallback_locator(page, selector, step, action_type="fill")
+            try:
+                box = await locator.bounding_box(timeout=action_timeout_ms)
+                vw, vh = _page_viewport_dims(page)
+                if box:
+                    await _emit_agent_overlay(project_root, _build_agent_overlay_payload(
+                        active=True,
+                        phase="typing",
+                        label=f'Pressing {key} on {label_hint or selector}',
+                        target_box=box,
+                        click_point={"x": box["x"] + box["width"] / 2, "y": box["y"] + box["height"] / 2},
+                        viewport_w=vw,
+                        viewport_h=vh,
+                    ))
+            except Exception:
+                pass
+            await locator.press(key, timeout=action_timeout_ms)
         else:
             await page.keyboard.press(key)
         await _emit_subagent_frame(page, on_event, run_id)
@@ -1075,8 +1289,23 @@ async def _execute_subagent_step(
         tgt_sel = str(step.get("targetSelector") or step.get("target") or "").strip()
         if not src_sel or not tgt_sel:
             raise ValueError("drag_and_drop requires sourceSelector and targetSelector.")
-        src_loc = page.locator(src_sel).first
-        tgt_loc = page.locator(tgt_sel).first
+        src_loc = await _resolve_fallback_locator(page, src_sel, {"selector": src_sel}, action_type="click")
+        tgt_loc = await _resolve_fallback_locator(page, tgt_sel, {"selector": tgt_sel}, action_type="click")
+        try:
+            s_box = await src_loc.bounding_box(timeout=action_timeout_ms)
+            vw, vh = _page_viewport_dims(page)
+            if s_box:
+                await _emit_agent_overlay(project_root, _build_agent_overlay_payload(
+                    active=True,
+                    phase="moving",
+                    label=f"Dragging {src_sel}",
+                    target_box=s_box,
+                    click_point={"x": s_box["x"] + s_box["width"] / 2, "y": s_box["y"] + s_box["height"] / 2},
+                    viewport_w=vw,
+                    viewport_h=vh,
+                ))
+        except Exception:
+            pass
         try:
             await src_loc.drag_to(tgt_loc, timeout=action_timeout_ms)
         except Exception:
@@ -1111,13 +1340,16 @@ async def run_browser_tester_subagent(
     validated_url = validate_localhost_url(url)
     origin = extract_url_origin(validated_url)
     active_run_id = run_id or f"browser-{uuid.uuid4().hex[:10]}"
-    ev = cancel_event or register_browser_subagent_cancel(active_run_id)
+    ev = cancel_event or register_browser_subagent_cancel(active_run_id, project_root=project_root)
     if cancel_event is not None:
         _ACTIVE_BROWSER_SUBAGENTS[active_run_id] = cancel_event
+        if project_root:
+            _ACTIVE_BROWSER_SUBAGENT_ROOTS[active_run_id] = _norm_root_key(project_root)
 
     console_errors: List[str] = []
     page_errors: List[Dict[str, Any]] = []
     http_errors: List[Dict[str, Any]] = []
+    ignored_http_errors: List[Dict[str, Any]] = []
     failed_requests: List[Dict[str, Any]] = []
     pending_resp_tasks: List[asyncio.Task[Any]] = []
     executed_steps: List[Dict[str, Any]] = []
@@ -1181,21 +1413,28 @@ async def run_browser_tester_subagent(
         def _on_response(resp: Any) -> None:
             try:
                 status = int(getattr(resp, "status", 0) or 0)
-                if status >= 400 and len(http_errors) < MAX_CAPTURED_ERRORS:
+                if status >= 400:
                     req = getattr(resp, "request", None)
                     method = str(getattr(req, "method", "") or "GET") if req else "GET"
+                    resp_url = str(getattr(resp, "url", ""))
                     entry: Dict[str, Any] = {
                         "method": method,
-                        "url": str(getattr(resp, "url", "")),
+                        "url": resp_url,
                         "status": status,
                         "statusText": str(getattr(resp, "status_text", "") or ""),
                     }
-                    http_errors.append(entry)
-                    failed_requests.append(entry)
-                    try:
-                        pending_resp_tasks.append(asyncio.create_task(_capture_failed_resp(resp, entry)))
-                    except Exception:
-                        pass
+                    parsed_resp = urlparse(resp_url)
+                    if status == 404 and (parsed_resp.path or "").lower().endswith("/favicon.ico"):
+                        if len(ignored_http_errors) < MAX_CAPTURED_ERRORS:
+                            ignored_http_errors.append(entry)
+                        return
+                    if len(http_errors) < MAX_CAPTURED_ERRORS:
+                        http_errors.append(entry)
+                        failed_requests.append(entry)
+                        try:
+                            pending_resp_tasks.append(asyncio.create_task(_capture_failed_resp(resp, entry)))
+                        except Exception:
+                            pass
             except Exception:
                 pass
 
@@ -1204,7 +1443,7 @@ async def run_browser_tester_subagent(
         target_page.on("response", _on_response)
         try:
             try:
-                await target_page.goto(validated_url, wait_until="domcontentloaded", timeout=action_timeout_ms)
+                await _goto_with_cold_start_retry(target_page, validated_url, action_timeout_ms)
                 if emb_state is not None and emb_tab is not None:
                     emb_tab.intended_url = validated_url
                     emb_tab.url = str(getattr(target_page, "url", "") or validated_url)
@@ -1260,19 +1499,58 @@ async def run_browser_tester_subagent(
                 "stepDetail": f"Navigated to {validated_url}",
             })
 
+            def _format_sub_step_log(st: Dict[str, Any], res: Dict[str, Any]) -> Optional[str]:
+                if not isinstance(st, dict):
+                    return None
+                act_name = str(st.get("action") or st.get("type") or "").strip().lower()
+                if res.get("skipped"):
+                    return f"Skipped: {str(res['skipped'])[:80]}"
+                if res.get("ok") is False or res.get("error"):
+                    return f"Failed {act_name}: {str(res.get('error') or 'error')[:80]}"
+                if act_name == "fill":
+                    tgt = str(st.get("selector") or st.get("label") or res.get("filled") or "field")
+                    val_preview = str(st.get("value") or "")[:24]
+                    return f'Filled {tgt} = "{val_preview}"'
+                if act_name == "click":
+                    tgt = str(st.get("text") or st.get("selector") or res.get("clicked") or "element")
+                    return f'Clicked "{tgt}"'
+                if act_name in ("navigate", "reload", "press", "back", "forward"):
+                    detail = st.get("url") or st.get("key") or ""
+                    return f"{act_name.capitalize()} {detail}".strip()
+                if act_name in ("hover", "select_option", "check", "uncheck", "scroll", "wait", "upload_file", "drag_and_drop"):
+                    detail = (
+                        res.get("uploaded")
+                        or res.get("dragged")
+                        or res.get("selected")
+                        or res.get("hovered")
+                        or st.get("selector")
+                        or st.get("label")
+                        or ""
+                    )
+                    return f"{act_name.replace('_', ' ').capitalize()} {detail}".strip()
+                return None
+
             deadline = time.monotonic() + max(5.0, float(overall_timeout_s or DEFAULT_SUBAGENT_TIMEOUT_S))
+            timed_out = False
             for hint_step in (actions_hint or []):
-                if ev.is_set() or time.monotonic() >= deadline:
+                if ev.is_set():
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
                     break
                 if not isinstance(hint_step, dict):
                     continue
-                res = await _execute_subagent_step(target_page, hint_step, action_timeout_ms, eff_on_event, active_run_id)
+                res = await _execute_subagent_step(target_page, hint_step, action_timeout_ms, eff_on_event, active_run_id, project_root=project_root)
                 executed_steps.append({"step": hint_step, "result": res})
+                log_line = _format_sub_step_log(hint_step, res)
+                if log_line:
+                    sub_step_logs.append(log_line)
                 if res.get("finished"):
                     break
 
-            if eff_step_cb is not None and not ev.is_set():
+            if eff_step_cb is not None and not ev.is_set() and not timed_out:
                 add_item_clicks = 0
+                need_vision_refresh = True
                 goal_lower = str(goal or "").lower()
                 is_complex_goal = any(
                     k in goal_lower
@@ -1283,7 +1561,10 @@ async def run_browser_tester_subagent(
                     min(10, int(max_rounds) if isinstance(max_rounds, int) and max_rounds > 0 else (8 if is_complex_goal else 6)),
                 )
                 for round_idx in range(effective_max_rounds):
-                    if ev.is_set() or time.monotonic() >= deadline:
+                    if ev.is_set():
+                        break
+                    if time.monotonic() >= deadline:
+                        timed_out = True
                         break
                     await _emit_eff({
                         "type": "browser_subagent_status",
@@ -1327,15 +1608,20 @@ async def run_browser_tester_subagent(
                         try:
                             add_item_clicks += 1
                             add_step = {"action": "click", "text": str(add_item_btn.get("text") or "Add item"), "_allowAddItem": True}
-                            add_res = await _execute_subagent_step(target_page, add_step, action_timeout_ms, eff_on_event, active_run_id)
+                            add_res = await _execute_subagent_step(target_page, add_step, action_timeout_ms, eff_on_event, active_run_id, project_root=project_root)
                             executed_steps.append({"step": add_step, "result": add_res})
+                            log_line = _format_sub_step_log(add_step, add_res)
+                            if log_line:
+                                sub_step_logs.append(log_line)
+                            need_vision_refresh = True
                             dom_summary = await _extract_dom_summary(target_page)
                         except Exception:
                             pass
-                    if round_idx == 0 and not dom_summary.get("screenshotDataUrl"):
+                    if (round_idx == 0 or need_vision_refresh) and not dom_summary.get("screenshotDataUrl"):
                         shot_url = await _capture_compressed_screenshot_b64(target_page)
                         if shot_url:
                             dom_summary["screenshotDataUrl"] = shot_url
+                    need_vision_refresh = False
                     next_step = await eff_step_cb(dom_summary, round_idx, executed_steps)
                     if isinstance(next_step, dict) and isinstance(next_step.get("actions") or next_step.get("steps"), list):
                         batch = [s for s in (next_step.get("actions") or next_step.get("steps")) if isinstance(s, dict)]
@@ -1349,22 +1635,41 @@ async def run_browser_tester_subagent(
                         break
                     finished_batch = False
                     for batch_step in batch[:8]:
-                        if ev.is_set() or time.monotonic() >= deadline:
+                        if ev.is_set():
+                            break
+                        if time.monotonic() >= deadline:
+                            timed_out = True
                             break
                         try:
                             res = await _execute_subagent_step(target_page, batch_step, action_timeout_ms, eff_on_event, active_run_id, project_root=project_root)
                             executed_steps.append({"step": batch_step, "result": res})
+                            log_line = _format_sub_step_log(batch_step, res)
+                            if log_line:
+                                sub_step_logs.append(log_line)
                             act_l = str(batch_step.get("action") or batch_step.get("type") or "").strip().lower()
-                            if act_l in ("click", "navigate", "reload") and len(checkpoint_screenshots) < 5:
-                                mid_shot = await _capture_compressed_screenshot_b64(target_page)
-                                if mid_shot:
-                                    lbl = str(batch_step.get("text") or batch_step.get("url") or batch_step.get("selector") or act_l)[:28]
-                                    checkpoint_screenshots.append({"label": f'{act_l.capitalize()}: {lbl}', "dataUrl": mid_shot})
+                            if act_l in ("click", "navigate", "reload", "back", "forward"):
+                                need_vision_refresh = True
+                                if len(checkpoint_screenshots) < 5:
+                                    mid_shot = await _capture_compressed_screenshot_b64(target_page)
+                                    if mid_shot:
+                                        lbl = str(batch_step.get("text") or batch_step.get("url") or batch_step.get("selector") or act_l)[:28]
+                                        checkpoint_screenshots.append({"label": f'{act_l.capitalize()}: {lbl}', "dataUrl": mid_shot})
+                            elif act_l in ("fill", "select_option", "check", "press") and len(checkpoint_screenshots) < 4:
+                                fill_shots = sum(1 for s in checkpoint_screenshots if str(s.get("label") or "").startswith(("Fill:", "Select_option:", "Check:", "Press:")))
+                                if fill_shots < 2:
+                                    mid_shot = await _capture_compressed_screenshot_b64(target_page)
+                                    if mid_shot:
+                                        lbl = str(batch_step.get("selector") or batch_step.get("key") or act_l)[:28]
+                                        checkpoint_screenshots.append({"label": f'{act_l.capitalize()}: {lbl}', "dataUrl": mid_shot})
                             if res.get("finished"):
                                 finished_batch = True
                                 break
                         except Exception as step_exc:
-                            executed_steps.append({"step": batch_step, "result": {"ok": False, "error": str(step_exc)}})
+                            err_res = {"ok": False, "error": str(step_exc)}
+                            executed_steps.append({"step": batch_step, "result": err_res})
+                            log_line = _format_sub_step_log(batch_step, err_res)
+                            if log_line:
+                                sub_step_logs.append(log_line)
                             break
                     if finished_batch:
                         break
@@ -1379,8 +1684,10 @@ async def run_browser_tester_subagent(
                     "finalUrl": str(target_page.url or validated_url),
                     "origin": origin,
                     "executedSteps": executed_steps,
+                    "subSteps": sub_step_logs,
                     "consoleErrors": console_errors,
                     "httpErrors": http_errors,
+                    "assetWarnings": ignored_http_errors,
                 }
 
             if pending_resp_tasks:
@@ -1402,20 +1709,6 @@ async def run_browser_tester_subagent(
             ))
             visual_issues = await _inspect_dom_layout_issues(target_page)
             high_visual_issues = [v for v in visual_issues if v.get("severity") == "high"]
-            for es in executed_steps:
-                st = es.get("step") if isinstance(es, dict) else None
-                if not isinstance(st, dict):
-                    continue
-                act_name = str(st.get("action") or st.get("type") or "").strip().lower()
-                if act_name == "fill":
-                    tgt = str(st.get("selector") or st.get("label") or "field")
-                    val_preview = str(st.get("value") or "")[:24]
-                    sub_step_logs.append(f'Filled {tgt} = "{val_preview}"')
-                elif act_name == "click":
-                    tgt = str(st.get("text") or st.get("selector") or "element")
-                    sub_step_logs.append(f'Clicked "{tgt}"')
-                elif act_name in ("navigate", "reload", "press"):
-                    sub_step_logs.append(f"{act_name.capitalize()} {st.get('url') or st.get('key') or ''}".strip())
             sub_step_logs.append(f"Inspected visual layout ({len(visual_issues)} issue{'s' if len(visual_issues) != 1 else ''})")
             sub_step_logs.append(f"Checked console ({len(console_errors)}) & network ({len(http_errors)})")
             await _emit_eff({
@@ -1432,7 +1725,8 @@ async def run_browser_tester_subagent(
                 and not (final_dom.get("interactiveElements") or [])
             )
             ok = (
-                len(console_errors) == 0
+                not timed_out
+                and len(console_errors) == 0
                 and len(page_errors) == 0
                 and len(http_errors) == 0
                 and len(validation_errors) == 0
@@ -1464,29 +1758,43 @@ async def run_browser_tester_subagent(
                 "origin": origin,
                 "title": final_dom.get("title") or "",
                 "textExcerpt": str(final_dom.get("textExcerpt") or "")[:600],
-                "digest": str(final_dom.get("digest") or "")[:800],
-                "interactiveElements": (final_dom.get("interactiveElements") or [])[:12],
+                "digest": str(final_dom.get("digest") or "")[:1400],
+                "interactiveElements": (final_dom.get("interactiveElements") or [])[:28],
                 "executedSteps": executed_steps,
                 "subSteps": sub_step_logs,
                 "checkpointScreenshots": checkpoint_screenshots[:6],
                 "consoleErrors": console_errors,
                 "pageErrors": page_errors,
                 "httpErrors": http_errors,
+                "assetWarnings": ignored_http_errors,
                 "failedRequests": failed_requests,
                 "validationErrors": validation_errors,
                 "visualIssues": visual_issues,
                 **({"screenshotDataUrl": final_screenshot} if final_screenshot else {}),
                 "blankPage": blank_page,
+                "timedOut": timed_out,
+                **({"error": f"Browser verification exceeded {overall_timeout_s:.0f}s deadline before finishing."} if timed_out else {}),
                 "consoleErrorCount": len(console_errors),
                 "httpErrorCount": len(http_errors),
                 "goal": goal,
             }
         finally:
-            await _emit_agent_overlay(project_root, _build_agent_overlay_payload(active=False))
             try:
                 target_page.remove_listener("console", _on_console)
                 target_page.remove_listener("pageerror", _on_pageerror)
                 target_page.remove_listener("response", _on_response)
+            except Exception:
+                pass
+            for ptask in list(pending_resp_tasks):
+                if not ptask.done():
+                    ptask.cancel()
+            if pending_resp_tasks:
+                try:
+                    await asyncio.gather(*pending_resp_tasks, return_exceptions=True)
+                except Exception:
+                    pass
+            try:
+                await _emit_agent_overlay(project_root, _build_agent_overlay_payload(active=False))
             except Exception:
                 pass
 
@@ -1589,6 +1897,28 @@ def _norm_root_key(project_root: str) -> str:
         return str(project_root or "").strip().lower()
 
 
+def list_local_preview_servers(project_root: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Return tracked local preview server entries (sanitized, no secrets) for Background Tasks UI."""
+    items: List[Dict[str, Any]] = []
+    keys = [_norm_root_key(project_root)] if project_root else list(_PREVIEW_SERVERS.keys())
+    for key in keys:
+        for entry in _PREVIEW_SERVERS.get(key, []):
+            proc = entry.get("proc")
+            is_alive = proc is not None and proc.poll() is None
+            port = int(entry.get("port") or 0)
+            cmd = str(entry.get("command") or "")
+            items.append({
+                "id": f"preview:{key}:{port}:{entry.get('pid') or 0}",
+                "projectRoot": key,
+                "command": cmd[:120],
+                "port": port,
+                "url": f"http://127.0.0.1:{port}" if port else "",
+                "pid": entry.get("pid") if isinstance(entry.get("pid"), int) else None,
+                "status": "running" if is_alive else "stopped",
+            })
+    return items
+
+
 def stop_local_preview_servers(project_root: Optional[str] = None) -> Dict[str, Any]:
     """Terminate tracked local preview server processes cleanly."""
     stopped_pids: List[int] = []
@@ -1615,6 +1945,92 @@ def stop_local_preview_servers(project_root: Optional[str] = None) -> Dict[str, 
     return {"ok": True, "stoppedPids": stopped_pids}
 
 
+def _resolve_php_executable() -> Optional[str]:
+    """Locate php executable from PATH or common Windows XAMPP installation."""
+    found = shutil.which("php")
+    if found:
+        return found
+    if os.name == "nt":
+        for candidate in (r"C:\xampp\php\php.exe", r"C:\php\php.exe"):
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def detect_project_preview_config(project_root: str) -> Dict[str, Any]:
+    """Dynamically detect the best local preview server command, port, and stack for any project."""
+    root_path = Path(str(project_root or "").strip())
+    if not root_path.is_dir():
+        return {"stack": "unknown", "command": "", "port": 5000, "docroot": "."}
+
+    already_live_url = _detect_already_live_webroot_url(str(root_path))
+
+    def _with_live(cfg: Dict[str, Any]) -> Dict[str, Any]:
+        if already_live_url:
+            cfg["alreadyLiveUrl"] = already_live_url
+        return cfg
+
+    pkg_path = root_path / "package.json"
+    if pkg_path.is_file():
+        try:
+            pkg = json.loads(pkg_path.read_text(encoding="utf-8", errors="ignore"))
+            scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+            if isinstance(scripts.get("dev"), str) and scripts["dev"].strip():
+                dev_cmd = scripts["dev"].lower()
+                port = 5173 if "vite" in dev_cmd else (3000 if ("next" in dev_cmd or "react-scripts" in dev_cmd) else 5000)
+                return _with_live({"stack": "node", "command": "npm run dev", "port": port, "docroot": "."})
+            if isinstance(scripts.get("start"), str) and scripts["start"].strip():
+                start_cmd = scripts["start"].lower()
+                port = 3000 if ("next" in start_cmd or "react-scripts" in start_cmd) else 5000
+                return _with_live({"stack": "node", "command": "npm start", "port": port, "docroot": "."})
+            if isinstance(scripts.get("preview"), str) and scripts["preview"].strip():
+                return _with_live({"stack": "node", "command": "npm run preview", "port": 4173, "docroot": "."})
+        except Exception:
+            pass
+
+    if (root_path / "artisan").is_file():
+        if _resolve_php_executable():
+            return _with_live({"stack": "php-laravel", "command": "php artisan serve --host=127.0.0.1 --port=8000", "port": 8000, "docroot": "public"})
+
+    if (root_path / "web" / "index.php").is_file():
+        if _resolve_php_executable():
+            return _with_live({"stack": "php-yii2", "command": "php -S 127.0.0.1:8080 -t web", "port": 8080, "docroot": "web"})
+
+    if (root_path / "public" / "index.php").is_file():
+        if _resolve_php_executable():
+            return _with_live({"stack": "php", "command": "php -S 127.0.0.1:8080 -t public", "port": 8080, "docroot": "public"})
+
+    if (root_path / "index.php").is_file():
+        if _resolve_php_executable():
+            return _with_live({"stack": "php", "command": "php -S 127.0.0.1:8080", "port": 8080, "docroot": "."})
+
+    if (root_path / "manage.py").is_file():
+        return _with_live({"stack": "python-django", "command": "python manage.py runserver 127.0.0.1:8000", "port": 8000, "docroot": "."})
+
+    for entry in ("app.py", "main.py", "server.py"):
+        if (root_path / entry).is_file():
+            return _with_live({"stack": "python", "command": f"python {entry}", "port": 8000, "docroot": "."})
+
+    for subdir in (".", "dist", "build", "public", "web"):
+        target = root_path if subdir == "." else (root_path / subdir)
+        if (target / "index.html").is_file():
+            dir_flag = "" if subdir == "." else f" --directory {subdir}"
+            return _with_live({"stack": "static", "command": f"python -m http.server 8080 --bind 127.0.0.1{dir_flag}", "port": 8080, "docroot": subdir})
+
+    return _with_live({"stack": "static", "command": "python -m http.server 8080 --bind 127.0.0.1", "port": 8080, "docroot": "."})
+
+
+def _probe_loopback_url(port: int, timeout: float = 0.25) -> Optional[str]:
+    """Return a reachable loopback URL for port (IPv4 127.0.0.1 first, then IPv6 ::1)."""
+    for host, url_host in (("127.0.0.1", "127.0.0.1"), ("::1", "localhost")):
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return f"http://{url_host}:{port}/"
+        except OSError:
+            continue
+    return None
+
+
 async def start_local_preview_server(
     project_root: str,
     command: str,
@@ -1629,28 +2045,67 @@ async def start_local_preview_server(
     if not isinstance(port, int) or port < 1 or port > 65535:
         return {"ok": False, "error": f"Invalid preview server port: {port}"}
     cmd_str = str(command or "").strip()
-    if not cmd_str or any(ch in cmd_str for ch in (";", "|", "&", "`", ">", "<", "\n", "\r")):
-        return {"ok": False, "error": "Preview server command must be a single safe start command without shell chaining."}
+    if not cmd_str or cmd_str.lower() == "auto":
+        detected = detect_project_preview_config(str(root_path))
+        cmd_str = str(detected.get("command") or "")
+        if not port:
+            port = int(detected.get("port") or 8080)
+    elif re.search(r"\bhttp\.server\b", cmd_str, re.I) and not (root_path / "index.html").is_file():
+        detected = detect_project_preview_config(str(root_path))
+        if str(detected.get("stack") or "").startswith("php") and _resolve_php_executable():
+            docroot = str(detected.get("docroot") or ".")
+            cmd_str = f"php -S 127.0.0.1:{port}" + (f" -t {docroot}" if docroot != "." else "")
+    elif re.match(r"^(?:php\s+)?yii\s+serve\b", cmd_str, re.I) and (root_path / "web" / "index.php").is_file() and _resolve_php_executable():
+        cmd_str = f"php -S 127.0.0.1:{port} -t web"
+    elif re.search(r"\bphp\s+-S\b", cmd_str, re.I):
+        cmd_str = re.sub(r"\b(php\s+-S\s+)localhost:", r"\g<1>127.0.0.1:", cmd_str, flags=re.I)
+        if not re.search(r"(?:^|\s)-t\s+\S+", cmd_str):
+            detected_php = detect_project_preview_config(str(root_path))
+            php_docroot = str(detected_php.get("docroot") or ".")
+            if php_docroot != ".":
+                cmd_str = f"{cmd_str} -t {php_docroot}"
+    if not cmd_str or any(ch in cmd_str for ch in (";", "|", "&", "`", ">", "<", "\n", "\r", "%", "^", "!", "(", ")")):
+        return {"ok": False, "error": "Preview server command must be a single safe start command without shell chaining or metacharacters."}
 
     parts = shlex.split(cmd_str, posix=(os.name != "nt"))
+    if os.name == "nt":
+        parts = [tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok for tok in parts]
     if not parts:
         return {"ok": False, "error": "Preview server command is empty."}
     exe = parts[0].lower()
     if os.name == "nt" and exe in ("npm", "npx", "pnpm", "yarn"):
         parts[0] = f"{exe}.cmd"
+    elif exe == "php":
+        php_exe = _resolve_php_executable()
+        if php_exe:
+            parts[0] = php_exe
 
+    key = _norm_root_key(str(root_path))
     if restart:
         stop_local_preview_servers(str(root_path))
         await asyncio.sleep(0.35)
     else:
-        # If port is already listening, return immediately without spawning a duplicate.
+        # If port is already listening, only reuse if owned by an alive preview server for this project_root.
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.4):
+                owned_alive = any(
+                    entry.get("proc") is not None
+                    and entry["proc"].poll() is None
+                    and int(entry.get("port") or 0) == port
+                    for entry in _PREVIEW_SERVERS.get(key, [])
+                )
+                if owned_alive:
+                    return {
+                        "ok": True,
+                        "alreadyRunning": True,
+                        "port": port,
+                        "url": f"http://127.0.0.1:{port}",
+                    }
                 return {
-                    "ok": True,
-                    "alreadyRunning": True,
+                    "ok": False,
+                    "portConflict": True,
                     "port": port,
-                    "url": f"http://127.0.0.1:{port}",
+                    "error": f"Port {port} is already occupied by an external process. Stop that process or start on a different port.",
                 }
         except OSError:
             pass
@@ -1658,11 +2113,8 @@ async def start_local_preview_server(
     candidate_ports = [port] + [p for p in (5000, 3000, 5173, 4173, 8000, 8080) if p != port]
     initially_open: set[int] = set()
     for cp in candidate_ports:
-        try:
-            with socket.create_connection(("127.0.0.1", cp), timeout=0.15):
-                initially_open.add(cp)
-        except OSError:
-            pass
+        if _probe_loopback_url(cp, timeout=0.15):
+            initially_open.add(cp)
 
     proc = subprocess.Popen(
         parts,
@@ -1699,38 +2151,50 @@ async def start_local_preview_server(
     import threading as _threading
     _threading.Thread(target=_drain_output, daemon=True).start()
 
-    key = _norm_root_key(str(root_path))
-    _PREVIEW_SERVERS.setdefault(key, []).append({
+    server_entry: Dict[str, Any] = {
         "pid": proc.pid,
         "proc": proc,
         "port": port,
         "command": cmd_str,
-    })
+    }
+    _PREVIEW_SERVERS.setdefault(key, []).append(server_entry)
+
+    def _remove_server_entry() -> None:
+        entries = _PREVIEW_SERVERS.get(key)
+        if entries and server_entry in entries:
+            entries.remove(server_entry)
+            if not entries:
+                _PREVIEW_SERVERS.pop(key, None)
 
     deadline = time.monotonic() + max(2.0, min(20.0, float(timeout_s)))
     while time.monotonic() < deadline:
         for dp in list(detected_ports_from_output):
-            try:
-                with socket.create_connection(("127.0.0.1", dp), timeout=0.25):
-                    return {
-                        "ok": True,
-                        "pid": proc.pid,
-                        "port": dp,
-                        "url": f"http://127.0.0.1:{dp}/",
-                        "command": cmd_str,
-                        **({"note": f"Server started on detected port {dp} instead of requested {port}."} if dp != port else {}),
-                    }
-            except OSError:
-                pass
+            dp_url = _probe_loopback_url(dp, timeout=0.25)
+            if dp_url:
+                server_entry["port"] = dp
+                return {
+                    "ok": True,
+                    "pid": proc.pid,
+                    "port": dp,
+                    "url": dp_url,
+                    "command": cmd_str,
+                    **({"note": f"Server started on detected port {dp} instead of requested {port}."} if dp != port else {}),
+                }
         if proc.poll() is not None:
             await asyncio.sleep(0.1)
             out_tail = "".join(output_lines)[-800:]
-            m_addr = re.search(r"EADDRINUSE[^\d]*(?:127\.0\.0\.1|localhost|0\.0\.0\.0|::):(\d{2,5})", out_tail)
+            _remove_server_entry()
+            m_addr = re.search(
+                r"(?:EADDRINUSE|EACCES|WinError\s*10048|Address already in use)[^\d]*(?:(?:127\.0\.0\.1|localhost|0\.0\.0\.0|::):|\bport\s*)?(\d{2,5})",
+                out_tail,
+                re.I,
+            )
             if m_addr:
                 used_port = int(m_addr.group(1))
                 owned_ports = {
                     int(entry.get("port") or 0)
-                    for entry in _PREVIEW_SERVERS.get(key, [])[:-1]
+                    for entry in _PREVIEW_SERVERS.get(key, [])
+                    if entry.get("proc") is not None and entry["proc"].poll() is None
                 }
                 if used_port not in owned_ports:
                     return {
@@ -1760,35 +2224,47 @@ async def start_local_preview_server(
                 "error": f"Preview server exited early with code {proc.returncode}: {out_tail.strip()}",
             }
         if port not in initially_open:
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.25):
-                    return {
-                        "ok": True,
-                        "pid": proc.pid,
-                        "port": port,
-                        "url": f"http://127.0.0.1:{port}/",
-                        "command": cmd_str,
-                    }
-            except OSError:
-                pass
+            port_url = _probe_loopback_url(port, timeout=0.25)
+            if port_url:
+                server_entry["port"] = port
+                return {
+                    "ok": True,
+                    "pid": proc.pid,
+                    "port": port,
+                    "url": port_url,
+                    "command": cmd_str,
+                }
         if time.monotonic() >= deadline - max(1.0, float(timeout_s) - 1.5):
             for cp in candidate_ports:
                 if cp == port or cp in initially_open:
                     continue
-                try:
-                    with socket.create_connection(("127.0.0.1", cp), timeout=0.2):
-                        return {
-                            "ok": True,
-                            "pid": proc.pid,
-                            "port": cp,
-                            "url": f"http://127.0.0.1:{cp}/",
-                            "command": cmd_str,
-                            "note": f"Server started on detected port {cp} instead of requested {port}.",
-                        }
-                except OSError:
-                    pass
+                cp_url = _probe_loopback_url(cp, timeout=0.2)
+                if cp_url:
+                    server_entry["port"] = cp
+                    return {
+                        "ok": True,
+                        "pid": proc.pid,
+                        "port": cp,
+                        "url": cp_url,
+                        "command": cmd_str,
+                        "note": f"Server started on detected port {cp} instead of requested {port}.",
+                    }
         await asyncio.sleep(0.25)
 
+    # Terminate hung process on startup timeout and clean up tracking entry.
+    if proc.poll() is None:
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=5)
+            else:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    _remove_server_entry()
     return {
         "ok": False,
         "pid": proc.pid,

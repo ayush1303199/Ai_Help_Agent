@@ -99,6 +99,29 @@ const customEcho = await mcpToolAdapter.callTool('mcp_custom_echo', { msg: 'omni
 assert.equal(customEcho.ok, true);
 assert.equal(customEcho.result.echoed, 'omni-coding');
 
+// Fail-closed checks: unregistered handler, path traversal, and unattached verification/browser tools
+mcpToolAdapter.registerTool({
+  name: 'mcp_unhandled_stub',
+  category: 'runtime',
+  description: 'Tool without registered handler',
+  inputSchema: { type: 'object', properties: {}, required: [] },
+  riskLevel: 'LOW',
+  permissionsRequired: ['read'],
+  timeoutMs: 1000,
+});
+const unhandledRes = await mcpToolAdapter.callTool('mcp_unhandled_stub', {});
+assert.equal(unhandledRes.ok, false);
+assert.match(unhandledRes.error, /No execution handler registered/);
+
+const traversalRes = await mcpToolAdapter.callTool('mcp_read_file', { filePath: '../package.json' });
+assert.equal(traversalRes.ok, false);
+
+const unattachedVerify = await mcpToolAdapter.callTool('mcp_run_verification', { scriptName: 'test' });
+assert.equal(unattachedVerify.ok, false);
+
+const unattachedBrowser = await mcpToolAdapter.callTool('mcp_browser_eval', { url: 'http://127.0.0.1:5000/' });
+assert.equal(unattachedBrowser.ok, false);
+
 console.log('[PASS] Generic MCP Tool Adapter verified.');
 
 // 3. Operating Modes & Complexity Routing Verification

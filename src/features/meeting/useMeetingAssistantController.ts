@@ -238,6 +238,7 @@ export function useMeetingAssistantController({
     options: {
       preparedQuestion?: PreparedQuestion;
       screenImage?: string;
+      displayQuestion?: string;
       duplicateChecked?: boolean;
       preserveTranscriptionTiming?: boolean;
     } = {},
@@ -254,11 +255,12 @@ export function useMeetingAssistantController({
       onStatus('This question was already submitted recently.');
       return false;
     }
-    setDisplayedQuestion(acceptedQuestion);
+    const displayedQuestion = options.displayQuestion?.trim() || acceptedQuestion;
+    setDisplayedQuestion(displayedQuestion);
     setDisplayedAnswer('');
     setAnswerPending(true);
     setInput('');
-    setLiveTranscript(acceptedQuestion);
+    if (!options.screenImage) setLiveTranscript(acceptedQuestion);
     setPipelineStatus('question');
     setChatBusy(true);
     setPipelineStatus('thinking');
@@ -292,7 +294,7 @@ export function useMeetingAssistantController({
         answerMs: Math.round(performance.now() - answerStartedAt),
       }));
       setAnswerPending(false);
-      appendAnsweredSegment({ question: acceptedQuestion, answer: result.content });
+      appendAnsweredSegment({ question: displayedQuestion, answer: result.content });
       setPipelineStatus('answer');
       onStatus('');
       return true;

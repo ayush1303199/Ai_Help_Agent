@@ -1,0 +1,2 @@
+# Optional dense neural embeddings for SemanticVectorIndex (install manually if desired; not bundled in .exe)
+fastembed>=0.3.0,<1.0.0

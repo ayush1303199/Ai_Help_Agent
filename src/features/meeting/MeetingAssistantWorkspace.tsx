@@ -257,6 +257,7 @@ export function MeetingAssistantWorkspace({
     signalDetected: audioSignalDetected,
     elapsedMs: pipelineElapsedMs,
   });
+  const hasMeetingData = Boolean(liveTranscript || transcripts.length || answeredSegments.length);
   const questionComposer = (
     <div className="flex gap-2">
       <input
@@ -272,6 +273,14 @@ export function MeetingAssistantWorkspace({
         placeholder="Ask the assistant..."
         className="min-w-0 flex-1 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2.5 text-sm text-[var(--color-text)] outline-none focus:border-emerald-400 focus-visible:ring-2 focus-visible:ring-emerald-400/50"
       />
+      {screenReadingEnabled && (
+        <ScreenReadingButton
+          chatStreaming={chatStreaming}
+          onReadScreen={onReadScreen}
+          screenReading={screenReading}
+          enabled={screenReadingEnabled}
+        />
+      )}
       <button
         type="button"
         onClick={onSendMessage}
@@ -416,7 +425,6 @@ export function MeetingAssistantWorkspace({
             {setupSettingsOpen && (
               <div className="mt-3 space-y-3 border-t border-[var(--color-border)] pt-3">
                 {transcriptionSettings}
-                <ScreenReadingButton chatStreaming={chatStreaming} onReadScreen={onReadScreen} screenReading={screenReading} enabled={screenReadingEnabled} />
                 <div className="rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface)] p-3">
                   <HistoryRetentionControl
                     value={historyRetentionDays}
@@ -524,15 +532,15 @@ export function MeetingAssistantWorkspace({
       </div>
 
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
-        <AnswerSessionView lastQuestion={lastQuestion} lastAnswer={lastAnswer} isThinking={pipelineStatus === 'thinking'} answeredSegments={answeredSegments} />
+        <AnswerSessionView lastQuestion={lastQuestion} lastAnswer={lastAnswer} answeredSegments={answeredSegments} />
 
-        <div className="flex items-start justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface)]/50 px-3 py-2.5">
+        {liveTranscript && <div className="flex items-start justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface)]/50 px-3 py-2.5">
           <div className="min-w-0 flex-1">
             <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)]">Last heard</p>
-            <p className="break-words text-sm leading-relaxed text-slate-300" style={{ display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 2, overflow: 'hidden' }}>{liveTranscript || 'Waiting for speech...'}</p>
+            <p className="break-words text-sm leading-relaxed text-slate-300" style={{ display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 2, overflow: 'hidden' }}>{liveTranscript}</p>
           </div>
-          {liveTranscript && <button type="button" onClick={onSaveTranscript} className="shrink-0 rounded-[var(--radius-sm)] border border-emerald-500/40 px-3 py-1.5 text-xs text-emerald-300 hover:bg-emerald-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400">Save transcript</button>}
-        </div>
+          <button type="button" onClick={onSaveTranscript} className="shrink-0 rounded-[var(--radius-sm)] border border-emerald-500/40 px-3 py-1.5 text-xs text-emerald-300 hover:bg-emerald-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400">Save transcript</button>
+        </div>}
 
         {activeReview && (
           <div className="space-y-2 rounded-[var(--radius-md)] border border-amber-500/40 bg-amber-500/5 p-3">
@@ -598,14 +606,16 @@ export function MeetingAssistantWorkspace({
           </div>
         )}
 
-        <div className="flex items-center justify-between">
-          <button type="button" onClick={onTranscriptToggle} className="text-xs text-emerald-300 hover:text-emerald-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400">
-            {transcriptOpen ? 'Hide full transcript' : 'View full transcript'}
-          </button>
-        </div>
-        {transcriptOpen && (
+        {hasMeetingData && (
+          <div className="flex items-center justify-between">
+            <button type="button" onClick={onTranscriptToggle} className="text-xs text-emerald-300 hover:text-emerald-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400">
+              {transcriptOpen ? 'Hide transcript & history' : liveTranscript ? 'View full transcript' : 'View saved Meeting data'}
+            </button>
+          </div>
+        )}
+        {transcriptOpen && hasMeetingData && (
           <div className="space-y-3 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
-            <p className="text-sm leading-relaxed text-slate-300">{liveTranscript || 'No transcript captured yet.'}</p>
+            {liveTranscript && <p className="text-sm leading-relaxed text-slate-300">{liveTranscript}</p>}
             <HistoryRetentionControl
               value={historyRetentionDays}
               onChange={onRetentionDaysChange}
@@ -626,7 +636,6 @@ export function MeetingAssistantWorkspace({
             )}
           </div>
         )}
-        <ScreenReadingButton chatStreaming={chatStreaming} onReadScreen={onReadScreen} screenReading={screenReading} enabled={screenReadingEnabled} />
       </div>
 
       <div className="sticky bottom-0 mt-3 shrink-0 border-t border-[var(--color-border)] bg-[var(--color-bg)]/95 pt-3 backdrop-blur">

@@ -39,6 +39,7 @@ export function WorkspaceArtifactsPanel({
 }: WorkspaceArtifactsPanelProps) {
   const [commentLine, setCommentLine] = useState<number | null>(null);
   const [commentDraft, setCommentDraft] = useState<string>('');
+  const [viewMode, setViewMode] = useState<'preview' | 'raw'>('preview');
 
   const activeArtifact = artifacts.find((a) => a.id === activeArtifactId) || artifacts[artifacts.length - 1] || null;
 
@@ -81,18 +82,41 @@ export function WorkspaceArtifactsPanel({
             );
           })}
         </div>
-        {activeArtifact.kind === 'implementation_plan' && onProceedPlan && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => onProceedPlan(activeArtifact)}
-            className="rounded-md bg-sky-400 px-3 py-1 text-[11px] font-semibold text-slate-950 transition hover:bg-sky-300 disabled:opacity-40"
-          >
-            Proceed
-          </button>
-        )}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <div className="inline-flex rounded border border-slate-700 bg-slate-900 p-0.5 text-[10px]" data-testid="artifact-view-toggle">
+            <button
+              type="button"
+              onClick={() => setViewMode('preview')}
+              className={`rounded px-1.5 py-0.5 transition-colors ${viewMode === 'preview' ? 'bg-slate-700 text-sky-200 font-medium' : 'text-slate-400 hover:text-slate-200'}`}
+            >
+              Preview
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('raw')}
+              className={`rounded px-1.5 py-0.5 transition-colors ${viewMode === 'raw' ? 'bg-slate-700 text-sky-200 font-medium' : 'text-slate-400 hover:text-slate-200'}`}
+            >
+              Raw
+            </button>
+          </div>
+          {activeArtifact.kind === 'implementation_plan' && onProceedPlan && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onProceedPlan(activeArtifact)}
+              className="rounded-md bg-sky-400 px-3 py-1 text-[11px] font-semibold text-slate-950 transition hover:bg-sky-300 disabled:opacity-40"
+            >
+              Proceed
+            </button>
+          )}
+        </div>
       </div>
 
+      {viewMode === 'preview' ? (
+        <div className="flex-1 overflow-y-auto p-4 font-sans text-xs leading-relaxed space-y-2" data-testid="artifact-markdown-preview">
+          {renderStructuredMarkdown(activeArtifact.content)}
+        </div>
+      ) : (
       <div className="flex-1 overflow-y-auto p-3 font-mono text-[11px] leading-relaxed">
         {lines.map((line, idx) => {
           const lineNum = idx + 1;
@@ -182,6 +206,96 @@ export function WorkspaceArtifactsPanel({
           );
         })}
       </div>
+      )}
     </div>
   );
+}
+
+function renderInlineMarkdown(text: string): React.ReactNode[] {
+  const parts = text.split(/(\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*)/g);
+  return parts.map((part, idx) => {
+    const linkMatch = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+    if (linkMatch) {
+      const [, label, href] = linkMatch;
+      const safeHref = href.startsWith('http://') || href.startsWith('https://') || href.startsWith('file://') ? href : undefined;
+      return safeHref ? (
+        <a key={idx} href={safeHref} target="_blank" rel="noreferrer" className="text-sky-300 underline hover:text-sky-200">
+          {label}
+        </a>
+      ) : (
+        <span key={idx} className="text-sky-300">{label}</span>
+      );
+    }
+    if (part.startsWith('`') && part.endsWith('`') && part.length >= 2) {
+      return <code key={idx} className="rounded bg-slate-800/90 px-1 py-0.5 font-mono text-[11px] text-sky-200">{part.slice(1, -1)}</code>;
+    }
+    if (part.startsWith('**') && part.endsWith('**') && part.length >= 4) {
+      return <strong key={idx} className="font-semibold text-slate-100">{part.slice(2, -2)}</strong>;
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
+function renderStructuredMarkdown(markdown: string): React.ReactNode[] {
+  const lines = markdown.split(/\r?\n/);
+  const nodes: React.ReactNode[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line.trim().startsWith('```')) {
+      const lang = line.trim().slice(3).trim();
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      nodes.push(
+        <div key={`code-${i}`} className="rounded-md border border-slate-800 bg-slate-950/90 p-2.5 font-mono text-[11px] text-slate-200 overflow-x-auto">
+          {lang && <div className="mb-1 text-[9px] uppercase tracking-wider text-slate-500">{lang}</div>}
+          <pre className="whitespace-pre-wrap break-words">{codeLines.join('\n')}</pre>
+        </div>,
+      );
+      i += 1;
+      continue;
+    }
+    if (line.startsWith('### ')) {
+      nodes.push(<h3 key={`h3-${i}`} className="pt-1 text-xs font-semibold text-sky-200">{renderInlineMarkdown(line.slice(4))}</h3>);
+    } else if (line.startsWith('## ')) {
+      nodes.push(<h2 key={`h2-${i}`} className="pt-1.5 text-sm font-semibold text-sky-100 border-b border-slate-800 pb-0.5">{renderInlineMarkdown(line.slice(3))}</h2>);
+    } else if (line.startsWith('# ')) {
+      nodes.push(<h1 key={`h1-${i}`} className="text-base font-bold text-white">{renderInlineMarkdown(line.slice(2))}</h1>);
+    } else if (/^\s*[-*]\s+/.test(line)) {
+      nodes.push(<div key={`li-${i}`} className="flex gap-1.5 pl-2 text-slate-300"><span>•</span><span>{renderInlineMarkdown(line.replace(/^\s*[-*]\s+/, ''))}</span></div>);
+    } else if (line.trim().startsWith('|') && line.trim().endsWith('|')) {
+      const tableRows: string[][] = [];
+      while (i < lines.length && lines[i].trim().startsWith('|') && lines[i].trim().endsWith('|')) {
+        const cells = lines[i].trim().slice(1, -1).split('|').map((c) => c.trim());
+        if (!cells.every((c) => /^[-:]+$/.test(c))) {
+          tableRows.push(cells);
+        }
+        i += 1;
+      }
+      nodes.push(
+        <div key={`tbl-${i}`} className="overflow-x-auto rounded border border-slate-800">
+          <table className="w-full text-left text-[11px]">
+            <tbody>
+              {tableRows.map((row, rIdx) => (
+                <tr key={rIdx} className={rIdx === 0 ? 'bg-slate-900 font-semibold text-slate-100' : 'border-t border-slate-800/80 text-slate-300'}>
+                  {row.map((cell, cIdx) => (
+                    <td key={cIdx} className="px-2 py-1">{renderInlineMarkdown(cell)}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      continue;
+    } else if (line.trim()) {
+      nodes.push(<p key={`p-${i}`} className="text-slate-300">{renderInlineMarkdown(line)}</p>);
+    }
+    i += 1;
+  }
+  return nodes;
 }

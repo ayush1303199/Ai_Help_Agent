@@ -173,15 +173,15 @@ export function parseCodingActivityEvent(value: unknown): CodingActivityEvent | 
     : 'TOOL';
   const result: CodingActivityResult = {};
   const rawResult = isRecord(value.result) ? value.result : null;
-  const verificationCompletionEstablished = (
-    rawResult?.verified === true
-    || rawResult?.passed === true
-    || (
-      rawResult?.executed === true
-      && rawResult.exitCode === 0
-      && !Object.prototype.hasOwnProperty.call(rawResult, 'evidenceState')
+  const verificationCompletionEstablished = rawResult?.executed === true
+    && (
+      rawResult.verified === true
+      || rawResult.passed === true
+      || (
+        rawResult.exitCode === 0
+        && !Object.prototype.hasOwnProperty.call(rawResult, 'evidenceState')
+      )
     )
-  )
     && (rawResult.status === undefined || rawResult.status === 'PASS')
     && (rawResult.executionStatus === undefined || rawResult.executionStatus === 'PASS')
     && (rawResult.ok === undefined || rawResult.ok === true)
@@ -244,7 +244,7 @@ export function parseCodingActivityEvent(value: unknown): CodingActivityEvent | 
     if (Array.isArray(rawResult.checkpointScreenshots)) {
       const shots = rawResult.checkpointScreenshots
         .filter((s): s is Record<string, unknown> => isRecord(s) && typeof s.dataUrl === 'string' && s.dataUrl.startsWith('data:image/'))
-        .slice(0, 3)
+        .slice(0, 6)
         .map((s) => ({
           label: boundedString(s.label, 60) || 'Checkpoint',
           dataUrl: String(s.dataUrl),

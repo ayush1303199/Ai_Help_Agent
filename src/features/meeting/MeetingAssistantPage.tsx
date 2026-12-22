@@ -79,7 +79,11 @@ export function MeetingAssistantPage({
     onScreenCaptured: async (image) => {
       await controller.sendQuestion(
         'Read the visible question on my shared meeting screen and answer it.',
-        { duplicateChecked: true, screenImage: image },
+        {
+          duplicateChecked: true,
+          screenImage: image,
+          displayQuestion: 'Question from the shared screen',
+        },
       );
     },
   });

@@ -11,6 +11,16 @@ export interface TerminalTabInfo {
   name: string;
 }
 
+export interface DockTaskEntry {
+  id: string;
+  title: string;
+  subtitle?: string;
+  status: 'running' | 'completed' | 'failed' | 'stopped';
+  targetTab?: WorkspaceDockTab;
+  onClick?: () => void;
+  onStop?: () => void;
+}
+
 export interface WorkspaceDockProps {
   activeTab: WorkspaceDockTab;
   onSelectTab: (tab: WorkspaceDockTab) => void;
@@ -40,6 +50,8 @@ export interface WorkspaceDockProps {
   projectRoot?: string | null;
   activeTaskCount?: number;
   recentTasks?: string[];
+  subagentTasks?: DockTaskEntry[];
+  backgroundTasks?: DockTaskEntry[];
   artifactCount?: number;
   memoryCount?: number;
   reviewSummary?: { filesCount: number; totalAdditions: number; totalDeletions: number } | null;
@@ -51,12 +63,7 @@ export interface WorkspaceDockProps {
   onStopBrowserSubagent?: (runId?: string) => void | Promise<void>;
 }
 
-const DEFAULT_RECENT_TASKS = [
-  'Run acceptance preflight test',
-  'Run coding repair runtime test',
-  'Run production build',
-  'Run typecheck',
-];
+const DEFAULT_RECENT_TASKS: string[] = [];
 
 export function WorkspaceDock({
   activeTab,
@@ -87,6 +94,8 @@ export function WorkspaceDock({
   projectRoot,
   activeTaskCount = 0,
   recentTasks = DEFAULT_RECENT_TASKS,
+  subagentTasks = [],
+  backgroundTasks = [],
   artifactCount = 0,
   memoryCount = 0,
   reviewSummary = null,
@@ -98,13 +107,19 @@ export function WorkspaceDock({
   onStopBrowserSubagent,
 }: WorkspaceDockProps) {
   const [searchQuery, setSearchQuery] = useState('');
+  const [showAllSubagents, setShowAllSubagents] = useState(false);
+  const [showAllBackgroundTasks, setShowAllBackgroundTasks] = useState(false);
   const [pendingBrowserUrl, setPendingBrowserUrl] = useState<string | null>(null);
-  const [currentBrowserUrl, setCurrentBrowserUrl] = useState('https://www.google.com');
-  const [currentBrowserTitle, setCurrentBrowserTitle] = useState('Google');
+  const [currentBrowserUrl, setCurrentBrowserUrl] = useState('about:blank');
+  const [currentBrowserTitle, setCurrentBrowserTitle] = useState('New Tab');
   const handleBrowserUrlChange = useCallback((newUrl: string, title?: string) => {
     setCurrentBrowserUrl(newUrl);
     setPendingBrowserUrl(null);
-    if (title) setCurrentBrowserTitle(title);
+    if (title) {
+      setCurrentBrowserTitle(title);
+    } else if (!newUrl || newUrl === 'about:blank') {
+      setCurrentBrowserTitle('New Tab');
+    }
   }, []);
 
   const [viewportWidth, setViewportWidth] = useState<number>(() => (typeof window !== 'undefined' ? window.innerWidth : 1280));
@@ -229,7 +244,7 @@ export function WorkspaceDock({
                     {activeTab === 'browser' && (
                       browserSubagentStatus && browserSubagentStatus.phase !== 'stopped'
                         ? `▶ ${browserSubagentFrame?.title || browserSubagentStatus.origin || 'Browser Tester'}`
-                        : `🌐 ${currentBrowserTitle || 'Google'}`
+                        : `🌐 ${currentBrowserTitle || 'New Tab'}`
                     )}
                     {activeTab === 'preview' && '🌐 Browser Preview'}
                     {activeTab === 'review' && '📝 Review'}
@@ -495,32 +510,134 @@ export function WorkspaceDock({
             )}
           </div>
 
-          {/* Background Tasks Section (Exact layout from Antigravity Image 1) */}
-          <div className="pt-2 border-t border-slate-800/80">
-            <div className="flex items-center justify-between mb-2.5 px-1">
+          {/* Subagents Section (Antigravity Overview Parity) */}
+          {subagentTasks.length > 0 && (
+            <div className="pt-2 border-t border-slate-800/80" data-testid="overview-subagents-section">
+              <div className="flex items-center justify-between mb-2 px-1">
+                <span className="text-xs font-semibold text-slate-400 tracking-wide">Subagents</span>
+                <span className="text-[11px] font-mono text-slate-500 font-semibold">{subagentTasks.length}</span>
+              </div>
+              <div className="space-y-1">
+                {(showAllSubagents ? subagentTasks : subagentTasks.slice(0, 4)).map((item) => (
+                  <div
+                    key={item.id}
+                    onClick={() => (item.onClick ? item.onClick() : onSelectTab(item.targetTab || 'browser'))}
+                    className="group flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-300 hover:bg-[#1a1e27] hover:text-slate-100 cursor-pointer transition-colors"
+                  >
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <span
+                        className={`text-[11px] shrink-0 ${
+                          item.status === 'running'
+                            ? 'text-sky-400 animate-pulse'
+                            : item.status === 'failed' || item.status === 'stopped'
+                              ? 'text-slate-500'
+                              : 'text-emerald-400'
+                        }`}
+                      >
+                        {item.status === 'running' ? '●' : item.status === 'failed' || item.status === 'stopped' ? '⊗' : '✓'}
+                      </span>
+                      <span className="truncate">{item.title}</span>
+                    </span>
+                    {item.status === 'running' && item.onStop && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          item.onStop?.();
+                        }}
+                        className="shrink-0 rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-200 hover:bg-rose-500/20"
+                      >
+                        Stop
+                      </button>
+                    )}
+                  </div>
+                ))}
+                {subagentTasks.length > 4 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllSubagents((prev) => !prev)}
+                    className="mt-1.5 block px-2 text-xs text-slate-400 hover:text-slate-200 transition-colors text-left"
+                  >
+                    {showAllSubagents ? 'Show less' : 'See all'}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Background Tasks Section (Exact Antigravity Inline Expandable List) */}
+          <div className="pt-2 border-t border-slate-800/80" data-testid="overview-background-tasks-section">
+            <div className="flex items-center justify-between mb-2 px-1">
               <span className="text-xs font-semibold text-slate-400 tracking-wide">Background Tasks</span>
-              <span className="text-[11px] font-mono text-slate-500 font-semibold">{activeTaskCount}</span>
+              <span className="text-[11px] font-mono text-slate-500 font-semibold">
+                {backgroundTasks.length > 0 ? backgroundTasks.length : activeTaskCount}
+              </span>
             </div>
 
             <div className="space-y-1">
-              {recentTasks.map((task, idx) => (
-                <div
-                  key={`${task}-${idx}`}
-                  onClick={() => onSelectTab('history')}
-                  className="flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-slate-300 hover:bg-[#1a1e27] hover:text-slate-100 cursor-pointer transition-colors"
-                >
-                  <span className="text-[11px] text-slate-500">☑</span>
-                  <span className="truncate">{task}</span>
-                </div>
-              ))}
-
-              <button
-                type="button"
-                onClick={() => onSelectTab('history')}
-                className="mt-2 block px-2 text-xs text-sky-400 hover:text-sky-300 hover:underline transition-colors text-left"
-              >
-                See all
-              </button>
+              {(() => {
+                const items: DockTaskEntry[] = backgroundTasks.length > 0
+                  ? backgroundTasks
+                  : recentTasks.map((t, idx) => ({ id: `recent-${idx}`, title: t, status: 'completed' as const, targetTab: 'history' as const }));
+                if (items.length === 0) {
+                  return <p className="px-2 py-1 text-[11px] text-slate-500">No background tasks yet.</p>;
+                }
+                const visible = showAllBackgroundTasks ? items : items.slice(0, 4);
+                return (
+                  <>
+                    {visible.map((task) => (
+                      <div
+                        key={task.id}
+                        onClick={() => (task.onClick ? task.onClick() : onSelectTab(task.targetTab || 'terminal'))}
+                        className="group flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-300 hover:bg-[#1a1e27] hover:text-slate-100 cursor-pointer transition-colors"
+                      >
+                        <span className="flex min-w-0 items-center gap-2.5">
+                          <span
+                            className={`font-mono text-[11px] shrink-0 ${
+                              task.status === 'running'
+                                ? 'text-sky-400'
+                                : task.status === 'failed' || task.status === 'stopped'
+                                  ? 'text-slate-500'
+                                  : 'text-slate-400'
+                            }`}
+                          >
+                            {task.status === 'running' ? '>_' : task.status === 'failed' || task.status === 'stopped' ? '⊗' : '▣'}
+                          </span>
+                          <span className="truncate">{task.title}</span>
+                        </span>
+                        <span className="flex items-center gap-1.5 shrink-0">
+                          {task.subtitle && (
+                            <span className="font-mono text-[10px] text-slate-500">{task.subtitle}</span>
+                          )}
+                          {task.status === 'running' && task.onStop && (
+                            <button
+                              type="button"
+                              data-testid="background-task-stop-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                task.onStop?.();
+                              }}
+                              className="rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-200 hover:bg-rose-500/20"
+                            >
+                              Stop
+                            </button>
+                          )}
+                        </span>
+                      </div>
+                    ))}
+                    {items.length > 4 && (
+                      <button
+                        type="button"
+                        data-testid="background-tasks-see-all-btn"
+                        onClick={() => setShowAllBackgroundTasks((prev) => !prev)}
+                        className="mt-1.5 block px-2 text-xs text-slate-400 hover:text-slate-200 transition-colors text-left"
+                      >
+                        {showAllBackgroundTasks ? 'Show less' : 'See all'}
+                      </button>
+                    )}
+                  </>
+                );
+              })()}
             </div>
           </div>
         </div>

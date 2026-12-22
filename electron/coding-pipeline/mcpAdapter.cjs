@@ -156,6 +156,175 @@ class McpToolAdapter {
       this.registerTool(def);
     }
 
+    // Register project-confined path helper
+    const resolveAuthorizedPath = async (rawTarget, context = {}) => {
+      const attachedRoot = context.projectRoot || context.taskContext?.projectRoot || context.taskContext?.workspace || process.cwd();
+      const rootReal = await fs.realpath(attachedRoot);
+      const candidate = path.isAbsolute(String(rawTarget || ''))
+        ? String(rawTarget)
+        : path.resolve(rootReal, String(rawTarget || '.'));
+      const targetReal = await fs.realpath(candidate);
+      const rel = path.relative(rootReal, targetReal);
+      if (rel.startsWith('..') || path.isAbsolute(rel)) {
+        throw new Error(`Unauthorized path outside project root: ${rawTarget}`);
+      }
+      return { rootReal, targetReal, rel: rel.replace(/\\/g, '/') || '.' };
+    };
+
+    // Real bounded file read (confined to project root)
+    this.registerHandler('mcp_read_file', async (params, context = {}) => {
+      const { targetReal, rel } = await resolveAuthorizedPath(params.filePath, context);
+      const stat = await fs.stat(targetReal);
+      if (!stat.isFile()) {
+        throw new Error(`Target is not a file: ${rel}`);
+      }
+      const maxLines = Math.max(1, Math.min(Number(params.maxLines) || 200, 1000));
+      const raw = await fs.readFile(targetReal, 'utf8');
+      const allLines = raw.split(/\r?\n/);
+      const sliced = allLines.slice(0, maxLines);
+      return {
+        executed: true,
+        toolName: 'mcp_read_file',
+        category: 'filesystem',
+        filePath: rel,
+        content: sliced.join('\n'),
+        lineCount: sliced.length,
+        totalLines: allLines.length,
+        truncated: allLines.length > maxLines,
+      };
+    });
+
+    // Real bounded directory listing (confined to project root)
+    this.registerHandler('mcp_list_directory', async (params, context = {}) => {
+      const { targetReal, rel } = await resolveAuthorizedPath(params.dirPath || '.', context);
+      const entries = await fs.readdir(targetReal, { withFileTypes: true });
+      const bounded = entries.slice(0, 200).map((entry) => ({
+        name: entry.name,
+        type: entry.isDirectory() ? 'directory' : 'file',
+      }));
+      return {
+        executed: true,
+        toolName: 'mcp_list_directory',
+        category: 'filesystem',
+        dirPath: rel,
+        entries: bounded,
+        truncated: entries.length > 200,
+      };
+    });
+
+    // Real bounded code search (confined to project root)
+    this.registerHandler('mcp_search_code', async (params, context = {}) => {
+      const { rootReal } = await resolveAuthorizedPath('.', context);
+      const query = String(params.query || '');
+      const matches = [];
+      const skipDirs = new Set([
+        'node_modules', '.git', 'dist', 'build', 'runtime', 'cache',
+        'resources', '.venv', 'venv', '__pycache__', 'coverage', 'out',
+      ]);
+      const walk = async (dir, depth = 0) => {
+        if (depth > 4 || matches.length >= 50) return;
+        let items;
+        try {
+          items = await fs.readdir(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const item of items) {
+          if (matches.length >= 50) break;
+          if (item.isDirectory()) {
+            if (!skipDirs.has(item.name)) await walk(path.join(dir, item.name), depth + 1);
+            continue;
+          }
+          if (!/\.(cjs|mjs|js|ts|tsx|jsx|py|php|json|md)$/i.test(item.name)) continue;
+          const full = path.join(dir, item.name);
+          try {
+            const text = await fs.readFile(full, 'utf8');
+            if (!text.includes(query)) continue;
+            const lines = text.split(/\r?\n/);
+            for (let i = 0; i < lines.length && matches.length < 50; i++) {
+              if (lines[i].includes(query)) {
+                matches.push({
+                  file: path.relative(rootReal, full).replace(/\\/g, '/'),
+                  line: i + 1,
+                  preview: lines[i].trim().slice(0, 160),
+                });
+              }
+            }
+          } catch {
+            // Skip unreadable file
+          }
+        }
+      };
+      await walk(rootReal, 0);
+      return {
+        executed: true,
+        toolName: 'mcp_search_code',
+        category: 'filesystem',
+        query,
+        matches,
+      };
+    });
+
+    // Real symbol table query via developerIndex when projectRoot is available
+    this.registerHandler('mcp_query_symbols', async (params, context = {}) => {
+      const attachedRoot = context.projectRoot || context.taskContext?.projectRoot;
+      if (!attachedRoot) {
+        throw new Error('Symbol query requires an attached project root.');
+      }
+      const developerIndex = require('../developerIndex.cjs');
+      const index = await developerIndex.buildProjectIndex(attachedRoot);
+      const matches = developerIndex.searchSymbols(index, params.symbolName);
+      return {
+        executed: true,
+        toolName: 'mcp_query_symbols',
+        category: 'documentation',
+        symbolName: params.symbolName,
+        matches,
+      };
+    });
+
+    // Real loopback-only HTTP probe
+    this.registerHandler('mcp_probe_server', async (params) => {
+      const parsed = new URL(String(params.url || ''));
+      if (!['http:', 'https:'].includes(parsed.protocol) || !['127.0.0.1', 'localhost', '::1'].includes(parsed.hostname)) {
+        throw new Error(`mcp_probe_server only allows loopback URLs (received ${parsed.hostname}).`);
+      }
+      const resp = await fetch(parsed.toString(), { method: 'GET' });
+      return {
+        executed: true,
+        toolName: 'mcp_probe_server',
+        category: 'http',
+        url: parsed.toString(),
+        status: resp.status,
+        ok: resp.ok,
+      };
+    });
+
+    // Verification requires an authorized developer session & fail-closed isolation boundary
+    this.registerHandler('mcp_run_verification', async (params, context = {}) => {
+      const ownerWebContentsId = context.ownerWebContentsId ?? context.taskContext?.ownerWebContentsId;
+      const attachedRoot = context.projectRoot || context.taskContext?.projectRoot;
+      if (ownerWebContentsId === undefined || ownerWebContentsId === null || !attachedRoot) {
+        throw new Error('Verification execution requires an authorized developer session and attached project root.');
+      }
+      const developerFiles = require('../developerFiles.cjs');
+      if (typeof developerFiles.runVerification !== 'function') {
+        throw new Error('Verification runner is unavailable.');
+      }
+      return await developerFiles.runVerification(
+        { scriptName: params.scriptName, projectRoot: attachedRoot },
+        ownerWebContentsId,
+      );
+    });
+
+    // Browser eval requires an explicit task-owned browser evaluator
+    this.registerHandler('mcp_browser_eval', async (params, context = {}) => {
+      if (typeof context.browserEval !== 'function') {
+        throw new Error('No task-owned browser evaluator is attached to this context.');
+      }
+      return await context.browserEval(params, context);
+    });
+
     // Register authorized git status handler
     this.registerHandler('mcp_git_status', async (params, context = {}) => {
       // 1. Authoritative project root resolution from task context or verified session
@@ -309,21 +478,13 @@ class McpToolAdapter {
 
     try {
       const handler = this._handlers.get(toolName);
-      if (handler) {
-        result = await Promise.race([
-          handler(params, context),
-          new Promise((_, reject) => setTimeout(() => reject(new Error('Tool execution timeout')), toolDef.timeoutMs || 10000)),
-        ]);
-      } else {
-        // Fallback default simulation for builtins
-        result = {
-          executed: true,
-          toolName,
-          category: toolDef.category,
-          paramsReceived: Object.keys(params),
-          message: `Generic MCP tool ${toolName} executed successfully`,
-        };
+      if (!handler) {
+        throw new Error(`No execution handler registered for MCP tool: ${toolName}`);
       }
+      result = await Promise.race([
+        handler(params, context),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Tool execution timeout')), toolDef.timeoutMs || 10000)),
+      ]);
     } catch (err) {
       error = err.message || String(err);
     }
