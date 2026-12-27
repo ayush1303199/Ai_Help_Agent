@@ -5925,7 +5925,68 @@ def write_isolated_worker_stdin(
         _SUPERVISOR_PIPE_LOCK.release()
 
 
-def warm_session_sandbox_sync(workspace_root: str, session_id: str = "browser-session") -> Dict[str, Any]:
+def resize_isolated_worker_pty(
+    worker_id: str,
+    session_id: str,
+    workspace_root: str,
+    cols: int = 120,
+    rows: int = 30,
+) -> Dict[str, Any]:
+    """Resize a running AppContainer ConPTY worker via RESIZE_WORKER_PTY."""
+    if sys.platform != "win32":
+        raise RuntimeError("Native supervisor PTY resize requires Windows.")
+    if not worker_id or not session_id:
+        raise ValueError("worker_id and session_id are required.")
+    safe_cols = max(20, min(400, int(cols or 120)))
+    safe_rows = max(5, min(150, int(rows or 30)))
+
+    _acquire_with_reason = getattr(_SUPERVISOR_PIPE_LOCK, "acquire_with_reason", None)
+    if callable(_acquire_with_reason):
+        acquired, _ = _acquire_with_reason(timeout=10.0)
+    else:
+        acquired = _SUPERVISOR_PIPE_LOCK.acquire(timeout=10.0)
+    if not acquired:
+        raise RuntimeError("Supervisor pipe busy while resizing worker PTY.")
+
+    pipe_handle = None
+    pipe_client = None
+    try:
+        pipe_handle = _k32.CreateFileW(
+            r"\\.\pipe\ai-help-agent-supervisor",
+            0x80000000 | 0x40000000,
+            0, None, 3, 0, None,
+        )
+        if pipe_handle in (None, -1, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF):
+            pipe_handle = None
+            raise RuntimeError(f"Supervisor pipe unavailable (Win32 error {_k32.GetLastError()}).")
+        ident = verify_pipe_handle_identity_native(pipe_handle, is_synthetic_test=False)
+        if not ident.get("verified"):
+            raise RuntimeError(ident.get("reason") or "Supervisor identity unverified.")
+        pipe_client = SupervisorPipeClient(pipe_handle)
+        res = pipe_client.send_request({
+            "operation": "RESIZE_WORKER_PTY",
+            "workerId": worker_id,
+            "sessionId": session_id,
+            "workspaceRoot": workspace_root,
+            "cols": safe_cols,
+            "rows": safe_rows,
+        }, timeout_ms=5000)
+        if not res.get("ok"):
+            raise RuntimeError(res.get("reason") or res.get("error") or "RESIZE_WORKER_PTY failed.")
+        return res
+    finally:
+        if pipe_client is not None:
+            try:
+                pipe_client.close()
+            except Exception:
+                pass
+            pipe_handle = None
+        if pipe_handle is not None:
+            try:
+                _k32.CloseHandle(pipe_handle)
+            except Exception:
+                pass
+        _SUPERVISOR_PIPE_LOCK.release()
     """Pre-warm the session AppContainer profile and workspace ACL in the background on project attach."""
     if sys.platform != "win32" or not workspace_root or not os.path.isdir(workspace_root):
         return {"ok": False, "warmed": False}
@@ -7412,6 +7473,27 @@ def terminal_close_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
     session_id = str(payload.get("sessionId") or "").strip() or None
     close_worker = bool(payload.get("closeWorker", session_id is None))
     return close_warm_shell(workspace_root, reason="workspace_detached_or_closed", session_id=session_id, close_worker=close_worker)
+
+
+@app.post("/api/coding/terminal/resize")
+def terminal_resize_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
+    worker_id = str(payload.get("workerId") or "").strip()
+    session_id = str(payload.get("sessionId") or "").strip()
+    workspace_root = str(payload.get("workspaceRoot") or payload.get("projectRoot") or "").strip()
+    cols = int(payload.get("cols") or 120)
+    rows = int(payload.get("rows") or 30)
+    if not worker_id or not session_id:
+        raise HTTPException(status_code=400, detail="workerId and sessionId are required.")
+    try:
+        return resize_isolated_worker_pty(
+            worker_id=worker_id,
+            session_id=session_id,
+            workspace_root=workspace_root,
+            cols=cols,
+            rows=rows,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.websocket("/ws/coding/terminal")

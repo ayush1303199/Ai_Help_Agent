@@ -834,9 +834,66 @@ async function readFile(relativePath, ownerWebContentsId, options = {}) {
   return result;
 }
 
+const { rgPath: BUNDLED_RG_PATH } = (() => {
+  try { return require('@vscode/ripgrep'); } catch { return { rgPath: null }; }
+})();
+
+function resolveRipgrepBinary() {
+  const candidates = [];
+  if (BUNDLED_RG_PATH) {
+    candidates.push(BUNDLED_RG_PATH);
+    if (BUNDLED_RG_PATH.includes('app.asar')) {
+      candidates.push(BUNDLED_RG_PATH.replace('app.asar', 'app.asar.unpacked'));
+    }
+  }
+  if (process.resourcesPath) {
+    candidates.push(path.join(process.resourcesPath, 'native', process.platform === 'win32' ? 'rg.exe' : 'rg'));
+  }
+  candidates.push(path.join(__dirname, '..', 'node_modules', '@vscode', 'ripgrep-win32-x64', 'bin', 'rg.exe'));
+  for (const candidate of candidates) {
+    try {
+      if (candidate && require('node:fs').existsSync(candidate)) return candidate;
+    } catch {}
+  }
+  return process.platform === 'win32' ? 'rg.exe' : 'rg';
+}
+
+function runRipgrepArgs(args, cwd, timeoutMs = 8000) {
+  return new Promise((resolve) => {
+    const rgBin = resolveRipgrepBinary();
+    const child = spawn(rgBin, args, {
+      cwd,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const stdoutChunks = [];
+    let totalBytes = 0;
+    let settled = false;
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code, stdout: Buffer.concat(stdoutChunks).toString('utf8') });
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      finish(-1);
+    }, Math.max(500, timeoutMs));
+    child.stdout.on('data', (chunk) => {
+      if (totalBytes < 4 * 1024 * 1024) {
+        stdoutChunks.push(chunk);
+        totalBytes += chunk.length;
+      }
+    });
+    child.on('error', () => finish(-1));
+    child.on('close', (code) => finish(code ?? 0));
+  });
+}
+
 async function searchCode(query, ownerWebContentsId, relativeScope = '.') {
   let rawQuery = typeof query === 'string' ? query.trim() : '';
-  if (rawQuery.includes('*') && !/[[\]()+?{}^$\\|]/.test(rawQuery)) {
+  const hasWildcard = rawQuery.includes('*') && !/[[\]()+?{}^$\\|]/.test(rawQuery);
+  if (hasWildcard) {
     const stripped = rawQuery.replace(/^\*+|\*+$/g, '').trim();
     if (stripped) rawQuery = stripped;
   }
@@ -851,221 +908,117 @@ async function searchCode(query, ownerWebContentsId, relativeScope = '.') {
     scopeTarget = await resolveReadOnlyProjectPath(scope, ownerWebContentsId);
     if (!(await fs.stat(scopeTarget.target)).isDirectory()) throw new Error('Search scope must be a directory.');
   }
-  const results = [];
-  let filesVisited = 0;
-  const searchDeadline = Date.now() + Math.max(1000, Number(MAX_SEARCH_DURATION_MS) || 15000);
-  let timeBudgetExceeded = false;
-  const searchStopped = () => {
-    if (Date.now() >= searchDeadline) timeBudgetExceeded = true;
-    return timeBudgetExceeded || filesVisited >= MAX_SEARCH_FILES;
-  };
-
-  const queryTokens = rawQuery
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-    .replace(/[_\-/.\\]+/g, ' ')
-    .toLowerCase()
-    .split(/\s+/)
-    .filter((t) => t.length > 1);
-  const normalizedQueryText = rawQuery.replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').replace(/[_\-/.\\]+/g, ' ').replace(/\s+/g, ' ').trim();
-  const foldedQueryText = normalizedQueryText.toLowerCase();
-
-  const visitedDirs = new Set();
-  async function walk(relativeDirectory, allowVendor = false) {
-    if (searchStopped()) return;
-    let directory;
-    try {
-      directory = await resolveReadOnlyProjectPath(relativeDirectory, ownerWebContentsId);
-    } catch {
-      return;
-    }
-    if (visitedDirs.has(directory.target)) return;
-    visitedDirs.add(directory.target);
-    let entries = [];
-    try {
-      entries = await fs.readdir(directory.target, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (searchStopped()) return;
-      const childRelative = relativeDirectory === '.' ? entry.name : path.join(relativeDirectory, entry.name);
-      if (isIgnoredName(entry.name) || isSensitivePath(childRelative)) continue;
-      if (!allowVendor && LOW_VALUE_PATH_PATTERN.test(childRelative)) continue;
-      if (allowVendor && /(?:^|[\\/])(?:\.idea|assets?|fonts?|node_modules|dist|build|coverage|tmp|cache)(?:[\\/]|$)|\.(?:ttf|woff2?|eot|map|min\.(?:js|css))$/i.test(childRelative)) continue;
-      let isDir = entry.isDirectory();
-      let isFile = entry.isFile();
-      if (entry.isSymbolicLink()) {
-        try {
-          const linkRes = await resolveReadOnlyProjectPath(childRelative, ownerWebContentsId);
-          const linkStat = await fs.stat(linkRes.target);
-          isDir = linkStat.isDirectory();
-          isFile = linkStat.isFile();
-        } catch {
-          continue;
-        }
-      }
-      if (isDir) {
-        if (entry.name.toLowerCase().includes(queryLower)) {
-          results.push({
-            path: childRelative.replace(/\\/g, '/'),
-            line: 0,
-            text: entry.name,
-            matchType: 'directory',
-            score: 120,
-          });
-        }
-        await walk(childRelative, allowVendor);
-        continue;
-      }
-
-      if (!isFile) continue;
-      filesVisited += 1;
-      const target = await resolveReadOnlyProjectPath(childRelative, ownerWebContentsId);
-      const stat = await fs.stat(target.target);
-      const normalizedPath = childRelative.replace(/\\/g, '/').toLowerCase();
-      const normalizedEntryName = entry.name.toLowerCase();
-      const nameMatch = normalizedEntryName.includes(queryLower);
-      const normalizedName = entry.name
-        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-        .replace(/[_\-/.\\]+/g, ' ')
-        .toLowerCase();
-      const normalizedFullPath = childRelative
-        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-        .replace(/[_\-/.\\]+/g, ' ')
-        .toLowerCase();
-      const filenameTerms = queryTokens.filter((token) => normalizedName.includes(token)).length;
-      const pathTerms = queryTokens.filter((token) => normalizedFullPath.includes(token)).length;
-      const multiTokenMatch = queryTokens.length > 1 && pathTerms === queryTokens.length;
-      const rolePathMatch = /(?:controllers?|handlers?|routes?|services?|models?|modules?)/i.test(normalizedPath);
-      const pathRelevance = pathTerms * 18 + (rolePathMatch ? 24 : 0);
-      const pathSegmentMatch = queryTokens.length === 1
-        && queryTokens[0].length >= 3
-        && normalizedPath.split('/').slice(0, -1).some((seg) => seg === queryTokens[0])
-        && /(?:controller|service|handler|model|route|view|form|api|repo)/i.test(normalizedEntryName);
-      const hasStructuralIntent = queryTokens.some((t) => (
-        ['action', 'method', 'function', 'func', 'fn', 'handler', 'controller', 'service', 'class'].includes(t)
-      )) || /^(?:action[A-Z]|handle[A-Z]|get[A-Z]|post[A-Z]|def_|fn_|func_)/.test(rawQuery);
-      const isViewOrTemplate = /(?:[\/\\]views?[\/\\]|[\/\\]templates?[\/\\]|[\/\\]tpl[\/\\]|\.(?:phtml|blade\.php|twig|html)$)/i.test(childRelative);
-      const declarationPattern = /^\s*(?:(?:export|abstract|final|public|private|protected|static|async)\s+)*(?:class|interface|trait|enum|function|def|fn|func|sub)?\s*(?:[A-Za-z_$][\w$]*\s+)?([A-Za-z_$][\w$]*)\s*\(/i;
-      const queryPathNormalized = rawQuery.replace(/\\/g, '/').toLowerCase();
-      const pathMatch = normalizedPath.includes(queryLower)
-        || normalizedPath.endsWith('/' + queryLower)
-        || (queryPathNormalized.includes('/') && normalizedPath.includes(queryPathNormalized));
-      const filenameCandidate = nameMatch
-        || pathMatch
-        || (queryTokens.length > 0 && filenameTerms === queryTokens.length)
-        || multiTokenMatch
-        || pathSegmentMatch;
-      if (filenameCandidate) {
-        results.push({
-          path: childRelative,
-          line: 0,
-          text: entry.name,
-          matchType: 'filename',
-          score: (pathMatch ? 150 : (nameMatch ? 120 : 0))
-            + (filenameTerms === queryTokens.length ? 80 : filenameTerms * 20)
-            + (multiTokenMatch ? 35 : 0)
-            + (pathSegmentMatch ? 25 : 0)
-            + (rolePathMatch ? 24 : 0),
-        });
-      }
-      if (stat.size > MAX_SEARCH_FILE_BYTES) continue;
-      const content = await fs.readFile(target.target, 'utf8');
-      const lines = content.split(/\r?\n/);
-      let executableLines = null;
-      let matchingLines = 0;
-      lines.forEach((line, lineIndex) => {
-        if (matchingLines >= 3) return;
-        const normalizedLine = line
-          .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-          .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-          .replace(/[_\-/.\\]+/g, ' ')
-          .toLowerCase();
-        const matchedTerms = queryTokens.filter((token) => normalizedLine.includes(token)).length;
-        const exactMatch = line.toLowerCase().includes(rawQuery.toLowerCase())
-          || normalizedLine.includes(foldedQueryText);
-        if (exactMatch || (matchedTerms > 0 && (queryTokens.length === 1 || matchedTerms === queryTokens.length))) {
-          matchingLines += 1;
-          executableLines ||= maskNonCodeSource(content, childRelative).split(/\r?\n/);
-          const isDeclaration = declarationPattern.test(executableLines[lineIndex] || '');
-          results.push({
-            path: childRelative,
-            line: lineIndex + 1,
-            text: line.slice(0, 240),
-            matchType: isDeclaration ? 'definition' : 'content',
-            score: (exactMatch ? 100 : 0)
-              + (matchedTerms === queryTokens.length ? 50 : matchedTerms * 15)
-              + (isDeclaration ? 30 : 0)
-              + (/(?:route|router|path|url|endpoint)/i.test(line) ? 10 : 0)
-              + pathRelevance,
-          });
-        }
-      });
-    }
-  }
 
   const explicitVendorScope = /(?:^|[\\/])vendor(?:[\\/]|$)/i.test(scope);
-  await walk(scope, explicitVendorScope);
+  const baseExcludeGlobs = [
+    '!.git/**', '!**/node_modules/**', '!**/runtime/**', '!**/storage/**', '!**/cache/**',
+    '!**/uploads/**', '!**/assets/**', '!**/dist/**', '!**/build/**', '!**/.next/**',
+    '!**/coverage/**', '!**/logs/**', '!**/tmp/**', '!**/temp/**', '!**/.idea/**',
+    '!*.min.js', '!*.min.css', '!*.map', '!*.lock',
+    '!.env', '!.env.*', '!*.pem', '!*.key', '!*.p12', '!*.pfx',
+  ];
+  if (!explicitVendorScope) {
+    baseExcludeGlobs.push('!vendor/**');
+  }
+
+  const results = [];
+  const seenKeys = new Set();
+  const visitedFiles = new Set();
+  const timeoutMs = Math.max(1000, Number(MAX_SEARCH_DURATION_MS) || 8000);
+  const topKLimit = Math.min(40, Math.max(1, Number(MAX_SEARCH_RESULTS) || 40));
+  const globArgs = baseExcludeGlobs.flatMap((g) => ['--glob', g]);
+  const scopeRelPrefix = scope === '.' ? '' : scope.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+
+  const toWorkspaceRel = (relFromScope) => {
+    const clean = String(relFromScope || '').replace(/\\/g, '/').replace(/^\.\//, '');
+    return scopeRelPrefix ? `${scopeRelPrefix}/${clean}` : clean;
+  };
+
+  const runContentAndPathSearch = async (targetDir, extraGlobArgs) => {
+    const rgArgs = [
+      '--no-ignore',
+      '--json',
+      '--no-heading',
+      '--smart-case',
+      '--fixed-strings',
+      '--max-count', '3',
+      '--max-filesize', `${Math.max(65536, Number(MAX_SEARCH_FILE_BYTES) || 524288)}`,
+      ...extraGlobArgs,
+      rawQuery,
+      '.',
+    ];
+    const [{ stdout }, pathRes] = await Promise.all([
+      runRipgrepArgs(rgArgs, targetDir, timeoutMs),
+      runRipgrepArgs(['--no-ignore', '--files', ...extraGlobArgs, '--iglob', `*${rawQuery}*`], targetDir, Math.min(timeoutMs, 3000)),
+    ]);
+
+    for (const line of pathRes.stdout.split(/\r?\n/)) {
+      if (!line) continue;
+      const wsRel = toWorkspaceRel(line);
+      if (isSensitivePath(wsRel)) continue;
+      const key = `${wsRel}:0`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      visitedFiles.add(wsRel);
+      results.push({
+        path: wsRel,
+        line: 0,
+        text: path.basename(wsRel),
+        matchType: 'path',
+        score: 160 + (wsRel.toLowerCase().includes('migration') ? 25 : 0),
+      });
+    }
+
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      if (!rawLine || rawLine[0] !== '{') continue;
+      let evt;
+      try { evt = JSON.parse(rawLine); } catch { continue; }
+      if (evt.type !== 'match' || !evt.data) continue;
+      const relPath = evt.data.path?.text;
+      if (!relPath) continue;
+      const wsRel = toWorkspaceRel(relPath);
+      if (isSensitivePath(wsRel)) continue;
+      visitedFiles.add(wsRel);
+      const lineNo = Number(evt.data.line_number || 0);
+      const lineText = String(evt.data.lines?.text || '').replace(/\r?\n$/, '').slice(0, 240);
+      const key = `${wsRel}:${lineNo}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const isDecl = /(?:class|function|interface|trait|const|export|def)\s+/i.test(lineText);
+      const pathHit = wsRel.toLowerCase().includes(queryLower);
+      results.push({
+        path: wsRel,
+        line: lineNo,
+        text: lineText,
+        matchType: isDecl ? 'definition' : 'content',
+        score: 100 + (isDecl ? 30 : 0) + (pathHit ? 40 : 0) + (LOW_VALUE_PATH_PATTERN.test(wsRel) ? -40 : 10),
+      });
+    }
+  };
+
+  await runContentAndPathSearch(scopeTarget.target, globArgs);
   if (results.length === 0 && !explicitVendorScope) {
     try {
       const vendorScope = scope === '.' ? 'vendor' : path.join(scope, 'vendor');
       const vendorTarget = await resolveReadOnlyProjectPath(vendorScope, ownerWebContentsId);
       if ((await fs.stat(vendorTarget.target)).isDirectory()) {
-        await walk(vendorScope, true);
+        const vendorGlobs = baseExcludeGlobs.filter((g) => g !== '!vendor/**').flatMap((g) => ['--glob', g]);
+        await runContentAndPathSearch(vendorTarget.target, ['--no-ignore', ...vendorGlobs]);
       }
     } catch {}
   }
-  if (results.length === 0 && queryTokens.length > 0) {
-    async function addScopeFallback(relativeDirectory, depth = 0) {
-      if (depth > 6 || results.length >= 40 || searchStopped()) return;
-      const directory = await resolveReadOnlyProjectPath(relativeDirectory, ownerWebContentsId);
-      const entries = await fs.readdir(directory.target, { withFileTypes: true });
-      for (const entry of entries) {
-        if (results.length >= 40 || searchStopped() || isIgnoredName(entry.name) || isSensitivePath(entry.name)) continue;
-        const childRelative = relativeDirectory === '.' ? entry.name : path.join(relativeDirectory, entry.name);
-        if (LOW_VALUE_PATH_PATTERN.test(childRelative)) continue;
-        if (entry.isDirectory()) {
-          if (depth < 4) await addScopeFallback(childRelative, depth + 1);
-          continue;
-        }
-        const normalizedChild = childRelative.replace(/\\/g, '/').toLowerCase();
-        const nonGenericTokens = queryTokens.filter((tok) => !['module', 'modules', 'app', 'apps', 'file', 'files', 'code'].includes(tok));
-        const effectiveTokens = nonGenericTokens.length > 0 ? nonGenericTokens : queryTokens;
-        if (entry.isFile()
-          && effectiveTokens.some((tok) => tok.length >= 3 && normalizedChild.includes(tok))
-          && /(?:controllers?|models?|views?|services?|modules?|components?|routes?|handlers?|api)/i.test(normalizedChild)) {
-          const normalizedChildFolded = childRelative.replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-            .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-            .replace(/[_\-/.\\]+/g, ' ').toLowerCase();
-          const matchedTerms = queryTokens.filter((token) => normalizedChildFolded.includes(token)).length;
-          results.push({
-            path: childRelative,
-            line: 0,
-            text: entry.name,
-            matchType: 'scope-fallback',
-            relationship: 'scope',
-            score: matchedTerms * 20 + (/(?:controllers?|models?|views?|services?|modules?|components?|routes?|handlers?|api)/i.test(normalizedChild) ? 15 : 0),
-          });
-        }
-      }
-    }
-    await addScopeFallback(scope);
-  }
+
   results.sort((left, right) => (right.score || 0) - (left.score || 0)
     || left.path.localeCompare(right.path)
     || left.line - right.line);
-  const truncatedResults = results.slice(0, MAX_SEARCH_RESULTS);
+  const truncatedResults = results.slice(0, topKLimit);
   const result = {
     query,
     scope,
     results: truncatedResults,
-    filesVisited,
-    truncated: results.length > MAX_SEARCH_RESULTS || filesVisited >= MAX_SEARCH_FILES || timeBudgetExceeded,
-    stopReason: timeBudgetExceeded ? 'TIME_BUDGET' : filesVisited >= MAX_SEARCH_FILES ? 'FILE_LIMIT' : null,
+    filesVisited: visitedFiles.size,
+    truncated: results.length > topKLimit,
+    stopReason: results.length > topKLimit ? 'TOP_K_LIMIT' : null,
   };
   await appendAudit(root, 'search_code', `${scope}:${query}`, 'success');
   return result;
@@ -2348,85 +2301,68 @@ async function restoreWorkspaceCheckpoint(ownerWebContentsId, checkpointId) {
 async function findFiles(pattern = '*', ownerWebContentsId, relativeScope = '.', options = {}) {
   const root = await validateProjectRoot(ownerWebContentsId);
   const rawPattern = String(pattern || '*').trim() || '*';
-  const maxResults = Math.max(1, Math.min(500, Number(options.maxResults) || 200));
+  const maxResults = Math.max(1, Math.min(200, Number(options.maxResults) || 50));
   const extensions = Array.isArray(options.extensions)
     ? options.extensions.map((e) => String(e).trim().toLowerCase().replace(/^\./, '')).filter(Boolean)
     : [];
   const scope = String(relativeScope || '.').trim() || '.';
-  const globRegex = new RegExp(
-    '^' + rawPattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$',
-    'i',
-  );
-  const needle = rawPattern.replace(/[*?]/g, '').toLowerCase();
-  const matches = [];
-  const visited = new Set();
-  const deadline = Date.now() + 8000;
+  const scopeTarget = await resolveReadOnlyProjectPath(scope, ownerWebContentsId);
+  const explicitVendorScope = /(?:^|[\\/])vendor(?:[\\/]|$)/i.test(scope);
+  const scopeRelPrefix = scope === '.' ? '' : scope.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
 
-  async function walkFind(relDir, allowVendor) {
-    if (matches.length >= maxResults || Date.now() >= deadline) return;
-    let resolved;
-    try {
-      resolved = await resolveReadOnlyProjectPath(relDir, ownerWebContentsId);
-    } catch {
-      return;
-    }
-    if (visited.has(resolved.target)) return;
-    visited.add(resolved.target);
-    let entries = [];
-    try {
-      entries = await fs.readdir(resolved.target, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (matches.length >= maxResults || Date.now() >= deadline) return;
-      const childRel = relDir === '.' ? entry.name : path.join(relDir, entry.name);
-      const childNorm = childRel.replace(/\\/g, '/');
-      if (isIgnoredName(entry.name) || isSensitivePath(childRel)) continue;
-      if (!allowVendor && LOW_VALUE_PATH_PATTERN.test(childRel)) continue;
-      if (allowVendor && /(?:^|[\\/])(?:\.idea|assets?|fonts?|node_modules|dist|build|coverage|tmp|cache)(?:[\\/]|$)/i.test(childRel)) continue;
-      let isDir = entry.isDirectory();
-      let isFile = entry.isFile();
-      if (entry.isSymbolicLink()) {
-        try {
-          const linkRes = await resolveReadOnlyProjectPath(childRel, ownerWebContentsId);
-          const linkStat = await fs.stat(linkRes.target);
-          isDir = linkStat.isDirectory();
-          isFile = linkStat.isFile();
-        } catch {
-          continue;
-        }
-      }
-      if (isDir) {
-        if (globRegex.test(entry.name) || (needle && childNorm.toLowerCase().includes(needle))) {
-          matches.push(childNorm);
-        }
-        await walkFind(childRel, allowVendor);
-      } else if (isFile) {
-        const ext = path.extname(entry.name).toLowerCase().replace(/^\./, '');
-        if (extensions.length > 0 && !extensions.includes(ext)) continue;
-        if (globRegex.test(entry.name) || globRegex.test(childNorm) || (needle && childNorm.toLowerCase().includes(needle))) {
-          matches.push(childNorm);
-        }
-      }
-    }
+  const baseGlobs = [
+    '!.git/**', '!node_modules/**', '!dist/**', '!build/**', '!.next/**',
+    '!coverage/**', '!logs/**', '!tmp/**', '!temp/**', '!.idea/**',
+    '!.env', '!.env.*', '!*.pem', '!*.key',
+  ];
+  if (!explicitVendorScope) baseGlobs.push('!vendor/**');
+
+  const patternGlob = rawPattern.includes('*') || rawPattern.includes('?')
+    ? rawPattern
+    : `*${rawPattern}*`;
+  const rgArgs = [
+    '--no-ignore',
+    '--files',
+    ...baseGlobs.flatMap((g) => ['--glob', g]),
+    '--iglob', patternGlob,
+  ];
+  if (extensions.length > 0) {
+    rgArgs.push('--glob', extensions.length === 1 ? `*.${extensions[0]}` : `*.{${extensions.join(',')}}`);
   }
 
-  const explicitVendorScope = /(?:^|[\\/])vendor(?:[\\/]|$)/i.test(scope);
-  await walkFind(scope, explicitVendorScope);
-  if (matches.length === 0 && !explicitVendorScope) {
+  let res = await runRipgrepArgs(rgArgs, scopeTarget.target, 5000);
+  let matched = res.stdout.split(/\r?\n/).filter(Boolean).map((rel) => {
+    const clean = rel.replace(/\\/g, '/').replace(/^\.\//, '');
+    return scopeRelPrefix ? `${scopeRelPrefix}/${clean}` : clean;
+  }).filter((p) => !isSensitivePath(p));
+
+  if (matched.length === 0 && !explicitVendorScope) {
     try {
       const vendorScope = scope === '.' ? 'vendor' : path.join(scope, 'vendor');
-      await walkFind(vendorScope, true);
+      const vendorTarget = await resolveReadOnlyProjectPath(vendorScope, ownerWebContentsId);
+      if ((await fs.stat(vendorTarget.target)).isDirectory()) {
+        const vendorArgs = [
+          '--files',
+          '--no-ignore',
+          ...baseGlobs.filter((g) => g !== '!vendor/**').flatMap((g) => ['--glob', g]),
+          '--iglob', patternGlob,
+        ];
+        res = await runRipgrepArgs(vendorArgs, vendorTarget.target, 5000);
+        matched = res.stdout.split(/\r?\n/).filter(Boolean).map((rel) => {
+          const clean = rel.replace(/\\/g, '/').replace(/^\.\//, '');
+          return `vendor/${clean}`;
+        }).filter((p) => !isSensitivePath(p));
+      }
     } catch {}
   }
+
   await appendAudit(root, 'find_files', `${scope}:${rawPattern}`, 'success');
   return {
     ok: true,
     pattern: rawPattern,
     scope,
-    files: matches.slice(0, maxResults),
-    truncated: matches.length >= maxResults,
+    files: matched.slice(0, maxResults),
+    truncated: matched.length > maxResults,
   };
 }
 

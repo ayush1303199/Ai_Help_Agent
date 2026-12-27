@@ -47,8 +47,48 @@ const runtimeSettings = electronE2eTestMode?.runtimeSettings || defaultRuntimeSe
 const { services, electron: electronSettings } = runtimeSettings;
 const devServerUrl = `http://${services.devServer.host}:${services.devServer.port}`;
 
+function getGpuFallbackStatePath() {
+  try {
+    if (typeof app.getPath !== 'function') return null;
+    const userDataDir = app.getPath('userData');
+    return userDataDir ? path.join(userDataDir, 'gpu-fallback.json') : null;
+  } catch {
+    return null;
+  }
+}
+
+function readPersistedGpuFallback() {
+  try {
+    const statePath = getGpuFallbackStatePath();
+    if (!statePath) return false;
+    if (process.env.AI_RESET_GPU_FALLBACK === '1') {
+      fsSync.rmSync(statePath, { force: true });
+      return false;
+    }
+    if (!fsSync.existsSync(statePath)) return false;
+    const parsed = JSON.parse(fsSync.readFileSync(statePath, 'utf8'));
+    return Boolean(parsed && parsed.disableGpu === true);
+  } catch {
+    return false;
+  }
+}
+
+function persistGpuFallbackState(reason) {
+  try {
+    const statePath = getGpuFallbackStatePath();
+    if (!statePath) return;
+    fsSync.mkdirSync(path.dirname(statePath), { recursive: true });
+    fsSync.writeFileSync(statePath, JSON.stringify({
+      disableGpu: true,
+      reason: String(reason || 'gpu-crash-fallback'),
+      updatedAt: new Date().toISOString(),
+    }, null, 2), 'utf8');
+  } catch {}
+}
+
 const gpuDisabledByFlag = process.env.AI_DISABLE_GPU === '1'
-  || process.argv.includes('--disable-gpu');
+  || process.argv.includes('--disable-gpu')
+  || (!electronE2eTestMode && readPersistedGpuFallback());
 const noSandboxByFlag = process.env.AI_NO_SANDBOX === '1'
   || process.argv.includes('--no-sandbox');
 if (noSandboxByFlag) {
@@ -90,6 +130,7 @@ app.on?.('child-process-gone', (_event, details) => {
   gpuCrashCount += 1;
   if (gpuCrashCount >= 2) {
     gpuFallbackExitStarted = true;
+    persistGpuFallbackState(`exitCode=${details?.exitCode ?? 'unknown'}`);
     console.warn(`[ELECTRON][GPU] GPU process exited (${details.exitCode}); switching to software rendering fallback.`);
     clearStaleGpuShaderCaches();
     brokerShutdownStarted = true;
@@ -2167,6 +2208,25 @@ async function startPackagedBackend() {
       return false;
     }
   });
+  let backendLogStream = null;
+  try {
+    const logDir = path.join(app.getPath('userData'), 'logs');
+    fsSync.mkdirSync(logDir, { recursive: true });
+    const logPath = path.join(logDir, 'backend.log');
+    try {
+      const stat = fsSync.statSync(logPath);
+      if (stat.size > 2 * 1024 * 1024) {
+        fsSync.rmSync(`${logPath}.1`, { force: true });
+        fsSync.renameSync(logPath, `${logPath}.1`);
+      }
+    } catch {}
+    backendLogStream = fsSync.createWriteStream(logPath, { flags: 'a' });
+    backendLogStream.on('error', () => {});
+    backendLogStream.write(`\n[${new Date().toISOString()}] Starting packaged backend: ${backendExecutable}\n`);
+  } catch {
+    backendLogStream = null;
+  }
+
   backendProcess = spawn(backendExecutable, [], {
     cwd: path.dirname(backendExecutable),
     env: {
@@ -2177,10 +2237,25 @@ async function startPackagedBackend() {
       AI_CODING_BROWSER_ACCESS: '0',
       PYTHONUNBUFFERED: '1',
     },
-    stdio: 'ignore',
+    stdio: backendLogStream ? ['ignore', 'pipe', 'pipe'] : 'ignore',
     windowsHide: true,
   });
+  if (backendLogStream) {
+    backendProcess.stdout?.on('data', (chunk) => {
+      try { backendLogStream.write(chunk); } catch {}
+    });
+    backendProcess.stderr?.on('data', (chunk) => {
+      try { backendLogStream.write(chunk); } catch {}
+    });
+  }
   backendProcess.once('exit', (code) => {
+    if (backendLogStream) {
+      try {
+        backendLogStream.write(`[${new Date().toISOString()}] Packaged backend exited with code ${code}\n`);
+        backendLogStream.end();
+      } catch {}
+      backendLogStream = null;
+    }
     if (code && !isQuitting) {
       dialog.showErrorBox('AI Help Agent backend stopped', `The backend exited before the application was ready (code ${code}).`);
     }

@@ -612,19 +612,36 @@ function CodingActivityEntry({
 
   return (
     <div
-      onClick={isFileTool && targetFile && onOpenFileAtLine ? () => { void onOpenFileAtLine(targetFile, typeof startLine === 'number' ? startLine : undefined); } : undefined}
-      role={isFileTool && onOpenFileAtLine ? 'button' : undefined}
-      tabIndex={isFileTool && onOpenFileAtLine ? 0 : undefined}
-      onKeyDown={isFileTool && targetFile && onOpenFileAtLine ? (event) => {
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault();
-          void onOpenFileAtLine(targetFile, typeof startLine === 'number' ? startLine : undefined);
-        }
-      } : undefined}
+      onClick={
+        isFileTool && targetFile && onOpenFileAtLine
+          ? () => { void onOpenFileAtLine(targetFile, typeof startLine === 'number' ? startLine : undefined); }
+          : isSearchTool && !isRunning && hasMatchPreviews
+            ? () => setMatchesExpanded((prev) => !prev)
+            : undefined
+      }
+      role={(isFileTool && onOpenFileAtLine) || (isSearchTool && !isRunning && hasMatchPreviews) ? 'button' : undefined}
+      tabIndex={(isFileTool && onOpenFileAtLine) || (isSearchTool && !isRunning && hasMatchPreviews) ? 0 : undefined}
+      onKeyDown={
+        isFileTool && targetFile && onOpenFileAtLine
+          ? (event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                void onOpenFileAtLine(targetFile, typeof startLine === 'number' ? startLine : undefined);
+              }
+            }
+          : isSearchTool && !isRunning && hasMatchPreviews
+            ? (event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  setMatchesExpanded((prev) => !prev);
+                }
+              }
+            : undefined
+      }
       className={`coding-step-enter rounded-md px-2.5 py-1.5 text-[11px] transition-colors duration-150 ${
         isRunning
           ? 'border border-sky-500/40 bg-sky-950/20'
-          : isFileTool && onOpenFileAtLine
+          : (isFileTool && onOpenFileAtLine) || (isSearchTool && hasMatchPreviews)
             ? 'cursor-pointer border border-transparent hover:border-slate-700/80 hover:bg-slate-900/60'
             : 'border border-transparent'
       }`}
@@ -758,9 +775,14 @@ function CodingActivityEntry({
                 if (onOpenFileAtLine) void onOpenFileAtLine(match.file, match.line);
               }}
               title={match.snippet || match.file}
-              className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-slate-900/90 px-2 py-0.5 font-mono text-[10px] text-sky-300 transition-colors hover:border-sky-500/50 hover:bg-slate-800 hover:text-sky-200 cursor-pointer"
+              className="inline-flex max-w-full items-center gap-1.5 rounded border border-slate-700/80 bg-slate-900/90 px-2 py-0.5 font-mono text-[10px] text-sky-300 transition-colors hover:border-sky-500/50 hover:bg-slate-800 hover:text-sky-200 cursor-pointer"
             >
-              <span>{match.file}{match.line ? `:${match.line}` : ''}</span>
+              <span className="shrink-0">{match.file}{match.line ? `:${match.line}` : ''}</span>
+              {match.snippet && (
+                <span className="truncate text-[10px] text-slate-400">
+                  {match.snippet}
+                </span>
+              )}
             </button>
           ))}
         </div>

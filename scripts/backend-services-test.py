@@ -21236,6 +21236,29 @@ class CliMigrationToolScopingAndVendorFindTests(unittest.TestCase):
                 "php yii migrate/new --migrationPath=@vendor/uims/admissionnov26/src/modules/admission/migrations --db=db_admissionnov26 --interactive=0",
             )
 
+    def test_extract_explicit_prompt_dirs_finds_existing_relative_paths(self):
+        import os
+        import tempfile
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "vendor", "acme", "mod1", "models"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "vendor", "acme", "mod1", "migrations"), exist_ok=True)
+            dirs = coding_websocket._extract_explicit_prompt_dirs(
+                "List vendor/acme/mod1/models and vendor/acme/mod1/migrations (skip nonexistent/dir)",
+                tmp,
+            )
+            self.assertEqual(dirs, ["vendor/acme/mod1/models", "vendor/acme/mod1/migrations"])
+
+    def test_gemini_fallback_prefers_non_lite_before_lite(self):
+        import coding_provider
+
+        gem_models = coding_provider._SAME_PROVIDER_FALLBACK_MODELS["gemini"]
+        self.assertLess(
+            gem_models.index("gemini-2.5-flash"),
+            gem_models.index("gemini-3.1-flash-lite-preview"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

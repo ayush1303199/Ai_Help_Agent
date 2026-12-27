@@ -2037,7 +2037,7 @@ namespace AiHelpAgent.NativeSupervisor
                     "PERSISTENT_SERVICE",
                     StringComparison.OrdinalIgnoreCase);
                 bool usePty = false;
-                if (isPersistentRequested && req.ContainsKey("usePty") && req["usePty"] != null)
+                if (req.ContainsKey("usePty") && req["usePty"] != null)
                 {
                     bool.TryParse(req["usePty"].ToString(), out usePty);
                 }
@@ -2939,7 +2939,7 @@ namespace AiHelpAgent.NativeSupervisor
                             }
                         }
                     }
-                    else if (createStdinPipe && hStdinWrite != IntPtr.Zero)
+                    else if ((createStdinPipe || usePty) && hStdinWrite != IntPtr.Zero)
                     {
                         lock (_lock)
                         {
@@ -2948,6 +2948,12 @@ namespace AiHelpAgent.NativeSupervisor
                             {
                                 worker.StdinWriteHandle = hStdinWrite;
                                 hStdinWrite = IntPtr.Zero;
+                            }
+                            if (usePty && hPseudoConsole != IntPtr.Zero)
+                            {
+                                worker.PseudoConsoleHandle = hPseudoConsole;
+                                worker.UsePty = true;
+                                hPseudoConsole = IntPtr.Zero;
                             }
                         }
                     }
@@ -3378,7 +3384,7 @@ namespace AiHelpAgent.NativeSupervisor
                         return svcJobRes;
                     }
 
-                    if (!(isPersistentWorker || createStdinPipe) && hStdinWrite != IntPtr.Zero)
+                    if (!(isPersistentWorker || createStdinPipe || usePty) && hStdinWrite != IntPtr.Zero)
                     {
                         NativeMethods.CloseHandle(hStdinWrite);
                         hStdinWrite = IntPtr.Zero;

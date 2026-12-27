@@ -10645,6 +10645,30 @@ def _directory_query_hint_if_applicable(
     )
 
 
+def _extract_explicit_prompt_dirs(raw_request: str, project_root: Optional[str]) -> List[str]:
+    """Extract existing relative directory paths mentioned in the user prompt (zero hardcoding)."""
+    if not raw_request or not project_root or not os.path.isdir(project_root):
+        return []
+    norm_root = os.path.normcase(os.path.normpath(os.path.abspath(project_root)))
+    found: List[str] = []
+    seen: set[str] = set()
+    for m in re.finditer(r"([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)/?", raw_request):
+        rel = m.group(1).strip().strip("/\\")
+        if not rel or rel.startswith(".") or ".." in rel.split("/"):
+            continue
+        try:
+            cand = os.path.normpath(os.path.join(project_root, rel))
+            norm_cand = os.path.normcase(os.path.abspath(cand))
+            if norm_cand != norm_root and norm_cand.startswith(norm_root + os.sep) and os.path.isdir(cand):
+                rel_posix = rel.replace("\\", "/")
+                if rel_posix not in seen:
+                    seen.add(rel_posix)
+                    found.append(rel_posix)
+        except Exception:
+            continue
+    return found
+
+
 def _extract_candidate_module_token(raw_request: str, guessed_path: str = "") -> str:
     """Extract a likely module/package token from the guessed path or user prompt (zero hardcoding)."""
     if guessed_path:
@@ -20313,6 +20337,17 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         "5. Never embed raw passwords in echoed logs or run unapproved destructive DDL (`DROP DATABASE`, `TRUNCATE`)."
                     ),
                 })
+            if round_number == 0:
+                _explicit_dirs = _extract_explicit_prompt_dirs(raw_request or "", project_root)
+                if _explicit_dirs:
+                    conversation.append({
+                        "role": "system",
+                        "content": (
+                            "[EXPLICIT TARGET DIRECTORIES VERIFIED ON DISK]\n"
+                            "These directories exist in the workspace: " + ", ".join(_explicit_dirs) + ".\n"
+                            "Use `list_directory` directly on these paths before any broad `search_code` glob."
+                        ),
+                    })
             if round_number == 0 and is_slash_plan:
                 conversation.append({
                     "role": "system",
@@ -20720,6 +20755,16 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         }
                     else:
                         next_directory = _proposal_next_source_directory(semantic_task)
+                        if not next_directory:
+                            _listed_dirs = {
+                                str((item.get("arguments") or {}).get("relativePath") or (item.get("arguments") or {}).get("path") or "").strip().strip("/\\")
+                                for item in semantic_task.get("toolHistory", [])
+                                if isinstance(item, dict) and item.get("name") in ("list_directory", "repo_browser.list_directory")
+                            }
+                            for _exp_dir in _extract_explicit_prompt_dirs(raw_request or "", project_root):
+                                if _exp_dir not in _listed_dirs:
+                                    next_directory = _exp_dir
+                                    break
                         if next_directory:
                             next_source_action = {
                                 "action": "list_directory",
@@ -21190,6 +21235,53 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             if (
                 not calls
                 and proposal_required
+                and not applied_file_changes
+                and not _is_clarification_response(message.get("content"))
+                and round_number < max_coding_rounds - 1
+            ):
+                _exp_dirs_pending = _extract_explicit_prompt_dirs(raw_request or "", project_root)
+                if _exp_dirs_pending:
+                    _listed_exp_dirs = {
+                        str((item.get("arguments") or {}).get("relativePath") or (item.get("arguments") or {}).get("path") or "").strip().strip("/\\").replace("\\", "/")
+                        for item in semantic_task.get("toolHistory", [])
+                        if isinstance(item, dict) and item.get("name") in ("list_directory", "repo_browser.list_directory")
+                    }
+                    _next_exp_dir = next((d for d in _exp_dirs_pending if d not in _listed_exp_dirs), None)
+                    if _next_exp_dir:
+                        auto_call = _coding_tool_call_for_next_action(
+                            {
+                                "action": "list_directory",
+                                "target": _next_exp_dir,
+                                "rationale": "List the explicit target directory from the user request before finalizing.",
+                            },
+                            round_number,
+                            scope,
+                        )
+                        if auto_call is not None:
+                            calls = [auto_call]
+                            conversation[-1] = {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": calls,
+                            }
+                            semantic_task["nextAction"] = {
+                                "tool": auto_call["function"]["name"],
+                                "arguments": json.loads(auto_call["function"]["arguments"]),
+                                "reason": "Inspect explicit target directory from the user prompt.",
+                                "expectedEvidence": f"Directory listing of {_next_exp_dir}.",
+                                "confidence": semantic_task.get("confidence", 0.7),
+                            }
+                            semantic_task["nextActionName"] = semantic_task["nextAction"]["tool"]
+                            semantic_task["status"] = "REPLANNING"
+                            _persist_agent_task_state(
+                                session,
+                                semantic_task,
+                                session_id,
+                                "ACTION_REPLANNED",
+                            )
+            if (
+                not calls
+                and proposal_required
                 and (not _has_relevant_proposal_source_evidence(semantic_task) or is_no_changes_msg)
                 and not _is_clarification_response(message.get("content"))
                 and round_number < max_coding_rounds - 1
@@ -21223,6 +21315,16 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         }
                     else:
                         next_directory = _proposal_next_source_directory(semantic_task)
+                        if not next_directory:
+                            _listed_dirs = {
+                                str((item.get("arguments") or {}).get("relativePath") or (item.get("arguments") or {}).get("path") or "").strip().strip("/\\")
+                                for item in session_data.get("toolHistory", [])
+                                if isinstance(item, dict) and item.get("name") in ("list_directory", "repo_browser.list_directory")
+                            }
+                            for _exp_dir in _extract_explicit_prompt_dirs(raw_request or "", project_root):
+                                if _exp_dir not in _listed_dirs:
+                                    next_directory = _exp_dir
+                                    break
                         if next_directory:
                             next_action = {
                                 "action": "list_directory",
@@ -23304,6 +23406,17 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                 _r_data = dict(_r_data)
                                 _r_data["hint"] = _dir_hint
                                 result = {**result, "data": _r_data}
+                            elif (
+                                _r_data.get("truncated") is True
+                                or len(_r_data.get("matches") or _r_data.get("results") or []) >= 200
+                            ):
+                                _r_data = dict(_r_data)
+                                _r_data["hint"] = (
+                                    "Search hit the 200-match cap. Do NOT stop here — narrow your search with a specific "
+                                    "'path' filter or call list_directory/find_files directly on the target module directory "
+                                    "(e.g. models/, migrations/) and inspect files with read_file."
+                                )
+                                result = {**result, "data": _r_data}
                             if not _r_data.get("dirMatches") and len(_r_data.get("fileMatches") or []) < 5:
                                 _aug_res = await asyncio.to_thread(
                                     _fast_search_project_code,
@@ -23970,7 +24083,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     if (
                         name == "execute_workspace_commands"
                         and has_execution_result
-                        and (loop_mode == "RUN_COMMAND" or _classify_coding_loop_mode(raw_request, "", False) == "RUN_COMMAND")
+                        and loop_mode == "RUN_COMMAND"
                         and not is_browser_test_turn
                     ):
                         _fast_reply = _format_run_command_fast_reply(v_cmd, exit_code_val, v_data)

@@ -272,7 +272,8 @@ def _load_persisted_provider_cooldowns() -> None:
         loaded_missing: Dict[str, float] = {}
         for k, exp_wall in (data.get("cooldowns") or {}).items():
             if isinstance(exp_wall, (int, float)) and exp_wall > now_wall:
-                loaded_cd[str(k)] = now_mono + (float(exp_wall) - now_wall)
+                rem = min(120.0, float(exp_wall) - now_wall)
+                loaded_cd[str(k)] = now_mono + rem
         for k, exp_wall in (data.get("missingModels") or {}).items():
             if isinstance(exp_wall, (int, float)) and exp_wall > now_wall:
                 loaded_missing[str(k)] = now_mono + (float(exp_wall) - now_wall)
@@ -649,9 +650,9 @@ _SAME_PROVIDER_FALLBACK_MODELS: Dict[str, List[str]] = {
     ],
     "gemini": [
         "gemini-3-flash-preview",
+        "gemini-2.5-flash",
         "gemini-3.1-flash-lite-preview",
         "gemini-3.5-flash-lite",
-        "gemini-2.5-flash",
     ],
 }
 
@@ -3577,7 +3578,12 @@ def complete_coding_model(
                     or "requests per day" in err_lower
                     or "rpd" in err_lower
                     or "per_day" in err_lower
-                    or "free_tier_requests" in err_lower
+                    or (
+                        "free_tier_requests" in err_lower
+                        and not is_tpm_or_rpm_hint
+                        and "perminute" not in err_lower
+                        and "per_minute" not in err_lower
+                    )
                     or ("billing" in err_lower and not is_tpm_or_rpm_hint)
                 )
                 is_transient_rpm_or_tpm = (
