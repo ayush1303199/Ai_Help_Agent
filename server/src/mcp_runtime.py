@@ -55,6 +55,176 @@ def _redact_output(text: str) -> str:
     return redacted
 
 
+def resolve_user_mcp_store_path() -> Path:
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        return Path(local_app_data) / "Ai_Help_Agent" / "mcp_servers.json"
+    return Path.home() / ".local" / "share" / "Ai_Help_Agent" / "mcp_servers.json"
+
+
+def _load_user_mcp_raw() -> Dict[str, Dict[str, Any]]:
+    store_path = resolve_user_mcp_store_path()
+    if not store_path.is_file():
+        return {}
+    try:
+        parsed = json.loads(store_path.read_text(encoding="utf-8"))
+        servers = parsed.get("mcpServers") if isinstance(parsed, dict) else None
+        if isinstance(servers, dict):
+            return {
+                str(k).strip(): dict(v)
+                for k, v in servers.items()
+                if str(k).strip() and isinstance(v, dict)
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def _save_user_mcp_raw(servers: Dict[str, Dict[str, Any]]) -> Path:
+    store_path = resolve_user_mcp_store_path()
+    store_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"mcpServers": servers}
+    tmp_path = store_path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp_path.replace(store_path)
+    invalidate_mcp_tool_cache()
+    return store_path
+
+
+def redact_mcp_server_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a secret-redacted projection of an MCP server configuration."""
+    out = dict(entry or {})
+    if isinstance(out.get("url"), str):
+        out["url"] = _redact_output(out["url"])
+    if isinstance(out.get("args"), list):
+        out["args"] = [_redact_output(str(a)) for a in out["args"]]
+    if isinstance(out.get("env"), dict):
+        redacted_env: Dict[str, str] = {}
+        for k, v in out["env"].items():
+            key_str = str(k)
+            val_str = str(v or "")
+            if any(tok in key_str.upper() for tok in ("KEY", "TOKEN", "SECRET", "PASS", "AUTH")) or _SECRET_PATTERN.search(val_str):
+                redacted_env[key_str] = "[REDACTED]" if val_str else ""
+            else:
+                redacted_env[key_str] = _redact_output(val_str)
+        out["env"] = redacted_env
+    return out
+
+
+def list_all_mcp_servers_redacted(project_root: Optional[str] = None) -> List[Dict[str, Any]]:
+    project_cfg = {}
+    config_path = resolve_mcp_config_path(project_root)
+    if config_path.is_file():
+        try:
+            parsed = json.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict) and isinstance(parsed.get("mcpServers"), dict):
+                project_cfg = parsed["mcpServers"]
+        except Exception:
+            project_cfg = {}
+    user_cfg = _load_user_mcp_raw()
+    merged: Dict[str, Dict[str, Any]] = {}
+    for name, entry in project_cfg.items():
+        if isinstance(entry, dict):
+            merged[str(name)] = {**redact_mcp_server_entry(entry), "source": "workspace"}
+    for name, entry in user_cfg.items():
+        if isinstance(entry, dict):
+            merged[str(name)] = {**redact_mcp_server_entry(entry), "source": "user"}
+    return [
+        {
+            "name": name,
+            "transport": "http" if str(entry.get("url") or "").strip() else "stdio",
+            "enabled": entry.get("enabled", True) is not False,
+            "command": str(entry.get("command") or ""),
+            "args": entry.get("args") if isinstance(entry.get("args"), list) else [],
+            "url": str(entry.get("url") or ""),
+            "env": entry.get("env") if isinstance(entry.get("env"), dict) else {},
+            "source": entry.get("source", "user"),
+        }
+        for name, entry in sorted(merged.items())
+    ]
+
+
+def upsert_user_mcp_server(name: str, config: Dict[str, Any]) -> Dict[str, Any]:
+    clean_name = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(name or "").strip()).strip("-")
+    if not clean_name:
+        return {"ok": False, "error": "Server name is required."}
+    url = str(config.get("url") or "").strip()
+    command = str(config.get("command") or "").strip()
+    if not url and not command:
+        return {"ok": False, "error": "Either command (stdio) or url (HTTP) is required."}
+    if url and not re.match(r"^https?://", url, re.I):
+        return {"ok": False, "error": "HTTP MCP server url must start with http:// or https://."}
+    existing = _load_user_mcp_raw()
+    prev_env = existing.get(clean_name, {}).get("env") if isinstance(existing.get(clean_name), dict) else {}
+    new_env: Dict[str, str] = {}
+    if isinstance(config.get("env"), dict):
+        for k, v in config["env"].items():
+            key_str = str(k).strip()
+            if not key_str:
+                continue
+            val_str = str(v or "")
+            if val_str == "[REDACTED]" and isinstance(prev_env, dict) and key_str in prev_env:
+                new_env[key_str] = str(prev_env[key_str])
+            else:
+                new_env[key_str] = val_str
+    entry: Dict[str, Any] = {
+        "enabled": config.get("enabled", True) is not False,
+    }
+    if url:
+        entry["url"] = url
+    if command:
+        entry["command"] = command
+        raw_args = config.get("args")
+        if isinstance(raw_args, str):
+            entry["args"] = [a for a in raw_args.split() if a]
+        elif isinstance(raw_args, list):
+            entry["args"] = [str(a) for a in raw_args if str(a).strip()]
+        else:
+            entry["args"] = []
+    if new_env:
+        entry["env"] = new_env
+    existing[clean_name] = entry
+    store_path = _save_user_mcp_raw(existing)
+    return {
+        "ok": True,
+        "name": clean_name,
+        "storePath": str(store_path),
+        "server": {"name": clean_name, **redact_mcp_server_entry(entry), "source": "user"},
+    }
+
+
+def delete_user_mcp_server(name: str) -> Dict[str, Any]:
+    clean_name = str(name or "").strip()
+    existing = _load_user_mcp_raw()
+    if clean_name not in existing:
+        return {"ok": False, "error": f"User MCP server '{clean_name}' was not found."}
+    del existing[clean_name]
+    _save_user_mcp_raw(existing)
+    return {"ok": True, "deleted": clean_name}
+
+
+def test_mcp_server_connection(name: str, project_root: Optional[str] = None, timeout_s: float = 8.0) -> Dict[str, Any]:
+    cfg = load_mcp_config(project_root)
+    servers = cfg.get("mcpServers") if isinstance(cfg.get("mcpServers"), dict) else {}
+    clean_name = str(name or "").strip()
+    if clean_name not in servers:
+        return {"ok": False, "server": clean_name, "error": f"Unknown MCP server '{clean_name}'."}
+    entry = dict(servers[clean_name])
+    entry["enabled"] = True
+    single_cfg = {"mcpServers": {clean_name: entry}}
+    res = list_mcp_tools(single_cfg, server_name=clean_name, timeout_s=timeout_s)
+    tools = [t for t in (res.get("tools") or []) if t.get("server") == clean_name]
+    errors = res.get("errors") or {}
+    if clean_name in errors:
+        return {"ok": False, "server": clean_name, "error": _redact_output(str(errors[clean_name])), "toolCount": 0, "tools": []}
+    return {
+        "ok": True,
+        "server": clean_name,
+        "toolCount": len(tools),
+        "tools": [{"name": t.get("name"), "description": t.get("description")} for t in tools[:20]],
+    }
+
+
 def resolve_mcp_config_path(project_root: Optional[str] = None) -> Path:
     if isinstance(project_root, str) and project_root.strip():
         root_p = Path(project_root.strip()).resolve()
@@ -66,16 +236,19 @@ def resolve_mcp_config_path(project_root: Optional[str] = None) -> Path:
 
 
 def load_mcp_config(project_root: Optional[str] = None) -> Dict[str, Any]:
+    merged_servers: Dict[str, Any] = {}
     config_path = resolve_mcp_config_path(project_root)
-    if not config_path.is_file():
-        return {"mcpServers": {}}
-    try:
-        parsed = json.loads(config_path.read_text(encoding="utf-8"))
-        if isinstance(parsed, dict) and isinstance(parsed.get("mcpServers"), dict):
-            return parsed
-    except Exception:
-        pass
-    return {"mcpServers": {}}
+    if config_path.is_file():
+        try:
+            parsed = json.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict) and isinstance(parsed.get("mcpServers"), dict):
+                merged_servers.update(parsed["mcpServers"])
+        except Exception:
+            pass
+    user_servers = _load_user_mcp_raw()
+    if user_servers:
+        merged_servers.update(user_servers)
+    return {"mcpServers": merged_servers}
 
 
 def _http_jsonrpc(url: str, method: str, params: Dict[str, Any], timeout_s: float) -> Dict[str, Any]:

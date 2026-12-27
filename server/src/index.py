@@ -86,6 +86,9 @@ from coding_intelligence import (
     DatabaseSessionManager,
     ProjectContextLock,
     ProjectIndexMismatchError,
+    fast_search_project_code,
+    find_project_files,
+    resolve_read_only_target_across_roots,
 )
 from provider_service import (
     get_active_provider_with_api_key as resolve_active_provider,
@@ -259,6 +262,28 @@ async def _app_lifespan(_fastapi_app: FastAPI):
     try:
         from embedded_browser import EMBEDDED_BROWSER
         EMBEDDED_BROWSER.set_loop(loop)
+    except Exception:
+        pass
+    try:
+        from scheduler import PROJECT_SCHEDULER
+
+        async def _scheduled_job_executor(job: Dict[str, Any]) -> Dict[str, Any]:
+            proj_root = str(job.get("projectRoot") or "").strip()
+            prompt_text = str(job.get("prompt") or "").strip()
+            read_only = bool(job.get("readOnly", True))
+            if not proj_root or not os.path.isdir(proj_root):
+                return {"ok": False, "summary": "Project directory unavailable."}
+            from coding_websocket import UNIVERSAL_INDEX
+            scan_res = await asyncio.to_thread(UNIVERSAL_INDEX.scan_and_update, proj_root)
+            file_count = len(scan_res.get("files") or []) if isinstance(scan_res, dict) else 0
+            policy_note = "read-only" if read_only else "scoped-approved"
+            return {
+                "ok": True,
+                "summary": f"Scheduled {policy_note} check completed ({file_count} indexed files): {prompt_text[:120]}",
+            }
+
+        PROJECT_SCHEDULER.set_executor(_scheduled_job_executor)
+        PROJECT_SCHEDULER.start_ticker(loop=loop, interval_seconds=15.0)
     except Exception:
         pass
     try:
@@ -1410,6 +1435,16 @@ def _is_inside_project_root(root: Path, target: Path) -> bool:
         return False
 
 
+def _is_lexical_inside_project_root(root: Path, target: Path) -> bool:
+    """Check lexical containment without resolving Composer @dev symlinks/junctions."""
+    try:
+        abs_root = Path(os.path.abspath(str(root)))
+        abs_target = Path(os.path.abspath(str(target)))
+        return abs_target == abs_root or abs_root in abs_target.parents
+    except Exception:
+        return False
+
+
 def _is_coding_sensitive(rel_path: str) -> bool:
     if PolicyGate.SENSITIVE_FILES_PATTERN.search(rel_path):
         return True
@@ -1927,6 +1962,7 @@ async def attach_coding_project_endpoint(payload: Dict[str, Any], request: Reque
                     project_root=cached_root,
                     allow_rebind=True,
                 )
+                threading.Thread(target=warm_session_sandbox_sync, args=(cached_root,), daemon=True).start()
                 return {
                     "projectRoot": cached_root,
                     "status": "PROJECT_ATTACHED",
@@ -1963,6 +1999,7 @@ async def attach_coding_project_endpoint(payload: Dict[str, Any], request: Reque
         )
         if not allow_dev_browser_attach:
             await asyncio.to_thread(_finalize_attach_project_sync, canonical_root)
+        threading.Thread(target=warm_session_sandbox_sync, args=(canonical_root,), daemon=True).start()
         return {
             "projectRoot": canonical_root,
             "status": "PROJECT_ATTACHED",
@@ -2253,6 +2290,17 @@ async def clear_browser_session_endpoint(request: Request, payload: Optional[Dic
     return await EMBEDDED_BROWSER.clear_project_session(str(project_root).strip() if isinstance(project_root, str) and project_root.strip() else None)
 
 
+@app.post("/api/coding/policy/allow-external-readonly-path")
+async def allow_external_readonly_path_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    require_loopback(request)
+    from coding_websocket import allow_external_readonly_path
+    body = payload if isinstance(payload, dict) else {}
+    ws_root = str(body.get("workspaceRoot") or body.get("projectRoot") or "").strip()
+    target_path = str(body.get("path") or "").strip()
+    retry_cmd = str(body.get("retryCommand") or "").strip() or None
+    return await asyncio.to_thread(allow_external_readonly_path, ws_root, target_path, retry_cmd)
+
+
 @app.get("/api/coding/background-tasks")
 def list_coding_background_tasks(request: Request, projectRoot: Optional[str] = None) -> Dict[str, Any]:
     require_loopback(request)
@@ -2324,6 +2372,13 @@ async def create_coding_schedule_endpoint(request: Request, payload: Dict[str, A
         return {"ok": False, "error": str(exc)}
 
 
+@app.get("/api/coding/schedules/inbox")
+async def get_coding_schedule_inbox_endpoint(request: Request, projectRoot: str = "", markRead: bool = False) -> Dict[str, Any]:
+    require_loopback(request)
+    from scheduler import PROJECT_SCHEDULER
+    return PROJECT_SCHEDULER.get_run_inbox(projectRoot or None, mark_read=bool(markRead))
+
+
 @app.post("/api/coding/schedules/{job_id}/pause")
 async def pause_coding_schedule_endpoint(request: Request, job_id: str) -> Dict[str, Any]:
     require_loopback(request)
@@ -2350,6 +2405,593 @@ async def delete_coding_schedule_endpoint(request: Request, job_id: str) -> Dict
     require_loopback(request)
     from scheduler import PROJECT_SCHEDULER
     return PROJECT_SCHEDULER.delete_job(job_id)
+
+
+@app.get("/api/coding/capabilities-status")
+async def get_coding_capabilities_status_endpoint(request: Request, projectRoot: str = "") -> Dict[str, Any]:
+    require_loopback(request)
+    from coding_intelligence import (
+        UNIVERSAL_INDEX,
+        WORKSPACE_DIAGNOSTICS_CACHE,
+        AgentSkillsManager,
+    )
+    from mcp_runtime import load_mcp_config
+
+    raw_emb_mode = (
+        UNIVERSAL_INDEX.backend_name()
+        if hasattr(UNIVERSAL_INDEX, "backend_name")
+        else "python-hybrid-dense-256"
+    )
+    embedding_mode = "neural" if "fastembed" in str(raw_emb_mode).lower() else "lexical_fallback"
+
+    image_providers: List[str] = []
+    try:
+        reg = registry
+        for p in (getattr(reg, "providers", None) or []):
+            if not getattr(p, "enabled", True):
+                continue
+            ptype = str(getattr(p, "type", "") or "").lower()
+            if ptype in ("openai", "gemini", "openrouter"):
+                has_key = bool(getattr(p, "api_key", None) or getattr(p, "apiKey", None))
+                if not has_key and hasattr(reg, "get_api_key"):
+                    try:
+                        has_key = bool(reg.get_api_key(getattr(p, "id", "")))
+                    except Exception:
+                        has_key = False
+                if has_key and ptype not in image_providers:
+                    image_providers.append(ptype)
+    except Exception:
+        pass
+
+    skills = AgentSkillsManager.discover_skills(projectRoot)
+    mcp_servers: List[Dict[str, Any]] = []
+    try:
+        cfg = load_mcp_config(projectRoot or None)
+        s_map = cfg.get("mcpServers") if isinstance(cfg, dict) and isinstance(cfg.get("mcpServers"), dict) else {}
+        for s_name, s_entry in sorted(s_map.items())[:30]:
+            if isinstance(s_entry, dict) and s_entry.get("enabled", True):
+                mcp_servers.append({
+                    "name": str(s_name),
+                    "transport": "http" if s_entry.get("url") else "stdio",
+                })
+    except Exception:
+        pass
+
+    sup_exe = Path(__file__).resolve().parent.parent.parent / "native" / "windows-supervisor" / "AiHelpAgentSupervisor.exe"
+    if not sup_exe.is_file() and getattr(sys, "frozen", False):
+        sup_exe = Path(sys.executable).resolve().parent.parent / "native" / "windows-supervisor" / "AiHelpAgentSupervisor.exe"
+    provider_health: Dict[str, Any] = {}
+    try:
+        from coding_provider import get_coding_provider_health_snapshot
+        provider_health = get_coding_provider_health_snapshot(registry)
+    except Exception:
+        provider_health = {}
+
+    emb_cache_dir = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / ".local" / "share")) / "Ai_Help_Agent" / "embedding_cache"
+    has_cached_emb_model = emb_cache_dir.is_dir() and any(emb_cache_dir.iterdir())
+    if embedding_mode == "neural":
+        embedding_readiness = "neural_cached" if has_cached_emb_model else "neural_download_needed"
+    else:
+        embedding_readiness = "lexical_fallback"
+
+    return {
+        "ok": True,
+        "embeddingMode": embedding_mode,
+        "embeddingReadiness": embedding_readiness,
+        "embeddingDetail": raw_emb_mode,
+        "imageGenReady": len(image_providers) > 0,
+        "imageGenProviders": image_providers,
+        "mcpCount": len(mcp_servers),
+        "mcpServers": mcp_servers,
+        "skillCount": len(skills),
+        "skills": [{"name": s["name"], "description": s["description"], "source": s["source"]} for s in skills],
+        "supervisorReady": sup_exe.is_file(),
+        "diagnosticsStatus": WORKSPACE_DIAGNOSTICS_CACHE.get_status(projectRoot or None),
+        "providerHealth": provider_health,
+    }
+
+
+@app.get("/api/coding/local-providers/discover")
+async def discover_coding_local_providers_endpoint(request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    from coding_provider import discover_local_providers
+    return discover_local_providers()
+
+
+@app.post("/api/coding/schedules/{job_id}/register-os-task")
+async def register_coding_schedule_os_task_endpoint(payload: Dict[str, Any], request: Request, job_id: str) -> Dict[str, Any]:
+    require_loopback(request)
+    from scheduler import PROJECT_SCHEDULER
+    return PROJECT_SCHEDULER.register_os_task(job_id, confirm=bool(payload.get("confirm") is True))
+
+
+@app.get("/api/coding/provider-health")
+async def get_coding_provider_health_endpoint(request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    from coding_provider import get_coding_provider_health_snapshot
+    return {"ok": True, **get_coding_provider_health_snapshot(registry)}
+
+
+@app.get("/api/coding/git/status")
+async def get_coding_git_status_endpoint(request: Request, projectRoot: str = "", action: str = "status", target: str = "") -> Dict[str, Any]:
+    require_loopback(request)
+    if not str(projectRoot or "").strip():
+        raise HTTPException(status_code=400, detail="projectRoot is required.")
+    from coding_websocket import _execute_git_inspect_tool
+    act = str(action or "status").strip().lower()
+    if act not in {"status", "diff", "branches"}:
+        act = "status"
+    return _execute_git_inspect_tool({"action": act, "target": target}, projectRoot.strip())
+
+
+@app.post("/api/coding/git/stash")
+async def post_coding_git_stash_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    project_root = str(payload.get("projectRoot") or "").strip()
+    if not project_root:
+        raise HTTPException(status_code=400, detail="projectRoot is required.")
+    if payload.get("confirm") is not True:
+        raise HTTPException(status_code=400, detail="Explicit confirmation (confirm: true) is required before stashing.")
+    from coding_websocket import _execute_git_mutate_tool
+    return _execute_git_mutate_tool(
+        {
+            "action": "stash",
+            "stashAction": payload.get("stashAction") or "push",
+            "message": payload.get("message") or "",
+        },
+        project_root,
+        approved=True,
+    )
+
+
+@app.post("/api/coding/git/checkout")
+async def post_coding_git_checkout_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    project_root = str(payload.get("projectRoot") or "").strip()
+    if not project_root:
+        raise HTTPException(status_code=400, detail="projectRoot is required.")
+    if payload.get("confirm") is not True:
+        raise HTTPException(status_code=400, detail="Explicit confirmation (confirm: true) is required before switching branches.")
+    from coding_websocket import _execute_git_mutate_tool
+    return _execute_git_mutate_tool(
+        {
+            "action": "checkout",
+            "branch": payload.get("branch") or "",
+            "create": bool(payload.get("create", False)),
+        },
+        project_root,
+        approved=True,
+    )
+
+
+@app.post("/api/coding/git/pull")
+async def post_coding_git_pull_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    project_root = str(payload.get("projectRoot") or "").strip()
+    if not project_root:
+        raise HTTPException(status_code=400, detail="projectRoot is required.")
+    if payload.get("confirm") is not True:
+        raise HTTPException(status_code=400, detail="Explicit confirmation (confirm: true) is required before pulling.")
+    from coding_websocket import _execute_git_remote_sync_tool
+    return _execute_git_remote_sync_tool(
+        "pull",
+        {"remote": payload.get("remote") or "origin", "branch": payload.get("branch") or ""},
+        project_root,
+        approved=True,
+    )
+
+
+@app.post("/api/coding/git/push")
+async def post_coding_git_push_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    project_root = str(payload.get("projectRoot") or "").strip()
+    if not project_root:
+        raise HTTPException(status_code=400, detail="projectRoot is required.")
+    if bool(payload.get("force")) or bool(payload.get("forceWithLease")):
+        raise HTTPException(status_code=400, detail="Force push (--force) is blocked for safety.")
+    if payload.get("confirm") is not True:
+        raise HTTPException(status_code=400, detail="Explicit confirmation (confirm: true) is required before pushing.")
+    from coding_websocket import _execute_git_remote_sync_tool
+    return _execute_git_remote_sync_tool(
+        "push",
+        {
+            "remote": payload.get("remote") or "origin",
+            "branch": payload.get("branch") or "",
+            "setUpstream": bool(payload.get("setUpstream", False)),
+        },
+        project_root,
+        approved=True,
+    )
+
+
+@app.post("/api/coding/git/resolve-conflict")
+async def post_coding_git_resolve_conflict_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    project_root = str(payload.get("projectRoot") or "").strip()
+    if not project_root:
+        raise HTTPException(status_code=400, detail="projectRoot is required.")
+    if payload.get("confirm") is not True:
+        raise HTTPException(status_code=400, detail="Explicit confirmation (confirm: true) is required before resolving conflicts.")
+    from coding_websocket import _execute_git_resolve_conflict_tool
+    return _execute_git_resolve_conflict_tool(
+        str(payload.get("path") or ""),
+        str(payload.get("strategy") or "ours"),
+        project_root,
+        approved=True,
+    )
+
+
+@app.get("/api/coding/mcp-servers")
+async def list_coding_mcp_servers_endpoint(request: Request, projectRoot: str = "") -> Dict[str, Any]:
+    require_loopback(request)
+    from mcp_runtime import list_all_mcp_servers_redacted
+    servers = list_all_mcp_servers_redacted(projectRoot or None)
+    return {"ok": True, "servers": servers, "count": len(servers)}
+
+
+@app.post("/api/coding/mcp-servers")
+async def upsert_coding_mcp_server_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    from mcp_runtime import upsert_user_mcp_server
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="name is required.")
+    res = upsert_user_mcp_server(name, payload)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error") or "Invalid MCP server config.")
+    return res
+
+
+@app.delete("/api/coding/mcp-servers/{server_name}")
+async def delete_coding_mcp_server_endpoint(request: Request, server_name: str) -> Dict[str, Any]:
+    require_loopback(request)
+    from mcp_runtime import delete_user_mcp_server
+    res = delete_user_mcp_server(server_name)
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res.get("error") or "MCP server not found.")
+    return res
+
+
+@app.post("/api/coding/mcp-servers/test")
+async def test_coding_mcp_server_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    from mcp_runtime import test_mcp_server_connection
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="name is required.")
+    project_root = str(payload.get("projectRoot") or "").strip() or None
+    return test_mcp_server_connection(name, project_root=project_root)
+
+
+@app.post("/api/coding/install-semantic-embeddings")
+async def install_semantic_embeddings_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    if payload.get("confirm") is not True:
+        raise HTTPException(status_code=400, detail="Explicit confirmation (confirm: true) is required.")
+    from coding_intelligence import UNIVERSAL_INDEX
+    req_file = Path(__file__).resolve().parent.parent / "requirements-semantic.txt"
+    if not req_file.is_file():
+        return {"ok": False, "error": "server/requirements-semantic.txt not found.", "embeddingMode": UNIVERSAL_INDEX.backend_name()}
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-r", str(req_file)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if hasattr(UNIVERSAL_INDEX, "refresh_backend"):
+            try:
+                UNIVERSAL_INDEX.refresh_backend()
+            except Exception:
+                pass
+        raw_mode = UNIVERSAL_INDEX.backend_name() if hasattr(UNIVERSAL_INDEX, "backend_name") else "python-hybrid-dense-256"
+        return {
+            "ok": proc.returncode == 0,
+            "exitCode": proc.returncode,
+            "embeddingMode": "neural" if "fastembed" in str(raw_mode).lower() else "lexical_fallback",
+            "embeddingDetail": raw_mode,
+            "stdoutTail": (proc.stdout or "")[-1200:],
+            "stderrTail": (proc.stderr or "")[-800:],
+        }
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "Semantic embedding installation timed out after 120s.", "embeddingMode": UNIVERSAL_INDEX.backend_name()}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "embeddingMode": UNIVERSAL_INDEX.backend_name()}
+
+
+@app.post("/api/coding/workspace/search")
+async def workspace_search_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    from coding_intelligence import fast_search_project_code
+    from coding_websocket import SecretProtector, _is_blocked_relpath
+    project_root = str(payload.get("projectRoot") or "").strip()
+    if not project_root:
+        raise HTTPException(status_code=400, detail="projectRoot is required.")
+    root = _resolve_coding_project_root(project_root).resolve()
+    query = str(payload.get("query") or "")
+    if not query.strip():
+        return {"ok": True, "matches": [], "truncated": False}
+    is_regex = bool(payload.get("isRegex"))
+    case_sensitive = bool(payload.get("caseSensitive"))
+    include_glob = str(payload.get("includeGlob") or "").strip()
+    includes = [g.strip() for g in include_glob.split(",") if g.strip()] if include_glob else None
+    raw = await asyncio.to_thread(
+        fast_search_project_code,
+        str(root),
+        query,
+        is_regex=is_regex,
+        case_sensitive=case_sensitive,
+        includes=includes,
+        max_matches=150,
+    )
+    if not raw.get("ok"):
+        return raw
+    safe_matches: List[Dict[str, Any]] = []
+    for m in (raw.get("matches") or []):
+        if not isinstance(m, dict):
+            continue
+        raw_rel = str(m.get("relativePath") or m.get("path") or m.get("file") or "").replace("\\", "/")
+        rel_f = raw_rel[2:] if raw_rel.startswith("./") else raw_rel
+        if not rel_f or _is_blocked_relpath(rel_f):
+            continue
+        safe_matches.append({
+            "file": rel_f,
+            "line": int(m.get("line") or 1),
+            "column": int(m.get("column") or 1),
+            "preview": SecretProtector.redact_text(str(m.get("text") or m.get("preview") or ""))[:300],
+        })
+    return {"ok": True, "matches": safe_matches, "truncated": bool(raw.get("truncated"))}
+
+
+@app.post("/api/coding/workspace/replace")
+async def workspace_replace_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    from coding_intelligence import fast_search_project_code, load_aihelpignore_patterns, is_aihelpignored
+    from coding_websocket import SecretProtector, _is_blocked_relpath, CODING_TASK_STORE
+    project_root = str(payload.get("projectRoot") or "").strip()
+    if not project_root:
+        raise HTTPException(status_code=400, detail="projectRoot is required.")
+    root = _resolve_coding_project_root(project_root).resolve()
+    query = str(payload.get("query") or "")
+    replacement = str(payload.get("replacement") or "")
+    if not query:
+        raise HTTPException(status_code=400, detail="query is required.")
+    is_regex = bool(payload.get("isRegex"))
+    case_sensitive = bool(payload.get("caseSensitive"))
+    include_glob = str(payload.get("includeGlob") or "").strip()
+    includes = [g.strip() for g in include_glob.split(",") if g.strip()] if include_glob else None
+    approved = payload.get("approved") is True
+
+    flags = 0 if case_sensitive else re.IGNORECASE
+    try:
+        pattern = re.compile(query if is_regex else re.escape(query), flags)
+    except re.error as exc:
+        return {"ok": False, "code": "INVALID_REGEX", "error": f"Invalid regex: {exc}"}
+
+    raw = await asyncio.to_thread(
+        fast_search_project_code,
+        str(root),
+        query,
+        is_regex=is_regex,
+        case_sensitive=case_sensitive,
+        includes=includes,
+        max_matches=300,
+    )
+    if not raw.get("ok"):
+        return raw
+
+    ignore_pats = load_aihelpignore_patterns(root)
+    target_files: List[str] = []
+    seen_files = set()
+    for m in (raw.get("matches") or []):
+        if not isinstance(m, dict):
+            continue
+        raw_rel = str(m.get("relativePath") or m.get("path") or m.get("file") or "").replace("\\", "/")
+        rel_f = raw_rel[2:] if raw_rel.startswith("./") else raw_rel
+        if not rel_f or rel_f in seen_files or _is_blocked_relpath(rel_f) or is_aihelpignored(rel_f, ignore_pats):
+            continue
+        seen_files.add(rel_f)
+        target_files.append(rel_f)
+
+    if not approved:
+        return {
+            "ok": False,
+            "approvalRequired": True,
+            "files": target_files[:50],
+            "previewCount": len(raw.get("matches") or []),
+            "message": f"Approval required to replace across {len(target_files)} file(s).",
+        }
+
+    abs_targets: List[Path] = []
+    for rel_f in target_files:
+        if Path(rel_f).is_absolute() or ".." in Path(rel_f).parts:
+            continue
+        cand = (root / rel_f).resolve()
+        if cand.is_file() and (cand == root or root in cand.parents):
+            abs_targets.append(cand)
+
+    try:
+        if abs_targets and hasattr(CODING_TASK_STORE, "save_checkpoint"):
+            CODING_TASK_STORE.save_checkpoint(
+                project_root=str(root),
+                label=f"Before workspace replace ({len(abs_targets)} files)",
+                step_summary=f"Replace '{SecretProtector.redact_text(query)[:40]}'",
+                affected_paths=[str(p.relative_to(root)).replace("\\", "/") for p in abs_targets],
+            )
+    except Exception:
+        pass
+
+    replaced_count = 0
+    files_modified: List[str] = []
+    for cand in abs_targets:
+        try:
+            text = cand.read_text(encoding="utf-8", errors="replace")
+            new_text, n = pattern.subn(replacement, text)
+            if n > 0 and new_text != text:
+                cand.write_text(new_text, encoding="utf-8")
+                replaced_count += n
+                files_modified.append(str(cand.relative_to(root)).replace("\\", "/"))
+        except Exception:
+            continue
+
+    return {
+        "ok": True,
+        "replacedCount": replaced_count,
+        "filesModified": files_modified,
+    }
+
+
+@app.post("/api/coding/file-diagnostics")
+async def file_diagnostics_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    from coding_websocket import _is_blocked_relpath, discover_allowlisted_toolchains
+    project_root = str(payload.get("projectRoot") or "").strip()
+    rel_path = str(payload.get("path") or "").strip().replace("\\", "/")
+    if rel_path.startswith("./"):
+        rel_path = rel_path[2:]
+    if not project_root or not rel_path:
+        raise HTTPException(status_code=400, detail="projectRoot and path are required.")
+    if Path(rel_path).is_absolute() or ".." in Path(rel_path).parts or _is_blocked_relpath(rel_path):
+        raise HTTPException(status_code=403, detail="Path is outside workspace or blocked.")
+    root = _resolve_coding_project_root(project_root).resolve()
+    target = (root / rel_path).resolve()
+    if target != root and root not in target.parents:
+        raise HTTPException(status_code=403, detail="Path escapes workspaceRoot.")
+
+    content = payload.get("content")
+    if not isinstance(content, str):
+        if not target.is_file():
+            return {"ok": True, "diagnostics": []}
+        content = target.read_text(encoding="utf-8", errors="replace")
+
+    ext = Path(rel_path).suffix.lower()
+    diagnostics: List[Dict[str, Any]] = []
+
+    if ext == ".py":
+        import ast
+        try:
+            ast.parse(content, filename=rel_path)
+        except SyntaxError as syn_err:
+            diagnostics.append({
+                "line": int(syn_err.lineno or 1),
+                "column": int(syn_err.offset or 1),
+                "severity": "error",
+                "message": str(syn_err.msg or "Python syntax error"),
+            })
+    elif ext == ".json":
+        try:
+            json.loads(content)
+        except json.JSONDecodeError as j_err:
+            diagnostics.append({
+                "line": int(j_err.lineno or 1),
+                "column": int(j_err.colno or 1),
+                "severity": "error",
+                "message": str(j_err.msg or "Invalid JSON"),
+            })
+    elif ext in (".js", ".mjs", ".cjs"):
+        import tempfile
+        node_bin = discover_allowlisted_toolchains().get("binaries", {}).get("node.exe") or shutil.which("node")
+        if node_bin:
+            tmp_f = None
+            try:
+                with tempfile.NamedTemporaryFile("w", suffix=ext, delete=False, encoding="utf-8") as fh:
+                    fh.write(content)
+                    tmp_f = fh.name
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    [node_bin, "--check", tmp_f],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if proc.returncode != 0:
+                    err_txt = (proc.stderr or proc.stdout or "").strip()
+                    m_ln = re.search(r":(\d+)\r?\n", err_txt)
+                    line_no = int(m_ln.group(1)) if m_ln else 1
+                    msg_lines = [ln.strip() for ln in err_txt.splitlines() if "SyntaxError:" in ln or "Error:" in ln]
+                    diagnostics.append({
+                        "line": line_no,
+                        "column": 1,
+                        "severity": "error",
+                        "message": (msg_lines[-1] if msg_lines else err_txt)[:240],
+                    })
+            except Exception:
+                pass
+            finally:
+                if tmp_f and os.path.exists(tmp_f):
+                    try:
+                        os.unlink(tmp_f)
+                    except Exception:
+                        pass
+    elif ext == ".php":
+        import tempfile
+        php_bin = discover_allowlisted_toolchains().get("binaries", {}).get("php.exe") or shutil.which("php")
+        if php_bin:
+            tmp_f = None
+            try:
+                with tempfile.NamedTemporaryFile("w", suffix=".php", delete=False, encoding="utf-8") as fh:
+                    fh.write(content)
+                    tmp_f = fh.name
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    [php_bin, "-l", tmp_f],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if proc.returncode != 0:
+                    err_txt = (proc.stderr or proc.stdout or "").strip()
+                    m_ln = re.search(r"on line (\d+)", err_txt, re.I)
+                    diagnostics.append({
+                        "line": int(m_ln.group(1)) if m_ln else 1,
+                        "column": 1,
+                        "severity": "error",
+                        "message": err_txt.splitlines()[0][:240] if err_txt else "PHP syntax error",
+                    })
+            except Exception:
+                pass
+            finally:
+                if tmp_f and os.path.exists(tmp_f):
+                    try:
+                        os.unlink(tmp_f)
+                    except Exception:
+                        pass
+    elif ext == ".css":
+        opens = content.count("{")
+        closes = content.count("}")
+        if opens != closes:
+            diagnostics.append({
+                "line": max(1, len(content.splitlines())),
+                "column": 1,
+                "severity": "warning",
+                "message": f"Unbalanced CSS braces: {opens} '{{' vs {closes} '}}'",
+            })
+
+    return {"ok": True, "path": rel_path, "diagnostics": diagnostics}
+
+
+@app.get("/api/app/update-status")
+async def app_update_status_endpoint(request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    current_version = "0.0.0"
+    try:
+        pkg_path = Path(__file__).resolve().parent.parent.parent / "package.json"
+        if pkg_path.is_file():
+            pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+            current_version = str(pkg.get("version") or "0.0.0")
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "currentVersion": current_version,
+        "updateAvailable": False,
+        "latestVersion": current_version,
+        "channel": "local",
+        "autoUpdateSupported": True,
+        "offlineSafe": True,
+        "checkedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
 
 
 @app.get("/api/coding/schedules/{job_id}/history")
@@ -3363,22 +4005,29 @@ def _list_coding_directory(
     project_root: Optional[str] = None,
     depth: int = 1,
 ) -> List[Dict[str, Any]]:
-    root = _resolve_coding_project_root(project_root)
+    root = _resolve_coding_project_root(project_root).resolve()
     clean = _normalize_relative_subpath(path)
+    lexical_target = Path(os.path.abspath(str(root / clean))) if clean else root
     target = (root / clean).resolve() if clean else root
-    if (not _is_inside_project_root(root, target) or not target.is_dir()) and scope and scope != ".":
-        norm_scope = _normalize_relative_subpath(scope)
-        scope_target = (root / norm_scope / clean).resolve() if clean else (root / norm_scope).resolve()
-        if _is_inside_project_root(root, scope_target) and scope_target.is_dir():
-            target = scope_target
-    if not _is_inside_project_root(root, target) or not target.is_dir():
+    if (not _is_inside_project_root(root, target) or not target.is_dir()) and _is_lexical_inside_project_root(root, lexical_target) and lexical_target.is_dir():
+        target = lexical_target
+    if (not _is_inside_project_root(root, target) and not _is_lexical_inside_project_root(root, target)) or not target.is_dir():
+        if scope and scope != ".":
+            norm_scope = _normalize_relative_subpath(scope)
+            scope_lexical = Path(os.path.abspath(str(root / norm_scope / clean))) if clean else Path(os.path.abspath(str(root / norm_scope)))
+            scope_target = (root / norm_scope / clean).resolve() if clean else (root / norm_scope).resolve()
+            if _is_inside_project_root(root, scope_target) and scope_target.is_dir():
+                target = scope_target
+            elif _is_lexical_inside_project_root(root, scope_lexical) and scope_lexical.is_dir():
+                target = scope_lexical
+    if (not _is_inside_project_root(root, target) and not _is_lexical_inside_project_root(root, target)) or not target.is_dir():
         raise HTTPException(status_code=400, detail="Invalid directory path.")
 
     entries: List[Dict[str, Any]] = []
     with os.scandir(target) as it:
         for item in it:
             try:
-                is_directory = item.is_dir(follow_symlinks=False)
+                is_directory = item.is_dir(follow_symlinks=True)
             except OSError:
                 continue
             if _should_skip_dir_entry(item.name, is_directory):
@@ -3585,24 +4234,37 @@ def _read_coding_file(
     start_line: Optional[int] = None,
     end_line: Optional[int] = None,
 ) -> Dict[str, Any]:
-    root = _resolve_coding_project_root(project_root)
+    root = _resolve_coding_project_root(project_root).resolve()
     clean = _normalize_relative_subpath(path)
     if not clean:
         raise HTTPException(status_code=400, detail="Invalid file path.")
 
-    # 1. Direct path from root
+    # 1. Direct path from root (allow in-repo Composer @dev symlinks/junctions lexically inside root)
+    lexical_target = Path(os.path.abspath(str(root / clean)))
     target = (root / clean).resolve()
+    if (not _is_inside_project_root(root, target) or not target.is_file()) and _is_lexical_inside_project_root(root, lexical_target) and lexical_target.is_file():
+        target = lexical_target
 
     # 2. Path relative to scope
-    if not (_is_inside_project_root(root, target) and target.is_file()):
+    if not ((_is_inside_project_root(root, target) or _is_lexical_inside_project_root(root, target)) and target.is_file()):
         norm_scope = _normalize_relative_subpath(scope)
         if norm_scope and norm_scope != ".":
+            scope_lexical = Path(os.path.abspath(str(root / norm_scope / clean)))
             scope_target = (root / norm_scope / clean).resolve()
             if _is_inside_project_root(root, scope_target) and scope_target.is_file():
                 target = scope_target
+            elif _is_lexical_inside_project_root(root, scope_lexical) and scope_lexical.is_file():
+                target = scope_lexical
 
-    # 3. Fuzzy search for filename under scope or root
-    if not (_is_inside_project_root(root, target) and target.is_file()):
+    # 3. Attached sibling/additionalRoots fallback (read-only)
+    if not ((_is_inside_project_root(root, target) or _is_lexical_inside_project_root(root, target)) and target.is_file()):
+        extra_roots = payload_additional_roots if "payload_additional_roots" in locals() else None
+        extra_target = resolve_read_only_target_across_roots(clean, str(root), extra_roots)
+        if extra_target is not None and extra_target.is_file():
+            target = extra_target
+
+    # 4. Fuzzy search for filename under scope or root
+    if not ((_is_inside_project_root(root, target) or _is_lexical_inside_project_root(root, target)) and target.is_file()):
         fn_to_find = Path(clean).name.lower()
         search_root = (root / scope).resolve() if scope and scope != "." and _is_inside_project_root(root, (root / scope).resolve()) else root
         found_target = None
@@ -3617,7 +4279,7 @@ def _read_coding_file(
         if found_target and _is_inside_project_root(root, found_target) and found_target.is_file():
             target = found_target
 
-    if not _is_inside_project_root(root, target) or not target.is_file():
+    if not (_is_inside_project_root(root, target) or _is_lexical_inside_project_root(root, target)) or not target.is_file():
         raise HTTPException(status_code=400, detail=f"Invalid file path: {path}")
     if _is_coding_sensitive(str(target)):
         raise HTTPException(status_code=400, detail="Access denied: sensitive project file.")
@@ -3628,7 +4290,10 @@ def _read_coding_file(
         content = target.read_text(encoding="utf-8", errors="replace")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to read file: {e}")
-    rel = str(target.relative_to(root)).replace("\\", "/")
+    try:
+        rel = str(target.relative_to(root)).replace("\\", "/")
+    except ValueError:
+        rel = str(os.path.relpath(str(target), str(root))).replace("\\", "/")
     lines = content.splitlines()
     total_lines = len(lines)
     has_start = start_line is not None
@@ -3741,17 +4406,79 @@ def _search_coding_code(
     query: str,
     scope: str = ".",
     project_root: Optional[str] = None,
+    path_filter: str = "",
+    is_regex: bool = False,
+    case_sensitive: bool = False,
+    includes: Optional[List[str]] = None,
+    additional_roots: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    root = _resolve_coding_project_root(project_root)
+    root = _resolve_coding_project_root(project_root).resolve()
     norm_query = " ".join(query.strip().casefold().split())
     if not norm_query:
         raise HTTPException(status_code=400, detail="Search query is required.")
-    scope_dir = (root / scope).resolve()
-    if not _is_inside_project_root(root, scope_dir) or not scope_dir.is_dir():
+    scope_lexical = (root / scope)
+    scope_dir = scope_lexical.resolve()
+    scope_norm = str(scope or ".").replace("\\", "/").strip().lstrip("./")
+    is_vendor_scope = bool(re.match(r"^vendor(?:/|$)", scope_norm, re.I)) and ".." not in scope_norm.split("/")
+    if not ((_is_inside_project_root(root, scope_dir) or (is_vendor_scope and _is_inside_project_root(root, scope_lexical))) and scope_dir.is_dir()):
         raise HTTPException(
             status_code=400,
             detail={"code": "INVALID_PROJECT_SCOPE", "message": "Search scope is outside the active project or unavailable."},
         )
+
+    effective_path_filter = path_filter.strip() or (scope.strip() if scope and scope.strip() not in (".", "./") else "")
+    fast_dir_matches: List[str] = []
+    fast_file_matches: List[str] = []
+    try:
+        fast_res = fast_search_project_code(
+            str(root),
+            query,
+            path_filter=effective_path_filter,
+            is_regex=is_regex,
+            case_sensitive=case_sensitive,
+            includes=includes,
+            additional_roots=additional_roots,
+        )
+        if isinstance(fast_res, dict) and fast_res.get("code") == "INVALID_REGEX":
+            raise HTTPException(status_code=400, detail=str(fast_res.get("error") or "Invalid regex pattern."))
+        if isinstance(fast_res, dict) and fast_res.get("ok"):
+            fast_dir_matches = list(fast_res.get("dirMatches") or [])[:25]
+            fast_file_matches = list(fast_res.get("fileMatches") or [])[:40]
+            if effective_path_filter or is_regex or includes or fast_dir_matches or fast_file_matches:
+                identity = ProjectContextLock.identify_project_root(str(root))
+                fast_results: List[Dict[str, Any]] = []
+                for fpath in fast_file_matches[:25]:
+                    fast_results.append({
+                        "path": fpath,
+                        "line": 0,
+                        "text": Path(fpath).name,
+                        "matchType": "path",
+                    })
+                for m in (fast_res.get("matches") or [])[:40]:
+                    if isinstance(m, dict):
+                        fast_results.append({
+                            "path": str(m.get("path") or ""),
+                            "line": int(m.get("line") or 0),
+                            "text": str(m.get("text") or m.get("snippet") or ""),
+                            "matchType": "content",
+                        })
+                fast_results.sort(key=lambda item: (_search_path_priority(item["path"]), 0 if item["matchType"] == "path" else 1, item["path"].casefold(), item["line"]))
+                fast_results = fast_results[:40]
+                return {
+                    "query": query,
+                    "scope": scope,
+                    "status": "SEARCH_RESULTS" if (fast_results or fast_dir_matches or fast_file_matches) else "SEARCH_NO_MATCH",
+                    "projectId": identity.get("projectId"),
+                    "repositoryId": identity.get("repositoryId"),
+                    "searchRoot": scope,
+                    "results": fast_results,
+                    "dirMatches": fast_dir_matches,
+                    "fileMatches": fast_file_matches,
+                    "filesVisited": len(fast_file_matches) + len(fast_results),
+                    "truncated": bool(fast_res.get("truncated")),
+                }
+    except Exception:
+        pass
 
     query_normalized = _normalized_search_text(query)
     query_terms = list(dict.fromkeys(re.findall(r"[a-z0-9_]+", query_normalized)))
@@ -3866,14 +4593,61 @@ def _search_coding_code(
     truncated = len(candidates) > CODING_SEARCH_MAX_FILES or len(candidates) >= CODING_SEARCH_MAX_CANDIDATES
     final_results = [item for _, item in results[:max_results]]
 
+    effective_path_filter = path_filter.strip() or (scope.strip() if scope and scope.strip() not in (".", "./") else "")
+    fast_dir_matches: List[str] = []
+    fast_file_matches: List[str] = []
+    try:
+        fast_res = fast_search_project_code(
+            str(root),
+            query,
+            path_filter=effective_path_filter,
+        )
+        if isinstance(fast_res, dict) and fast_res.get("ok"):
+            fast_dir_matches = list(fast_res.get("dirMatches") or [])
+            fast_file_matches = list(fast_res.get("fileMatches") or [])
+            if effective_path_filter or not final_results or fast_dir_matches or fast_file_matches:
+                seen_keys = {
+                    (str(r.get("path") or ""), int(r.get("line") or 0))
+                    for r in final_results
+                    if isinstance(r, dict)
+                }
+                for fpath in fast_file_matches[:max_results]:
+                    key = (fpath, 0)
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        final_results.append({
+                            "path": fpath,
+                            "line": 0,
+                            "text": Path(fpath).name,
+                            "matchType": "path",
+                        })
+                for m in (fast_res.get("matches") or [])[:max_results]:
+                    if not isinstance(m, dict):
+                        continue
+                    key = (str(m.get("path") or ""), int(m.get("line") or 0))
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        final_results.append({
+                            "path": str(m.get("path") or ""),
+                            "line": int(m.get("line") or 0),
+                            "text": str(m.get("text") or ""),
+                            "matchType": "content",
+                        })
+                final_results = final_results[:max_results]
+    except Exception:
+        pass
+
+    has_any_match = bool(final_results or fast_dir_matches or fast_file_matches)
     return {
         "query": query,
         "scope": scope,
-        "status": "SEARCH_RESULTS" if final_results else "SEARCH_NO_MATCH",
+        "status": "SEARCH_RESULTS" if has_any_match else "SEARCH_NO_MATCH",
         "projectId": identity.get("projectId"),
         "repositoryId": identity.get("repositoryId"),
         "searchRoot": scope,
         "results": final_results,
+        "dirMatches": fast_dir_matches,
+        "fileMatches": fast_file_matches,
         "filesVisited": files_visited,
         "truncated": truncated,
     }
@@ -4052,9 +4826,161 @@ async def inline_code_edit_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+from collections import deque
+
+
+class _SupervisorPipeQueue:
+    """Bounded FIFO serialization queue for synchronous supervisor pipe transactions."""
+
+    def __init__(self, max_pending: int = 16):
+        self._cond = threading.Condition()
+        self._busy = False
+        self._waiters: deque = deque()
+        self._max_pending = max_pending
+
+    def acquire_with_reason(self, timeout: float = 45.0) -> Tuple[bool, str]:
+        ticket = object()
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._cond:
+            if not self._busy and not self._waiters:
+                self._busy = True
+                return True, "ok"
+            if len(self._waiters) >= self._max_pending:
+                return False, "queue_full"
+            self._waiters.append(ticket)
+            try:
+                while self._busy or (self._waiters and self._waiters[0] is not ticket):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False, "timeout"
+                    self._cond.wait(timeout=remaining)
+                if self._waiters and self._waiters[0] is ticket:
+                    self._waiters.popleft()
+                self._busy = True
+                return True, "ok"
+            except Exception:
+                return False, "error"
+            finally:
+                if ticket in self._waiters:
+                    try:
+                        self._waiters.remove(ticket)
+                    except ValueError:
+                        pass
+                    self._cond.notify_all()
+
+    def acquire(self, timeout: float = 45.0) -> bool:
+        ok, _ = self.acquire_with_reason(timeout=timeout)
+        return ok
+
+    def release(self) -> None:
+        with self._cond:
+            self._busy = False
+            self._cond.notify_all()
+
+
+def _strip_powershell_clixml(text: Any) -> str:
+    """Strip PowerShell `#< CLIXML` progress/error XML envelopes from captured stdout/stderr."""
+    if not text:
+        return ""
+    cleaned = str(text)
+    cleaned = re.sub(r"#<\s*CLIXML\s*\r?\n?<Objs\b[^>]*>.*?</Objs>\s*", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r"<Objs\b[^>]*schemas\.microsoft\.com/powershell[^>]*>.*?</Objs>\s*", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def _build_encoded_powershell_command(
+    command: str,
+    *,
+    working_dir: str = "",
+    path_prefix: str = "",
+    input_format_none: bool = True,
+) -> str:
+    """Wrap a workspace command in UTF-16LE Base64 -EncodedCommand to prevent quote/ParserError issues."""
+    normalized_cmd = _normalize_powershell_51_chain(command)
+    escaped_dir = str(working_dir or "").replace("'", "''")
+    cd_prefix = (
+        f"{path_prefix}"
+        f"[System.IO.Directory]::SetCurrentDirectory('{escaped_dir}'); "
+        f"New-PSDrive -Name AGYWS -PSProvider FileSystem -Root '{escaped_dir}' -ErrorAction SilentlyContinue | Out-Null; "
+        f"Set-Location AGYWS:\\; "
+        if escaped_dir
+        else path_prefix
+    )
+    input_fmt = "-InputFormat None " if input_format_none else ""
+    ps_script = f"$ProgressPreference = 'SilentlyContinue'; $InformationPreference = 'SilentlyContinue'; {cd_prefix}{normalized_cmd}"
+    ps_b64 = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+    return f"powershell.exe -NoLogo -NoProfile -NonInteractive {input_fmt}-ExecutionPolicy Bypass -EncodedCommand {ps_b64}"
+
+
+def _normalize_powershell_51_chain(command: str) -> str:
+    """Convert top-level `cmd1 && cmd2` outside quotes into PowerShell 5.1 `cmd1; if ($?) { cmd2 }`."""
+    if not isinstance(command, str) or "&&" not in command:
+        return command
+    segments: List[str] = []
+    buf: List[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and command[i + 1] == "'":
+                    buf.append(command[i + 1])
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch in ("`", "\\") and i + 1 < n:
+                buf.append(command[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "&" and i + 1 < n and command[i + 1] == "&":
+            seg = "".join(buf).strip()
+            if not seg:
+                return command
+            segments.append(seg)
+            buf = []
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    if in_single or in_double or not segments:
+        return command
+    tail = "".join(buf).strip()
+    if not tail:
+        return command
+    segments.append(tail)
+    out = segments[-1]
+    for seg in reversed(segments[:-1]):
+        out = f"{seg}; if ($?) {{ {out} }}"
+    return out
+
+
 _ACTIVE_WORKSPACE_SERVER_WORKERS: Dict[str, str] = {}
+_ACTIVE_TRANSIENT_WORKERS: Dict[str, str] = {}
 _ACTIVE_WORKSPACE_SERVER_LOCK = threading.Lock()
-_SUPERVISOR_PIPE_LOCK = threading.Lock()
+_SUPERVISOR_PIPE_LOCK = _SupervisorPipeQueue(max_pending=16)
 
 if sys.platform == "win32":
     import ctypes
@@ -4579,8 +5505,34 @@ def execute_isolated_command_sync(payload: dict) -> dict:
             "reasonCode": "SNAPSHOT_DIGEST_REQUIRED",
         }
 
-    acquired = _SUPERVISOR_PIPE_LOCK.acquire(timeout=15.0)
+    try:
+        _req_timeout_ms = float(payload.get("timeoutMs") or 120000)
+    except (TypeError, ValueError):
+        _req_timeout_ms = 120000.0
+    _queue_wait_s = max(45.0, min(180.0, (_req_timeout_ms / 1000.0) + 15.0))
+    _acquire_with_reason = getattr(_SUPERVISOR_PIPE_LOCK, "acquire_with_reason", None)
+    if callable(_acquire_with_reason):
+        acquired, acquire_reason = _acquire_with_reason(timeout=_queue_wait_s)
+    else:
+        acquired = False
+        acquire_reason = "timeout"
+        _lock_backoff = (0.5, 1.0)
+        for _lock_try in range(len(_lock_backoff) + 1):
+            acquired = _SUPERVISOR_PIPE_LOCK.acquire(timeout=15.0)
+            if acquired:
+                acquire_reason = "ok"
+                break
+            if _lock_try < len(_lock_backoff):
+                time.sleep(_lock_backoff[_lock_try])
     if not acquired:
+        if acquire_reason == "queue_full":
+            return {
+                "ok": False,
+                "processIsolationGate": "BLOCKED",
+                "hostFallback": "ZERO",
+                "reason": "Supervisor pipe queue is full (too many concurrent executions queued).",
+                "reasonCode": "SUPERVISOR_QUEUE_FULL",
+            }
         return {
             "ok": False,
             "processIsolationGate": "BLOCKED",
@@ -4590,20 +5542,42 @@ def execute_isolated_command_sync(payload: dict) -> dict:
         }
 
     pipe_handle = None
+    pipe_client = None
     try:
         GENERIC_READ = 0x80000000
         GENERIC_WRITE = 0x40000000
         OPEN_EXISTING = 3
-        pipe_handle = _k32.CreateFileW(
-            r"\\.\pipe\ai-help-agent-supervisor",
-            GENERIC_READ | GENERIC_WRITE,
-            0, None, OPEN_EXISTING, 0, None
-        )
-        if pipe_handle == -1 or pipe_handle == 0xFFFFFFFFFFFFFFFF or pipe_handle == 0xFFFFFFFF:
+        ERROR_FILE_NOT_FOUND = 2
+        ERROR_PIPE_BUSY = 231
+        _pipe_backoff = (0.05, 0.1, 0.2, 0.4, 0.8)
+        err = 0
+        for _pipe_try in range(len(_pipe_backoff) + 1):
+            pipe_handle = _k32.CreateFileW(
+                r"\\.\pipe\ai-help-agent-supervisor",
+                GENERIC_READ | GENERIC_WRITE,
+                0, None, OPEN_EXISTING, 0, None
+            )
+            if pipe_handle not in (-1, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF):
+                break
             err = _k32.GetLastError()
+            pipe_handle = None
+            if err == ERROR_PIPE_BUSY and _pipe_try < len(_pipe_backoff):
+                try:
+                    _k32.WaitNamedPipeW(r"\\.\pipe\ai-help-agent-supervisor", 2000)
+                except Exception:
+                    pass
+                time.sleep(_pipe_backoff[_pipe_try])
+                continue
+            if err == ERROR_FILE_NOT_FOUND and _pipe_try < 2:
+                time.sleep(_pipe_backoff[_pipe_try])
+                continue
+            break
+        if pipe_handle is None or pipe_handle == -1 or pipe_handle == 0xFFFFFFFFFFFFFFFF or pipe_handle == 0xFFFFFFFF:
             pipe_handle = None
             if err == 2 and not is_synthetic:
                 sup_exe = Path(__file__).resolve().parent.parent.parent / "native" / "windows-supervisor" / "AiHelpAgentSupervisor.exe"
+                if not sup_exe.is_file() and getattr(sys, "frozen", False):
+                    sup_exe = Path(sys.executable).resolve().parent.parent / "native" / "windows-supervisor" / "AiHelpAgentSupervisor.exe"
                 if sup_exe.is_file():
                     try:
                         subprocess.Popen(
@@ -4670,10 +5644,24 @@ def execute_isolated_command_sync(payload: dict) -> dict:
             except Exception:
                 pass
         escaped_dir = effective_dir.replace("'", "''") if effective_dir else ""
-        cd_prefix = f"Set-Location -LiteralPath '{escaped_dir}'; " if escaped_dir else ""
-        if not re.match(r"^(?:powershell(?:\.exe)?|cmd(?:\.exe)?)\s", command, re.I):
-            escaped_cmd = command.replace('"', '`"')
-            shell_cmd = f'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "{cd_prefix}{escaped_cmd}"'
+        from coding_websocket import discover_allowlisted_toolchains
+        _disc_tc_sync = discover_allowlisted_toolchains()
+        _tc_ps_path_sync = str(_disc_tc_sync.get("pathString") or "").replace("'", "''")
+        _tc_path_prefix_sync = f"$env:PATH = '{_tc_ps_path_sync};' + $env:PATH; " if _tc_ps_path_sync else ""
+        cd_prefix = (
+            f"{_tc_path_prefix_sync}"
+            f"[System.IO.Directory]::SetCurrentDirectory('{escaped_dir}'); "
+            f"New-PSDrive -Name AGYWS -PSProvider FileSystem -Root '{escaped_dir}' -ErrorAction SilentlyContinue | Out-Null; "
+            f"Set-Location AGYWS:\\; "
+            if escaped_dir else _tc_path_prefix_sync
+        )
+        if not bool(payload.get("directBinary")) and not re.match(r"^(?:powershell(?:\.exe)?|cmd(?:\.exe)?)\s", command, re.I):
+            shell_cmd = _build_encoded_powershell_command(
+                command,
+                working_dir=effective_dir,
+                path_prefix=_tc_path_prefix_sync,
+                input_format_none=not (bool(payload.get("createStdinPipe")) or execution_kind == "PERSISTENT_SERVICE"),
+            )
 
         cmd_digest = hashlib.sha256(shell_cmd.encode("utf-8")).hexdigest()
 
@@ -4744,6 +5732,8 @@ def execute_isolated_command_sync(payload: dict) -> dict:
                 "reason": alloc_res.get("error", "Supervisor worker allocation into Job Object failed."),
                 "reasonCode": "WORKER_ALLOCATION_FAILED",
             }
+        with _ACTIVE_WORKSPACE_SERVER_LOCK:
+            _ACTIVE_TRANSIENT_WORKERS[str(worker_id)] = str(workspace_root or "")
 
         # 4. OBSERVE_EFFECTIVE_ISOLATION
         pipe_client.send_request({
@@ -4764,7 +5754,12 @@ def execute_isolated_command_sync(payload: dict) -> dict:
             "executionKind": execution_kind,
             "timeoutMs": timeout_ms,
             "launchContainedProcess": True,
+            "createStdinPipe": bool(payload.get("createStdinPipe") or execution_kind == "PERSISTENT_SERVICE"),
+            "allowLoopbackDb": bool(payload.get("allowLoopbackDb")),
+            "reuseSessionSandbox": bool(payload.get("reuseSessionSandbox")),
         }
+        if payload.get("toolchainPathDirs"):
+            exec_req["toolchainPathDirs"] = list(payload.get("toolchainPathDirs"))
         if service_id:
             exec_req["serviceId"] = service_id
 
@@ -4789,8 +5784,8 @@ def execute_isolated_command_sync(payload: dict) -> dict:
             except Exception:
                 pass
 
-        raw_out = exec_res.get("stdout", "")
-        raw_err = exec_res.get("stderr", "")
+        raw_out = _strip_powershell_clixml(exec_res.get("stdout", ""))
+        raw_err = _strip_powershell_clixml(exec_res.get("stderr", ""))
         if raw_out:
             if re.match(r"^(?:Execution verified under native supervisor containment\.?|Synthetic supervisor operation acknowledged; no child process spawned\.?)$", raw_out.strip(), re.I):
                 raw_out = ""
@@ -4822,6 +5817,7 @@ def execute_isolated_command_sync(payload: dict) -> dict:
             "workerPid": exec_res.get("workerPid"),
             **({"supervisor": supervisor_meta} if supervisor_meta is not None else {}),
             "serviceStarted": is_persistent and cmd_ok,
+            "stdinPipeCreated": bool(exec_res.get("stdinPipeCreated")),
             "executionKind": execution_kind,
             "processIsolationGate": "ALLOWED",
             "peerIdentityAuthenticated": True,
@@ -4844,6 +5840,181 @@ def execute_isolated_command_sync(payload: dict) -> dict:
             "reasonCode": "TRANSACTION_EXCEPTION",
         }
     finally:
+        if "worker_id" in locals() and worker_id:
+            with _ACTIVE_WORKSPACE_SERVER_LOCK:
+                _ACTIVE_TRANSIENT_WORKERS.pop(str(worker_id), None)
+        if pipe_client is not None:
+            try:
+                pipe_client.close()
+            except Exception:
+                pass
+            pipe_handle = None
+        if pipe_handle is not None:
+            try:
+                _k32.CloseHandle(pipe_handle)
+            except Exception:
+                pass
+        _SUPERVISOR_PIPE_LOCK.release()
+
+
+def write_isolated_worker_stdin(
+    worker_id: str,
+    session_id: str,
+    workspace_root: str,
+    input_text: str,
+    append_newline: bool = False,
+) -> Dict[str, Any]:
+    """Write bounded UTF-8 stdin to a running AppContainer worker via WRITE_WORKER_STDIN."""
+    if sys.platform != "win32":
+        raise RuntimeError("Native supervisor stdin pipe requires Windows.")
+    if not worker_id or not session_id:
+        raise ValueError("worker_id and session_id are required.")
+    payload_bytes = (input_text or "").encode("utf-8")
+    if len(payload_bytes) > 32768:
+        raise ValueError("Stdin payload exceeds 32768 UTF-8 bytes.")
+
+    _acquire_with_reason = getattr(_SUPERVISOR_PIPE_LOCK, "acquire_with_reason", None)
+    if callable(_acquire_with_reason):
+        acquired, _ = _acquire_with_reason(timeout=15.0)
+    else:
+        acquired = _SUPERVISOR_PIPE_LOCK.acquire(timeout=15.0)
+    if not acquired:
+        raise RuntimeError("Supervisor pipe busy while writing worker stdin.")
+
+    pipe_handle = None
+    pipe_client = None
+    try:
+        pipe_handle = _k32.CreateFileW(
+            r"\\.\pipe\ai-help-agent-supervisor",
+            0x80000000 | 0x40000000,
+            0, None, 3, 0, None,
+        )
+        if pipe_handle in (None, -1, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF):
+            pipe_handle = None
+            raise RuntimeError(f"Supervisor pipe unavailable (Win32 error {_k32.GetLastError()}).")
+        ident = verify_pipe_handle_identity_native(pipe_handle, is_synthetic_test=False)
+        if not ident.get("verified"):
+            raise RuntimeError(ident.get("reason") or "Supervisor identity unverified.")
+        pipe_client = SupervisorPipeClient(pipe_handle)
+        res = pipe_client.send_request({
+            "operation": "WRITE_WORKER_STDIN",
+            "workerId": worker_id,
+            "sessionId": session_id,
+            "workspaceRoot": workspace_root,
+            "input": input_text,
+            "appendNewline": bool(append_newline),
+        }, timeout_ms=10000)
+        if not res.get("ok"):
+            raise RuntimeError(res.get("reason") or res.get("error") or "WRITE_WORKER_STDIN failed.")
+        return res
+    finally:
+        if "worker_id" in locals() and worker_id:
+            with _ACTIVE_WORKSPACE_SERVER_LOCK:
+                _ACTIVE_TRANSIENT_WORKERS.pop(str(worker_id), None)
+        if pipe_client is not None:
+            try:
+                pipe_client.close()
+            except Exception:
+                pass
+            pipe_handle = None
+        if pipe_handle is not None:
+            try:
+                _k32.CloseHandle(pipe_handle)
+            except Exception:
+                pass
+        _SUPERVISOR_PIPE_LOCK.release()
+
+
+def warm_session_sandbox_sync(workspace_root: str, session_id: str = "browser-session") -> Dict[str, Any]:
+    """Pre-warm the session AppContainer profile and workspace ACL in the background on project attach."""
+    if sys.platform != "win32" or not workspace_root or not os.path.isdir(workspace_root):
+        return {"ok": False, "warmed": False}
+    _acquire_with_reason = getattr(_SUPERVISOR_PIPE_LOCK, "acquire_with_reason", None)
+    if callable(_acquire_with_reason):
+        acquired, _ = _acquire_with_reason(timeout=5.0)
+    else:
+        acquired = _SUPERVISOR_PIPE_LOCK.acquire(timeout=5.0)
+    if not acquired:
+        return {"ok": False, "warmed": False, "code": "SUPERVISOR_BUSY"}
+    pipe_handle = None
+    pipe_client = None
+    try:
+        pipe_handle = _k32.CreateFileW(
+            r"\\.\pipe\ai-help-agent-supervisor",
+            0x80000000 | 0x40000000,
+            0, None, 3, 0, None,
+        )
+        if pipe_handle in (None, -1, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF):
+            pipe_handle = None
+            return {"ok": False, "warmed": False}
+        ident = verify_pipe_handle_identity_native(pipe_handle, is_synthetic_test=False)
+        if not ident.get("verified"):
+            return {"ok": False, "warmed": False}
+        pipe_client = SupervisorPipeClient(pipe_handle)
+        res = pipe_client.send_request({
+            "operation": "WARM_SESSION_SANDBOX",
+            "workspaceRoot": workspace_root,
+            "sessionId": session_id,
+        }, timeout_ms=150000)
+        return dict(res) if isinstance(res, dict) else {"ok": False, "warmed": False}
+    except Exception:
+        return {"ok": False, "warmed": False}
+    finally:
+        if pipe_client is not None:
+            try:
+                pipe_client.close()
+            except Exception:
+                pass
+            pipe_handle = None
+        if pipe_handle is not None:
+            try:
+                _k32.CloseHandle(pipe_handle)
+            except Exception:
+                pass
+        _SUPERVISOR_PIPE_LOCK.release()
+
+
+def grant_external_readonly_path_via_supervisor(workspace_root: str, path: str) -> Dict[str, Any]:
+    """Delegate read-only external path ACL grant to AiHelpAgentSupervisor via named pipe."""
+    if sys.platform != "win32":
+        return {"ok": False, "code": "SUPERVISOR_UNAVAILABLE", "error": "Windows supervisor requires win32."}
+    _acquire_with_reason = getattr(_SUPERVISOR_PIPE_LOCK, "acquire_with_reason", None)
+    if callable(_acquire_with_reason):
+        acquired, _ = _acquire_with_reason(timeout=15.0)
+    else:
+        acquired = _SUPERVISOR_PIPE_LOCK.acquire(timeout=15.0)
+    if not acquired:
+        return {"ok": False, "code": "SUPERVISOR_BUSY", "error": "Supervisor pipe busy while granting read-only ACL."}
+    pipe_handle = None
+    pipe_client = None
+    try:
+        pipe_handle = _k32.CreateFileW(
+            r"\\.\pipe\ai-help-agent-supervisor",
+            0x80000000 | 0x40000000,
+            0, None, 3, 0, None,
+        )
+        if pipe_handle in (None, -1, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF):
+            pipe_handle = None
+            return {"ok": False, "code": "SUPERVISOR_UNAVAILABLE", "error": f"Supervisor pipe unavailable (Win32 error {_k32.GetLastError()})."}
+        ident = verify_pipe_handle_identity_native(pipe_handle, is_synthetic_test=False)
+        if not ident.get("verified"):
+            return {"ok": False, "code": "SUPERVISOR_UNVERIFIED", "error": ident.get("reason") or "Supervisor identity unverified."}
+        pipe_client = SupervisorPipeClient(pipe_handle)
+        res = pipe_client.send_request({
+            "operation": "GRANT_EXTERNAL_READONLY_PATH",
+            "workspaceRoot": workspace_root,
+            "path": path,
+        }, timeout_ms=10000)
+        return dict(res) if isinstance(res, dict) else {"ok": False, "code": "ACL_GRANT_FAILED", "error": "Invalid supervisor response."}
+    except Exception as exc:
+        return {"ok": False, "code": "SUPERVISOR_UNAVAILABLE", "error": str(exc)[:240]}
+    finally:
+        if pipe_client is not None:
+            try:
+                pipe_client.close()
+            except Exception:
+                pass
+            pipe_handle = None
         if pipe_handle is not None:
             try:
                 _k32.CloseHandle(pipe_handle)
@@ -4937,6 +6108,8 @@ def _ensure_supervisor_running(is_synthetic: bool = False):
     if pipe_handle is None:
         if err == 2 and not is_synthetic:
             sup_exe = Path(__file__).resolve().parent.parent.parent / "native" / "windows-supervisor" / "AiHelpAgentSupervisor.exe"
+            if not sup_exe.is_file() and getattr(sys, "frozen", False):
+                sup_exe = Path(sys.executable).resolve().parent.parent / "native" / "windows-supervisor" / "AiHelpAgentSupervisor.exe"
             if sup_exe.is_file():
                 try:
                     subprocess.Popen(
@@ -4993,6 +6166,45 @@ def _connect_verified_supervisor_pipe(is_synthetic: bool = False):
     return pipe_handle, ident, None
 
 
+def terminate_active_isolated_workers(
+    workspace_root: Optional[str] = None,
+    reason: str = "user_cancelled",
+) -> int:
+    """Immediately terminate active isolated supervisor worker(s) without waiting on _SUPERVISOR_PIPE_LOCK."""
+    norm_target = os.path.normcase(os.path.abspath(workspace_root)) if workspace_root else None
+    with _ACTIVE_WORKSPACE_SERVER_LOCK:
+        target_ids = [
+            wid
+            for wid, wroot in list(_ACTIVE_TRANSIENT_WORKERS.items())
+            if norm_target is None or (wroot and os.path.normcase(os.path.abspath(wroot)) == norm_target)
+        ]
+    if not target_ids:
+        return 0
+    if sys.platform != "win32":
+        return 0
+    pipe_handle, _ident, _err = _connect_verified_supervisor_pipe(timeout_ms=3000)
+    if pipe_handle is None:
+        return 0
+    terminated_count = 0
+    client = SupervisorPipeClient(pipe_handle)
+    try:
+        for wid in target_ids:
+            try:
+                client.send_request({"operation": "TERMINATE_WORKER", "workerId": wid, "reason": reason}, timeout_ms=4000)
+                client.send_request({"operation": "VERIFY_RESOURCE_RELEASE", "workerId": wid}, timeout_ms=3000)
+                terminated_count += 1
+            except Exception:
+                pass
+            with _ACTIVE_WORKSPACE_SERVER_LOCK:
+                _ACTIVE_TRANSIENT_WORKERS.pop(wid, None)
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+    return terminated_count
+
+
 def _release_warm_worker(pipe_client: SupervisorPipeClient, worker_id: str, reason: str = "warm_shell_close") -> Dict[str, Any]:
     term_res = pipe_client.send_request({
         "operation": "TERMINATE_WORKER",
@@ -5008,8 +6220,12 @@ def _release_warm_worker(pipe_client: SupervisorPipeClient, worker_id: str, reas
 
 def _build_pty_powershell_init_script(workspace_root: str, *, clamp_workspace: bool = True) -> str:
     escaped_root = workspace_root.replace("'", "''")
+    from coding_websocket import discover_allowlisted_toolchains
+    _disc_tc_pty = discover_allowlisted_toolchains()
+    _tc_ps_path_pty = str(_disc_tc_pty.get("pathString") or "").replace("'", "''")
     lines = [
         f"$global:__agy_root = '{escaped_root}';",
+        *([f"$env:Path = '{_tc_ps_path_pty};' + $env:Path;"] if _tc_ps_path_pty else []),
         "try { Set-PSReadLineOption -HistorySaveStyle SaveNothing -ErrorAction SilentlyContinue } catch {}",
         "[System.IO.Directory]::SetCurrentDirectory($global:__agy_root);",
     ]
@@ -5469,8 +6685,13 @@ def _start_warm_shell_worker(
     if not use_pty:
         escaped_root = workspace_root.replace("'", "''")
         init_marker = f"__AGY_WARM_READY_{uuid.uuid4().hex[:8]}__"
+        from coding_websocket import discover_allowlisted_toolchains
+        _disc_tc = discover_allowlisted_toolchains()
+        _tc_ps_path = str(_disc_tc.get("pathString") or "").replace("'", "''")
+        _path_stmt = f"$env:Path = '{_tc_ps_path};' + $env:Path; " if _tc_ps_path else ""
         init_block = (
             f"$global:__agy_root = '{escaped_root}'; "
+            f"{_path_stmt}"
             f"[System.IO.Directory]::SetCurrentDirectory('{escaped_root}'); "
             f"New-PSDrive -Name AGYWS -PSProvider FileSystem -Root '{escaped_root}' -Scope Global -ErrorAction SilentlyContinue | Out-Null; "
             f"Set-Location AGYWS:\\; "
@@ -6178,7 +7399,11 @@ def terminal_stream_endpoint(payload: Dict[str, Any]) -> StreamingResponse:
 def terminal_interrupt_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
     workspace_root = str(payload.get("workspaceRoot") or payload.get("projectRoot") or "").strip()
     session_id = str(payload.get("sessionId") or "").strip() or None
-    return close_warm_shell(workspace_root, reason="user_interrupt", session_id=session_id, close_worker=True)
+    terminated_transient = terminate_active_isolated_workers(workspace_root or None, reason="user_interrupt")
+    res = close_warm_shell(workspace_root, reason="user_interrupt", session_id=session_id, close_worker=True)
+    if isinstance(res, dict):
+        res["terminatedActiveWorkers"] = terminated_transient
+    return res
 
 
 @app.post("/api/coding/terminal/close")
@@ -6959,9 +8184,43 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
             rel_path = str(args.get("relativePath") or args.get("path") or args.get("dir") or scope or ".").strip()
             entries = _list_coding_directory(rel_path, scope, project_root)
             return {"ok": True, "data": SecretProtector.redact_data(entries)}
+        elif canonical == "find_files":
+            pattern = str(args.get("pattern") or args.get("query") or args.get("glob") or "*").strip()
+            path_filter = str(args.get("path") or args.get("relativePath") or "").strip()
+            raw_ext = args.get("extensions") if isinstance(args.get("extensions"), list) else None
+            max_res = int(args.get("maxResults") or 200)
+            extra_roots = args.get("additionalRoots") if isinstance(args.get("additionalRoots"), list) else None
+            res = find_project_files(
+                str(_resolve_coding_project_root(project_root)),
+                pattern=pattern,
+                path_filter=path_filter,
+                extensions=[str(e) for e in raw_ext] if raw_ext else None,
+                max_results=max_res,
+                additional_roots=[str(r) for r in extra_roots] if extra_roots else None,
+            )
+            return {"ok": bool(res.get("ok")), "data": SecretProtector.redact_data(res)}
         elif canonical == "search_code":
             query = str(args.get("query") or args.get("pattern") or args.get("q") or args.get("term") or "").strip()
-            res = _search_coding_code(query=query, scope=scope, project_root=project_root)
+            path_filter = str(args.get("path") or args.get("relativePath") or "").strip()
+            is_regex = bool(args.get("isRegex") or args.get("is_regex"))
+            case_sensitive = bool(args.get("caseSensitive") or args.get("case_sensitive") or args.get("matchCase"))
+            raw_inc = args.get("includes") if "includes" in args else (args.get("include") if "include" in args else args.get("glob"))
+            includes = (
+                [p.strip() for p in raw_inc.split(",") if p.strip()]
+                if isinstance(raw_inc, str)
+                else [str(p).strip() for p in raw_inc if str(p).strip()]
+                if isinstance(raw_inc, list)
+                else None
+            )
+            res = _search_coding_code(
+                query=query,
+                scope=scope,
+                project_root=project_root,
+                path_filter=path_filter,
+                is_regex=is_regex,
+                case_sensitive=case_sensitive,
+                includes=includes,
+            )
             return {"ok": True, "data": SecretProtector.redact_data(res)}
         elif canonical == "semantic_search":
             query = str(args.get("query") or args.get("pattern") or args.get("q") or args.get("term") or "").strip()
@@ -7064,7 +8323,7 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
             return {"ok": True, "data": diag_res}
         elif canonical in ("edit_file", "write_file"):
             rel_path = str(args.get("relativePath") or args.get("filePath") or args.get("path") or args.get("file") or "").strip()
-            root = _resolve_coding_project_root(project_root)
+            root = _resolve_coding_project_root(project_root).resolve()
             clean = _normalize_relative_subpath(rel_path)
             if not clean:
                 return {"ok": False, "error": "Invalid file path."}
@@ -7143,7 +8402,7 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
         elif canonical == "search_symbols":
             query = str(args.get("query") or args.get("name") or "").strip()
             limit = int(args.get("limit") or 25) if isinstance(args.get("limit"), int) else 25
-            root = _resolve_coding_project_root(project_root)
+            root = _resolve_coding_project_root(project_root).resolve()
             from symbol_index import search_symbols as _fast_search_symbols
             syms = _fast_search_symbols(str(root), query, limit=limit)
             if not syms:
@@ -7160,7 +8419,7 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
         elif canonical in ("find_callers", "callers"):
             symbol = str(args.get("symbol") or args.get("name") or args.get("query") or "").strip()
             file_path_arg = str(args.get("filePath") or args.get("relativePath") or args.get("path") or "").strip() or None
-            root = _resolve_coding_project_root(project_root)
+            root = _resolve_coding_project_root(project_root).resolve()
             if not UNIVERSAL_INDEX.project_root:
                 UNIVERSAL_INDEX.scan_and_update(str(root), max_files=200)
             callers = UNIVERSAL_CODE_GRAPH.find_callers(symbol, file_path_arg, project_root=str(root))
@@ -7168,7 +8427,7 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
         elif canonical in ("find_callees", "callees"):
             symbol = str(args.get("symbol") or args.get("name") or args.get("query") or "").strip()
             file_path_arg = str(args.get("filePath") or args.get("relativePath") or args.get("path") or "").strip() or None
-            root = _resolve_coding_project_root(project_root)
+            root = _resolve_coding_project_root(project_root).resolve()
             if not UNIVERSAL_INDEX.project_root:
                 UNIVERSAL_INDEX.scan_and_update(str(root), max_files=200)
             callees = UNIVERSAL_CODE_GRAPH.find_callees(symbol, file_path_arg, project_root=str(root))
@@ -7176,14 +8435,14 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
         elif canonical in ("get_call_graph", "call_graph"):
             symbol = str(args.get("symbol") or args.get("name") or args.get("query") or "").strip() or None
             file_path_arg = str(args.get("filePath") or args.get("relativePath") or args.get("path") or "").strip() or None
-            root = _resolve_coding_project_root(project_root)
+            root = _resolve_coding_project_root(project_root).resolve()
             if not UNIVERSAL_INDEX.project_root:
                 UNIVERSAL_INDEX.scan_and_update(str(root), max_files=200)
             graph_data = UNIVERSAL_CODE_GRAPH.get_call_graph(symbol_name=symbol, file_path=file_path_arg, project_root=str(root))
             return {"ok": True, "data": SecretProtector.redact_data(graph_data)}
         elif canonical == "goto_definition":
             symbol = str(args.get("symbol") or args.get("name") or args.get("query") or "").strip()
-            root = _resolve_coding_project_root(project_root)
+            root = _resolve_coding_project_root(project_root).resolve()
             if not UNIVERSAL_INDEX.project_root:
                 UNIVERSAL_INDEX.scan_and_update(str(root), max_files=200)
             res = UNIVERSAL_CODE_GRAPH.get_definition(symbol, project_root=str(root))
@@ -7191,7 +8450,7 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
         elif canonical == "get_type_info":
             symbol = str(args.get("symbol") or args.get("name") or args.get("query") or "").strip()
             file_path_arg = str(args.get("filePath") or args.get("relativePath") or args.get("path") or "").strip() or None
-            root = _resolve_coding_project_root(project_root)
+            root = _resolve_coding_project_root(project_root).resolve()
             if not UNIVERSAL_INDEX.project_root:
                 UNIVERSAL_INDEX.scan_and_update(str(root), max_files=200)
             res = UNIVERSAL_CODE_GRAPH.get_type_info(symbol, file_path=file_path_arg, project_root=str(root))
@@ -7276,12 +8535,12 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
             }
         elif canonical == "find_references":
             query = str(args.get("query") or args.get("symbol") or "").strip()
-            root = _resolve_coding_project_root(project_root)
+            root = _resolve_coding_project_root(project_root).resolve()
             refs = UNIVERSAL_CODE_GRAPH.get_symbol_references(query, project_root=str(root))
             return {"ok": True, "data": SecretProtector.redact_data(refs)}
         elif canonical == "get_repository_map":
             entries = _list_coding_directory(".", scope, project_root)
-            root = _resolve_coding_project_root(project_root)
+            root = _resolve_coding_project_root(project_root).resolve()
             architecture = detect_project_architecture(str(root), scope=scope)
             return {
                 "ok": True,
@@ -7381,9 +8640,34 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                     },
                 }
 
+            from coding_websocket import (
+                discover_allowlisted_toolchains,
+                check_requested_toolchain_availability,
+            )
+            _disc_tc = discover_allowlisted_toolchains()
+            _tc_ps_path = str(_disc_tc.get("pathString") or "").replace("'", "''")
+            _tc_path_prefix = f"$env:Path = '{_tc_ps_path};' + $env:Path; " if _tc_ps_path else ""
             is_synthetic_test = bool(args.get("isSyntheticTest") or payload.get("isSyntheticTest"))
             executed_results = []
             for cmd in commands_list:
+                _tc_chk = check_requested_toolchain_availability(cmd, _disc_tc)
+                if not _tc_chk.get("available"):
+                    return {
+                        "ok": False,
+                        "data": {
+                            "executed": False,
+                            "code": "TOOLCHAIN_NOT_FOUND",
+                            "binary": _tc_chk.get("binary"),
+                            "expectedExecutables": _tc_chk.get("expectedExecutables"),
+                            "resolvedToolchains": _tc_chk.get("resolvedToolchains"),
+                            "searchedDirsCount": _tc_chk.get("searchedDirsCount"),
+                            "hostFallback": "ZERO",
+                        },
+                        "error": {
+                            "code": "TOOLCHAIN_NOT_FOUND",
+                            "message": _tc_chk.get("message") or "Requested toolchain binary not found.",
+                        },
+                    }
                 is_server = bool(re.search(r"\b(?:npm\s+start|npm\s+run\s+dev|npm\s+run\s+start|node\s+server|node\s+app|vite|serve)\b", cmd, re.I))
                 effective_kind = "PERSISTENT_SERVICE" if is_server else "TRANSIENT_TASK"
                 req_cwd = str(args.get("cwd") or args.get("virtualCwd") or payload.get("cwd") or payload.get("virtualCwd") or "").strip()
@@ -7404,17 +8688,30 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                         timeout_ms=120000,
                     )
                 else:
-                    shell_cmd = cmd
-                    if not re.match(r"^(?:powershell(?:\.exe)?|cmd(?:\.exe)?)\s", cmd, re.I):
-                        escaped_dir = effective_dir.replace("'", "''")
-                        escaped_cmd = cmd.replace('"', '`"')
-                        cd_prefix = (
-                            f"[System.IO.Directory]::SetCurrentDirectory('{escaped_dir}'); "
-                            f"New-PSDrive -Name AGYWS -PSProvider FileSystem -Root '{escaped_dir}' -ErrorAction SilentlyContinue | Out-Null; "
-                            f"Set-Location AGYWS:\\; "
-                            if effective_dir else ""
+                    _tc_dirs = list(_disc_tc.get("resolvedDirs") or [])
+                    direct_bin_cmd = None
+                    if (
+                        os.path.normcase(effective_dir) == os.path.normcase(root_str)
+                        and not re.search(r"[|&;><\r\n$`%]", cmd or "")
+                    ):
+                        _cmd_stripped = (cmd or "").strip()
+                        _first_sp = _cmd_stripped.find(" ")
+                        _bin_tok = (_cmd_stripped[:_first_sp] if _first_sp > 0 else _cmd_stripped).strip().strip('"').strip("'")
+                        _bin_rest = (_cmd_stripped[_first_sp + 1:].strip() if _first_sp > 0 else "")
+                        _bin_low = _bin_tok.lower()
+                        _bin_key = _bin_low if _bin_low.endswith(".exe") else f"{_bin_low}.exe"
+                        _resolved_exe = ((_disc_tc.get("binaries") or {}).get(_bin_key) or "").strip()
+                        if _resolved_exe and _resolved_exe.lower().endswith(".exe") and os.path.isfile(_resolved_exe):
+                            direct_bin_cmd = f'"{_resolved_exe}" {_bin_rest}'.strip() if _bin_rest else f'"{_resolved_exe}"'
+
+                    shell_cmd = direct_bin_cmd or cmd
+                    if not direct_bin_cmd and not re.match(r"^(?:powershell(?:\.exe)?|cmd(?:\.exe)?)\s", cmd, re.I):
+                        shell_cmd = _build_encoded_powershell_command(
+                            cmd,
+                            working_dir=effective_dir,
+                            path_prefix=_tc_path_prefix,
+                            input_format_none=not (bool(args.get("createStdinPipe") or payload.get("createStdinPipe")) or effective_kind == "PERSISTENT_SERVICE"),
                         )
-                        shell_cmd = f'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "{cd_prefix}{escaped_cmd}"'
                     cmd_payload = {
                         "command": shell_cmd,
                         "workspaceRoot": root_str,
@@ -7427,6 +8724,10 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                         "executionKind": effective_kind,
                         "timeoutMs": 15000 if is_server else 120000,
                         "isSyntheticTest": is_synthetic_test,
+                        "allowLoopbackDb": bool(re.search(r"(?:migrate/|\b(?:prisma|alembic|knex|typeorm|yii)\b)", cmd, re.I)),
+                        "reuseSessionSandbox": not is_synthetic_test,
+                        "toolchainPathDirs": _tc_dirs,
+                        "directBinary": bool(direct_bin_cmd),
                     }
                     res = execute_isolated_command_sync(cmd_payload)
                 has_exit_code = res.get("actualExitCode") is not None or res.get("exitCode") is not None
@@ -7446,7 +8747,8 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                         },
                     }
 
-                res_stdout = res.get("stdout", "")
+                res_stdout = _strip_powershell_clixml(res.get("stdout", ""))
+                res_stderr = _strip_powershell_clixml(res.get("stderr", ""))
                 if is_server:
                     if not res_stdout:
                         time.sleep(0.4)
@@ -7462,7 +8764,7 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                     "ok": res.get("ok"),
                     "exitCode": res.get("exitCode"),
                     "stdout": res_stdout,
-                    "stderr": res.get("stderr"),
+                    "stderr": res_stderr,
                     "pid": res.get("workerPid"),
                     "workerPid": res.get("workerPid"),
                     "workerId": worker_id,
@@ -7586,13 +8888,15 @@ def _run_post_edit_syntax_check(root: Path, rel_path: str) -> Optional[Dict[str,
     if sys.platform != "win32":
         return None
     root_str = str(root)
-    escaped_dir = root_str.replace("'", "''")
-    escaped_cmd = cmd.replace('"', '`"')
-    shell_cmd = (
-        f'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "'
-        f"[System.IO.Directory]::SetCurrentDirectory('{escaped_dir}'); "
-        f"New-PSDrive -Name AGYWS -PSProvider FileSystem -Root '{escaped_dir}' -ErrorAction SilentlyContinue | Out-Null; "
-        f"Set-Location AGYWS:\\; {escaped_cmd}\""
+    from coding_websocket import discover_allowlisted_toolchains
+    _disc_tc_v = discover_allowlisted_toolchains()
+    _tc_ps_path_v = str(_disc_tc_v.get("pathString") or "").replace("'", "''")
+    _tc_path_prefix_v = f"$env:Path = '{_tc_ps_path_v};' + $env:Path; " if _tc_ps_path_v else ""
+    shell_cmd = _build_encoded_powershell_command(
+        cmd,
+        working_dir=root_str,
+        path_prefix=_tc_path_prefix_v,
+        input_format_none=False,
     )
     res = execute_isolated_command_sync({
         "command": shell_cmd,
@@ -8867,6 +10171,143 @@ async def coding_next_edit_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
         "source": "none",
         "filePath": file_path,
         "hasEdit": False,
+    }
+
+
+@app.post("/api/coding/rename-symbol")
+def coding_rename_symbol_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
+    preview = coding_rename_preview_endpoint(payload)
+    return {
+        **preview,
+        "staged": bool(preview.get("changed")),
+        "requiresApproval": True,
+        "note": "Multi-file symbol rename is staged for explicit user approval.",
+    }
+
+
+@app.get("/api/coding/diagnostics")
+def get_coding_diagnostics_endpoint(request: Request, projectRoot: str = "", filePath: str = "") -> Dict[str, Any]:
+    require_loopback(request)
+    from coding_intelligence import WORKSPACE_DIAGNOSTICS_CACHE, StructuredDiagnosticsParser
+
+    root_str = str(projectRoot or "").strip()
+    rel = str(filePath or "").strip().replace("\\", "/").lstrip("./")
+    if not root_str or not Path(root_str).is_dir():
+        return {"ok": True, "problems": [], "source": "none"}
+
+    cached = WORKSPACE_DIAGNOSTICS_CACHE.get_file_diagnostics(root_str, rel) if rel else None
+    if isinstance(cached, list) and len(cached) > 0:
+        return {
+            "ok": True,
+            "problems": [
+                {
+                    "line": int(d.get("line") or 1),
+                    "column": int(d.get("column") or 1),
+                    "severity": "warning" if str(d.get("severity") or "").lower() == "warning" else "error",
+                    "code": str(d.get("code") or ""),
+                    "message": str(d.get("message") or ""),
+                }
+                for d in cached[:25]
+            ],
+            "source": "cache",
+        }
+
+    # Fast single-file syntax check fallback for Python/PHP when cache is empty
+    if rel:
+        try:
+            root_p = Path(root_str).resolve()
+            target_p = (root_p / rel).resolve()
+            target_p.relative_to(root_p)
+            if target_p.is_file():
+                ext = target_p.suffix.lower()
+                if ext == ".py":
+                    proc = subprocess.run(
+                        [sys.executable, "-m", "py_compile", str(target_p)],
+                        capture_output=True, text=True, timeout=4, check=False,
+                    )
+                    if proc.returncode != 0:
+                        parsed = StructuredDiagnosticsParser.parse(proc.stderr or proc.stdout or "", tool="py_compile", project_root=root_str)
+                        WORKSPACE_DIAGNOSTICS_CACHE.set_file_diagnostics(root_str, rel, parsed, tool="py_compile")
+                        return {"ok": True, "problems": parsed[:20], "source": "py_compile"}
+                elif ext == ".php" and shutil.which("php"):
+                    proc = subprocess.run(
+                        ["php", "-l", str(target_p)],
+                        capture_output=True, text=True, timeout=4, check=False,
+                    )
+                    if proc.returncode != 0:
+                        parsed = StructuredDiagnosticsParser.parse((proc.stdout or "") + "\n" + (proc.stderr or ""), tool="php", project_root=root_str)
+                        WORKSPACE_DIAGNOSTICS_CACHE.set_file_diagnostics(root_str, rel, parsed, tool="php")
+                        return {"ok": True, "problems": parsed[:20], "source": "php"}
+        except Exception:
+            pass
+    return {"ok": True, "problems": [], "source": "clean"}
+
+
+@app.get("/api/coding/symbol-hover")
+def get_coding_symbol_hover_endpoint(
+    request: Request,
+    projectRoot: str = "",
+    filePath: str = "",
+    line: int = 1,
+    column: int = 1,
+    symbol: str = "",
+) -> Dict[str, Any]:
+    require_loopback(request)
+    from coding_intelligence import UNIVERSAL_INDEX
+    from symbol_index import search_symbols
+
+    root_str = str(projectRoot or "").strip()
+    rel = str(filePath or "").strip().replace("\\", "/").lstrip("./")
+    sym_name = str(symbol or "").strip()
+    if not root_str or not Path(root_str).is_dir():
+        return {"ok": True, "found": False}
+
+    if not sym_name and rel:
+        try:
+            root_p = Path(root_str).resolve()
+            target_p = (root_p / rel).resolve()
+            target_p.relative_to(root_p)
+            if target_p.is_file():
+                lines_txt = target_p.read_text(encoding="utf-8", errors="replace").splitlines()
+                if 1 <= line <= len(lines_txt):
+                    row = lines_txt[line - 1]
+                    idx = max(0, min(len(row), column - 1))
+                    l_idx = idx
+                    r_idx = idx
+                    while l_idx > 0 and (row[l_idx - 1].isalnum() or row[l_idx - 1] in "_$"):
+                        l_idx -= 1
+                    while r_idx < len(row) and (row[r_idx].isalnum() or row[r_idx] in "_$"):
+                        r_idx += 1
+                    sym_name = row[l_idx:r_idx].strip()
+        except Exception:
+            sym_name = ""
+
+    if not sym_name or len(sym_name) < 2:
+        return {"ok": True, "found": False}
+
+    matches = search_symbols(root_str, sym_name, limit=8)
+    exact = next((m for m in matches if str(m.get("name") or "") == sym_name), matches[0] if matches else None)
+    refs = []
+    try:
+        refs = UNIVERSAL_CODE_GRAPH.get_symbol_references(sym_name, project_root=root_str) or []
+    except Exception:
+        refs = []
+
+    if not exact and not refs:
+        return {"ok": True, "found": False, "symbol": sym_name}
+
+    sig = str((exact or {}).get("signature") or (exact or {}).get("name") or sym_name)
+    kind = str((exact or {}).get("kind") or "symbol")
+    loc = f"{(exact or {}).get('file', rel)}:{(exact or {}).get('line', line)}" if exact else ""
+    doc = f"Defined at {loc} · {len(refs)} reference(s)" if loc else f"{len(refs)} reference(s)"
+    return {
+        "ok": True,
+        "found": True,
+        "symbol": sym_name,
+        "kind": kind,
+        "signature": sig,
+        "documentation": doc,
+        "referenceCount": len(refs),
     }
 
 

@@ -169,6 +169,10 @@
         "filter": [
           "**/*"
         ]
+      },
+      {
+        "from": "native/windows-supervisor/AiHelpAgentSupervisor.exe",
+        "to": "native/windows-supervisor/AiHelpAgentSupervisor.exe"
       }
     ],
     "mac": {

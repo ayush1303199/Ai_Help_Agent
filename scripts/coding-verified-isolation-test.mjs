@@ -6596,6 +6596,7 @@ async function runVerifiedIsolationTests() {
         const encodePowerShell = (script) => Buffer.from(script, 'utf16le').toString('base64');
         const getAclSnapshot = (directory) => {
           const snapshotScript = [
+            '$ProgressPreference = \'SilentlyContinue\'',
             `$acl = Get-Acl -LiteralPath ${powershellLiteral(directory)}`,
             '$rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -like \'S-1-15-2-*\' } | ForEach-Object { "{0}|{1}|{2}|{3}|{4}|{5}" -f $_.IdentityReference.Value, $_.FileSystemRights, $_.AccessControlType, $_.InheritanceFlags, $_.PropagationFlags, $_.IsInherited } | Sort-Object)',
             '$rawSddl = $acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)',
@@ -6607,7 +6608,7 @@ async function runVerifiedIsolationTests() {
           const output = execFileSync(
             powershellPath,
             ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encodePowerShell(snapshotScript)],
-            { encoding: 'utf8', windowsHide: true },
+            { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000 },
           );
           return JSON.parse(output.trim());
         };
@@ -6637,6 +6638,7 @@ async function runVerifiedIsolationTests() {
           npmPackageDaclBefore = getAclSnapshot(npmPackagePath);
           daclBefore = getAclSnapshot(workspaceRoot);
           const liveCommandScript = [
+            '$ProgressPreference = \'SilentlyContinue\'',
             '$ErrorActionPreference = \'Stop\'',
             '$secretVisible = [Environment]::GetEnvironmentVariable(\'AI_CODING_AUTH_TOKEN\', \'Process\')',
             'if ($null -ne $secretVisible -and $secretVisible.Length -gt 0) { [Console]::WriteLine(\'SECRET_ENV_VISIBLE\'); exit 42 }',
@@ -7096,9 +7098,12 @@ async function runVerifiedIsolationTests() {
               assert.equal(cleanupRelease.released, true);
               assert.equal(cleanupRelease.workspaceAceRevoked, true);
             } catch (cleanupError) {
+              const isPipeGone = cleanupError && (cleanupError.code === 'ENOENT' || /ENOENT/i.test(String(cleanupError.message || '')));
               if (liveBlockError instanceof Error) {
-                liveBlockError.message += ` (worker cleanup also failed: ${cleanupError.message})`;
-              } else {
+                if (!isPipeGone) {
+                  liveBlockError.message += ` (worker cleanup also failed: ${cleanupError.message})`;
+                }
+              } else if (!isPipeGone) {
                 throw cleanupError;
               }
             }

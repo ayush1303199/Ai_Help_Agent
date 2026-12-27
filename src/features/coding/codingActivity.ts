@@ -32,6 +32,9 @@ export interface CodingActivityResult {
   count?: number;
   matchCount?: number;
   fileCount?: number;
+  isRegex?: boolean;
+  caseSensitive?: boolean;
+  includes?: string[];
   matchPreviews?: CodingSearchMatchPreview[];
   rowCount?: number;
   lineCount?: number;
@@ -267,6 +270,10 @@ export function parseCodingActivityEvent(value: unknown): CodingActivityEvent | 
     const fileCount = nonnegativeInteger(rawResult.fileCount);
     if (matchCount !== undefined) result.matchCount = matchCount;
     if (fileCount !== undefined) result.fileCount = fileCount;
+    if (rawResult.isRegex === true) result.isRegex = true;
+    if (rawResult.caseSensitive === true) result.caseSensitive = true;
+    const includesList = boundedStringArray(rawResult.includes, 4, 48);
+    if (includesList && includesList.length > 0) result.includes = includesList;
     if (Array.isArray(rawResult.matchPreviews)) {
       const previews: CodingSearchMatchPreview[] = [];
       for (const entry of rawResult.matchPreviews) {

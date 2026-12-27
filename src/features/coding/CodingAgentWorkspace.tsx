@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Copy, Folder, FolderPlus, Globe, GripVertical, ListFilter, Loader2, MoreVertical, Paperclip, Pencil, Plus, Search, ShieldCheck, Terminal, ThumbsDown, ThumbsUp, Trash2, Undo2, X } from 'lucide-react';
 import { runtimeConfig } from '../../config/runtimeConfig';
 import {
@@ -20,6 +20,8 @@ import {
 import { codingFetch, type AgentTerminalEntry, type BrowserApprovalDecision, type BrowserApprovalRequestEvent, type BrowserSubagentFrameEvent, type BrowserSubagentStatusEvent, type ChecklistStepItem, type CodingActivity, type CodingActivityMessage, type CodingProviderRecovery, type TeamworkIntegrityMode, type WaitStatusEvent } from './codingTransport';
 import type { DeveloperDiffFile } from './codingDiff';
 import { TeamworkProgressPanel, type TeamworkRunUiState } from './TeamworkProgressPanel';
+import { SwarmBoardPanel } from './SwarmBoardPanel';
+import type { ClarificationCardsEventPayload, SwarmBoardEventPayload } from './codingTransport';
 import { InlineProposalActionCard } from './InlineProposalActionCard';
 import type { CodingExecutionSettings } from './codingExecutionSettings';
 import { evictProjectFileTreeCache, ProjectFileTreeExplorer, prewarmWorkspaceFileTrees } from './ProjectFileTreeExplorer';
@@ -138,7 +140,7 @@ function codingActivityLabel(item: CodingActivity): string {
       if (item.action.tool === 'DATABASE_HEALTH_CHECK') return 'Verifying database connection';
       if (item.action.tool === 'DATABASE_LIST_TABLES') return 'Listing database tables';
       if (item.action.tool === 'DATABASE_DESCRIBE_TABLE') return 'Inspecting database schema';
-      if (item.action.tool === 'DATABASE_QUERY' || item.action.tool === 'execute_sql') return 'Executing database query';
+      if (item.action.tool === 'DATABASE_QUERY' || item.action.tool === 'execute_sql') return 'SQL Query (Read-Only)';
       return 'Inspecting database';
     default:
       if (item.action.tool === 'proposal_apply') return 'Applying approved patch';
@@ -161,7 +163,14 @@ function codingActivityStatus(item: Extract<CodingActivity, { event: 'activity_e
     case 'PASSED': return { icon: '✓', label: 'Passed', className: 'text-emerald-400' };
     case 'FAILED': return { icon: '✕', label: 'Failed', className: 'text-rose-300' };
     case 'UNVERIFIED': return { icon: '⚠', label: 'Unverified', className: 'text-amber-300' };
-    case 'SKIPPED': return { icon: '⊘', label: 'Skipped', className: 'text-slate-400' };
+    case 'SKIPPED': {
+      const isPreflight = Boolean((item.result as { preflightBlocked?: boolean } | undefined)?.preflightBlocked);
+      return {
+        icon: '⊘',
+        label: isPreflight ? 'Paused · Inspecting first' : 'Skipped',
+        className: isPreflight ? 'text-amber-300' : 'text-slate-400',
+      };
+    }
     case 'CANCELLED': return { icon: '○', label: 'Cancelled', className: 'text-slate-400' };
     case 'BLOCKED': return { icon: '⊘', label: 'Blocked · not executed', className: 'text-amber-300' };
     case 'UNCERTAIN': return { icon: '⚠', label: 'Uncertain · not established', className: 'text-amber-300' };
@@ -229,6 +238,45 @@ function formatWorkedDuration(ms: number): string {
 }
 
 const COMMAND_ANSI_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, 'g');
+const CLI_TOKEN_RE = /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\|\||&&|[|;]|(?:^|\s)--?[A-Za-z0-9_-]+(?:=[^\s"']+)?|\b\d+\b)/g;
+
+function renderHighlightedCliCommand(command: string) {
+  const parts: Array<{ text: string; cls: string }> = [];
+  let lastIndex = 0;
+  CLI_TOKEN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = CLI_TOKEN_RE.exec(command)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push({ text: command.slice(lastIndex, match.index), cls: 'text-amber-200' });
+    }
+    const raw = match[0];
+    const leadWs = raw.match(/^\s+/)?.[0] || '';
+    const tok = leadWs ? raw.slice(leadWs.length) : raw;
+    if (leadWs) {
+      parts.push({ text: leadWs, cls: 'text-amber-200' });
+    }
+    let cls = 'text-amber-200';
+    if ((tok.startsWith('"') && tok.endsWith('"')) || (tok.startsWith("'") && tok.endsWith("'"))) {
+      cls = 'text-emerald-400';
+    } else if (tok === '|' || tok === '&&' || tok === '||' || tok === ';') {
+      cls = 'text-slate-400';
+    } else if (tok.startsWith('-')) {
+      cls = 'text-sky-300';
+    } else if (/^\d+$/.test(tok)) {
+      cls = 'text-violet-400';
+    }
+    parts.push({ text: tok, cls });
+    lastIndex = match.index + raw.length;
+  }
+  if (lastIndex < command.length) {
+    parts.push({ text: command.slice(lastIndex), cls: 'text-amber-200' });
+  }
+  return parts.map((p, idx) => (
+    <span key={`${idx}:${p.cls}`} className={p.cls}>
+      {p.text}
+    </span>
+  ));
+}
 
 function InlineCommandPanelCard({
   item,
@@ -243,13 +291,16 @@ function InlineCommandPanelCard({
   terminalEntry?: AgentTerminalEntry;
   onOpenInTerminal?: () => void;
 }) {
+  const [cardCollapsed, setCardCollapsed] = useState(false);
   const [expandedOutput, setExpandedOutput] = useState(false);
   const [copiedOutput, setCopiedOutput] = useState(false);
   const outputRef = useRef<HTMLPreElement | null>(null);
   const result = item.result;
-  const isRunning = item.status === 'STARTED' || item.status === 'PROGRESS' || terminalEntry?.status === 'running';
+  const isSkipped = item.status === 'SKIPPED' || result?.executionStatus === 'SKIPPED';
+  const hasTerminalStatus = item.status === 'FAILED' || item.status === 'PASSED' || item.status === 'UNVERIFIED' || item.status === 'CANCELLED';
+  const isRunning = !isSkipped && !hasTerminalStatus && (item.status === 'STARTED' || item.status === 'PROGRESS' || terminalEntry?.status === 'running');
   const exitCode = result?.exitCode ?? terminalEntry?.exitCode;
-  const isFailed = item.status === 'FAILED' || terminalEntry?.status === 'failed' || (typeof exitCode === 'number' && exitCode !== 0);
+  const isFailed = !isSkipped && (item.status === 'FAILED' || terminalEntry?.status === 'failed' || (typeof exitCode === 'number' && exitCode !== 0));
   const isPassed = !isRunning && !isFailed && (
     item.status === 'PASSED'
     || terminalEntry?.status === 'passed'
@@ -259,6 +310,11 @@ function InlineCommandPanelCard({
   );
   const commandText = displayCommand || terminalEntry?.commands.join(' && ') || 'workspace command';
   const shortAction = commandText.length > 48 ? `${commandText.slice(0, 45)}...` : commandText;
+  const actionMeta = item.action as { summary?: string; description?: string; title?: string };
+  const rawSummary = (actionMeta.summary || actionMeta.description || actionMeta.title || '').trim();
+  const headerLabelText = rawSummary && !/^(?:execute_workspace_commands|run_verification|workspace commands?)$/i.test(rawSummary)
+    ? (rawSummary.length > 56 ? `${rawSummary.slice(0, 53)}...` : rawSummary)
+    : shortAction;
   const rawCombinedOutput = [
     terminalEntry?.stdout || result?.outputPreview || result?.stdout || '',
     terminalEntry?.stderr || result?.stderr || '',
@@ -295,15 +351,27 @@ function InlineCommandPanelCard({
             : 'border-slate-800/90 bg-slate-950/85'
       }`}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-900/70 px-2.5 py-1.5">
+      <div className={`flex flex-wrap items-center justify-between gap-2 bg-slate-900/70 px-2.5 py-1.5 ${cardCollapsed ? '' : 'border-b border-slate-800/80'}`}>
         <div className="flex min-w-0 items-center gap-1.5">
-          <span className={`font-medium ${isRunning ? 'coding-live-shimmer text-sky-300' : 'text-slate-200'}`}>
-            {isRunning ? `Running ${shortAction}` : `Ran ${shortAction}`}
+          <button
+            type="button"
+            aria-expanded={!cardCollapsed}
+            aria-label={cardCollapsed ? 'Expand command details' : 'Collapse command details'}
+            onClick={(e) => {
+              e.stopPropagation();
+              setCardCollapsed((prev) => !prev);
+            }}
+            className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-slate-400 hover:bg-slate-800 hover:text-slate-200 cursor-pointer"
+          >
+            {cardCollapsed ? <ChevronRight className="h-3 w-3" aria-hidden="true" /> : <ChevronDown className="h-3 w-3" aria-hidden="true" />}
+          </button>
+          <span className={`truncate font-medium ${isRunning ? 'coding-live-shimmer text-sky-300' : isSkipped ? 'text-amber-300' : 'text-slate-200'}`}>
+            {isRunning ? `Running ${headerLabelText}` : isSkipped ? `Skipped ${headerLabelText}` : `Ran ${headerLabelText}`}
           </span>
           <span
             title="APPCONTAINER_JOB_CONTAINED · hostFallback: ZERO"
             aria-label="APPCONTAINER_JOB_CONTAINED · hostFallback: ZERO"
-            className="inline-flex items-center text-emerald-400/90"
+            className="inline-flex shrink-0 items-center text-emerald-400/90"
           >
             <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
           </span>
@@ -348,10 +416,11 @@ function InlineCommandPanelCard({
         </div>
       </div>
 
+      {!cardCollapsed && (
       <div className="group/cmdbox relative px-2.5 py-2 font-mono text-[10.5px]">
         <div className="flex items-baseline gap-1.5 break-all">
           <span className="shrink-0 text-slate-500">..\{projectName} $</span>
-          <span className="text-amber-200">{commandText}</span>
+          <span>{renderHighlightedCliCommand(commandText)}</span>
         </div>
 
         {cleanOutput ? (
@@ -391,6 +460,12 @@ function InlineCommandPanelCard({
               </button>
             )}
           </div>
+        ) : isSkipped ? (
+          <p data-testid="timeline-skipped-search-note" className="mt-1.5 inline-flex items-center gap-1.5 text-[10px] text-amber-300/90">
+            <span className="rounded border border-amber-500/35 bg-amber-950/40 px-1.5 py-0.5 font-mono text-[9px] font-semibold">
+              Skipped · use search_code
+            </span>
+          </p>
         ) : !isRunning && !isFailed ? (
           <p data-testid="timeline-empty-stdout-note" className="mt-1.5 text-[10px] text-slate-500">
             Started in isolated supervisor · no stdout captured
@@ -401,6 +476,7 @@ function InlineCommandPanelCard({
           <p className="mt-1.5 font-sans text-[10px] text-rose-300">{item.error.message}</p>
         )}
       </div>
+      )}
 
       {detectedUrls.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 border-t border-slate-800/70 bg-slate-900/40 px-2.5 py-1.5 text-[10px]">
@@ -458,7 +534,7 @@ function CodingActivityEntry({
   const result = item.result;
   const isReadFileTool = ['read_file', 'repo_browser.read_file', 'repo_browser.open_file', 'open_file'].includes(item.action.tool);
   const isListTool = ['list_directory', 'repo_browser.list_directory'].includes(item.action.tool);
-  const isSearchTool = ['search_code', 'repo_browser.search_code', 'grep_search', 'search_symbols', 'repo_browser.search_symbols'].includes(item.action.tool);
+  const isSearchTool = ['search_code', 'repo_browser.search_code', 'grep_search', 'search_symbols', 'repo_browser.search_symbols', 'find_files', 'find_by_name'].includes(item.action.tool);
   const startLine = item.action.startLine ?? result?.startLine ?? (isReadFileTool && result?.lineCount ? 1 : undefined);
   const endLine = item.action.endLine ?? result?.endLine ?? (isReadFileTool && result?.lineCount ? result.lineCount : undefined);
   const lineTag = startLine && endLine ? `#L${startLine}-${endLine}` : startLine ? `#L${startLine}` : '';
@@ -576,6 +652,21 @@ function CodingActivityEntry({
           {listCount !== undefined && !isRunning && (
             <span className="text-[10px] text-slate-500">
               ({listCount} {listCount === 1 ? 'item' : 'items'})
+            </span>
+          )}
+          {isSearchTool && result?.isRegex && (
+            <span className="rounded border border-violet-500/30 bg-violet-950/40 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-violet-300">
+              REGEX
+            </span>
+          )}
+          {isSearchTool && result?.caseSensitive && (
+            <span className="rounded border border-amber-500/30 bg-amber-950/40 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-amber-300" title="Case sensitive">
+              Aa
+            </span>
+          )}
+          {isSearchTool && result?.includes && result.includes.length > 0 && (
+            <span className="rounded border border-cyan-500/30 bg-cyan-950/40 px-1.5 py-0.5 font-mono text-[9px] text-cyan-200">
+              {result.includes.join(', ')}
             </span>
           )}
           {isSearchTool && !isRunning && typeof matchCount === 'number' && (
@@ -915,16 +1006,33 @@ function CodingActivityTimeline({
   }, [isTurnActive]);
 
   const narrationItems = activity.filter(isCodingNarration).filter((item) => !isBoilerplateNarration(item));
-  const toolItems = activity.filter((item, idx, arr) => {
+  const seenCommandKeys = new Set<string>();
+  const toolItems = [...activity].reverse().filter((item, idx, revArr) => {
     if (!('event' in item)) return false;
     if (item.status === 'SKIPPED') {
-      const hasEarlierMatch = arr.slice(0, idx).some(
-        (prev) => 'event' in prev && prev.action.tool === item.action.tool && prev.action.target === item.action.target,
+      const hasOtherMatch = revArr.some(
+        (other, oIdx) => oIdx !== idx && 'event' in other && other.action.tool === item.action.tool && other.action.target === item.action.target,
       );
-      if (hasEarlierMatch) return false;
+      if (hasOtherMatch) return false;
+    }
+    if (['execute_workspace_commands', 'run_verification', 'terminal.run_command'].includes(item.action.tool)) {
+      const actionCmds = (item.action as { commands?: unknown }).commands;
+      const rawCmd = (
+        item.action.command
+        || item.result?.command
+        || (Array.isArray(actionCmds) && actionCmds.length > 0 ? actionCmds.map(String).join(' && ') : '')
+        || (item.action.target && item.action.target !== 'workspace commands' ? item.action.target : '')
+      ).trim();
+      const isPendingCmd = item.status === 'STARTED' || item.status === 'PROGRESS';
+      if (isPendingCmd && (isWaitingForApproval || !rawCmd)) {
+        return false;
+      }
+      const cmdKey = `${item.executionId}:${item.action.tool}:${rawCmd}`;
+      if (seenCommandKeys.has(cmdKey)) return false;
+      seenCommandKeys.add(cmdKey);
     }
     return true;
-  });
+  }).reverse();
 
   const browserSubStepsCount = toolItems.reduce((acc, item) => {
     const subs = 'event' in item ? item.result?.subSteps : undefined;
@@ -952,7 +1060,7 @@ function CodingActivityTimeline({
           ? `Reading ${latestTool.action.target || 'file'}`
           : latestTool.action.tool === 'list_directory'
             ? `Listing ${latestTool.action.target === '.' || !latestTool.action.target ? 'workspace' : latestTool.action.target}`
-            : ['search_code', 'repo_browser.search_code', 'grep_search', 'search_symbols', 'repo_browser.search_symbols'].includes(latestTool.action.tool)
+            : ['search_code', 'repo_browser.search_code', 'grep_search', 'search_symbols', 'repo_browser.search_symbols', 'find_files', 'find_by_name'].includes(latestTool.action.tool)
               ? `Searching "${String(latestTool.action.target || '').replace(/^"+|"+$/g, '')}"`
               : latestTool.action.tool === 'execute_workspace_commands'
                 ? `Running ${latestTool.action.command || latestTool.action.target || 'command'}`
@@ -984,15 +1092,19 @@ function CodingActivityTimeline({
             userToggledRef.current = true;
             setIsExpanded((prev) => !prev);
           }}
-          className="inline-flex cursor-pointer select-none items-center gap-2 rounded py-1 text-xs font-medium text-slate-400 transition-colors hover:text-slate-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-slate-500/40"
+          className="inline-flex max-w-full min-w-0 cursor-pointer select-none items-center gap-2 rounded py-1 text-xs font-medium text-slate-400 transition-colors hover:text-slate-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-slate-500/40"
         >
           {isRunning && (
-            <span className="relative inline-flex h-4 w-4 shrink-0 items-center justify-center">
-              <span aria-hidden="true" className="grid h-4 w-4 place-items-center rounded-full border border-sky-400/30 bg-sky-400/10 text-[8px] font-bold text-sky-200">AI</span>
-              <span aria-hidden="true" className="agent-thinking-ring" />
-            </span>
+            isWaitingForApproval ? (
+              <span aria-hidden="true" className="inline-block h-2 w-2 shrink-0 rounded-full bg-amber-400" />
+            ) : (
+              <span className="relative inline-flex h-4 w-4 shrink-0 items-center justify-center">
+                <span aria-hidden="true" className="grid h-4 w-4 place-items-center rounded-full border border-sky-400/30 bg-sky-400/10 text-[8px] font-bold text-sky-200">AI</span>
+                <span aria-hidden="true" className="agent-thinking-ring" />
+              </span>
+            )
           )}
-          <span className={isRunning ? 'coding-live-shimmer text-slate-200' : ''}>{liveHeaderLabel}</span>
+          <span className={`min-w-0 truncate ${isRunning ? 'coding-live-shimmer text-slate-200' : ''}`}>{liveHeaderLabel}</span>
           {totalItems > 0 && (
             <>
               <span className={`text-[11px] text-slate-500 transition-transform duration-200 ${isExpanded ? 'rotate-90' : ''}`} aria-hidden="true">&gt;</span>
@@ -1161,8 +1273,13 @@ interface CodingAgentWorkspaceProps {
     prompt: string;
     targets: Array<{ path: string; classification: string }>;
   } | null;
+  clarificationCards?: ClarificationCardsEventPayload | null;
+  onSubmitClarificationCards?: (answerText: string) => void;
+  onDismissClarificationCards?: () => void;
   onChooseWorkspaceResolution: (resolution: WorkspaceResolution) => void;
   teamworkState?: TeamworkRunUiState | null;
+  swarmBoardState?: SwarmBoardEventPayload | null;
+  onDismissSwarmBoard?: () => void;
   onApproveTeamwork?: (runId: string, integrityMode: TeamworkIntegrityMode) => void;
   onCancelTeamwork?: (runId: string) => void;
   onDismissTeamwork?: () => void;
@@ -1176,6 +1293,15 @@ interface CodingAgentWorkspaceProps {
     permissionRequest?: Record<string, unknown> | null;
   } | null;
   onRespondPermissionPrompt?: (choice: 'allow_once' | 'allow_conversation' | 'allow_workspace' | 'save_rule' | 'deny') => void;
+  blockedExternalPathPrompt?: {
+    path: string;
+    blockedExternalPaths: string[];
+    command: string;
+    loading: boolean;
+    error: string | null;
+  } | null;
+  onAllowExternalReadonlyPathAndRetry?: () => void | Promise<void>;
+  onDismissExternalReadonlyPath?: () => void;
   browserSubagentStatus?: BrowserSubagentStatusEvent | null;
   browserSubagentFrame?: BrowserSubagentFrameEvent | null;
   pendingBrowserApproval?: BrowserApprovalRequestEvent | null;
@@ -1218,7 +1344,10 @@ interface CodingAgentWorkspaceProps {
   onRequestRepair: () => void;
   onCancelRepair: () => void;
   onCancelRequest: () => void;
-  onSendMessage: (attachments?: CodingImageAttachment[]) => void;
+  onSendMessage: (
+    attachments?: CodingImageAttachment[],
+    extraPinned?: Array<{ kind: 'file' | 'symbol' | 'terminal' | 'document'; label: string; path?: string; line?: number; content?: string }>,
+  ) => void;
   onClearMessages: () => void;
   onCompactConversation?: () => void;
   onRestoreCheckpointTurn?: (turnIndex: number) => void;
@@ -1247,6 +1376,8 @@ interface CodingAgentWorkspaceProps {
   onRenameConversation?: (id: string, nextTitle: string) => void;
   isGitRepo?: boolean;
   executionMode?: 'local' | 'worktree';
+  sandboxPermissionPreset?: 'ask_every_time' | 'request_review' | 'auto_readonly';
+  onSetSandboxPermissionPreset?: (preset: 'ask_every_time' | 'request_review' | 'auto_readonly') => void;
   worktreePath?: string;
   worktreeBranch?: string;
   onSetExecutionMode?: (mode: 'local' | 'worktree') => void;
@@ -1266,7 +1397,55 @@ interface CodingAgentWorkspaceProps {
   onClearAgentTerminalEntries?: () => void;
 }
 
-function renderInlineMarkdown(text: string) {
+const WORKSPACE_FILE_REF_RE = /^([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,8})(?::(\d+)|#L(\d+)(?:-L?\d+)?)?$/i;
+
+function parseSafeWorkspaceFileRef(raw: string): { path: string; line?: number } | null {
+  const trimmed = raw.trim().replace(/^['"`]|['"`]$/g, '');
+  if (!trimmed || /^https?:\/\//i.test(trimmed) || /^(?:mailto|file):/i.test(trimmed) || trimmed.includes('..')) {
+    return null;
+  }
+  const m = trimmed.match(WORKSPACE_FILE_REF_RE);
+  if (!m) return null;
+  const filePath = m[1];
+  if (!/\.(?:tsx?|jsx?|py|php|phtml|json|md|css|scss|less|html?|sql|ya?ml|cjs|mjs|sh|ps1|txt|vue|svelte|go|rs|java|rb|cs|cpp|c|h|xml|ini|conf)$/i.test(filePath)) {
+    return null;
+  }
+  const lineStr = m[2] || m[3];
+  const line = lineStr ? Number.parseInt(lineStr, 10) : undefined;
+  return { path: filePath, line: line && Number.isFinite(line) && line > 0 ? line : undefined };
+}
+
+function renderTextWithFileRefs(
+  text: string,
+  keyPrefix: string,
+  onOpenFileAtLine?: (filePath: string, line?: number) => void,
+) {
+  if (!onOpenFileAtLine) return text;
+  const tokenRe = /([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.(?:tsx?|jsx?|py|php|phtml|json|md|css|scss|less|html?|sql|ya?ml|cjs|mjs|sh|ps1|txt|vue|svelte|go|rs|java|rb|cs|cpp|c|h|xml|ini|conf)(?::\d+|#L\d+(?:-L?\d+)?)?)/gi;
+  const segments = text.split(tokenRe);
+  if (segments.length <= 1) return text;
+  return segments.map((seg, idx) => {
+    if (idx % 2 === 1) {
+      const ref = parseSafeWorkspaceFileRef(seg);
+      if (ref) {
+        return (
+          <button
+            key={`${keyPrefix}-f-${idx}`}
+            type="button"
+            onClick={() => onOpenFileAtLine(ref.path, ref.line)}
+            title={`Open ${ref.path}${ref.line ? ` at line ${ref.line}` : ''}`}
+            className="inline cursor-pointer rounded bg-slate-800/70 px-1 py-0.5 font-mono text-sky-300 underline decoration-sky-500/40 underline-offset-2 hover:bg-slate-700/80 hover:text-sky-200"
+          >
+            {seg}
+          </button>
+        );
+      }
+    }
+    return seg;
+  });
+}
+
+function renderInlineMarkdown(text: string, onOpenFileAtLine?: (filePath: string, line?: number) => void) {
   const normalized = text.replace(/\\([`*_#|>])/g, '$1');
   const parts = normalized.split(/(\[[^\]]+\]\(https?:\/\/[^)\s]+\)|\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g);
 
@@ -1279,16 +1458,37 @@ function renderInlineMarkdown(text: string) {
       return <strong key={index}>{part.slice(2, -2)}</strong>;
     }
     if (part.startsWith('`') && part.endsWith('`')) {
-      return <code key={index} className="rounded bg-slate-800 px-1 py-0.5 text-sky-200">{part.slice(1, -1)}</code>;
+      const inner = part.slice(1, -1);
+      const ref = onOpenFileAtLine ? parseSafeWorkspaceFileRef(inner) : null;
+      if (ref && onOpenFileAtLine) {
+        return (
+          <button
+            key={index}
+            type="button"
+            onClick={() => onOpenFileAtLine(ref.path, ref.line)}
+            title={`Open ${ref.path}${ref.line ? ` at line ${ref.line}` : ''}`}
+            className="inline cursor-pointer rounded bg-slate-800 px-1 py-0.5 font-mono text-sky-300 underline decoration-sky-500/40 underline-offset-2 hover:bg-slate-700 hover:text-sky-200"
+          >
+            {inner}
+          </button>
+        );
+      }
+      return <code key={index} className="rounded bg-slate-800 px-1 py-0.5 text-sky-200">{inner}</code>;
     }
     if (part.startsWith('*') && part.endsWith('*')) {
       return <em key={index}>{part.slice(1, -1)}</em>;
     }
-    return part;
+    return renderTextWithFileRefs(part, `t-${index}`, onOpenFileAtLine);
   });
 }
 
-export function CodingMarkdown({ content }: { content: string }) {
+export function CodingMarkdown({
+  content,
+  onOpenFileAtLine,
+}: {
+  content: string;
+  onOpenFileAtLine?: (filePath: string, line?: number) => void;
+}) {
   const normalizedContent = content
     .replace(/\\r\\n|\\n|\\r/g, '\n')
     .replace(/\\([`*_#|>])/g, '$1')
@@ -1326,7 +1526,7 @@ export function CodingMarkdown({ content }: { content: string }) {
     if (heading) {
       const level = heading[1].length;
       const className = level <= 2 ? 'text-base font-semibold text-slate-100' : 'text-sm font-semibold text-slate-200';
-      const children = renderInlineMarkdown(heading[2]);
+      const children = renderInlineMarkdown(heading[2], onOpenFileAtLine);
       blocks.push(level === 1 ? <h1 key={index} className={className}>{children}</h1> : level === 2 ? <h2 key={index} className={className}>{children}</h2> : <h3 key={index} className={className}>{children}</h3>);
       index += 1;
       continue;
@@ -1338,7 +1538,7 @@ export function CodingMarkdown({ content }: { content: string }) {
         items.push(lines[index].replace(/^\s*[-*]\s+/, ''));
         index += 1;
       }
-      blocks.push(<ul key={`ul-${index}`} className="list-disc space-y-1 pl-5">{items.map((item, itemIndex) => <li key={itemIndex}>{renderInlineMarkdown(item)}</li>)}</ul>);
+      blocks.push(<ul key={`ul-${index}`} className="list-disc space-y-1 pl-5">{items.map((item, itemIndex) => <li key={itemIndex}>{renderInlineMarkdown(item, onOpenFileAtLine)}</li>)}</ul>);
       continue;
     }
 
@@ -1348,7 +1548,7 @@ export function CodingMarkdown({ content }: { content: string }) {
         items.push(lines[index].replace(/^\s*\d+\.\s+/, ''));
         index += 1;
       }
-      blocks.push(<ol key={`ol-${index}`} className="list-decimal space-y-1 pl-5">{items.map((item, itemIndex) => <li key={itemIndex}>{renderInlineMarkdown(item)}</li>)}</ol>);
+      blocks.push(<ol key={`ol-${index}`} className="list-decimal space-y-1 pl-5">{items.map((item, itemIndex) => <li key={itemIndex}>{renderInlineMarkdown(item, onOpenFileAtLine)}</li>)}</ol>);
       continue;
     }
 
@@ -1358,7 +1558,7 @@ export function CodingMarkdown({ content }: { content: string }) {
         quote.push(lines[index].replace(/^\s*>\s?/, ''));
         index += 1;
       }
-      blocks.push(<blockquote key={`quote-${index}`} className="border-l-2 border-sky-500/50 pl-3 text-slate-400">{quote.map((item, quoteIndex) => <span key={quoteIndex} className="block">{renderInlineMarkdown(item)}</span>)}</blockquote>);
+      blocks.push(<blockquote key={`quote-${index}`} className="border-l-2 border-sky-500/50 pl-3 text-slate-400">{quote.map((item, quoteIndex) => <span key={quoteIndex} className="block">{renderInlineMarkdown(item, onOpenFileAtLine)}</span>)}</blockquote>);
       continue;
     }
 
@@ -1377,10 +1577,10 @@ export function CodingMarkdown({ content }: { content: string }) {
         <div key={`table-${index}`} className="overflow-x-auto rounded-md border border-slate-700">
           <table className="min-w-full border-collapse text-left text-xs">
             <thead className="bg-slate-800 text-slate-200">
-              <tr>{headers.map((header, cellIndex) => <th key={cellIndex} className="border-b border-slate-700 px-3 py-2 font-semibold">{renderInlineMarkdown(header)}</th>)}</tr>
+              <tr>{headers.map((header, cellIndex) => <th key={cellIndex} className="border-b border-slate-700 px-3 py-2 font-semibold">{renderInlineMarkdown(header, onOpenFileAtLine)}</th>)}</tr>
             </thead>
             <tbody>{rows.map((row, rowIndex) => <tr key={rowIndex} className="odd:bg-slate-950/60 even:bg-slate-900/50">
-              {headers.map((_, cellIndex) => <td key={cellIndex} className="border-t border-slate-800 px-3 py-2 align-top text-slate-300">{renderInlineMarkdown(row[cellIndex] || '')}</td>)}
+              {headers.map((_, cellIndex) => <td key={cellIndex} className="border-t border-slate-800 px-3 py-2 align-top text-slate-300">{renderInlineMarkdown(row[cellIndex] || '', onOpenFileAtLine)}</td>)}
             </tr>)}</tbody>
           </table>
         </div>,
@@ -1400,7 +1600,7 @@ export function CodingMarkdown({ content }: { content: string }) {
       paragraph.push(lines[index]);
       index += 1;
     }
-    blocks.push(<p key={`p-${index}`} className="whitespace-pre-wrap break-words">{renderInlineMarkdown(paragraph.join('\n'))}</p>);
+    blocks.push(<p key={`p-${index}`} className="whitespace-pre-wrap break-words">{renderInlineMarkdown(paragraph.join('\n'), onOpenFileAtLine)}</p>);
   }
 
   return <div className="space-y-2 text-sm leading-relaxed text-slate-100">{blocks}</div>;
@@ -1419,13 +1619,21 @@ export function CodingAgentWorkspace({
   proposal,
   streamingDiffPreview = null,
   clarificationAction,
+  clarificationCards = null,
+  onSubmitClarificationCards,
+  onDismissClarificationCards,
   onChooseWorkspaceResolution,
   teamworkState = null,
+  swarmBoardState = null,
+  onDismissSwarmBoard,
   onApproveTeamwork,
   onCancelTeamwork,
   onDismissTeamwork,
   pendingPermissionPrompt = null,
   onRespondPermissionPrompt,
+  blockedExternalPathPrompt = null,
+  onAllowExternalReadonlyPathAndRetry,
+  onDismissExternalReadonlyPath,
   browserSubagentStatus = null,
   browserSubagentFrame = null,
   pendingBrowserApproval = null,
@@ -1493,6 +1701,8 @@ export function CodingAgentWorkspace({
   executionMode = 'local',
   worktreePath,
   worktreeBranch,
+  sandboxPermissionPreset = 'ask_every_time',
+  onSetSandboxPermissionPreset,
   onSetExecutionMode,
   onRemoveWorktree,
   onMergeWorktree,
@@ -1528,6 +1738,11 @@ export function CodingAgentWorkspace({
   const [showProjectBar, setShowProjectBar] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1024 : true));
   const [inboxOpen, setInboxOpen] = useState(false);
   const [composerAttachments, setComposerAttachments] = useState<CodingImageAttachment[]>([]);
+  const [docAttachments, setDocAttachments] = useState<Array<{ id: string; name: string; content: string; sizeBytes: number }>>([]);
+  const [quickOpenOpen, setQuickOpenOpen] = useState(false);
+  const [quickOpenQuery, setQuickOpenQuery] = useState('');
+  const [quickOpenIndex, setQuickOpenIndex] = useState(0);
+  const quickOpenInputRef = useRef<HTMLInputElement | null>(null);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [previewImageSrc, setPreviewImageSrc] = useState<string | null>(null);
   const imageFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1585,10 +1800,6 @@ export function CodingAgentWorkspace({
     }, 5000);
     return () => window.clearInterval(timer);
   }, [refreshLivePreviewTasks, workspaceLayout.isCollapsed, busy, streaming]);
-  const [terminalSessions, setTerminalSessions] = useState<Array<{ id: string; name: string }>>([
-    { id: 'term-1', name: '1: powershell' },
-  ]);
-  const [activeTerminalId, setActiveTerminalId] = useState<string>('term-1');
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
   useEffect(() => {
@@ -1606,26 +1817,6 @@ export function CodingAgentWorkspace({
       }
     });
   }, [projectRoot]);
-
-  const handleNewTerminal = () => {
-    const nextNum = terminalSessions.length + 1;
-    const newId = `term-${Date.now()}`;
-    setTerminalSessions((prev) => [
-      ...prev,
-      { id: newId, name: `${nextNum}: powershell` },
-    ]);
-    setActiveTerminalId(newId);
-  };
-
-  const handleDeleteTerminal = (idToDelete?: string) => {
-    if (terminalSessions.length <= 1) return;
-    const targetId = idToDelete || activeTerminalId;
-    const remaining = terminalSessions.filter((s) => s.id !== targetId);
-    setTerminalSessions(remaining);
-    if (activeTerminalId === targetId) {
-      setActiveTerminalId(remaining[remaining.length - 1]?.id || 'term-1');
-    }
-  };
 
   const fileViewer = useWorkspaceFileViewer(projectRoot);
   const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -2174,6 +2365,8 @@ export function CodingAgentWorkspace({
     if (!activeSlashMatch) return [];
     const builtInCommands: SlashWorkflowOption[] = [
       { command: '/plan', title: 'Implementation Plan', description: 'Generate a structured Implementation Plan artifact before editing', template: '__ACTION_PLAN__' },
+      { command: '/teamwork', title: 'Teamwork Orchestrator', description: 'Run 2-phase multi-agent /teamwork scoping, approval, and verified execution', template: '__ACTION_TEAMWORK__' },
+      { command: '/swarm', title: 'Parallel Swarm', description: 'Dispatch concurrent worker subagents with a shared message board', template: '__ACTION_SWARM__' },
       { command: '/explain', title: 'Explain code or project', description: 'Summarize how the target file or project works', template: 'Explain how this project or the referenced file works:' },
       { command: '/fix', title: 'Fix bug or issue', description: 'Inspect, repair, and verify a bug', template: 'Inspect and fix the following issue:' },
       { command: '/test', title: 'Run or write tests', description: 'Run project tests or add test coverage', template: 'Run the existing tests and report or fix any failures:' },
@@ -2200,8 +2393,9 @@ export function CodingAgentWorkspace({
       onCompactConversation?.();
       return;
     }
-    if (wf.template === '__ACTION_PLAN__') {
-      onInputChange('/plan ');
+    if (wf.template === '__ACTION_PLAN__' || wf.template === '__ACTION_TEAMWORK__' || wf.template === '__ACTION_SWARM__') {
+      const prefix = wf.template === '__ACTION_TEAMWORK__' ? '/teamwork ' : wf.template === '__ACTION_SWARM__' ? '/swarm ' : '/plan ';
+      onInputChange(prefix);
       window.requestAnimationFrame(() => {
         chatInputRef.current?.focus();
       });
@@ -2424,17 +2618,68 @@ export function CodingAgentWorkspace({
     ]);
   }, []);
 
-  const handleAddImageFiles = useCallback(async (files: File[]) => {
-    const allowedTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
+    const handleAddImageFiles = useCallback(async (files: File[]) => {
+    const allowedImageTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
+    const allowedDocExts = ['.pdf', '.txt', '.md', '.json', '.log'];
     const maxCount = 3;
     const maxBytes = 4 * 1024 * 1024;
+    const maxDocBytes = 5 * 1024 * 1024;
     setAttachmentError(null);
 
-    const imageFiles = files.filter((f) => allowedTypes.has(f.type));
-    if (imageFiles.length === 0) {
-      setAttachmentError('Only PNG, JPEG, or WebP images are supported.');
+    const imageFiles = files.filter((f) => allowedImageTypes.has(f.type));
+    const docFiles = files.filter((f) => {
+      const low = (f.name || '').toLowerCase();
+      return !allowedImageTypes.has(f.type) && allowedDocExts.some((ext) => low.endsWith(ext));
+    });
+    if (imageFiles.length === 0 && docFiles.length === 0) {
+      setAttachmentError('Only PNG/JPEG/WebP images or PDF/TXT/MD/JSON/LOG files are supported.');
       return;
     }
+
+    if (docFiles.length > 0) {
+      const availDocs = maxCount - docAttachments.length;
+      if (availDocs <= 0) {
+        setAttachmentError(`Maximum ${maxCount} documents per message.`);
+      } else {
+        const nextDocs: Array<{ id: string; name: string; content: string; sizeBytes: number }> = [];
+        for (const df of docFiles.slice(0, availDocs)) {
+          try {
+            if (df.size > maxDocBytes) {
+              throw new Error(`${df.name} exceeds 5 MB document limit.`);
+            }
+            let text = '';
+            if (df.name.toLowerCase().endsWith('.pdf') || df.type === 'application/pdf') {
+              const fd = new FormData();
+              fd.append('file', df);
+              const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/extract-pdf`, {
+                method: 'POST',
+                body: fd,
+              });
+              const json = await res.json();
+              if (!res.ok || !json?.text) {
+                throw new Error(json?.detail || `Failed to extract text from ${df.name}`);
+              }
+              text = String(json.text).slice(0, 6000);
+            } else {
+              text = (await df.text()).slice(0, 6000);
+            }
+            nextDocs.push({
+              id: `doc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              name: df.name,
+              content: text,
+              sizeBytes: df.size,
+            });
+          } catch (err) {
+            setAttachmentError(err instanceof Error ? err.message : String(err));
+          }
+        }
+        if (nextDocs.length > 0) {
+          setDocAttachments((prev) => [...prev, ...nextDocs].slice(0, maxCount));
+        }
+      }
+    }
+
+    if (imageFiles.length === 0) return;
     const availableSlots = maxCount - composerAttachments.length;
     if (availableSlots <= 0) {
       setAttachmentError(`Maximum ${maxCount} images per message.`);
@@ -2504,13 +2749,20 @@ export function CodingAgentWorkspace({
     if (nextItems.length > 0) {
       setComposerAttachments((prev) => [...prev, ...nextItems].slice(0, maxCount));
     }
-  }, [composerAttachments.length]);
+  }, [composerAttachments.length, docAttachments.length]);
 
   const handleSendWithComments = useCallback(() => {
-    if (!input.trim() && composerAttachments.length === 0) return;
+    if (!input.trim() && composerAttachments.length === 0 && docAttachments.length === 0) return;
     const outgoingAttachments = composerAttachments.length > 0 ? [...composerAttachments] : undefined;
+    const outgoingDocs = docAttachments.length > 0
+      ? docAttachments.map((d) => ({ kind: 'document' as const, label: d.name, content: d.content }))
+      : undefined;
     if (outgoingAttachments) {
       setComposerAttachments([]);
+      setAttachmentError(null);
+    }
+    if (outgoingDocs) {
+      setDocAttachments([]);
       setAttachmentError(null);
     }
     if (reviewComments.length > 0) {
@@ -2520,11 +2772,11 @@ export function CodingAgentWorkspace({
       onInputChange(`[REVIEW COMMENTS]\n${notes}\n\n${input.trim()}`);
       setReviewComments([]);
       setReviewCommentsOpen(false);
-      window.requestAnimationFrame(() => onSendMessage(outgoingAttachments));
+      window.requestAnimationFrame(() => onSendMessage(outgoingAttachments, outgoingDocs));
       return;
     }
-    onSendMessage(outgoingAttachments);
-  }, [composerAttachments, input, onInputChange, onSendMessage, reviewComments]);
+    onSendMessage(outgoingAttachments, outgoingDocs);
+  }, [composerAttachments, docAttachments, input, onInputChange, onSendMessage, reviewComments]);
 
   const handleProceedPlan = useCallback((artifact: CodingArtifact) => {
     const commentBlock = reviewComments.length > 0
@@ -2667,6 +2919,14 @@ export function CodingAgentWorkspace({
         fileViewer.closeTab(fileViewer.activeFilePath);
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        setQuickOpenQuery('');
+        setQuickOpenIndex(0);
+        setQuickOpenOpen((prev) => !prev);
+        window.setTimeout(() => quickOpenInputRef.current?.focus(), 20);
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setQuickSwitcherQuery('');
@@ -2753,13 +3013,474 @@ export function CodingAgentWorkspace({
   const [usingBrowserPopoverOpen, setUsingBrowserPopoverOpen] = useState(false);
   const [checkpointsPopoverOpen, setCheckpointsPopoverOpen] = useState(false);
   const [checkpointItems, setCheckpointItems] = useState<Array<{ checkpointId: string; label: string; fileCount: number; affectedPaths: string[] }>>([]);
-  const [checkpointPreview, setCheckpointPreview] = useState<{ checkpointId: string; willRestore: string[]; willRemove: string[] } | null>(null);
+  const [checkpointPreview, setCheckpointPreview] = useState<{
+    checkpointId: string;
+    willRestore: string[];
+    willRemove: string[];
+    fileDiffs?: Array<{ path: string; diff: string }>;
+  } | null>(null);
+  const [checkpointDiffOpen, setCheckpointDiffOpen] = useState(false);
   const [fileCheckpointNotice, setFileCheckpointNotice] = useState<string | null>(null);
   const [schedulesPopoverOpen, setSchedulesPopoverOpen] = useState(false);
-  const [scheduleItems, setScheduleItems] = useState<Array<{ id: string; name: string; status: string; actionPolicy?: string; schedule?: { expr?: string } }>>([]);
+  const [scheduleItems, setScheduleItems] = useState<Array<{
+    id: string;
+    name: string;
+    status: string;
+    actionPolicy?: string;
+    schedule?: { expr?: string };
+    history?: Array<{ runId: string; startedAt?: string; status: string; elapsedMs?: number; summary?: string }>;
+  }>>([]);
   const [scheduleExprInput, setScheduleExprInput] = useState('every 30m');
   const [schedulePromptInput, setSchedulePromptInput] = useState('');
   const [scheduleNotice, setScheduleNotice] = useState<string | null>(null);
+  const [expandedHistoryJobId, setExpandedHistoryJobId] = useState<string | null>(null);
+  const [runningScheduleJobId, setRunningScheduleJobId] = useState<string | null>(null);
+  const [toolsSkillsPopoverOpen, setToolsSkillsPopoverOpen] = useState(false);
+  const [capabilitiesStatus, setCapabilitiesStatus] = useState<{
+    embeddingMode?: string;
+    embeddingReadiness?: string;
+    imageGenReady?: boolean;
+    imageGenProviders?: string[];
+    mcpCount?: number;
+    mcpServers?: Array<{ name: string; transport?: string }>;
+    skillCount?: number;
+    skills?: Array<{ name: string; description: string; source: string }>;
+    supervisorReady?: boolean;
+    diagnosticsStatus?: { cachedFiles?: number; lastCheckedAt?: number | null; errorCount?: number; warningCount?: number };
+    providerHealth?: {
+      activeProviderId?: string | null;
+      activeProviderType?: string | null;
+      activeModel?: string | null;
+      cooldowns?: Array<{ key: string; remainingSeconds: number }>;
+      quotaBlocked?: string[];
+      usage?: {
+        totalCalls?: number;
+        estimatedInputTokens?: number;
+        estimatedOutputTokens?: number;
+        cachedTokens?: number;
+        cacheHitPct?: number;
+        cached_tokens?: number;
+        cache_hit_pct?: number;
+      };
+    };
+  } | null>(null);
+  const [providerHealthPopoverOpen, setProviderHealthPopoverOpen] = useState(false);
+  const [providerHealth, setProviderHealth] = useState<{
+    activeProviderId?: string | null;
+    activeProviderType?: string | null;
+    activeModel?: string | null;
+    cooldowns?: Array<{ key: string; remainingSeconds: number }>;
+    quotaBlocked?: string[];
+    usage?: {
+      totalCalls?: number;
+      estimatedInputTokens?: number;
+      estimatedOutputTokens?: number;
+      cachedTokens?: number;
+      cacheHitPct?: number;
+      cached_tokens?: number;
+      cache_hit_pct?: number;
+    };
+  } | null>(null);
+  const [gitPopoverOpen, setGitPopoverOpen] = useState(false);
+  const [gitStatusData, setGitStatusData] = useState<{
+    ok?: boolean;
+    branch?: string;
+    dirtyCount?: number;
+    files?: Array<{ status: string; path: string; hasConflict?: boolean }>;
+    conflicts?: Array<{ path: string; status: string; hasMarkers?: boolean }>;
+    hasConflicts?: boolean;
+    branches?: string[];
+    error?: string;
+  } | null>(null);
+  const [gitCommitMessage, setGitCommitMessage] = useState('');
+  const [gitNewBranch, setGitNewBranch] = useState('');
+  const [gitConfirmAction, setGitConfirmAction] = useState<'commit' | 'stash' | 'checkout' | 'pull' | 'push' | null>(null);
+  const [gitNotice, setGitNotice] = useState<string | null>(null);
+  const [gitBusy, setGitBusy] = useState(false);
+  const [testsPopoverOpen, setTestsPopoverOpen] = useState(false);
+  const [findReplaceOpen, setFindReplaceOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [replaceQuery, setReplaceQuery] = useState('');
+  const [findRegex, setFindRegex] = useState(false);
+  const [findCase, setFindCase] = useState(false);
+  const [findInclude, setFindInclude] = useState('');
+  const [findMatches, setFindMatches] = useState<Array<{ file: string; line: number; column: number; preview: string }>>([]);
+  const [findBusy, setFindBusy] = useState(false);
+  const [findNotice, setFindNotice] = useState<string | null>(null);
+  const [replaceConfirm, setReplaceConfirm] = useState(false);
+  const [mcpServersList, setMcpServersList] = useState<Array<{
+    name: string;
+    transport?: string;
+    enabled?: boolean;
+    command?: string;
+    args?: string[];
+    url?: string;
+    source?: string;
+  }>>([]);
+  const [mcpAddName, setMcpAddName] = useState('');
+  const [mcpAddTransport, setMcpAddTransport] = useState<'stdio' | 'http'>('stdio');
+  const [mcpAddCommand, setMcpAddCommand] = useState('');
+  const [mcpAddArgs, setMcpAddArgs] = useState('');
+  const [mcpAddUrl, setMcpAddUrl] = useState('');
+  const [mcpNotice, setMcpNotice] = useState<string | null>(null);
+  const [installingSemantic, setInstallingSemantic] = useState(false);
+  const [semanticInstallNotice, setSemanticInstallNotice] = useState<string | null>(null);
+  const [localProviders, setLocalProviders] = useState<Array<{
+    id: string;
+    type: string;
+    name: string;
+    baseUrl: string;
+    models: string[];
+    defaultModel: string;
+  }>>([]);
+  const [localScanNotice, setLocalScanNotice] = useState<string | null>(null);
+  const [scheduleInboxUnread, setScheduleInboxUnread] = useState(0);
+  const [scheduleInboxItems, setScheduleInboxItems] = useState<Array<{
+    jobId: string;
+    jobName: string;
+    runId: string;
+    startedAt: string;
+    status: string;
+    summary: string;
+    unread?: boolean;
+  }>>([]);
+
+  const latestParsedTests = useMemo(() => {
+    for (let i = agentTerminalEntries.length - 1; i >= 0; i -= 1) {
+      const parsed = agentTerminalEntries[i]?.parsedTests;
+      if (parsed && parsed.suite) return parsed;
+    }
+    return null;
+  }, [agentTerminalEntries]);
+
+  const refreshProviderHealth = useCallback(async () => {
+    try {
+      const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/provider-health`);
+      const json = await res.json();
+      if (json?.ok) setProviderHealth(json);
+    } catch {
+      // Keep last known snapshot
+    }
+  }, []);
+
+  const refreshMcpServers = useCallback(async () => {
+    try {
+      const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/mcp-servers?projectRoot=${encodeURIComponent(projectRoot || '')}`);
+      const json = await res.json();
+      if (json?.ok && Array.isArray(json.servers)) setMcpServersList(json.servers);
+    } catch {
+      setMcpServersList([]);
+    }
+  }, [projectRoot]);
+
+  const refreshGitStatus = useCallback(async () => {
+    if (!projectRoot) return;
+    setGitBusy(true);
+    try {
+      const [statusRes, branchRes] = await Promise.all([
+        codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/status?projectRoot=${encodeURIComponent(projectRoot)}&action=status`),
+        codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/status?projectRoot=${encodeURIComponent(projectRoot)}&action=branches`),
+      ]);
+      const statusJson = await statusRes.json();
+      const branchJson = await branchRes.json();
+      const d = statusJson?.data || statusJson;
+      const bd = branchJson?.data || branchJson;
+      const entries = Array.isArray(d?.entries) ? d.entries : (Array.isArray(d?.files) ? d.files : []);
+      setGitStatusData({
+        ok: Boolean(statusJson?.ok),
+        branch: d?.currentBranch || d?.branch || 'HEAD',
+        dirtyCount: typeof d?.changedCount === 'number' ? d.changedCount : (typeof d?.dirtyCount === 'number' ? d.dirtyCount : entries.length),
+        files: entries,
+        conflicts: Array.isArray(d?.conflicts) ? d.conflicts : [],
+        hasConflicts: Boolean(d?.hasConflicts),
+        branches: Array.isArray(bd?.branches) ? bd.branches : [],
+        error: statusJson?.error || undefined,
+      });
+    } catch {
+      setGitStatusData({ ok: false, error: 'Failed to inspect Git status.' });
+    } finally {
+      setGitBusy(false);
+    }
+  }, [projectRoot]);
+
+  useEffect(() => {
+    void refreshProviderHealth();
+    const timer = window.setInterval(() => {
+      void refreshProviderHealth();
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [refreshProviderHealth]);
+
+  const handleExportSessionReport = useCallback(() => {
+    const redact = (text: string): string =>
+      String(text || '')
+        .replace(/\b(?:gsk_|AIza|sk-or-v1-|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|Bearer\s+[A-Za-z0-9._-]+)[A-Za-z0-9._-]*/gi, '[REDACTED]')
+        .replace(/(api[_-]?key|token|secret|password)\s*[:=]\s*['"]?[^\s'"]+/gi, '$1=[REDACTED]');
+    const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user')?.content || '';
+    const lastAssistantMsg = [...messages].reverse().find((m) => m.role === 'assistant')?.content || '';
+    const lines: string[] = [
+      '# AI Coding Agent Session Report',
+      `- **Generated:** ${new Date().toISOString()}`,
+      `- **Project:** \`${projectRoot || 'Unassigned'}\``,
+      `- **Active Model:** \`${providerHealth?.activeModel || 'Unknown'}\``,
+      '',
+      '## Prompt',
+      redact(lastUserMsg || '(No prompt recorded)'),
+      '',
+      '## Checklist Steps',
+      ...(workflowChecklist.length > 0
+        ? workflowChecklist.map((s) => `- [${s.status === 'done' ? 'x' : ' '}] **${s.title}** (${s.status}${typeof s.elapsedMs === 'number' ? `, ${s.elapsedMs}ms` : ''})`)
+        : ['- (No checklist steps)']),
+      '',
+      '## Diagnostics & Test Results',
+      capabilitiesStatus?.diagnosticsStatus
+        ? `- Diagnostics Cache: ${capabilitiesStatus.diagnosticsStatus.cachedFiles ?? 0} files · ${capabilitiesStatus.diagnosticsStatus.errorCount ?? 0}E / ${capabilitiesStatus.diagnosticsStatus.warningCount ?? 0}W`
+        : '- Diagnostics Cache: N/A',
+      latestParsedTests
+        ? `- Test Suite (${latestParsedTests.suite}): ${latestParsedTests.passed} passed, ${latestParsedTests.failed} failed, ${latestParsedTests.skipped} skipped`
+        : '- Test Suite: N/A',
+      ...(latestParsedTests?.failures || []).map((f) => `  - FAIL \`${f.name}\`${f.file ? ` (${f.file}${f.line ? `:${f.line}` : ''})` : ''}${f.message ? `: ${redact(f.message)}` : ''}`),
+      '',
+      '## Staged Diffs',
+      ...(proposal?.files && proposal.files.length > 0
+        ? proposal.files.map((f) => `### ${f.path} (${f.operation || 'modify'})\n\`\`\`diff\n${redact((f.lines || []).join('\n'))}\n\`\`\``)
+        : ['(No staged diffs)']),
+      '',
+      '## Latest Assistant Summary',
+      redact(lastAssistantMsg || '(None)'),
+    ];
+    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `coding-session-report-${Date.now()}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, [capabilitiesStatus?.diagnosticsStatus, latestParsedTests, messages, projectRoot, proposal?.files, providerHealth?.activeModel, workflowChecklist]);
+
+  const renderToolsSkillsPopover = () => (
+    <div
+      data-testid="tools-skills-popover"
+      className="absolute bottom-full left-0 right-0 sm:left-auto sm:right-0 z-40 mb-1.5 w-full sm:w-[min(22rem,100%)] max-w-full rounded-xl border border-slate-700 bg-[#10131c] p-2.5 text-[11px] shadow-2xl space-y-2"
+    >
+      <div className="flex items-center justify-between border-b border-slate-800 pb-1">
+        <span className="font-semibold text-slate-200">Tools, Skills & MCP</span>
+        <button type="button" onClick={() => setToolsSkillsPopoverOpen(false)} className="text-slate-400 hover:text-white cursor-pointer">×</button>
+      </div>
+      {!capabilitiesStatus ? (
+        <div className="text-[10px] text-slate-500">Loading capabilities...</div>
+      ) : (
+        <div className="max-h-80 overflow-y-auto space-y-1.5 text-[10px] pr-0.5">
+          <div className="flex items-center justify-between rounded border border-slate-800 bg-slate-950/60 px-2 py-1">
+            <span className="text-slate-400">Diagnostics Cache</span>
+            <span className="font-mono text-slate-200">
+              {capabilitiesStatus.diagnosticsStatus?.cachedFiles ?? 0} files · {capabilitiesStatus.diagnosticsStatus?.errorCount ?? 0}E / {capabilitiesStatus.diagnosticsStatus?.warningCount ?? 0}W
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/60 px-2 py-1">
+            <span className="text-slate-400">Embeddings</span>
+            <div className="flex items-center gap-1.5">
+              <span className={capabilitiesStatus.embeddingMode === 'neural' ? 'font-mono text-emerald-300' : 'font-mono text-amber-300'}>
+                {capabilitiesStatus.embeddingReadiness || capabilitiesStatus.embeddingMode || 'lexical_fallback'}
+              </span>
+              {capabilitiesStatus.embeddingMode !== 'neural' && (
+                <button
+                  type="button"
+                  data-testid="enable-neural-search-btn"
+                  disabled={installingSemantic}
+                  onClick={async () => {
+                    setInstallingSemantic(true);
+                    setSemanticInstallNotice(null);
+                    try {
+                      const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/install-semantic-embeddings`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ confirm: true }),
+                      });
+                      const json = await res.json();
+                      setSemanticInstallNotice(json?.ok ? `Embeddings: ${json.embeddingMode}` : (json?.error || 'Install failed'));
+                      if (json?.embeddingMode) {
+                        setCapabilitiesStatus((prev) => (prev ? { ...prev, embeddingMode: json.embeddingMode } : prev));
+                      }
+                    } catch {
+                      setSemanticInstallNotice('Failed to install semantic embeddings.');
+                    } finally {
+                      setInstallingSemantic(false);
+                    }
+                  }}
+                  className="rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 text-[9px] text-sky-300 hover:bg-sky-500/20 disabled:opacity-50 cursor-pointer"
+                >
+                  {installingSemantic ? 'Installing...' : 'Enable Neural'}
+                </button>
+              )}
+            </div>
+          </div>
+          {semanticInstallNotice && <div className="rounded bg-sky-500/10 px-2 py-1 text-[9px] text-sky-300">{semanticInstallNotice}</div>}
+          <div className="flex items-center justify-between rounded border border-slate-800 bg-slate-950/60 px-2 py-1">
+            <span className="text-slate-400">Image Gen</span>
+            <span className={capabilitiesStatus.imageGenReady ? 'text-emerald-300' : 'text-slate-400'}>
+              {capabilitiesStatus.imageGenReady ? `configured (${(capabilitiesStatus.imageGenProviders || []).join(', ')})` : 'SVG fallback / needs key'}
+            </span>
+          </div>
+          <div className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5 space-y-1">
+            <div className="flex items-center justify-between text-slate-300 font-semibold">
+              <span>MCP Servers ({mcpServersList.length || capabilitiesStatus.mcpCount || 0})</span>
+              <span>Skills ({capabilitiesStatus.skillCount ?? 0})</span>
+            </div>
+            {mcpNotice && <div className="rounded bg-slate-800/80 px-1.5 py-0.5 text-[9px] text-sky-300">{mcpNotice}</div>}
+            <div className="space-y-1 max-h-28 overflow-y-auto">
+              {mcpServersList.map((m) => (
+                <div key={`mcp-mgr:${m.name}`} className="flex items-center justify-between gap-1 rounded border border-slate-800/80 bg-slate-900/60 px-1.5 py-1">
+                  <span className="truncate font-mono text-[9px] text-sky-300">
+                    {m.name} ({m.transport || 'stdio'})
+                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setMcpNotice(`Testing ${m.name}...`);
+                        try {
+                          const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/mcp-servers/test`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ name: m.name, projectRoot }),
+                          });
+                          const json = await res.json();
+                          setMcpNotice(json?.ok ? `${m.name}: OK (${json.toolCount ?? 0} tools)` : `${m.name}: ${json?.error || 'Failed'}`);
+                        } catch {
+                          setMcpNotice(`${m.name}: Test failed`);
+                        }
+                      }}
+                      className="rounded border border-slate-700 px-1 py-0.5 text-[9px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+                    >
+                      Test
+                    </button>
+                    {m.source === 'user' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/mcp-servers`, {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({
+                                name: m.name,
+                                url: m.url || undefined,
+                                command: m.command || undefined,
+                                args: m.args || undefined,
+                                enabled: m.enabled === false,
+                              }),
+                            });
+                            await refreshMcpServers();
+                            setMcpNotice(`${m.name}: ${m.enabled === false ? 'enabled' : 'disabled'}`);
+                          }}
+                          className="rounded border border-slate-700 px-1 py-0.5 text-[9px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+                        >
+                          {m.enabled === false ? 'Enable' : 'Disable'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/mcp-servers/${encodeURIComponent(m.name)}`, {
+                              method: 'DELETE',
+                            });
+                            await refreshMcpServers();
+                            setMcpNotice(`Removed ${m.name}`);
+                          }}
+                          className="rounded border border-rose-500/40 px-1 py-0.5 text-[9px] text-rose-300 hover:bg-rose-500/10 cursor-pointer"
+                        >
+                          Remove
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="pt-1 border-t border-slate-800/80 space-y-1">
+              <div className="flex items-center gap-1">
+                <input
+                  type="text"
+                  value={mcpAddName}
+                  onChange={(e) => setMcpAddName(e.target.value)}
+                  placeholder="Server name"
+                  className="w-1/2 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[9px] text-slate-200"
+                />
+                <select
+                  value={mcpAddTransport}
+                  onChange={(e) => setMcpAddTransport(e.target.value === 'http' ? 'http' : 'stdio')}
+                  className="w-1/2 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-[9px] text-slate-200"
+                >
+                  <option value="stdio">stdio</option>
+                  <option value="http">http</option>
+                </select>
+              </div>
+              {mcpAddTransport === 'stdio' ? (
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={mcpAddCommand}
+                    onChange={(e) => setMcpAddCommand(e.target.value)}
+                    placeholder="command (e.g. npx)"
+                    className="w-1/2 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[9px] text-slate-200"
+                  />
+                  <input
+                    type="text"
+                    value={mcpAddArgs}
+                    onChange={(e) => setMcpAddArgs(e.target.value)}
+                    placeholder="args"
+                    className="w-1/2 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[9px] text-slate-200"
+                  />
+                </div>
+              ) : (
+                <input
+                  type="text"
+                  value={mcpAddUrl}
+                  onChange={(e) => setMcpAddUrl(e.target.value)}
+                  placeholder="http://127.0.0.1:8080/mcp"
+                  className="w-full rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[9px] text-slate-200"
+                />
+              )}
+              <button
+                type="button"
+                data-testid="mcp-add-btn"
+                onClick={async () => {
+                  if (!mcpAddName.trim()) return;
+                  const payload = mcpAddTransport === 'http'
+                    ? { name: mcpAddName.trim(), url: mcpAddUrl.trim(), enabled: true }
+                    : { name: mcpAddName.trim(), command: mcpAddCommand.trim(), args: mcpAddArgs.trim(), enabled: true };
+                  const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/mcp-servers`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                  });
+                  const json = await res.json();
+                  if (json?.ok) {
+                    setMcpAddName('');
+                    setMcpAddCommand('');
+                    setMcpAddArgs('');
+                    setMcpAddUrl('');
+                    setMcpNotice(`Saved MCP server ${json.name}`);
+                    await refreshMcpServers();
+                  } else {
+                    setMcpNotice(json?.error || json?.detail || 'Failed to save MCP server');
+                  }
+                }}
+                className="w-full rounded bg-sky-600/80 px-2 py-0.5 text-[9px] font-semibold text-white hover:bg-sky-500 cursor-pointer"
+              >
+                Add MCP Server
+              </button>
+            </div>
+            {(capabilitiesStatus.skills || []).slice(0, 4).map((s) => (
+              <div key={`sk:${s.name}`} className="truncate font-mono text-[9px] text-emerald-300">Skill: {s.name}</div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
   useEffect(() => {
     const el = chatHeaderRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return undefined;
@@ -3028,6 +3749,53 @@ export function CodingAgentWorkspace({
   const visibleMessages = showAllMessages || messages.length <= 10 ? messages : messages.slice(-10);
   const hiddenMessageCount = messages.length - visibleMessages.length;
 
+  const renderBlockedExternalPathCard = () => {
+    if (!blockedExternalPathPrompt || !onAllowExternalReadonlyPathAndRetry || !onDismissExternalReadonlyPath) return null;
+    return (
+      <div
+        data-testid="blocked-external-path-card"
+        role="region"
+        aria-label="Sandbox blocked external file"
+        className="coding-step-enter mx-auto mb-2 w-full max-w-3xl rounded-xl border border-amber-500/45 bg-slate-900/95 p-3 text-xs text-slate-200 shadow-lg"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="font-semibold text-amber-200">Sandbox blocked external file</p>
+          <span className="rounded border border-emerald-500/40 bg-emerald-950/60 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+            Read-Only (R) · APPCONTAINER_JOB_CONTAINED
+          </span>
+        </div>
+        <p className="mt-1.5 rounded border border-slate-800 bg-slate-950/90 px-2.5 py-1.5 font-mono text-[11px] text-amber-200 break-all">
+          {blockedExternalPathPrompt.path}
+        </p>
+        {blockedExternalPathPrompt.loading && (
+          <p className="mt-1.5 text-[11px] text-sky-300">Granting read-only access &amp; retrying...</p>
+        )}
+        {blockedExternalPathPrompt.error && (
+          <p className="mt-1.5 text-[11px] text-rose-300">{blockedExternalPathPrompt.error}</p>
+        )}
+        <div className="mt-2.5 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            disabled={blockedExternalPathPrompt.loading}
+            onClick={() => onDismissExternalReadonlyPath()}
+            className="rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-700 disabled:opacity-50 cursor-pointer"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            data-testid="allow-external-readonly-retry-btn"
+            disabled={blockedExternalPathPrompt.loading}
+            onClick={() => { void onAllowExternalReadonlyPathAndRetry(); }}
+            className="rounded-lg border border-emerald-500/50 bg-emerald-500/20 px-3 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-50 cursor-pointer"
+          >
+            {blockedExternalPathPrompt.loading ? 'Granting read-only access & retrying...' : 'Allow Read-Only Access & Retry'}
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   const renderPermissionApprovalCard = () => {
     if (!pendingPermissionPrompt || !onRespondPermissionPrompt) return null;
     const cmdLabel = pendingPermissionPrompt.commandPrefix || pendingPermissionPrompt.command;
@@ -3086,7 +3854,7 @@ export function CodingAgentWorkspace({
           <span className="text-amber-200">{pendingPermissionPrompt.command}</span>
         </p>
         <p className="mt-1 text-[10px] text-slate-400">
-          Policy: {pendingPermissionPrompt.tier || 'REQUIRES_APPROVAL'} ({pendingPermissionPrompt.reason}) · hostFallback: ZERO
+          Approval required · Sandbox isolated (hostFallback: ZERO)
         </p>
         <div className="mt-2 space-y-1">
           {options.map((opt, idx) => {
@@ -3181,7 +3949,7 @@ export function CodingAgentWorkspace({
 
   const submitBrowserApprovalChoice = (index: number) => {
     if (!pendingBrowserApproval || !onRespondBrowserApproval) return;
-    if (index < 3 && pendingBrowserApproval.kind !== 'preview_server') {
+    if (index < 3 && pendingBrowserApproval.kind !== 'preview_server' && pendingBrowserApproval.kind !== 'sql_write') {
       workspaceLayout.setIsCollapsed(false);
       workspaceLayout.setActiveTab('browser');
     }
@@ -3194,12 +3962,20 @@ export function CodingAgentWorkspace({
   const renderBrowserApprovalCard = () => {
     if (!pendingBrowserApproval || !onRespondBrowserApproval) return null;
     const isPreviewServer = pendingBrowserApproval.kind === 'preview_server';
-    const options = [
-      { id: 'allow_once', label: 'Yes, allow this time' },
-      { id: 'allow_conversation', label: `Yes, allow ${pendingBrowserApproval.origin} in this conversation` },
-      { id: 'allow_always', label: `Yes, always allow ${pendingBrowserApproval.origin}` },
-      { id: 'deny', label: 'No (tell the agent what to do instead)' },
-    ];
+    const isSqlWrite = pendingBrowserApproval.kind === 'sql_write';
+    const options = isSqlWrite
+      ? [
+          { id: 'allow_once', label: 'Yes, allow this SQL write once' },
+          { id: 'allow_conversation', label: `Yes, allow ${pendingBrowserApproval.origin} in this conversation` },
+          { id: 'allow_always', label: `Yes, allow for ${pendingBrowserApproval.origin}` },
+          { id: 'deny', label: 'No (tell the agent what to do instead)' },
+        ]
+      : [
+          { id: 'allow_once', label: 'Yes, allow this time' },
+          { id: 'allow_conversation', label: `Yes, allow ${pendingBrowserApproval.origin} in this conversation` },
+          { id: 'allow_always', label: `Yes, always allow ${pendingBrowserApproval.origin}` },
+          { id: 'deny', label: 'No (tell the agent what to do instead)' },
+        ];
     return (
       <div
         ref={browserApprovalCardRef}
@@ -3240,7 +4016,7 @@ export function CodingAgentWorkspace({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-sky-300 font-semibold">
             <Globe className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Browser Tester</span>
+            <span>{isSqlWrite ? 'Database Write Approval' : 'Browser Tester'}</span>
             <span
               data-testid="docked-browser-approval-status"
               className="ml-1 inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200"
@@ -3254,7 +4030,11 @@ export function CodingAgentWorkspace({
           </span>
         </div>
         <p className="mt-1.5 font-semibold text-slate-100">
-          {isPreviewServer ? 'Allow starting local preview server?' : 'Allow executing actions on this URL?'}
+          {isSqlWrite
+            ? 'Allow executing this SQL write?'
+            : isPreviewServer
+              ? 'Allow starting local preview server?'
+              : 'Allow executing actions on this URL?'}
         </p>
         <p className="mt-1 truncate text-[11px] text-slate-300">
           <span className="font-mono text-sky-200">{pendingBrowserApproval.url}</span>
@@ -4594,6 +5374,128 @@ export function CodingAgentWorkspace({
               </span>
             </div>
           )}
+          <div className="relative">
+            <button
+              type="button"
+              data-testid="provider-health-pill"
+              onClick={() => {
+                const next = !providerHealthPopoverOpen;
+                setProviderHealthPopoverOpen(next);
+                if (next) void refreshProviderHealth();
+              }}
+              className="flex items-center gap-1 rounded-full border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-0.5 text-[10px] font-mono text-[var(--color-muted)] hover:text-slate-200 cursor-pointer"
+            >
+              <span className="truncate max-w-[110px]">{providerHealth?.activeModel || 'No Model'}</span>
+              {(providerHealth?.cooldowns?.length || 0) > 0 && (
+                <span
+                  title="Rate-limited model in cooldown (open for details)"
+                  className="h-1.5 w-1.5 rounded-full bg-amber-400 shrink-0"
+                />
+              )}
+              {((providerHealth?.usage?.estimatedInputTokens || 0) + (providerHealth?.usage?.estimatedOutputTokens || 0)) > 0 && (
+                <span className="text-sky-300">
+                  {((providerHealth?.usage?.estimatedInputTokens || 0) + (providerHealth?.usage?.estimatedOutputTokens || 0)).toLocaleString()}t
+                </span>
+              )}
+            </button>
+            {providerHealthPopoverOpen && (
+              <div
+                data-testid="provider-health-popover"
+                className="absolute right-0 top-full z-40 mt-1.5 w-64 rounded-xl border border-slate-700 bg-[#10131c] p-2.5 text-[10px] shadow-2xl space-y-1.5"
+              >
+                <div className="flex items-center justify-between border-b border-slate-800 pb-1">
+                  <span className="font-semibold text-slate-200">Quota & Token HUD</span>
+                  <button type="button" onClick={() => setProviderHealthPopoverOpen(false)} className="text-slate-400 hover:text-white cursor-pointer">×</button>
+                </div>
+                <div className="flex justify-between text-slate-400">
+                  <span>Provider</span>
+                  <span className="font-mono text-slate-200">{providerHealth?.activeProviderType || 'none'}</span>
+                </div>
+                <div className="flex justify-between text-slate-400">
+                  <span>Session Usage</span>
+                  <span className="font-mono text-slate-200">
+                    {providerHealth?.usage?.totalCalls ?? 0} calls · {((providerHealth?.usage?.estimatedInputTokens ?? 0) + (providerHealth?.usage?.estimatedOutputTokens ?? 0)).toLocaleString()} tok
+                  </span>
+                </div>
+                {(() => {
+                  const cachedTok = providerHealth?.usage?.cachedTokens ?? providerHealth?.usage?.cached_tokens ?? 0;
+                  const hitPct = providerHealth?.usage?.cacheHitPct ?? providerHealth?.usage?.cache_hit_pct ?? 0;
+                  if (cachedTok <= 0) return null;
+                  return (
+                    <div
+                      data-testid="provider-health-cache-row"
+                      className="flex justify-between text-emerald-300"
+                    >
+                      <span>Prompt Cache</span>
+                      <span className="font-mono">
+                        Cache: {hitPct}% hit ({cachedTok.toLocaleString()}t cached)
+                      </span>
+                    </div>
+                  );
+                })()}
+                {(providerHealth?.cooldowns || []).map((c) => (
+                  <div key={`cd:${c.key}`} className="rounded bg-amber-500/10 px-1.5 py-0.5 text-amber-300">
+                    Cooldown: {c.key} ({c.remainingSeconds}s)
+                  </div>
+                ))}
+                {(providerHealth?.quotaBlocked || []).map((q, idx) => (
+                  <div key={`qb:${q}:${idx}`} className="rounded bg-rose-500/10 px-1.5 py-0.5 text-rose-300">
+                    Quota blocked: {q}
+                  </div>
+                ))}
+                <div className="pt-1 border-t border-slate-800 space-y-1">
+                  <button
+                    type="button"
+                    data-testid="scan-local-llm-btn"
+                    onClick={async () => {
+                      setLocalScanNotice('Scanning 127.0.0.1:11434 & 1234...');
+                      try {
+                        const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/local-providers/discover`);
+                        const json = await res.json();
+                        const list = Array.isArray(json?.providers) ? json.providers : [];
+                        setLocalProviders(list);
+                        setLocalScanNotice(list.length > 0 ? `Found ${list.length} local provider(s).` : 'No local Ollama/LM Studio server detected.');
+                      } catch {
+                        setLocalScanNotice('Local discovery failed.');
+                      }
+                    }}
+                    className="w-full rounded border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[9px] text-sky-300 hover:bg-sky-500/20 cursor-pointer"
+                  >
+                    Scan Local LLMs (Ollama / LM Studio)
+                  </button>
+                  {localScanNotice && <div className="text-[9px] text-slate-400">{localScanNotice}</div>}
+                  {localProviders.map((lp) => (
+                    <div key={`lp:${lp.id}`} className="flex items-center justify-between gap-1 rounded border border-slate-800 bg-slate-900/60 px-1.5 py-1">
+                      <span className="truncate font-mono text-[9px] text-emerald-300">{lp.name}: {lp.defaultModel}</span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/settings/providers`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                              id: lp.id,
+                              type: lp.type,
+                              name: lp.name,
+                              baseUrl: lp.baseUrl,
+                              model: lp.defaultModel,
+                              enabled: true,
+                              setActive: true,
+                            }),
+                          });
+                          setLocalScanNotice(res.ok ? `Added ${lp.name} (${lp.defaultModel})` : 'Failed to add local provider.');
+                          void refreshProviderHealth();
+                        }}
+                        className="shrink-0 rounded bg-emerald-600/80 px-1.5 py-0.5 text-[9px] text-white hover:bg-emerald-500 cursor-pointer"
+                      >
+                        Add
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
           {!projectRoot && canSelectProject && (
             <button
               type="button"
@@ -4752,7 +5654,7 @@ export function CodingAgentWorkspace({
                 const detailMarker = ' Provider detail: ';
                 const detailIdx = message.content.indexOf(detailMarker);
                 if (detailIdx === -1) {
-                  return <CodingMarkdown content={message.content} />;
+                  return <CodingMarkdown content={message.content} onOpenFileAtLine={handleOpenFileAtLine} />;
                 }
                 const summaryPart = message.content.slice(0, detailIdx).trim();
                 const rawDetail = message.content.slice(detailIdx + detailMarker.length).trim();
@@ -4763,7 +5665,7 @@ export function CodingAgentWorkspace({
                     : '';
                 return (
                   <div className="space-y-2">
-                    <CodingMarkdown content={friendlyHint ? `${summaryPart}\n\n**${friendlyHint}**` : summaryPart} />
+                    <CodingMarkdown content={friendlyHint ? `${summaryPart}\n\n**${friendlyHint}**` : summaryPart} onOpenFileAtLine={handleOpenFileAtLine} />
                     <details className="rounded-lg border border-slate-700/70 bg-slate-950/60 px-2.5 py-1.5 text-[11px] text-slate-300">
                       <summary className="cursor-pointer select-none font-medium text-slate-400 hover:text-slate-200">
                         Provider error details
@@ -4814,14 +5716,21 @@ export function CodingAgentWorkspace({
           return (
             <article key={message.requestId || `${message.role}-${messageIndex}`} data-message-index={messageIndex} className="group w-full py-1 space-y-2">
               {isThinkingAvatar && !(messageIndex === messages.length - 1 && (activity.length > 0 || busy || streaming)) && (
-                <div className="flex items-center gap-2">
-                  <span className="relative inline-flex h-5 w-5 shrink-0 items-center justify-center">
-                    <span aria-hidden="true" className="grid h-5 w-5 place-items-center rounded-full border border-sky-400/30 bg-sky-400/10 text-[9px] font-bold text-sky-200">AI</span>
-                    <span aria-hidden="true" className="agent-thinking-ring" />
-                    <span role="status" aria-live="polite" className="sr-only">Coding Agent is working</span>
-                  </span>
-                  <p className="text-xs font-medium text-slate-400">Thinking…</p>
-                </div>
+                (pendingPermissionPrompt || pendingBrowserApproval || awaitingProposalApproval) ? (
+                  <div className="flex items-center gap-2">
+                    <span aria-hidden="true" className="inline-block h-2 w-2 shrink-0 rounded-full bg-amber-400" />
+                    <p className="text-xs font-medium text-amber-300">Waiting for approval</p>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <span className="relative inline-flex h-5 w-5 shrink-0 items-center justify-center">
+                      <span aria-hidden="true" className="grid h-5 w-5 place-items-center rounded-full border border-sky-400/30 bg-sky-400/10 text-[9px] font-bold text-sky-200">AI</span>
+                      <span aria-hidden="true" className="agent-thinking-ring" />
+                      <span role="status" aria-live="polite" className="sr-only">Coding Agent is working</span>
+                    </span>
+                    <p className="text-xs font-medium text-slate-400">Thinking…</p>
+                  </div>
+                )
               )}
               {message.thought && (
                 <details
@@ -4843,7 +5752,7 @@ export function CodingAgentWorkspace({
                   open={workflowChecklist.some((s) => s.status === 'running' || s.status === 'pending')}
                   className="rounded-lg border border-slate-800/90 bg-[#121620] px-2.5 py-1.5 text-[11px] text-slate-300"
                 >
-                  <summary className="flex cursor-pointer select-none items-center justify-between gap-2 font-medium text-slate-200">
+                  <summary className="flex cursor-pointer select-none items-center justify-between gap-2 font-medium text-slate-200 outline-none focus:outline-none focus-visible:outline-none">
                     <span>
                       Workflow Checklist ({workflowChecklist.filter((s) => s.status === 'done').length}/{workflowChecklist.length})
                     </span>
@@ -4924,7 +5833,7 @@ export function CodingAgentWorkspace({
                   activity={activity}
                   busy={busy}
                   streaming={streaming}
-                  isWaitingForApproval={Boolean(pendingPermissionPrompt || pendingBrowserApproval)}
+                  isWaitingForApproval={Boolean(pendingPermissionPrompt || pendingBrowserApproval || awaitingProposalApproval)}
                   waitStatus={waitStatus}
                   turnStartedAt={turnStartedAt}
                   turnDurationMs={message.turnDurationMs ?? turnDurationMs}
@@ -4982,7 +5891,7 @@ export function CodingAgentWorkspace({
                 const detailMarker = ' Provider detail: ';
                 const detailIdx = message.content.indexOf(detailMarker);
                 if (detailIdx === -1) {
-                  return <CodingMarkdown content={message.content} />;
+                  return <CodingMarkdown content={message.content} onOpenFileAtLine={handleOpenFileAtLine} />;
                 }
                 const summaryPart = message.content.slice(0, detailIdx).trim();
                 const rawDetail = message.content.slice(detailIdx + detailMarker.length).trim();
@@ -4993,7 +5902,7 @@ export function CodingAgentWorkspace({
                     : '';
                 return (
                   <div className="space-y-2">
-                    <CodingMarkdown content={friendlyHint ? `${summaryPart}\n\n**${friendlyHint}**` : summaryPart} />
+                    <CodingMarkdown content={friendlyHint ? `${summaryPart}\n\n**${friendlyHint}**` : summaryPart} onOpenFileAtLine={handleOpenFileAtLine} />
                     <details className="rounded-lg border border-slate-700/70 bg-slate-950/60 px-2.5 py-1.5 text-[11px] text-slate-300">
                       <summary className="cursor-pointer select-none font-medium text-slate-400 hover:text-slate-200">
                         Provider error details
@@ -5111,6 +6020,44 @@ export function CodingAgentWorkspace({
                   onChoose={onChooseWorkspaceResolution}
                 />
               )}
+              {clarificationCards && clarificationCards.questions.length > 0 && (!clarificationCards.requestId || clarificationCards.requestId === message.requestId) && (
+                <section
+                  data-testid="clarification-cards"
+                  className="mt-2.5 rounded-xl border border-amber-500/40 bg-amber-500/5 p-2.5 text-[11px] space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-amber-200">Clarification Required</span>
+                    {onDismissClarificationCards && (
+                      <button
+                        type="button"
+                        onClick={onDismissClarificationCards}
+                        className="text-[10px] text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    )}
+                  </div>
+                  {clarificationCards.questions.map((q, qIdx) => (
+                    <div key={`cq-${qIdx}`} className="space-y-1.5">
+                      <p className="text-[11px] font-medium text-slate-100">{q.question}</p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {q.options.map((opt, oIdx) => (
+                          <button
+                            key={`cq-${qIdx}-opt-${oIdx}`}
+                            type="button"
+                            disabled={busy || streaming}
+                            onClick={() => onSubmitClarificationCards?.(`${q.question} -> ${opt}`)}
+                            className="rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[10px] font-medium text-sky-100 hover:bg-sky-500/20 disabled:opacity-40 cursor-pointer"
+                          >
+                            {oIdx + 1}. {opt}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                  <p className="text-[9px] text-slate-400">Select an option above or type a custom response in the composer below.</p>
+                </section>
+              )}
             </article>
           );
         })}
@@ -5126,7 +6073,7 @@ export function CodingAgentWorkspace({
                 open={workflowChecklist.some((s) => s.status === 'running' || s.status === 'pending')}
                 className="rounded-lg border border-slate-800/90 bg-[#121620] px-2.5 py-1.5 text-[11px] text-slate-300"
               >
-                <summary className="flex cursor-pointer select-none items-center justify-between gap-2 font-medium text-slate-200">
+                <summary className="flex cursor-pointer select-none items-center justify-between gap-2 font-medium text-slate-200 outline-none focus:outline-none focus-visible:outline-none">
                   <span>
                     Workflow Checklist ({workflowChecklist.filter((s) => s.status === 'done').length}/{workflowChecklist.length})
                   </span>
@@ -5168,10 +6115,12 @@ export function CodingAgentWorkspace({
               activity={activity}
               busy={busy}
               streaming={streaming}
-              isWaitingForApproval={Boolean(pendingPermissionPrompt || pendingBrowserApproval)}
+              isWaitingForApproval={Boolean(pendingPermissionPrompt || pendingBrowserApproval || awaitingProposalApproval)}
               waitStatus={waitStatus}
               turnStartedAt={turnStartedAt}
               turnDurationMs={turnDurationMs}
+              approvalWaitMs={approvalWaitMs}
+              approvalWaitStartedAt={approvalWaitStartedAt}
               projectName={extractProjectName(projectRoot || '') || 'workspace'}
               agentTerminalEntries={agentTerminalEntries}
               onOpenFileAtLine={handleOpenFileAtLine}
@@ -5194,6 +6143,12 @@ export function CodingAgentWorkspace({
           onApprove={(runId, integrityMode) => onApproveTeamwork?.(runId, integrityMode)}
           onCancel={(runId) => onCancelTeamwork?.(runId)}
           onDismiss={() => onDismissTeamwork?.()}
+        />
+      )}
+      {swarmBoardState && (
+        <SwarmBoardPanel
+          swarmBoardState={swarmBoardState}
+          onDismiss={() => onDismissSwarmBoard?.()}
         />
       )}
       {proposal && <article className="rounded-xl border border-sky-500/20 bg-slate-950/60 p-4">
@@ -5383,6 +6338,7 @@ export function CodingAgentWorkspace({
         );
       })()}
       {renderPermissionApprovalCard()}
+      {renderBlockedExternalPathCard()}
       {renderBrowserApprovalCard()}
       {reviewComments.length > 0 && (
         <div className="relative mx-auto mb-1 flex w-full max-w-3xl items-center gap-2 px-1">
@@ -5443,7 +6399,7 @@ export function CodingAgentWorkspace({
           <button type="button" onClick={() => setAttachmentError(null)} className="text-rose-300 hover:text-white">✕</button>
         </div>
       )}
-      {composerAttachments.length > 0 && (
+      {(composerAttachments.length > 0 || docAttachments.length > 0) && (
         <div
           data-testid="composer-image-strip"
           className="mx-auto mb-1 flex w-full max-w-3xl flex-wrap items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5"
@@ -5470,6 +6426,24 @@ export function CodingAgentWorkspace({
               </div>
             );
           })}
+          {docAttachments.map((doc) => (
+            <div
+              key={doc.id}
+              data-testid="composer-doc-chip"
+              className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-950/30 px-2 py-1 text-[10px] font-mono text-sky-200"
+            >
+              <span>PDF/Doc:</span>
+              <span className="max-w-[130px] truncate" title={doc.name}>{doc.name}</span>
+              <button
+                type="button"
+                aria-label={`Remove ${doc.name}`}
+                onClick={() => setDocAttachments((prev) => prev.filter((item) => item.id !== doc.id))}
+                className="rounded px-1 text-[11px] text-slate-400 hover:bg-rose-500/20 hover:text-rose-200"
+              >
+                ✕
+              </button>
+            </div>
+          ))}
         </div>
       )}
       {previewImageSrc && (
@@ -5566,7 +6540,10 @@ export function CodingAgentWorkspace({
           </div>
         </div>
       )}
-      {(browserSubagentStatus && ['started', 'using_browser', 'thinking', 'blocked'].includes(browserSubagentStatus.phase)) && (
+      {(browserSubagentStatus && (
+        ['started', 'using_browser', 'thinking', 'blocked'].includes(browserSubagentStatus.phase)
+        || (browserSubagentStatus.phase === 'completed' && Boolean(browserSubagentStatus.subSteps?.length))
+      )) && (
         <div className="relative mx-auto mb-1.5 flex w-full max-w-3xl items-center justify-between gap-2">
           <button
             type="button"
@@ -5595,7 +6572,19 @@ export function CodingAgentWorkspace({
                   ×
                 </button>
               </div>
-              <div className="space-y-1 max-h-36 overflow-y-auto">
+              <div className="space-y-1 max-h-44 overflow-y-auto">
+                {browserSubagentStatus.subSteps && browserSubagentStatus.subSteps.length > 0 && (
+                  <div className="mb-1.5 space-y-0.5 rounded border border-slate-800/80 bg-slate-950/70 p-1.5">
+                    <div className="text-[10px] font-semibold text-sky-300">
+                      {browserSubagentStatus.subSteps.length} browser {browserSubagentStatus.subSteps.length === 1 ? 'step' : 'steps'}
+                    </div>
+                    {browserSubagentStatus.subSteps.slice(-10).map((stepTxt, stepIdx) => (
+                      <div key={`live-substep-${stepIdx}`} className="truncate text-[10px] text-slate-300">
+                        🌐 {stepTxt}
+                      </div>
+                    ))}
+                  </div>
+                )}
                 {activity
                   .filter((a): a is Extract<CodingActivity, { event: string }> => 'event' in a && ['browser_test_url', 'verify_in_browser', 'start_local_preview_server'].includes(a.action.tool))
                   .slice(-4)
@@ -5647,11 +6636,44 @@ export function CodingAgentWorkspace({
         <div className="relative mx-auto mb-1 flex w-full max-w-3xl flex-wrap items-center justify-end gap-1.5">
           <button
             type="button"
+            data-testid="tools-skills-popover-trigger"
+            onClick={async () => {
+              const next = !toolsSkillsPopoverOpen;
+              setToolsSkillsPopoverOpen(next);
+              setCheckpointsPopoverOpen(false);
+              setSchedulesPopoverOpen(false);
+              setProviderHealthPopoverOpen(false);
+              if (next) {
+                void refreshMcpServers();
+                try {
+                  const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/capabilities-status?projectRoot=${encodeURIComponent(projectRoot)}`);
+                  const json = await res.json();
+                  if (json?.ok) {
+                    setCapabilitiesStatus(json);
+                    if (json.providerHealth) setProviderHealth(json.providerHealth);
+                  }
+                } catch {
+                  // Keep last known status
+                }
+              }
+            }}
+            className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-[#111520] px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+          >
+            Tools / Skills
+            {capabilitiesStatus?.diagnosticsStatus && (capabilitiesStatus.diagnosticsStatus.errorCount || 0) > 0 && (
+              <span className="rounded bg-rose-500/20 px-1 text-[9px] text-rose-300">
+                {capabilitiesStatus.diagnosticsStatus.errorCount}E
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
             data-testid="checkpoints-popover-trigger"
             onClick={async () => {
               const next = !checkpointsPopoverOpen;
               setCheckpointsPopoverOpen(next);
               setSchedulesPopoverOpen(false);
+              setToolsSkillsPopoverOpen(false);
               if (next) {
                 setCheckpointPreview(null);
                 setFileCheckpointNotice(null);
@@ -5675,12 +6697,21 @@ export function CodingAgentWorkspace({
               const next = !schedulesPopoverOpen;
               setSchedulesPopoverOpen(next);
               setCheckpointsPopoverOpen(false);
+              setToolsSkillsPopoverOpen(false);
               if (next) {
                 setScheduleNotice(null);
                 try {
-                  const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/schedules?projectRoot=${encodeURIComponent(projectRoot)}`);
+                  const [res, inboxRes] = await Promise.all([
+                    codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/schedules?projectRoot=${encodeURIComponent(projectRoot)}`),
+                    codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/schedules/inbox?projectRoot=${encodeURIComponent(projectRoot)}&markRead=true`),
+                  ]);
                   const json = await res.json();
                   if (json?.ok && Array.isArray(json.schedules)) setScheduleItems(json.schedules);
+                  const inboxJson = await inboxRes.json();
+                  if (inboxJson?.ok) {
+                    setScheduleInboxUnread(Number(inboxJson.unreadCount || 0));
+                    if (Array.isArray(inboxJson.items)) setScheduleInboxItems(inboxJson.items);
+                  }
                 } catch {
                   setScheduleItems([]);
                 }
@@ -5689,7 +6720,458 @@ export function CodingAgentWorkspace({
             className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-[#111520] px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
           >
             Schedules
+            {scheduleInboxUnread > 0 && (
+              <span className="rounded bg-sky-500/20 px-1 text-[9px] text-sky-300">{scheduleInboxUnread}</span>
+            )}
           </button>
+          <button
+            type="button"
+            data-testid="git-popover-trigger"
+            onClick={() => {
+              const next = !gitPopoverOpen;
+              setGitPopoverOpen(next);
+              setCheckpointsPopoverOpen(false);
+              setSchedulesPopoverOpen(false);
+              setToolsSkillsPopoverOpen(false);
+              setTestsPopoverOpen(false);
+              setGitConfirmAction(null);
+              setGitNotice(null);
+              if (next) void refreshGitStatus();
+            }}
+            className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-[#111520] px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+          >
+            Git
+            {typeof gitStatusData?.dirtyCount === 'number' && gitStatusData.dirtyCount > 0 && (
+              <span className="rounded bg-amber-500/20 px-1 text-[9px] text-amber-300">{gitStatusData.dirtyCount}</span>
+            )}
+          </button>
+          {latestParsedTests && (
+            <button
+              type="button"
+              data-testid="tests-popover-trigger"
+              onClick={() => {
+                setTestsPopoverOpen((prev) => !prev);
+                setGitPopoverOpen(false);
+                setCheckpointsPopoverOpen(false);
+                setSchedulesPopoverOpen(false);
+                setToolsSkillsPopoverOpen(false);
+              }}
+              className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-[#111520] px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+            >
+              Tests
+              <span
+                data-testid="tests-summary-badge"
+                className={`rounded px-1 text-[9px] ${latestParsedTests.failed > 0 ? 'bg-rose-500/20 text-rose-300' : 'bg-emerald-500/20 text-emerald-300'}`}
+              >
+                {latestParsedTests.passed}P/{latestParsedTests.failed}F
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="find-replace-trigger"
+            onClick={() => {
+              setFindReplaceOpen((prev) => !prev);
+              setGitPopoverOpen(false);
+              setCheckpointsPopoverOpen(false);
+              setSchedulesPopoverOpen(false);
+              setToolsSkillsPopoverOpen(false);
+              setTestsPopoverOpen(false);
+              setReplaceConfirm(false);
+              setFindNotice(null);
+            }}
+            className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-[#111520] px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+          >
+            Find
+          </button>
+          <button
+            type="button"
+            data-testid="export-report-btn"
+            onClick={handleExportSessionReport}
+            className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-[#111520] px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+          >
+            Export Report
+          </button>
+          {findReplaceOpen && (
+            <div
+              data-testid="find-replace-popover"
+              className="absolute bottom-full right-0 z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#10131c] p-2.5 text-[11px] shadow-2xl space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-slate-200">Find &amp; Replace</span>
+                <button type="button" onClick={() => setFindReplaceOpen(false)} className="text-slate-400 hover:text-slate-200 text-xs">✕</button>
+              </div>
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={findQuery}
+                    onChange={(e) => { setFindQuery(e.target.value); setReplaceConfirm(false); }}
+                    placeholder="Search workspace..."
+                    className="flex-1 rounded border border-slate-700 bg-[#0b0e16] px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-sky-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setFindCase((v) => !v)}
+                    title="Match Case"
+                    className={`rounded border px-1.5 py-1 text-[10px] font-mono ${findCase ? 'border-sky-500 bg-sky-500/20 text-sky-200' : 'border-slate-700 text-slate-400'}`}
+                  >
+                    Aa
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFindRegex((v) => !v)}
+                    title="Regex"
+                    className={`rounded border px-1.5 py-1 text-[10px] font-mono ${findRegex ? 'border-sky-500 bg-sky-500/20 text-sky-200' : 'border-slate-700 text-slate-400'}`}
+                  >
+                    .*
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  value={replaceQuery}
+                  onChange={(e) => { setReplaceQuery(e.target.value); setReplaceConfirm(false); }}
+                  placeholder="Replace with..."
+                  className="w-full rounded border border-slate-700 bg-[#0b0e16] px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-sky-500"
+                />
+                <input
+                  type="text"
+                  value={findInclude}
+                  onChange={(e) => setFindInclude(e.target.value)}
+                  placeholder="Include globs (e.g. *.ts, *.py)"
+                  className="w-full rounded border border-slate-700 bg-[#0b0e16] px-2 py-1 text-[10px] text-slate-300 outline-none focus:border-sky-500"
+                />
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={findBusy || !projectRoot || !findQuery.trim()}
+                    onClick={async () => {
+                      if (!projectRoot || !findQuery.trim()) return;
+                      setFindBusy(true);
+                      setFindNotice(null);
+                      setReplaceConfirm(false);
+                      try {
+                        const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/workspace/search`, {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            projectRoot,
+                            query: findQuery,
+                            isRegex: findRegex,
+                            caseSensitive: findCase,
+                            includeGlob: findInclude,
+                          }),
+                        });
+                        const data = await res.json();
+                        if (!res.ok || !data?.ok) {
+                          setFindNotice(data?.error || 'Search failed.');
+                          setFindMatches([]);
+                        } else {
+                          const list = Array.isArray(data.matches) ? data.matches : [];
+                          setFindMatches(list);
+                          setFindNotice(`${list.length} match(es)${data.truncated ? ' (truncated)' : ''}`);
+                        }
+                      } catch (err) {
+                        setFindNotice(err instanceof Error ? err.message : 'Search failed.');
+                      } finally {
+                        setFindBusy(false);
+                      }
+                    }}
+                    className="rounded border border-sky-500/40 bg-sky-500/15 px-2 py-1 text-[10px] font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-40"
+                  >
+                    {findBusy ? 'Searching…' : 'Search'}
+                  </button>
+                  {findMatches.length > 0 && !replaceConfirm && (
+                    <button
+                      type="button"
+                      disabled={findBusy}
+                      onClick={() => setReplaceConfirm(true)}
+                      className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[10px] font-medium text-amber-200 hover:bg-amber-500/25"
+                    >
+                      Replace All…
+                    </button>
+                  )}
+                  {replaceConfirm && (
+                    <button
+                      type="button"
+                      disabled={findBusy}
+                      onClick={async () => {
+                        if (!projectRoot || !findQuery) return;
+                        setFindBusy(true);
+                        try {
+                          const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/workspace/replace`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                              projectRoot,
+                              query: findQuery,
+                              replacement: replaceQuery,
+                              isRegex: findRegex,
+                              caseSensitive: findCase,
+                              includeGlob: findInclude,
+                              approved: true,
+                            }),
+                          });
+                          const data = await res.json();
+                          if (!res.ok || !data?.ok) {
+                            setFindNotice(data?.error || 'Replace failed.');
+                          } else {
+                            setFindNotice(`Replaced ${data.replacedCount || 0} occurrence(s) in ${(data.filesModified || []).length} file(s).`);
+                            setFindMatches([]);
+                            setReplaceConfirm(false);
+                          }
+                        } catch (err) {
+                          setFindNotice(err instanceof Error ? err.message : 'Replace failed.');
+                        } finally {
+                          setFindBusy(false);
+                        }
+                      }}
+                      className="rounded border border-rose-500/50 bg-rose-500/20 px-2 py-1 text-[10px] font-semibold text-rose-200 hover:bg-rose-500/30"
+                    >
+                      Confirm Replace
+                    </button>
+                  )}
+                </div>
+                {findNotice && <div className="text-[10px] text-slate-400">{findNotice}</div>}
+                {findMatches.length > 0 && (
+                  <div className="max-h-44 overflow-y-auto space-y-1 border-t border-slate-800 pt-1.5">
+                    {findMatches.slice(0, 40).map((m, idx) => (
+                      <button
+                        key={`${m.file}:${m.line}:${idx}`}
+                        type="button"
+                        onClick={() => {
+                          void handleOpenFileAtLine(m.file, m.line);
+                          setFindReplaceOpen(false);
+                        }}
+                        className="w-full text-left rounded px-1.5 py-1 hover:bg-slate-800/80 transition-colors"
+                      >
+                        <div className="font-mono text-[10px] text-sky-300 truncate">{m.file}:{m.line}</div>
+                        <div className="text-[10px] text-slate-400 truncate">{m.preview}</div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+          {gitPopoverOpen && (
+            <div
+              data-testid="git-popover"
+              className="absolute bottom-full right-0 z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#10131c] p-2.5 text-[11px] shadow-2xl space-y-2"
+            >
+              <div className="flex items-center justify-between border-b border-slate-800 pb-1">
+                <span className="font-semibold text-slate-200">Git ({gitStatusData?.branch || 'HEAD'})</span>
+                <button type="button" onClick={() => setGitPopoverOpen(false)} className="text-slate-400 hover:text-white cursor-pointer">×</button>
+              </div>
+              {gitNotice && <div className="rounded bg-sky-500/10 px-2 py-1 text-[10px] text-sky-300">{gitNotice}</div>}
+              {gitBusy && <div className="text-[10px] text-slate-500">Refreshing git status...</div>}
+              {gitStatusData?.error && <div className="text-[10px] text-rose-300">{gitStatusData.error}</div>}
+              {gitStatusData && !gitStatusData.error && (
+                <div className="space-y-1.5 text-[10px]">
+                  <div className="text-slate-400">
+                    Changed files: <span className="font-mono text-slate-200">{gitStatusData.dirtyCount ?? 0}</span>
+                  </div>
+                  <div className="max-h-24 overflow-y-auto space-y-0.5 rounded border border-slate-800 bg-slate-950/60 p-1.5 font-mono text-[9px]">
+                    {(gitStatusData.files || []).length === 0 ? (
+                      <div className="text-slate-500">Working tree clean</div>
+                    ) : (
+                      (gitStatusData.files || []).slice(0, 20).map((f) => (
+                        <div key={`gitf:${f.path}`} className="truncate text-slate-300">
+                          <span className="text-amber-300">{f.status}</span> {f.path}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                  <input
+                    type="text"
+                    value={gitCommitMessage}
+                    onChange={(e) => setGitCommitMessage(e.target.value)}
+                    placeholder="Commit message..."
+                    className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] text-slate-200"
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      disabled={!gitCommitMessage.trim()}
+                      onClick={() => setGitConfirmAction('commit')}
+                      className="rounded bg-emerald-600/80 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-40 cursor-pointer"
+                    >
+                      Commit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGitConfirmAction('stash')}
+                      className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-200 hover:bg-slate-800 cursor-pointer"
+                    >
+                      Stash
+                    </button>
+                    <input
+                      type="text"
+                      value={gitNewBranch}
+                      onChange={(e) => setGitNewBranch(e.target.value)}
+                      placeholder="Branch"
+                      className="w-24 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-200"
+                    />
+                    <button
+                      type="button"
+                      disabled={!gitNewBranch.trim()}
+                      onClick={() => setGitConfirmAction('checkout')}
+                      className="rounded border border-sky-500/40 px-2 py-0.5 text-[10px] text-sky-300 hover:bg-sky-500/10 disabled:opacity-40 cursor-pointer"
+                    >
+                      Checkout
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGitConfirmAction('pull')}
+                      className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-200 hover:bg-slate-800 cursor-pointer"
+                    >
+                      Pull
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGitConfirmAction('push')}
+                      className="rounded border border-indigo-500/40 px-2 py-0.5 text-[10px] text-indigo-300 hover:bg-indigo-500/10 cursor-pointer"
+                    >
+                      Push
+                    </button>
+                  </div>
+                  {(gitStatusData.conflicts || []).length > 0 && (
+                    <div className="rounded border border-rose-500/40 bg-rose-950/25 p-1.5 space-y-1">
+                      <div className="font-semibold text-rose-300">Merge Conflicts ({gitStatusData.conflicts!.length})</div>
+                      {gitStatusData.conflicts!.slice(0, 6).map((cf) => (
+                        <div key={`cf:${cf.path}`} className="flex flex-wrap items-center justify-between gap-1 text-[9px]">
+                          <span className="truncate max-w-[120px] font-mono text-rose-200" title={cf.path}>{cf.path}</span>
+                          <div className="flex gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onInputChange(`Resolve merge conflict in @${cf.path}`);
+                                setGitPopoverOpen(false);
+                              }}
+                              className="rounded border border-sky-500/40 px-1 py-0.2 text-sky-300 hover:bg-sky-500/10 cursor-pointer"
+                            >
+                              Resolve in Chat
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const r = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/resolve-conflict`, {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ projectRoot, path: cf.path, strategy: 'ours', confirm: true }),
+                                });
+                                const j = await r.json();
+                                setGitNotice(j?.ok ? `Accepted current (ours) for ${cf.path}` : (j?.error || 'Conflict resolve failed'));
+                                await refreshGitStatus();
+                              }}
+                              className="rounded border border-emerald-500/40 px-1 py-0.2 text-emerald-300 hover:bg-emerald-500/10 cursor-pointer"
+                            >
+                              Accept Current
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const r = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/resolve-conflict`, {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ projectRoot, path: cf.path, strategy: 'theirs', confirm: true }),
+                                });
+                                const j = await r.json();
+                                setGitNotice(j?.ok ? `Accepted incoming (theirs) for ${cf.path}` : (j?.error || 'Conflict resolve failed'));
+                                await refreshGitStatus();
+                              }}
+                              className="rounded border border-amber-500/40 px-1 py-0.2 text-amber-300 hover:bg-amber-500/10 cursor-pointer"
+                            >
+                              Accept Incoming
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {gitConfirmAction && (
+                    <div className="rounded border border-amber-500/40 bg-amber-500/10 p-2 space-y-1">
+                      <div className="font-semibold text-amber-200">Confirm Git {gitConfirmAction}?</div>
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="git-confirm-btn"
+                          onClick={async () => {
+                            const endpoint = gitConfirmAction;
+                            const body = gitConfirmAction === 'commit'
+                              ? { projectRoot, message: gitCommitMessage.trim(), confirm: true }
+                              : gitConfirmAction === 'stash'
+                                ? { projectRoot, stashAction: 'push', message: gitCommitMessage.trim(), confirm: true }
+                                : gitConfirmAction === 'checkout'
+                                  ? { projectRoot, branch: gitNewBranch.trim(), confirm: true }
+                                  : { projectRoot, remote: 'origin', branch: gitNewBranch.trim() || undefined, confirm: true };
+                            const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/${endpoint}`, {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify(body),
+                            });
+                            const json = await res.json();
+                            setGitConfirmAction(null);
+                            if (json?.ok) {
+                              setGitNotice(`Git ${endpoint} succeeded.`);
+                              if (endpoint === 'commit') setGitCommitMessage('');
+                              await refreshGitStatus();
+                            } else {
+                              setGitNotice(json?.error || json?.detail || `Git ${endpoint} failed.`);
+                            }
+                          }}
+                          className="rounded bg-amber-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-amber-500 cursor-pointer"
+                        >
+                          Confirm {gitConfirmAction}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setGitConfirmAction(null)}
+                          className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-300 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+          {testsPopoverOpen && latestParsedTests && (
+            <div
+              data-testid="tests-popover"
+              className="absolute bottom-full right-0 z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#10131c] p-2.5 text-[11px] shadow-2xl space-y-2"
+            >
+              <div className="flex items-center justify-between border-b border-slate-800 pb-1">
+                <span className="font-semibold text-slate-200">Tests ({latestParsedTests.suite})</span>
+                <button type="button" onClick={() => setTestsPopoverOpen(false)} className="text-slate-400 hover:text-white cursor-pointer">×</button>
+              </div>
+              <div className="text-[10px] text-slate-300">
+                Passed: <span className="text-emerald-300">{latestParsedTests.passed}</span> · Failed: <span className="text-rose-300">{latestParsedTests.failed}</span> · Skipped: {latestParsedTests.skipped}
+              </div>
+              <div className="max-h-40 overflow-y-auto space-y-1">
+                {latestParsedTests.failures.length === 0 ? (
+                  <div className="text-[10px] text-emerald-300">All reported tests passed.</div>
+                ) : (
+                  latestParsedTests.failures.map((f, idx) => (
+                    <button
+                      key={`tf:${idx}:${f.name}`}
+                      type="button"
+                      onClick={() => {
+                        if (f.file) void handleOpenFileAtLine(f.file, f.line || 1);
+                      }}
+                      className="w-full text-left rounded border border-rose-500/30 bg-rose-500/10 p-1.5 text-[10px] hover:bg-rose-500/20 cursor-pointer"
+                    >
+                      <div className="font-semibold text-rose-200 truncate">{f.name}</div>
+                      {f.file && <div className="font-mono text-[9px] text-sky-300">{f.file}{f.line ? `:${f.line}` : ''}</div>}
+                      {f.message && <div className="truncate text-[9px] text-slate-300">{f.message}</div>}
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
           {checkpointsPopoverOpen && (
             <div
               data-testid="checkpoints-popover"
@@ -5706,7 +7188,15 @@ export function CodingAgentWorkspace({
                   <div className="text-slate-300">
                     Restore: {checkpointPreview.willRestore.length} · Remove: {checkpointPreview.willRemove.length}
                   </div>
-                  <div className="flex gap-1.5 pt-1">
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      data-testid="checkpoint-diff-toggle-btn"
+                      onClick={() => setCheckpointDiffOpen((prev) => !prev)}
+                      className="rounded border border-sky-500/40 px-2 py-0.5 text-[10px] text-sky-300 hover:bg-sky-500/10 cursor-pointer"
+                    >
+                      {checkpointDiffOpen ? 'Hide Diff' : 'Diff'}
+                    </button>
                     <button
                       type="button"
                       data-testid="checkpoint-restore-btn"
@@ -5718,14 +7208,48 @@ export function CodingAgentWorkspace({
                         });
                         const data = await res.json();
                         setCheckpointPreview(null);
+                        setCheckpointDiffOpen(false);
                         setFileCheckpointNotice(data?.ok ? `Restored ${data.restored?.length || 0} file(s).` : (data?.error || 'Restore failed.'));
                       }}
                       className="rounded bg-amber-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-amber-500 cursor-pointer"
                     >
                       Confirm Restore
                     </button>
-                    <button type="button" onClick={() => setCheckpointPreview(null)} className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-300 cursor-pointer">Cancel</button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCheckpointPreview(null);
+                        setCheckpointDiffOpen(false);
+                      }}
+                      className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-300 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
                   </div>
+                  {checkpointDiffOpen && (
+                    <div
+                      data-testid="checkpoint-diff-preview"
+                      className="mt-1.5 max-h-32 overflow-y-auto rounded border border-slate-800 bg-slate-950/90 p-1.5 font-mono text-[9px] space-y-1"
+                    >
+                      {checkpointPreview.willRestore.length === 0 && checkpointPreview.willRemove.length === 0 ? (
+                        <div className="text-slate-500">No file changes in checkpoint.</div>
+                      ) : (
+                        <>
+                          {checkpointPreview.willRestore.map((fp) => (
+                            <div key={`rst:${fp}`} className="truncate text-emerald-300">~ {fp}</div>
+                          ))}
+                          {checkpointPreview.willRemove.map((fp) => (
+                            <div key={`rm:${fp}`} className="truncate text-rose-300">- {fp}</div>
+                          ))}
+                          {(checkpointPreview.fileDiffs || []).map((fd) => (
+                            <pre key={`fd:${fd.path}`} className="whitespace-pre-wrap break-all border-t border-slate-800/80 pt-1 text-slate-300">
+                              {fd.diff}
+                            </pre>
+                          ))}
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
               <div className="max-h-44 overflow-y-auto space-y-1">
@@ -5743,7 +7267,10 @@ export function CodingAgentWorkspace({
                           body: JSON.stringify({ projectRoot, checkpointId: chk.checkpointId }),
                         });
                         const pv = await res.json();
-                        if (pv?.ok) setCheckpointPreview(pv);
+                        if (pv?.ok) {
+                          setCheckpointPreview(pv);
+                          setCheckpointDiffOpen(false);
+                        }
                       }}
                       className="shrink-0 rounded border border-slate-700 px-1.5 py-0.5 text-[9px] text-sky-300 hover:bg-slate-800 cursor-pointer"
                     >
@@ -5764,6 +7291,16 @@ export function CodingAgentWorkspace({
                 <button type="button" onClick={() => setSchedulesPopoverOpen(false)} className="text-slate-400 hover:text-white cursor-pointer">×</button>
               </div>
               {scheduleNotice && <div className="rounded bg-sky-500/10 px-2 py-1 text-[10px] text-sky-300">{scheduleNotice}</div>}
+              {scheduleInboxItems.length > 0 && (
+                <div className="rounded border border-slate-800 bg-slate-950/60 p-1.5 space-y-0.5">
+                  <div className="text-[9px] font-semibold text-slate-400">Run Inbox ({scheduleInboxItems.length})</div>
+                  {scheduleInboxItems.slice(0, 3).map((item) => (
+                    <div key={`inbox:${item.runId}`} className="truncate text-[9px] text-slate-300">
+                      <span className={item.status === 'PASSED' ? 'text-emerald-300' : 'text-rose-300'}>{item.status}</span> · {item.jobName}: {item.summary}
+                    </div>
+                  ))}
+                </div>
+              )}
               <div className="flex gap-1">
                 <input
                   type="text"
@@ -5805,39 +7342,112 @@ export function CodingAgentWorkspace({
               <div className="max-h-40 overflow-y-auto space-y-1">
                 {scheduleItems.length === 0 ? (
                   <div className="text-[10px] text-slate-500">No schedules yet.</div>
-                ) : scheduleItems.map((job) => (
-                  <div key={job.id} className="flex items-center justify-between gap-1.5 rounded border border-slate-800 bg-slate-950/60 px-2 py-1 text-[10px]">
-                    <span className="truncate text-slate-200">{job.name} ({job.schedule?.expr})</span>
-                    <div className="flex shrink-0 items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const ep = job.status === 'active' ? 'pause' : 'resume';
-                          const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/schedules/${job.id}/${ep}`, { method: 'POST' });
-                          const d = await res.json();
-                          if (d?.ok && d.job) setScheduleItems((prev) => prev.map((x) => x.id === job.id ? d.job : x));
-                        }}
-                        className="rounded border border-slate-700 px-1 py-0.5 text-[9px] text-slate-300 cursor-pointer"
-                      >
-                        {job.status === 'active' ? 'Pause' : 'Resume'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/schedules/${job.id}`, { method: 'DELETE' });
-                          const d = await res.json();
-                          if (d?.ok) setScheduleItems((prev) => prev.filter((x) => x.id !== job.id));
-                        }}
-                        className="rounded border border-rose-500/40 px-1 py-0.5 text-[9px] text-rose-300 cursor-pointer"
-                      >
-                        Del
-                      </button>
+                ) : scheduleItems.map((job) => {
+                  const isHistoryOpen = expandedHistoryJobId === job.id;
+                  const isRunningNow = runningScheduleJobId === job.id;
+                  const jobHistory = Array.isArray(job.history) ? job.history : [];
+                  return (
+                    <div key={job.id} className="rounded border border-slate-800 bg-slate-950/60 px-2 py-1 text-[10px] space-y-1">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="min-w-0 truncate text-slate-200">{job.name} ({job.schedule?.expr})</span>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={isRunningNow}
+                            onClick={async () => {
+                              setRunningScheduleJobId(job.id);
+                              try {
+                                const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/schedules/${job.id}/run-now`, { method: 'POST' });
+                                const d = await res.json();
+                                if (d?.run) {
+                                  setScheduleNotice(`${job.name}: ${d.run.status} (${d.run.elapsedMs ?? 0}ms)`);
+                                  setScheduleItems((prev) => prev.map((x) => {
+                                    if (x.id !== job.id) return x;
+                                    const nextHist = [...(x.history || []), d.run].slice(-20);
+                                    return { ...x, history: nextHist };
+                                  }));
+                                } else {
+                                  setScheduleNotice(d?.error || 'Schedule run failed.');
+                                }
+                              } finally {
+                                setRunningScheduleJobId(null);
+                              }
+                            }}
+                            className="rounded border border-emerald-500/40 px-1 py-0.5 text-[9px] text-emerald-300 hover:bg-emerald-500/10 disabled:opacity-50 cursor-pointer"
+                          >
+                            {isRunningNow ? '...' : 'Run Now'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (isHistoryOpen) {
+                                setExpandedHistoryJobId(null);
+                                return;
+                              }
+                              setExpandedHistoryJobId(job.id);
+                              try {
+                                const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/schedules/${job.id}/history`);
+                                const d = await res.json();
+                                if (d?.ok && Array.isArray(d.history)) {
+                                  setScheduleItems((prev) => prev.map((x) => x.id === job.id ? { ...x, history: d.history } : x));
+                                }
+                              } catch {
+                                // Keep existing cached history if request fails
+                              }
+                            }}
+                            className="rounded border border-sky-500/40 px-1 py-0.5 text-[9px] text-sky-300 hover:bg-sky-500/10 cursor-pointer"
+                          >
+                            {isHistoryOpen ? 'Hide' : 'History'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const ep = job.status === 'active' ? 'pause' : 'resume';
+                              const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/schedules/${job.id}/${ep}`, { method: 'POST' });
+                              const d = await res.json();
+                              if (d?.ok && d.job) setScheduleItems((prev) => prev.map((x) => x.id === job.id ? d.job : x));
+                            }}
+                            className="rounded border border-slate-700 px-1 py-0.5 text-[9px] text-slate-300 cursor-pointer"
+                          >
+                            {job.status === 'active' ? 'Pause' : 'Resume'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/schedules/${job.id}`, { method: 'DELETE' });
+                              const d = await res.json();
+                              if (d?.ok) setScheduleItems((prev) => prev.filter((x) => x.id !== job.id));
+                            }}
+                            className="rounded border border-rose-500/40 px-1 py-0.5 text-[9px] text-rose-300 cursor-pointer"
+                          >
+                            Del
+                          </button>
+                        </div>
+                      </div>
+                      {isHistoryOpen && (
+                        <div className="max-h-28 overflow-y-auto border-t border-slate-800/80 pt-1 space-y-1">
+                          {jobHistory.length === 0 ? (
+                            <div className="text-[9px] text-slate-500">No runs recorded yet.</div>
+                          ) : [...jobHistory].reverse().map((h) => (
+                            <div key={h.runId} className="rounded bg-slate-900/80 px-1.5 py-1 text-[9px] text-slate-300 space-y-0.5">
+                              <div className="flex items-center justify-between gap-1">
+                                <span className={h.status === 'PASSED' ? 'font-semibold text-emerald-300' : 'font-semibold text-rose-300'}>
+                                  {h.status}
+                                </span>
+                                <span className="text-slate-400">{h.elapsedMs ?? 0}ms</span>
+                              </div>
+                              {h.summary && <div className="break-words text-slate-400">{h.summary}</div>}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
+          {toolsSkillsPopoverOpen && renderToolsSkillsPopover()}
         </div>
       )}
       <div className="relative mx-auto flex w-full max-w-3xl flex-col gap-1.5 rounded-lg border border-slate-700/80 bg-[#111520] p-2">
@@ -6010,7 +7620,7 @@ export function CodingAgentWorkspace({
         <input
           ref={imageFileInputRef}
           type="file"
-          accept="image/png,image/jpeg,image/webp"
+          accept="image/png,image/jpeg,image/webp,.pdf,.txt,.md,.json,.log"
           multiple
           className="hidden"
           onChange={(event) => {
@@ -6024,9 +7634,9 @@ export function CodingAgentWorkspace({
         <button
           type="button"
           data-testid="composer-attach-image"
-          aria-label="Attach image"
-          title="Attach screenshot (PNG, JPEG, WebP · max 3 images, 4 MB each)"
-          disabled={busy || streaming || composerAttachments.length >= 3}
+          aria-label="Attach image or document"
+          title="Attach image (PNG/JPEG/WebP) or document (.pdf, .txt, .md, .json, .log)"
+          disabled={busy || streaming || (composerAttachments.length >= 3 && docAttachments.length >= 3)}
           onClick={() => imageFileInputRef.current?.click()}
           className="rounded-md p-2 text-slate-400 transition-colors hover:bg-slate-800 hover:text-sky-300 disabled:opacity-40"
         >
@@ -6066,6 +7676,20 @@ export function CodingAgentWorkspace({
             </button>
           </div>
         )}
+        {onSetSandboxPermissionPreset && (
+          <select
+            data-testid="sandbox-permission-preset"
+            aria-label="Sandbox permission preset"
+            title="Sandbox command approval preset (APPCONTAINER_JOB_CONTAINED · hostFallback: ZERO)"
+            value={sandboxPermissionPreset}
+            onChange={(e) => onSetSandboxPermissionPreset(e.target.value as 'ask_every_time' | 'request_review' | 'auto_readonly')}
+            className="h-[26px] shrink-0 rounded-md border border-slate-700/80 bg-slate-900/90 px-2 text-[10px] font-medium text-slate-300 outline-none focus:border-sky-500/60"
+          >
+            <option value="ask_every_time">Ask</option>
+            <option value="request_review">Review</option>
+            <option value="auto_readonly">Auto RO</option>
+          </select>
+        )}
         <button
           type="button"
           data-testid="composer-review-pill"
@@ -6083,9 +7707,21 @@ export function CodingAgentWorkspace({
             </span>
           )}
         </button>
-        {streaming && !awaitingProposalApproval
-          ? <button type="button" aria-label="Stop Coding Agent" onClick={onCancelRequest} className="rounded-[var(--radius-lg)] border border-rose-400/50 px-4 py-2.5 text-sm font-semibold text-rose-200 hover:bg-rose-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400">Stop</button>
-          : <>
+        {busy && !(!busy && !streaming) && streaming && !awaitingProposalApproval
+          ? (
+            <button
+              key="composer-stop-btn"
+              type="button"
+              data-testid="composer-stop-button"
+              aria-label="Stop Coding Agent"
+              onClick={onCancelRequest}
+              className="shrink-0 rounded-[var(--radius-lg)] border border-rose-400/50 px-4 py-2 text-sm font-semibold text-rose-200 hover:bg-rose-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+            >
+              Stop
+            </button>
+          )
+          : (
+            <Fragment key="composer-send-group">
               {workflowCanResume && onContinueWorkflow && isTrustedDesktop && (
                 <button
                   type="button"
@@ -6093,7 +7729,7 @@ export function CodingAgentWorkspace({
                   disabled={busy || proposalNeedsDecision}
                   aria-label="Continue investigation"
                   title="Continue the bounded investigation with its saved search and inspection state"
-                  className="rounded-[var(--radius-lg)] border border-amber-400/60 bg-amber-500/10 px-3 py-2.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-40"
+                  className="shrink-0 rounded-[var(--radius-lg)] border border-amber-400/60 bg-amber-500/10 px-3 py-2.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-40"
                 >
                   Continue investigation
                 </button>
@@ -6105,13 +7741,24 @@ export function CodingAgentWorkspace({
                   disabled={!input.trim() || busy || proposalNeedsDecision}
                   aria-label="Auto Workflow"
                   title={proposalNeedsDecision ? 'Approve, apply, or reject the pending proposal first.' : 'Execute end-to-end autonomous investigation and repair workflow'}
-                  className="rounded-[var(--radius-lg)] border border-sky-400/60 bg-sky-500/10 px-3 py-2.5 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-40"
+                  className="shrink-0 rounded-[var(--radius-lg)] border border-sky-400/60 bg-sky-500/10 px-3 py-2.5 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-40"
                 >
                   Auto Workflow
                 </button>
               )}
-              <button type="button" aria-label="Send Coding Agent message" onClick={handleSendWithComments} disabled={(!input.trim() && composerAttachments.length === 0) || (busy && !awaitingProposalApproval) || proposalNeedsDecision} title={proposalNeedsDecision ? 'Approve, apply, or reject the pending proposal first.' : (!input.trim() && composerAttachments.length === 0) ? 'Type a request first' : 'Send'} className="rounded-[var(--radius-lg)] bg-sky-400 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-sky-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300 disabled:opacity-40">{busy && !awaitingProposalApproval ? 'Working…' : 'Send'}</button>
-            </>}
+              <button
+                type="button"
+                data-testid="composer-send-button"
+                aria-label="Send Coding Agent message"
+                onClick={handleSendWithComments}
+                disabled={(!input.trim() && composerAttachments.length === 0 && docAttachments.length === 0) || (busy && !awaitingProposalApproval) || proposalNeedsDecision}
+                title={proposalNeedsDecision ? 'Approve, apply, or reject the pending proposal first.' : (!input.trim() && composerAttachments.length === 0 && docAttachments.length === 0) ? 'Type a request first' : 'Send'}
+                className="shrink-0 rounded-[var(--radius-lg)] bg-sky-400 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-sky-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300 disabled:opacity-40"
+              >
+                {busy && !awaitingProposalApproval ? 'Working…' : 'Send'}
+              </button>
+            </Fragment>
+          )}
         </div>
       </div>
       </div>
@@ -6166,17 +7813,6 @@ export function CodingAgentWorkspace({
                 targetTab: 'browser' as const,
                 onStop: srv.status === 'running' ? () => { void stopLivePreviewTask(srv.projectRoot); } : undefined,
               })),
-              ...terminalSessions.map((term) => ({
-                id: `term-${term.id}`,
-                title: term.name,
-                subtitle: 'Terminal',
-                status: 'running' as const,
-                targetTab: 'terminal' as const,
-                onClick: () => {
-                  setActiveTerminalId(term.id);
-                  workspaceLayout.setActiveTab('terminal');
-                },
-              })),
               ...activity
                 .filter((a) => 'action' in a && Boolean(a.action) && (a.action.tool === 'start_local_preview_server' || a.action.tool === 'execute_workspace_commands'))
                 .slice(-12)
@@ -6200,11 +7836,6 @@ export function CodingAgentWorkspace({
                 onStop: t.status === 'running' && onCancelRunByProjectKey ? () => onCancelRunByProjectKey(t.runKey) : undefined,
               })),
             ]}
-            terminalTabs={terminalSessions}
-            activeTerminalId={activeTerminalId}
-            onSelectTerminal={(id) => setActiveTerminalId(id)}
-            onNewTerminal={handleNewTerminal}
-            onDeleteTerminal={handleDeleteTerminal}
             previewUrl={previewUrl}
             projectRoot={worktreePath || projectRoot}
             browserSubagentStatus={browserSubagentStatus}
@@ -6288,36 +7919,26 @@ export function CodingAgentWorkspace({
             }
             terminalContent={
               projectRoot ? (
-                <div className="h-full w-full flex-1 min-h-0 min-w-0 relative">
-                  {terminalSessions.map((session) => (
-                    <div
-                      key={session.id}
-                      className={`h-full w-full flex-1 flex-col min-h-0 ${
-                        session.id === activeTerminalId ? 'flex' : 'hidden'
-                      }`}
-                    >
-                      <WorkspaceTerminalPanel
-                        key={session.id}
-                        activity={activity}
-                        projectRoot={projectRoot}
-                        projectStatus={projectStatus}
-                        brokerStatus={brokerStatus}
-                        onSynchronizeBroker={onSynchronizeBroker}
-                        onPreviewReady={setPreviewUrl}
-                        onFixWithAi={(promptText) => {
-                          onInputChange(promptText);
-                          if (workspaceLayout.isExpanded) {
-                            workspaceLayout.setIsExpanded(false);
-                          }
-                          requestAnimationFrame(() => chatInputRef.current?.focus());
-                        }}
-                        agentTerminalEntries={agentTerminalEntries}
-                        agentTerminalRunSeq={agentTerminalRunSeq}
-                        onClearAgentTerminalEntries={onClearAgentTerminalEntries}
-                        forceAgentTabSignal={forceAgentTabSignal}
-                      />
-                    </div>
-                  ))}
+                <div className="h-full w-full flex-1 flex flex-col min-h-0 min-w-0 relative">
+                  <WorkspaceTerminalPanel
+                    activity={activity}
+                    projectRoot={projectRoot}
+                    projectStatus={projectStatus}
+                    brokerStatus={brokerStatus}
+                    onSynchronizeBroker={onSynchronizeBroker}
+                    onPreviewReady={setPreviewUrl}
+                    onFixWithAi={(promptText) => {
+                      onInputChange(promptText);
+                      if (workspaceLayout.isExpanded) {
+                        workspaceLayout.setIsExpanded(false);
+                      }
+                      requestAnimationFrame(() => chatInputRef.current?.focus());
+                    }}
+                    agentTerminalEntries={agentTerminalEntries}
+                    agentTerminalRunSeq={agentTerminalRunSeq}
+                    onClearAgentTerminalEntries={onClearAgentTerminalEntries}
+                    forceAgentTabSignal={forceAgentTabSignal}
+                  />
                 </div>
               ) : (
                 <div className="rounded-lg border border-dashed border-slate-700 p-6 text-center text-xs text-slate-500">
@@ -6777,6 +8398,108 @@ export function CodingAgentWorkspace({
               </div>
             </div>
           </form>
+        </div>
+      )}
+      {quickOpenOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Quick Open workspace file"
+          data-testid="quick-open-modal"
+          className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 pt-16 p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setQuickOpenOpen(false);
+          }}
+        >
+          {(() => {
+            const seenQo = new Set<string>();
+            const allFiles: string[] = [];
+            const addQo = (p: string) => {
+              const clean = String(p || '').replace(/\\/g, '/').replace(/^\.\//, '');
+              if (clean && !seenQo.has(clean)) {
+                seenQo.add(clean);
+                allFiles.push(clean);
+              }
+            };
+            for (const tab of fileViewer.openTabs) addQo(tab.path);
+            for (const pf of proposal?.files || []) addQo(pf.path);
+            for (const ap of appliedPatchLog || []) {
+              for (const fp of ap.files || []) addQo(fp);
+            }
+            const dirPref = path && path !== '.' ? `${path.replace(/\\/g, '/').replace(/\/$/, '')}/` : '';
+            for (const ent of directory || []) {
+              if (ent.type === 'file') addQo(`${dirPref}${ent.name}`);
+            }
+            const qLow = quickOpenQuery.trim().toLowerCase();
+            const matches = allFiles.filter((fp) => !qLow || fp.toLowerCase().includes(qLow)).slice(0, 40);
+            return (
+              <div className="w-full max-w-lg rounded-xl border border-slate-700 bg-[#10131c] shadow-2xl overflow-hidden">
+                <div className="flex items-center gap-2 border-b border-slate-800 px-3 py-2.5">
+                  <Search className="h-4 w-4 text-sky-400 shrink-0" />
+                  <input
+                    ref={quickOpenInputRef}
+                    type="text"
+                    aria-label="Quick Open file filter"
+                    value={quickOpenQuery}
+                    onChange={(e) => {
+                      setQuickOpenQuery(e.target.value);
+                      setQuickOpenIndex(0);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setQuickOpenOpen(false);
+                      } else if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        setQuickOpenIndex((idx) => (matches.length ? (idx + 1) % matches.length : 0));
+                      } else if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        setQuickOpenIndex((idx) => (matches.length ? (idx - 1 + matches.length) % matches.length : 0));
+                      } else if (e.key === 'Enter') {
+                        e.preventDefault();
+                        const chosen = matches[quickOpenIndex] || matches[0];
+                        if (chosen) {
+                          setQuickOpenOpen(false);
+                          void handleOpenFileAtLine(chosen, 1);
+                        }
+                      }
+                    }}
+                    placeholder="Quick Open file... (Ctrl+P)"
+                    className="flex-1 bg-transparent text-xs text-slate-100 placeholder-slate-500 outline-none"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Close quick open"
+                    onClick={() => setQuickOpenOpen(false)}
+                    className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <div className="max-h-72 overflow-y-auto p-1.5 space-y-0.5">
+                  {matches.length === 0 ? (
+                    <p className="px-3 py-4 text-center text-xs text-slate-500">No matching files found.</p>
+                  ) : (
+                    matches.map((fp, idx) => (
+                      <button
+                        key={`qo:${fp}`}
+                        type="button"
+                        onClick={() => {
+                          setQuickOpenOpen(false);
+                          void handleOpenFileAtLine(fp, 1);
+                        }}
+                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-mono cursor-pointer ${
+                          idx === quickOpenIndex ? 'bg-sky-500/20 text-sky-200' : 'text-slate-300 hover:bg-slate-800/80'
+                        }`}
+                      >
+                        <span className="truncate">{fp}</span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
       {quickSwitcherOpen && (

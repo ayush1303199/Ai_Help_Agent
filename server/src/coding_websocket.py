@@ -14,6 +14,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import socket
 import stat
 import subprocess
@@ -22,7 +23,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from coding_provider import (
     CodingContextTooLargeError,
@@ -46,11 +47,22 @@ from backend_config import (
     CODING_TOOL_ROUNDS,
     CODING_TOOL_WAIT_TIMEOUT_SECONDS,
 )
+from coding_intelligence import (
+    fast_search_project_code as _fast_search_project_code,
+    find_project_files as _find_project_files,
+    StructuredDiagnosticsParser,
+    WORKSPACE_DIAGNOSTICS_CACHE,
+    discover_local_extensions,
+)
 from browser_verifier import (
     _probe_loopback_url,
     extract_url_origin,
+    has_explicit_auth_credentials,
+    is_auth_credential_field,
+    is_login_form_dom,
     request_browser_subagent_stop,
     run_browser_tester_subagent,
+    should_block_auth_fill,
     start_local_preview_server,
     detect_project_preview_config,
     verify_in_browser as _verify_in_browser_impl,
@@ -654,7 +666,7 @@ CODING_TOOLS = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read project source by path; optional 1-based startLine/endLine reads up to 200 lines. Use ranges to inspect source omitted by a truncation marker.",
+            "description": "Read project source by path. For files >250 lines without startLine/endLine, returns a bounded 120-line preview + AST outline + hint; use view_code_item(path, symbol) or startLine/endLine (max 500 lines) to fetch exact sections.",
             "parameters": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}, "startLine": {"type": "integer", "minimum": 1}, "endLine": {"type": "integer", "minimum": 1}}, "additionalProperties": False},
         },
     },
@@ -662,7 +674,7 @@ CODING_TOOLS = [
         "type": "function",
         "function": {
             "name": "repo_browser.read_file",
-            "description": "Read project source by path; optional 1-based startLine/endLine reads up to 200 lines. Use ranges to inspect source omitted by a truncation marker.",
+            "description": "Read project source by path; prefer targeted 1-based startLine/endLine slices (150-200 lines around search hits; max 500 lines per call).",
             "parameters": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}, "startLine": {"type": "integer", "minimum": 1}, "endLine": {"type": "integer", "minimum": 1}}, "additionalProperties": False},
         },
     },
@@ -670,7 +682,7 @@ CODING_TOOLS = [
         "type": "function",
         "function": {
             "name": "repo_browser.open_file",
-            "description": "Read project source by path; optional 1-based startLine/endLine reads up to 200 lines. Use ranges to inspect source omitted by a truncation marker.",
+            "description": "Read project source by path; prefer targeted 1-based startLine/endLine slices (150-200 lines around search hits; max 500 lines per call).",
             "parameters": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}, "startLine": {"type": "integer", "minimum": 1}, "endLine": {"type": "integer", "minimum": 1}}, "additionalProperties": False},
         },
     },
@@ -678,8 +690,37 @@ CODING_TOOLS = [
         "type": "function",
         "function": {
             "name": "search_code",
-            "description": "Search project filenames and source text. Read-only.",
-            "parameters": {"type": "object", "required": ["query"], "properties": {"query": {"type": "string", "maxLength": 200}}, "additionalProperties": False},
+            "description": "Search project filenames, directory paths, and source text. Read-only. Supports optional 'path' subdirectory, 'isRegex' (OR/regex patterns like 'a|b' or '\\bformNo\\b'), 'caseSensitive' (exact case matching), and 'includes' globs (e.g. ['*.php', '*Search*.php']). Always prefer this over shell Get-ChildItem/Select-String/grep.",
+            "parameters": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": {"type": "string", "maxLength": 200},
+                    "path": {"type": "string", "maxLength": 300},
+                    "isRegex": {"type": "boolean"},
+                    "caseSensitive": {"type": "boolean"},
+                    "includes": {"type": "array", "items": {"type": "string", "maxLength": 64}, "maxItems": 8},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_files",
+            "description": "Fast filename/glob finder across the workspace (including vendor/ and attached sibling roots) without reading file contents. Use to list files like '*index.php' in <1s.",
+            "parameters": {
+                "type": "object",
+                "required": ["pattern"],
+                "properties": {
+                    "pattern": {"type": "string", "maxLength": 200},
+                    "path": {"type": "string", "maxLength": 300},
+                    "extensions": {"type": "array", "items": {"type": "string", "maxLength": 32}, "maxItems": 8},
+                    "maxResults": {"type": "integer", "minimum": 1, "maximum": 200},
+                },
+                "additionalProperties": False,
+            },
         },
     },
     {
@@ -936,6 +977,23 @@ CODING_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "rename_symbol",
+            "description": "Stage an AST/index-backed multi-file symbol rename preview across the project for explicit user approval.",
+            "parameters": {
+                "type": "object",
+                "required": ["oldName", "newName"],
+                "properties": {
+                    "oldName": {"type": "string", "description": "Current symbol identifier name."},
+                    "newName": {"type": "string", "description": "Replacement symbol identifier name."},
+                    "filePath": {"type": "string", "description": "Optional starting project-relative file path."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "load_skill",
             "description": "Load the full SKILL.md instructions for an available workspace or global skill by name.",
             "parameters": {
@@ -1048,6 +1106,23 @@ CODING_TOOLS = [
                 "required": ["filePath"],
                 "properties": {
                     "filePath": {"type": "string", "description": "Project-relative path of the file to inspect."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "view_code_item",
+            "description": "Read ONLY the exact implementation of a specific class, function, or method in a source file (supports 'ClassName.methodName' or 'function_name', capped at 350 lines). Prefer this over reading whole large files.",
+            "parameters": {
+                "type": "object",
+                "required": ["path", "symbol"],
+                "properties": {
+                    "path": {"type": "string", "description": "Project-relative path of the source file."},
+                    "symbol": {"type": "string", "description": "Class, function, or method name (supports 'ClassName.methodName' or 'function_name')."},
+                    "contextLines": {"type": "integer", "minimum": 0, "maximum": 30, "description": "Extra lines of context before and after the symbol (default 5)."},
                 },
                 "additionalProperties": False,
             },
@@ -1188,7 +1263,7 @@ CODING_TOOLS = [
                     },
                     "useWorktrees": {
                         "type": "boolean",
-                        "description": "Optional: run coder workers in temporary isolated git worktrees (default false).",
+                        "description": "When true inside a valid Git repository, runs each coder worker in an isolated detached git worktree, harvests git diffs into stagedDiffs for user approval, and cleans up every worktree on completion or cancellation.",
                     },
                     "tasks": {
                         "type": "array",
@@ -1212,6 +1287,55 @@ CODING_TOOLS = [
                             "additionalProperties": False,
                         },
                         "description": "Parallel specialist tasks to execute concurrently.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_workflow",
+            "description": (
+                "Orchestrate a multi-stage workflow pipeline (e.g. Stage 1: parallel explore -> "
+                "Stage 2: coder edit -> Stage 3: verifier test) where each stage feeds concise findings "
+                "into the next, with live checklist progress, FileOwnershipRegistry, and Stop cancellation."
+            ),
+            "parameters": {
+                "type": "object",
+                "required": ["stages"],
+                "properties": {
+                    "goal": {"type": "string", "description": "Overall workflow objective."},
+                    "stages": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 5,
+                        "items": {
+                            "type": "object",
+                            "required": ["name", "tasks"],
+                            "properties": {
+                                "name": {"type": "string"},
+                                "mode": {"type": "string", "enum": ["parallel", "sequential"]},
+                                "tasks": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "maxItems": 6,
+                                    "items": {
+                                        "type": "object",
+                                        "required": ["role", "task"],
+                                        "properties": {
+                                            "role": {"type": "string", "enum": ["researcher", "coder", "verifier", "browser"]},
+                                            "task": {"type": "string"},
+                                            "targetPaths": {"type": "array", "items": {"type": "string"}},
+                                            "route": {"type": "string"},
+                                        },
+                                        "additionalProperties": False,
+                                    },
+                                },
+                            },
+                            "additionalProperties": False,
+                        },
                     },
                 },
                 "additionalProperties": False,
@@ -1427,6 +1551,172 @@ CODING_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_question",
+            "description": (
+                "Ask the user 1–4 structured multiple-choice clarification questions about requirements or design "
+                "decisions (never for file/command/URL approvals) and pause until the user responds."
+            ),
+            "parameters": {
+                "type": "object",
+                "required": ["questions"],
+                "properties": {
+                    "questions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 4,
+                        "items": {
+                            "type": "object",
+                            "required": ["question", "options"],
+                            "properties": {
+                                "question": {"type": "string", "minLength": 3, "maxLength": 400},
+                                "options": {
+                                    "type": "array",
+                                    "minItems": 2,
+                                    "maxItems": 6,
+                                    "items": {"type": "string", "minLength": 1, "maxLength": 120},
+                                },
+                                "isMultiSelect": {"type": "boolean"},
+                            },
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "discover_extensions",
+            "description": "Read-only discovery of installed local skills, plugins, configured MCP servers, and curated extension catalog.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "maxLength": 120, "description": "Optional keyword filter."},
+                    "kind": {"type": "string", "enum": ["all", "skill", "mcp", "plugin"]},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_status",
+            "description": "Read-only Git repository inspection (status, branches, or diff summary) confined to workspaceRoot.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["status", "diff", "branches"], "description": "Git inspection action (default status)."},
+                    "staged": {"type": "boolean", "description": "When action=diff, show staged diff."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_stage_commit",
+            "description": "Approval-gated Git mutation (commit, stash, or checkout branch). Rejects .env/secret/binary paths and requires explicit user approval.",
+            "parameters": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {"type": "string", "enum": ["commit", "stash", "checkout"]},
+                    "message": {"type": "string", "maxLength": 300, "description": "Commit or stash message."},
+                    "paths": {"type": "array", "items": {"type": "string"}, "description": "Optional workspace-relative paths to stage."},
+                    "branch": {"type": "string", "maxLength": 120, "description": "Target branch for checkout."},
+                    "createBranch": {"type": "boolean"},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_log",
+            "description": "Read-only Git commit history (hash, shortHash, author, relativeDate, subject) confined to workspaceRoot.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Max commits to return (default 15)."},
+                    "path": {"type": "string", "maxLength": 260, "description": "Optional workspace-relative file or directory path."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_blame",
+            "description": "Read-only line attribution for a workspace file (blocks .env and .git paths).",
+            "parameters": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": {"type": "string", "maxLength": 260, "description": "Workspace-relative file path."},
+                    "startLine": {"type": "integer", "minimum": 1, "description": "1-based start line (default 1)."},
+                    "endLine": {"type": "integer", "minimum": 1, "description": "1-based end line (default 100)."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_pull",
+            "description": "Approval-gated Git pull from remote. Requires explicit user approval before executing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "remote": {"type": "string", "maxLength": 80, "description": "Remote name (default origin)."},
+                    "branch": {"type": "string", "maxLength": 120, "description": "Optional branch name."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_push",
+            "description": "Approval-gated Git push to remote (force-push is forbidden). Requires explicit user approval before executing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "remote": {"type": "string", "maxLength": 80, "description": "Remote name (default origin)."},
+                    "branch": {"type": "string", "maxLength": 120, "description": "Optional branch name."},
+                    "setUpstream": {"type": "boolean", "description": "Pass -u to set upstream tracking branch."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_url",
+            "description": "Fetch and extract clean text/Markdown from an http:// or https:// URL (docs, API references, or local dev server).",
+            "parameters": {
+                "type": "object",
+                "required": ["url"],
+                "properties": {
+                    "url": {"type": "string", "maxLength": 1000, "description": "http:// or https:// URL to fetch."},
+                    "maxChars": {"type": "integer", "minimum": 500, "maximum": 24000, "description": "Max characters to return (default 12000)."},
+                    "selector": {"type": "string", "maxLength": 120, "description": "Optional tag/id/class filter (e.g. main, article, #content, .docs)."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
 TOOL_NAMES = {tool["function"]["name"] for tool in CODING_TOOLS}
 TOOL_ALIASES: Dict[str, str] = {
@@ -1436,7 +1726,6 @@ TOOL_ALIASES: Dict[str, str] = {
     "repo_browser.search_code": "search_code",
     "search": "search_code",
     "find_code": "search_code",
-    "find_files": "search_code",
     "search_files": "search_code",
     "grep_search": "search_code",
     "grep": "search_code",
@@ -1451,6 +1740,9 @@ TOOL_ALIASES: Dict[str, str] = {
     "outline": "get_file_outline",
     "file_outline": "get_file_outline",
     "get_outline": "get_file_outline",
+    "view_code_item": "view_code_item",
+    "read_symbol": "view_code_item",
+    "get_symbol_code": "view_code_item",
     "find_callers": "find_callers",
     "callers": "find_callers",
     "find_callers_of": "find_callers",
@@ -1518,6 +1810,16 @@ TOOL_ALIASES: Dict[str, str] = {
     "save_memory": "save_memory",
     "write_scratchpad": "save_memory",
     "remember": "save_memory",
+    "ask_question": "ask_question",
+    "run_workflow": "run_workflow",
+    "discover_extensions": "discover_extensions",
+    "search_marketplace": "discover_extensions",
+    "git_status": "git_status",
+    "git_diff": "git_status",
+    "git_branches": "git_status",
+    "git_stage_commit": "git_stage_commit",
+    "git_stash": "git_stage_commit",
+    "git_checkout_branch": "git_stage_commit",
     "read_memory": "read_memory",
     "read_scratchpad": "read_memory",
     "recall": "read_memory",
@@ -1541,6 +1843,8 @@ TOOL_ALIASES: Dict[str, str] = {
     "command_status": "command_status",
     "send_command_input": "send_command_input",
     "terminate_command": "terminate_command",
+    "find_files": "find_files",
+    "find_by_name": "find_files",
     "image_gen": "image_gen",
     "generate_image": "image_gen",
     "execute_commands": "execute_workspace_commands",
@@ -1635,6 +1939,8 @@ def _adaptive_coding_round_limit(
     )
     if len(normalized) >= 240 or any(marker in normalized for marker in long_horizon_markers):
         return LONG_HORIZON_TOOL_ROUNDS
+    if any(k in normalized for k in ("fix", "bug", "error", "test", "verify", "build", "lint", "refactor", "debug", "implement", "add ", "update ")):
+        return max(MAX_CODING_TOOL_ROUNDS, 16)
     return MAX_CODING_TOOL_ROUNDS
 MAX_CODING_CONVERSATION_CHARS = CODING_CONVERSATION_CHARS
 MAX_CODING_TOOL_RESULT_CHARS = CODING_TOOL_RESULT_CHARS
@@ -2072,7 +2378,11 @@ RECENT_DATABASE_CONTEXT_PATTERN = re.compile(
 )
 EXPLICIT_CODE_RESOURCE_PATTERN = re.compile(
     r"\b(?:source\s+code|code|function|method|class|helper|implementation|controller|"
-    r"repository|service|route|migration\s+file)\b|"
+    r"(?:view|model)\s+(?:file|class|path)|modules?|property|unknown\s+property|undefined|traceback|stack\s+trace|"
+    r"repository|service|route|migration\s+file|file\s+path)\b|"
+    r"(?:models|views)[/\\][A-Za-z0-9_./\\-]+|"
+    r"[A-Za-z_][A-Za-z0-9_]*::[A-Za-z_][A-Za-z0-9_]*|"
+    r"[A-Za-z_][A-Za-z0-9_]*\\[A-Za-z_][A-Za-z0-9_]*|"
     r"\b[A-Za-z0-9_.-]+\.(?:php|ts|tsx|js|jsx|py|java|go|rb|cs|rs)\b",
     re.I,
 )
@@ -2431,6 +2741,37 @@ def _is_slash_plan_request(raw_request: str) -> bool:
     return bool(re.match(r"^\s*/plan(?:\s|$)", str(raw_request or ""), re.I))
 
 
+def _has_code_or_cli_action_cue(raw_request: str) -> bool:
+    """Return True when the prompt requests code edits, script creation, or CLI/migration execution."""
+    req = str(raw_request or "")
+    if re.search(r"\b(?:execute_workspace_commands|edit_file|write_file|delete_file|rename_file)\b", req, re.I):
+        return True
+    if re.search(
+        r"(?:^|[\s`'\"(;])(?:php\s+(?:-[a-zA-Z]+|yii|artisan|[^\s]+\.php)|"
+        r"composer\s+(?:install|update|require|dump-autoload|run-script|exec|status|--version)|"
+        r"npm\s+(?:run|test|start|install|ci|exec|-v|--version)|"
+        r"npx\s+[A-Za-z0-9_@./-]+|"
+        r"node\s+(?:-[a-zA-Z]+|[^\s]+\.(?:js|mjs|cjs))|"
+        r"python3?\s+(?:-[a-zA-Z]+|manage\.py|[^\s]+\.py)|"
+        r"mysql\s+-[A-Za-z]|psql\s+|sqlite3\s+|"
+        r"git\s+(?:status|diff|log|branch|show|rev-parse))\b",
+        req,
+        re.I,
+    ):
+        return True
+    has_verb = bool(re.search(
+        r"\b(?:add|create|write|edit|modify|update|fix|implement|refactor|patch|delete|rename|remove|run|apply|execute|migrate|migration|migrations|seed)\b",
+        req,
+        re.I,
+    ))
+    has_target = bool(re.search(
+        r"\b(?:code|file|script|project|repo|repository|migration|migrations|db:migrate|seed|health[- ]?check|model|controller|route|endpoint|package\.json)\b",
+        req,
+        re.I,
+    ))
+    return has_verb and has_target
+
+
 def _classify_coding_loop_mode(
     raw_request: str,
     selected_intent: str,
@@ -2446,12 +2787,24 @@ def _classify_coding_loop_mode(
         req,
         re.I,
     ))
-    explicit_run = bool(re.search(
-        r"\b(?:run|start|launch|boot|serve|install|build|test|pytest|npm\s+(?:install|start|run|test)|pip\s+install|chalao|chalu)\b",
+    explicit_no_command = bool(re.search(
+        r"\b(?:do\s+not|don't|never)\s+(?:run|execute|start|launch)\b|"
+        r"\b(?:koi\s+(?:bhi\s+)?command\s+(?:execute|run)\s+mat\s+karo|(?:execute|run|chalao)\s+mat\s+karo)\b",
         req,
         re.I,
     ))
-    explicit_edit = bool(re.search(
+    explicit_run = (not explicit_no_command) and bool(re.search(
+        r"\b(?:run|apply|execute|start|launch|boot|serve|install|build|test|pytest|migrate|migration|migrations|db:migrate|seed|artisan|prisma|alembic|npm\s+(?:install|start|run|test)|pip\s+install|chalao|chalu)\b",
+        req,
+        re.I,
+    ))
+    explicit_no_edit = bool(re.search(
+        r"\b(?:do\s+not|don't|never)\s+(?:edit|modify|change|write|update|create|delete)\b|"
+        r"\b(?:koi\s+(?:bhi\s+)?file\s+(?:edit|change|modify|write)\s+mat\s+karo|(?:edit|change|modify)\s+mat\s+karo)\b",
+        req,
+        re.I,
+    ))
+    explicit_edit = (not explicit_no_edit) and bool(re.search(
         r"\b(?:fix|add|update|refactor|implement|create|edit|modify|write|change|remove|delete|rename|patch)\b",
         req,
         re.I,
@@ -2466,7 +2819,11 @@ def _classify_coding_loop_mode(
         "BUILD_FAILURE",
     }:
         return "RUN_COMMAND"
-    if explicit_run and not explicit_read_only:
+    if explicit_run and not explicit_edit and not proposal_required and not re.search(
+        r"\b(?:explain|describe|summarize|how\s+(?:to|do)|what\s+(?:is|does|are)|tell\s+me\s+about)\b",
+        req,
+        re.I,
+    ):
         return "RUN_COMMAND"
     if proposal_required or intent_upper in {"BUG_FIX", "PERFORMANCE_FIX", "REFACTOR", "FEATURE_REQUEST"}:
         return "EDIT_AND_VERIFY"
@@ -2475,23 +2832,43 @@ def _classify_coding_loop_mode(
     return "READ_ONLY"
 
 
+def _strip_leading_dot_slash(path: str) -> str:
+    """Strip leading './' or '.\\' segments without stripping dotfile prefixes like '.github'."""
+    return re.sub(r"^(?:\./|\.\\)+", "", str(path or "").strip())
+
+
 def _normalized_tool_cache_key(name: str, arguments: Any) -> str:
     canonical = TOOL_ALIASES.get(str(name or ""), str(name or ""))
     args = arguments if isinstance(arguments, dict) else {}
     if canonical == "list_directory":
         raw_dir = str(args.get("relativePath") or args.get("path") or args.get("directory") or args.get("dir") or ".").strip()
-        norm_dir = raw_dir.lstrip("./\\").rstrip("/\\") or "."
+        norm_dir = _strip_leading_dot_slash(raw_dir).rstrip("/\\") or "."
         norm_args: Any = {"relativePath": norm_dir}
     elif canonical == "read_file":
-        raw_file = str(args.get("relativePath") or args.get("filePath") or args.get("path") or args.get("file") or "").strip().lstrip("./\\")
+        raw_file = _strip_leading_dot_slash(str(args.get("relativePath") or args.get("filePath") or args.get("path") or args.get("file") or ""))
         norm_args = {"relativePath": raw_file}
         if args.get("startLine") is not None:
             norm_args["startLine"] = args.get("startLine")
         if args.get("endLine") is not None:
             norm_args["endLine"] = args.get("endLine")
     elif canonical == "search_code":
-        raw_query = " ".join(str(args.get("query") or args.get("pattern") or args.get("q") or args.get("term") or "").strip().lower().split())
-        norm_args = {"query": raw_query}
+        raw_q = " ".join(str(args.get("query") or args.get("pattern") or args.get("q") or args.get("term") or "").strip().split())
+        cs_flag = bool(args.get("caseSensitive") or args.get("case_sensitive") or args.get("matchCase"))
+        rx_flag = bool(args.get("isRegex") or args.get("is_regex"))
+        path_val = _strip_leading_dot_slash(str(args.get("path") or args.get("relativePath") or "")).rstrip("/\\").lower()
+        inc_raw = args.get("includes") if "includes" in args else (args.get("include") if "include" in args else args.get("glob"))
+        inc_val = (
+            sorted(str(x).strip().lower() for x in inc_raw if str(x).strip())
+            if isinstance(inc_raw, list)
+            else ([p.strip().lower() for p in inc_raw.split(",") if p.strip()] if isinstance(inc_raw, str) else [])
+        )
+        norm_args = {
+            "query": raw_q if cs_flag else raw_q.lower(),
+            "path": path_val,
+            "isRegex": rx_flag,
+            "caseSensitive": cs_flag,
+            "includes": inc_val,
+        }
     else:
         norm_args = args
     return json.dumps(
@@ -2671,6 +3048,20 @@ def classify_task_intent(request: str, history: Optional[List[Dict[str, Any]]] =
     else:
         intent = TaskIntent.GENERAL_REPOSITORY_TASK
         proposal_required = False
+
+    if (
+        proposal_required
+        and re.search(
+            r"\b(?:do\s+not|don't|never)\s+(?:edit|modify|change|write|update|create|delete)\b|"
+            r"\b(?:koi\s+(?:bhi\s+)?file\s+(?:edit|change|modify|write)\s+mat\s+karo|(?:edit|change|modify)\s+mat\s+karo)\b",
+            req,
+            re.I,
+        )
+        and not re.search(r"\b(?:proposal|diff|patch)\s*(?:banao|do|generate|create|prepare)\b", req, re.I)
+    ):
+        proposal_required = False
+        if intent == TaskIntent.FEATURE_REQUEST:
+            intent = TaskIntent.QUESTION
 
     symbol_matches = re.findall(
         r"`([^`]+)`|\b([A-Za-z_][A-Za-z0-9_]*\(\))\b|\b([a-z]+[A-Z0-9][A-Za-z0-9]*|[A-Z][a-zA-Z0-9]+|[a-zA-Z0-9]+_[a-zA-Z0-9_]+)\b",
@@ -3373,6 +3764,42 @@ def compute_next_best_action(session_data: Dict[str, Any], intent_info: Dict[str
     intent = intent_info.get("intent", TaskIntent.BUG_INVESTIGATION)
     arch = arch or {}
 
+    # If a workspace command already executed and surfaced a structured sandbox/toolchain diagnostic
+    # (or produced authoritative stdout/stderr, or failed on a non-proposal RUN_COMMAND turn),
+    # let the agent report those findings directly instead of forcing irrelevant codebase searches.
+    for _hist in reversed(session_data.get("toolHistory", []) or []):
+        if not isinstance(_hist, dict):
+            continue
+        if _hist.get("name") in ("execute_workspace_commands", "run_verification", "terminal.run_command"):
+            _hres = _hist.get("result") if isinstance(_hist.get("result"), dict) else {}
+            _hdata = _hres.get("data") if isinstance(_hres.get("data"), dict) else _hres
+            _herr = _hres.get("error") if isinstance(_hres.get("error"), dict) else {}
+            _hcode = _hdata.get("code") or _hdata.get("reasonCode") or _herr.get("code")
+            if _hcode in (
+                "SANDBOX_EXTERNAL_PATH_BLOCKED",
+                "APPCONTAINER_DB_NETWORK_BLOCKED",
+                "TOOLCHAIN_NOT_FOUND",
+                "SUPERVISOR_LOCK_TIMEOUT",
+                "TRANSACTION_EXCEPTION",
+                "SUPERVISOR_EXECUTION_BLOCKED",
+                "PROCESS_ISOLATION_BLOCKED",
+            ) or (
+                _hdata.get("executed") is True and (
+                    str(_hdata.get("stdout") or "").strip()
+                    or str(_hdata.get("stderr") or "").strip()
+                    or _hdata.get("exitCode") is not None
+                    or _hdata.get("actualExitCode") is not None
+                )
+            ) or (
+                not proposal_required
+                and (_hres.get("ok") is False or _hdata.get("processIsolationGate") == "BLOCKED")
+            ):
+                return {
+                    "action": "synthesize_report",
+                    "target": "",
+                    "rationale": "Summarize the executed command output and sandbox/toolchain diagnostics directly.",
+                }
+
     read_targets = {
         str(e.get("target") or "") for e in evidence
         if isinstance(e, dict) and e.get("tool") in ("read_file", "repo_browser.read_file", "repo_browser.open_file")
@@ -3434,7 +3861,7 @@ def compute_next_best_action(session_data: Dict[str, Any], intent_info: Dict[str
                     "rationale": f"Search project source for database query pattern '{cand}'.",
                 }
 
-    elif intent in (TaskIntent.BUG_INVESTIGATION, TaskIntent.BUG_FIX):
+    elif intent in (TaskIntent.BUG_INVESTIGATION, TaskIntent.BUG_FIX) and str(intent_info.get("loop_mode") or "").upper() != "RUN_COMMAND":
         topic_terms = sorted(_proposal_topic_terms({"userRequest": intent_info.get("request")}), key=len, reverse=True)
         unsearched_topics = [t for t in topic_terms if t.lower() not in searched_queries]
         if unsearched_topics:
@@ -3753,6 +4180,8 @@ _PROPOSAL_GENERIC_TERMS = {
     "two", "and", "any", "you", "yes", "something", "anything", "remove",
     "write", "update", "edit", "apply", "question", "capability", "possible",
     "support", "currently", "actually", "ever", "new", "changes",
+    "interactive", "interaction", "read", "readonly", "read-only", "database",
+    "verbose", "quiet", "command", "output", "check", "run",
 }
 
 
@@ -3761,6 +4190,17 @@ def _proposal_topic_terms(task_state: Dict[str, Any]) -> set:
         str(task_state.get("userRequest") or ""),
         str((task_state.get("goal") or {}).get("statement") or ""),
     ))
+    # Strip negated read-only disclaimers, inline CLI code strings (php -r / node -e / python -c),
+    # and CLI flag tokens so they are never mistaken for codebase domain search concepts.
+    request_text = re.sub(r"\b(?:do\s+not|don't|never)\s+modify\b[^.;)\n]*", " ", request_text, flags=re.I)
+    request_text = re.sub(r"\bread[-_\s]?only\b", " ", request_text, flags=re.I)
+    request_text = re.sub(
+        r"\b(?:php|node|python(?:3)?|ruby|perl)\s+(?:-[a-zA-Z]*[rec]\s+)+(?:\"[^\"]*\"|'[^']*')",
+        " ",
+        request_text,
+        flags=re.I,
+    )
+    request_text = re.sub(r"(?:^|\s)--?[a-z0-9][a-z0-9_-]*(?:=[^\s)]+)?", " ", request_text, flags=re.I)
     request_text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", request_text).casefold()
     found = set()
     for term in re.findall(r"[a-z0-9_]+", request_text):
@@ -6051,53 +6491,58 @@ def _next_credential_investigation_action(
 
 
 def _compile_agent_task_context(task_state: Dict[str, Any]) -> Dict[str, Any]:
-    """Build bounded reasoning context while preserving full task history for audit."""
+    """Build slim, bounded reasoning context while preserving full task history for audit."""
+    raw_actions = task_state.get("actions") or []
+    slim_actions = [
+        {
+            k: v
+            for k, v in a.items()
+            if k != "lastResult" or len(json.dumps(v, ensure_ascii=False, default=str)) <= 160
+        }
+        if isinstance(a, dict)
+        else a
+        for a in raw_actions[-6:]
+    ]
+    recent_actions = [
+        {
+            "tool": a.get("tool"),
+            "target": a.get("target"),
+            "status": a.get("status"),
+        }
+        if isinstance(a, dict)
+        else a
+        for a in raw_actions[-6:]
+    ]
+    raw_resources = task_state.get("resources") or []
+    resolved_resources = task_state.get("resolvedResources") or [
+        (r.get("kind") or r.get("type") or r.get("resource") or str(r))
+        if isinstance(r, dict)
+        else str(r)
+        for r in raw_resources[:6]
+    ]
+    intent_raw = task_state.get("intent")
+    slim_intent = (
+        {"primary": intent_raw.get("primary")}
+        if isinstance(intent_raw, dict)
+        else intent_raw
+    )
+    wm = task_state.get("workingMemory") or {}
     return {
         "taskId": task_state.get("taskId"),
         "turnId": task_state.get("turnId"),
         "currentRequest": task_state.get("currentRequest", task_state.get("userRequest", "")),
-        "status": task_state.get("status"),
         "revision": task_state.get("revision", 0),
-        "knowledgeRevision": task_state.get("knowledgeRevision", 0),
-        "userRequest": task_state.get("userRequest", ""),
-        "conversationContext": {
-            "activeTopic": (task_state.get("conversationContext") or {}).get("activeTopic"),
-            "continuityDetected": (task_state.get("conversationContext") or {}).get("continuityDetected", False),
-            "recentMessages": (task_state.get("conversationContext") or {}).get("recentMessages", [])[-4:],
-        },
+        "status": task_state.get("status"),
         "goal": task_state.get("goal"),
-        "objectiveSatisfied": task_state.get("objectiveSatisfied", False),
-        "requiredEvidenceSatisfied": task_state.get("requiredEvidenceSatisfied", False),
-        "requiredFacts": task_state.get("requiredFacts", []),
-        "evidenceRequirements": task_state.get("evidenceRequirements", []),
-        "evidenceSufficiency": task_state.get("evidenceSufficiency"),
-        "investigationEvidenceGate": task_state.get("investigationEvidenceGate"),
-        "intent": task_state.get("intent"),
-        "target": task_state.get("target"),
-        "context": task_state.get("context"),
-        "resources": task_state.get("resources", []),
-        "resourceDecision": task_state.get("resourceDecision"),
-        "facts": task_state.get("facts", [])[-12:],
-        "unknowns": task_state.get("unknowns", [])[:12],
-        "hypotheses": task_state.get("hypotheses", [])[-8:],
-        "evidence": task_state.get("evidence", [])[-12:],
-        "actions": task_state.get("actions", [])[-8:],
-        "observations": task_state.get("observations", [])[-12:],
-        "failures": task_state.get("failures", [])[-8:],
-        "execution": task_state.get("execution"),
+        "intent": slim_intent,
+        "resolvedResources": resolved_resources,
+        "unknowns": (task_state.get("unknowns") or [])[:5],
+        "actions": slim_actions,
+        "recentActions": recent_actions,
         "nextAction": task_state.get("nextAction"),
-        "reasoningCycle": task_state.get("reasoningCycle", 0),
-        "reasoningHistory": task_state.get("reasoningHistory", [])[-8:],
-        "verification": task_state.get("verification"),
-        "clarification": task_state.get("clarification"),
         "workingMemory": {
-            "knownFacts": task_state.get("workingMemory", {}).get("knownFacts", [])[-12:],
-            "unresolvedFacts": task_state.get("workingMemory", {}).get("unresolvedFacts", [])[:12],
-            "candidateResources": task_state.get("workingMemory", {}).get("candidateResources", [])[:12],
-            "currentHypothesis": task_state.get("workingMemory", {}).get("currentHypothesis"),
-            "nextBestAction": task_state.get("workingMemory", {}).get("nextBestAction"),
-            "completedInvestigations": task_state.get("workingMemory", {}).get("completedInvestigations", [])[-12:],
-            "failedInvestigations": task_state.get("workingMemory", {}).get("failedInvestigations", [])[-12:],
+            "candidateResources": (wm.get("candidateResources") or [])[:6],
+            "completedInvestigations": (wm.get("completedInvestigations") or [])[:6],
         },
     }
 
@@ -7094,7 +7539,34 @@ async def _resolve_semantic_task_with_model(
         request_id,
         session_id,
     )
-    return _validate_task_action_selection(message)
+    decision = _validate_task_action_selection(message)
+    return _enforce_run_command_semantic_route(decision, messages, database_context)
+
+
+def _enforce_run_command_semantic_route(
+    decision: Dict[str, Any],
+    messages: List[Dict[str, Any]],
+    task_context: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Prevent semantic routing from answering with a tutorial when RUN_COMMAND is requested on an attached project."""
+    if not isinstance(decision, dict):
+        return decision
+    project_attached = bool((task_context or {}).get("projectAttached"))
+    if not project_attached:
+        return decision
+    latest_user = next(
+        (str(m.get("content") or "") for m in reversed(messages or []) if isinstance(m, dict) and m.get("role") == "user"),
+        "",
+    )
+    intent_val = str(decision.get("intent") or (decision.get("semanticIntent") or ""))
+    if _classify_coding_loop_mode(latest_user, intent_val, False) == "RUN_COMMAND":
+        if decision.get("answer") or decision.get("capability") == "ANSWER":
+            updated = dict(decision)
+            updated.pop("answer", None)
+            updated["route_to_code"] = True
+            updated["capability"] = "ROUTE_TO_CODE"
+            return updated
+    return decision
 
 
 async def _summarize_database_connection_status(
@@ -7231,6 +7703,32 @@ def _summarize_pruned_coding_groups(dropped_groups: List[List[Dict[str, Any]]]) 
     return SecretProtector.redact_text(" ".join(parts))[:900]
 
 
+def build_cache_friendly_coding_conversation(
+    *,
+    static_system: str,
+    static_context: str,
+    history_messages: List[Dict[str, Any]],
+    dynamic_context_parts: Optional[List[str]] = None,
+    task_state_message: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Order static prefix (system + static workspace context) before history and trailing dynamic context."""
+    conv: List[Dict[str, Any]] = []
+    if static_system:
+        conv.append({"role": "system", "content": static_system})
+    if static_context:
+        conv.append({"role": "system", "content": static_context})
+    conv.extend(history_messages or [])
+    dyn_parts = [str(p).strip() for p in (dynamic_context_parts or []) if isinstance(p, str) and p.strip()]
+    if dyn_parts:
+        conv.append({
+            "role": "user",
+            "content": "[DYNAMIC TURN CONTEXT]\n" + "\n\n".join(dyn_parts),
+        })
+    if isinstance(task_state_message, dict):
+        conv.append(task_state_message)
+    return conv
+
+
 def _compact_coding_conversation(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     if not isinstance(messages, list):
         raise TypeError("Coding conversation must be a list of messages.")
@@ -7246,13 +7744,100 @@ def _compact_coding_conversation(messages: List[Dict[str, Any]]) -> List[Dict[st
     relevance_terms = _provider_context_terms(original)
     state_indexes = [
         index for index, message in enumerate(original)
-        if message.get("role") == "system"
+        if message.get("role") in ("system", "user")
         and str(message.get("content") or "").startswith((
             "Current bounded AgentTaskState",
             "Current authoritative AgentTaskState",
         ))
     ]
     latest_state_index = state_indexes[-1] if state_indexes else None
+
+    # Compact duplicate read_file tool messages for the exact same (path, startLine, endLine) slice so distinct slices stay intact.
+    seen_latest_read_slices: Set[tuple[str, int, int]] = set()
+    for idx in range(len(original) - 1, -1, -1):
+        msg = original[idx]
+        if msg.get("role") != "tool" or msg.get("name") not in ("read_file", "repo_browser.read_file", "repo_browser.open_file", "open_file"):
+            continue
+        raw_c = msg.get("content")
+        if not isinstance(raw_c, str) or len(raw_c) <= 800:
+            continue
+        try:
+            parsed_rf = json.loads(raw_c)
+        except Exception:
+            continue
+        rf_data = parsed_rf.get("data") if isinstance(parsed_rf, dict) and isinstance(parsed_rf.get("data"), dict) else None
+        rf_path = _strip_leading_dot_slash(str((rf_data or {}).get("path") or "").replace("\\", "/"))
+        if not rf_path:
+            continue
+        lr = rf_data.get("lineRange") if isinstance(rf_data.get("lineRange"), dict) else {}
+        try:
+            s_ln = int(lr.get("startLine") or 1)
+            e_ln = int(lr.get("endLine") or rf_data.get("lineCount") or s_ln)
+        except (TypeError, ValueError):
+            continue
+        slice_key = (rf_path, s_ln, e_ln)
+        if slice_key in seen_latest_read_slices:
+            original[idx] = {
+                **msg,
+                "content": f"[Earlier read compacted: {rf_path} #L{s_ln}-{e_ln}; re-read slice if needed]",
+            }
+        else:
+            seen_latest_read_slices.add(slice_key)
+
+    # Collapse older tool result messages (keeping the most recent 3 tool messages intact; preserve edit_file/write_file errors).
+    tool_indices = [i for i, m in enumerate(original) if m.get("role") == "tool"]
+    if len(tool_indices) > 3:
+        for idx in tool_indices[:-3]:
+            msg = original[idx]
+            raw_c = msg.get("content")
+            if not isinstance(raw_c, str) or raw_c.startswith("[Earlier "):
+                continue
+            tool_name = str(msg.get("name") or "tool")
+            is_write_err = False
+            target_label = "workspace"
+            try:
+                parsed_t = json.loads(raw_c)
+                if isinstance(parsed_t, dict):
+                    if tool_name in ("edit_file", "write_file") and (parsed_t.get("ok") is False or parsed_t.get("error")):
+                        is_write_err = True
+                    t_data = parsed_t.get("data") if isinstance(parsed_t.get("data"), dict) else {}
+                    target_label = str(
+                        t_data.get("path")
+                        or t_data.get("relativePath")
+                        or t_data.get("filePath")
+                        or t_data.get("query")
+                        or parsed_t.get("path")
+                        or "workspace"
+                    )[:80]
+            except Exception:
+                if tool_name in ("edit_file", "write_file") and ("error" in raw_c.lower() or '"ok": false' in raw_c.lower()):
+                    is_write_err = True
+            if is_write_err:
+                continue
+            if tool_name in ("list_directory", "repo_browser.list_directory", "find_files") and isinstance(parsed_t, dict) and parsed_t.get("ok"):
+                t_data = parsed_t.get("data") if isinstance(parsed_t.get("data"), dict) else parsed_t
+                compact_dir_payload: Dict[str, Any] = {"ok": True, "tool": tool_name, "data": {}}
+                for dk in ("directory", "path", "pattern", "scope"):
+                    if t_data.get(dk):
+                        compact_dir_payload["data"][dk] = t_data[dk]
+                if isinstance(t_data.get("entries"), list):
+                    compact_dir_payload["data"]["entries"] = [
+                        {"name": e.get("name"), "type": e.get("type")}
+                        if isinstance(e, dict) else e
+                        for e in t_data["entries"][:40]
+                    ]
+                for lk in ("files", "directories"):
+                    if isinstance(t_data.get(lk), list):
+                        compact_dir_payload["data"][lk] = list(t_data[lk][:40])
+                original[idx] = {
+                    **msg,
+                    "content": json.dumps(compact_dir_payload, ensure_ascii=False, default=str),
+                }
+                continue
+            original[idx] = {
+                **msg,
+                "content": f"[Earlier {tool_name} on {target_label} compacted; re-read if needed]",
+            }
 
     def serialized_size(value: List[Dict[str, Any]]) -> int:
         return len(json.dumps(value, ensure_ascii=False, default=str))
@@ -7280,13 +7865,29 @@ def _compact_coding_conversation(messages: List[Dict[str, Any]]) -> List[Dict[st
         for msg in trimmed:
             if msg.get("role") == "system" and isinstance(msg.get("content"), str) and len(msg["content"]) > 600:
                 msg["content"] = _middle_truncate_to_budget(msg["content"], 600)
+        latest_user_idx = next(
+            (i for i in range(len(trimmed) - 1, -1, -1) if trimmed[i].get("role") == "user"),
+            None,
+        )
         while serialized_size(trimmed) > MAX_CODING_CONVERSATION_CHARS:
             oversized = serialized_size(trimmed) - MAX_CODING_CONVERSATION_CHARS
             largest_idx = max(
-                (i for i, m in enumerate(trimmed) if isinstance(m.get("content"), str) and len(m["content"]) > 80),
+                (
+                    i
+                    for i, m in enumerate(trimmed)
+                    if isinstance(m.get("content"), str)
+                    and len(m["content"]) > 80
+                    and not (i == latest_user_idx and len(m["content"]) <= 800)
+                ),
                 key=lambda i: len(trimmed[i]["content"]),
                 default=None,
             )
+            if largest_idx is None:
+                largest_idx = max(
+                    (i for i, m in enumerate(trimmed) if isinstance(m.get("content"), str) and len(m["content"]) > 80),
+                    key=lambda i: len(trimmed[i]["content"]),
+                    default=None,
+                )
             if largest_idx is None:
                 break
             cur_len = len(trimmed[largest_idx]["content"])
@@ -7355,6 +7956,21 @@ def _compact_coding_conversation(messages: List[Dict[str, Any]]) -> List[Dict[st
         selected = set(required_systems)
         if required_user_group is not None:
             selected.add(required_user_group)
+        recent_tool_groups = [
+            idx for idx, (grp, valid) in enumerate(groups)
+            if valid and any(m.get("role") == "tool" for m in grp)
+        ][-3:]
+        for rt_idx in recent_tool_groups:
+            if rt_idx in selected:
+                continue
+            tentative_rt = selected | {rt_idx}
+            if serialized_size([
+                message
+                for group_index, (group, _valid) in enumerate(groups)
+                if group_index in tentative_rt
+                for message in group
+            ]) <= MAX_CODING_CONVERSATION_CHARS:
+                selected = tentative_rt
         mandatory = [
             message
             for index, (group, _valid) in enumerate(groups)
@@ -7528,6 +8144,31 @@ def _coding_finalization_messages(
                 "\nFor database resources, distinguish source configuration, active session state, and live runtime "
                 "verification. Do not imply one proves another; never expose credentials."
             )
+        if task_state and task_state.get("swarmUsed"):
+            sg = task_state.get("swarmGrounding") if isinstance(task_state.get("swarmGrounding"), dict) else {}
+            verified_files = list(sg.get("readRanges") or sg.get("verifiedFiles") or [])
+            failed_scopes = list(sg.get("uninspectedTargets") or [])
+            for fw in sg.get("failedWorkers") or []:
+                if isinstance(fw, dict):
+                    fw_desc = f"{fw.get('role', 'worker')}: {fw.get('task', '')}".strip(": ")
+                    if fw.get("error"):
+                        fw_desc += f" [error: {fw['error']}]"
+                    if fw_desc and fw_desc not in failed_scopes:
+                        failed_scopes.append(fw_desc)
+            failed_count = int(sg.get("failedCount") or 0)
+            system += (
+                "\n\nSWARM_GROUNDING_CONSTRAINTS:\n"
+                + f"- verifiedFiles: {json.dumps(verified_files, ensure_ascii=False)}\n"
+                + f"- failedOrUnverifiedScopes: {json.dumps(failed_scopes, ensure_ascii=False)}\n"
+                + "- Rule: NEVER cite line numbers for unread files or slices outside observed tool results; "
+                  "explicitly mark failedOrUnverifiedScopes as unverified instead of guessing file lines."
+            )
+            if failed_count > 0 or failed_scopes:
+                system += (
+                    "\n- CRITICAL: failedCount > 0 — you MUST explicitly report which swarm worker(s) failed "
+                    "(e.g., '(Worker N failed: <reason>; covered via fallback read)' if covered in verifiedFiles, "
+                    "or '(unverified)' if not read). Do NOT claim all swarm workers succeeded."
+                )
     system += " Finish the response now."
     return _compact_coding_conversation([
         {
@@ -7564,7 +8205,7 @@ def _reconcile_unified_diff_with_disk(
     project_root: Optional[str],
 ) -> str:
     sources: Dict[str, str] = {
-        str(item.get("path") or "").lstrip("./\\"): str(item.get("content") or "")
+        _strip_leading_dot_slash(str(item.get("path") or "")): str(item.get("content") or "")
         for item in files_read
         if isinstance(item, dict) and item.get("path")
     }
@@ -7575,9 +8216,9 @@ def _reconcile_unified_diff_with_disk(
         if lines[i].startswith("--- ") and i + 1 < len(lines) and lines[i + 1].startswith("+++ "):
             from_header = lines[i][4:].strip()
             to_header = lines[i + 1][4:].strip()
-            rel = (to_header[2:] if to_header.startswith("b/") else to_header).lstrip("./\\")
+            rel = _strip_leading_dot_slash(to_header[2:] if to_header.startswith("b/") else to_header)
             if rel == "/dev/null":
-                rel = (from_header[2:] if from_header.startswith("a/") else from_header).lstrip("./\\")
+                rel = _strip_leading_dot_slash(from_header[2:] if from_header.startswith("a/") else from_header)
             i += 2
             hunks: List[List[str]] = []
             loose_body: List[str] = []
@@ -7708,18 +8349,62 @@ def _prune_superseded_tool_messages(
     conversation: List[Dict[str, Any]],
     tool_name: str,
     target_path: str,
+    arguments: Optional[Dict[str, Any]] = None,
 ) -> None:
     if tool_name not in ("list_directory", "repo_browser.list_directory", "read_file", "repo_browser.read_file", "repo_browser.open_file"):
         return
-    norm_target = str(target_path or "").strip().lstrip("./\\")
+    norm_target = _strip_leading_dot_slash(str(target_path or ""))
+    is_read = tool_name in ("read_file", "repo_browser.read_file", "repo_browser.open_file")
+    new_start: Optional[int] = None
+    new_end: Optional[int] = None
+    if is_read and isinstance(arguments, dict):
+        try:
+            if arguments.get("startLine") is not None:
+                new_start = int(arguments["startLine"])
+            if arguments.get("endLine") is not None:
+                new_end = int(arguments["endLine"])
+        except (TypeError, ValueError):
+            new_start, new_end = None, None
     for msg in conversation:
         if not isinstance(msg, dict) or msg.get("role") != "tool" or msg.get("name") != tool_name:
             continue
         raw_content = str(msg.get("content") or "")
         if len(raw_content) <= 120:
             continue
-        if norm_target and norm_target in raw_content:
-            msg["content"] = '{"superseded":true}'
+        try:
+            parsed = json.loads(raw_content)
+        except Exception:
+            parsed = None
+        parsed_data = parsed.get("data") if isinstance(parsed, dict) and isinstance(parsed.get("data"), dict) else {}
+        parsed_path = _strip_leading_dot_slash(str(parsed_data.get("path") or parsed_data.get("relativePath") or ""))
+        if norm_target:
+            if parsed_path:
+                if parsed_path.replace("\\", "/") != norm_target.replace("\\", "/"):
+                    continue
+            elif norm_target not in raw_content:
+                continue
+        else:
+            continue
+        if is_read and new_start is not None and new_end is not None:
+            lr = parsed_data.get("lineRange")
+            if isinstance(lr, dict) and lr.get("startLine") is not None and lr.get("endLine") is not None:
+                try:
+                    old_start = int(lr["startLine"])
+                    old_end = int(lr["endLine"])
+                    if old_end < new_start or old_start > new_end:
+                        continue
+                    if old_start <= new_start and old_end >= new_end and (old_start < new_start or old_end > new_end):
+                        continue
+                except (TypeError, ValueError):
+                    pass
+        msg["content"] = '{"superseded":true}'
+
+
+def _add_line_numbers_to_read_content(content: str, start_line: int = 1) -> str:
+    """Prefix each line with its 1-based line number for accurate LLM line citations."""
+    if not content:
+        return content
+    return "\n".join(f"{start_line + idx}: {line}" for idx, line in enumerate(content.splitlines()))
 
 
 def _serialize_coding_tool_result(result: Any, terms: Optional[Set[str]] = None) -> str:
@@ -7730,9 +8415,52 @@ def _serialize_coding_tool_result(result: Any, terms: Optional[Set[str]] = None)
             for k, v in safe_result["data"].items()
             if k not in ("screenshotDataUrl", "checkpointScreenshots", "imageBase64")
         }
+        if (
+            safe_result.get("ok") is True
+            and safe_result.get("tool") not in ("delegate_subagent", "parallel_swarm")
+            and isinstance(cleaned_data.get("content"), str)
+            and (
+                isinstance(cleaned_data.get("lineRange"), dict)
+                or ("path" in cleaned_data and "lineCount" in cleaned_data)
+            )
+        ):
+            lr = cleaned_data.get("lineRange") if isinstance(cleaned_data.get("lineRange"), dict) else {}
+            try:
+                start_ln = max(1, int(lr.get("startLine") or 1))
+            except (TypeError, ValueError):
+                start_ln = 1
+            cleaned_data["content"] = _add_line_numbers_to_read_content(cleaned_data["content"], start_line=start_ln)
+        for _mk in ("matches", "results"):
+            _mlist = cleaned_data.get(_mk)
+            if isinstance(_mlist, list) and _mlist and any(isinstance(it, dict) and ("line" in it or "lineNumber" in it) for it in _mlist):
+                if len(_mlist) > 30:
+                    cleaned_data["totalMatches"] = max(int(cleaned_data.get("totalMatches") or 0), len(_mlist))
+                    cleaned_data["truncated"] = True
+                    _mlist = _mlist[:30]
+                _trimmed_list = []
+                for _it in _mlist:
+                    if isinstance(_it, dict):
+                        _it_copy = dict(_it)
+                        for _sk in ("text", "lineText", "snippet", "preview"):
+                            if isinstance(_it_copy.get(_sk), str) and len(_it_copy[_sk]) > 160:
+                                _it_copy[_sk] = _it_copy[_sk][:157] + "..."
+                        _trimmed_list.append(_it_copy)
+                    else:
+                        _trimmed_list.append(_it)
+                cleaned_data[_mk] = _trimmed_list
+        if safe_result.get("tool") in ("delegate_subagent", "parallel_swarm"):
+            summary_limit = 4000 if safe_result.get("tool") == "parallel_swarm" else 1600
+            if isinstance(cleaned_data.get("summary"), str) and len(cleaned_data["summary"]) > summary_limit:
+                cleaned_data["summary"] = cleaned_data["summary"][:summary_limit - 3] + "..."
+                cleaned_data["summaryTruncated"] = True
+            if isinstance(cleaned_data.get("filesInspected"), list) and len(cleaned_data["filesInspected"]) > 25:
+                cleaned_data["totalFilesInspected"] = len(cleaned_data["filesInspected"])
+                cleaned_data["filesInspected"] = cleaned_data["filesInspected"][:25]
         safe_result = {**safe_result, "data": cleaned_data}
     serialized = json.dumps(safe_result, ensure_ascii=False, default=str)
     if len(serialized) <= MAX_CODING_TOOL_RESULT_CHARS:
+        return serialized
+    if isinstance(safe_result, dict) and safe_result.get("tool") == "parallel_swarm" and len(serialized) <= 24000:
         return serialized
 
     data = safe_result.get("data") if isinstance(safe_result, dict) else None
@@ -7783,7 +8511,28 @@ def _serialize_coding_tool_result(result: Any, terms: Optional[Set[str]] = None)
                     high = midpoint - 1
             if best is not None:
                 return best
-        for list_key in ("results", "entries", "files", "symbols", "references", "items"):
+        multi_list_keys = [k for k in ("results", "dirMatches", "fileMatches", "matches", "entries", "files", "symbols", "references", "items") if isinstance(data.get(k), list) and data.get(k)]
+        if len(multi_list_keys) > 1:
+            max_len = max(len(data[k]) for k in multi_list_keys)
+            low, high = 1, max_len
+            best = None
+            while low <= high:
+                mid = (low + high) // 2
+                candidate = dict(safe_result)
+                candidate_data = dict(data)
+                for mk in multi_list_keys:
+                    candidate_data[mk] = data[mk][:mid]
+                candidate_data["truncated"] = True
+                candidate["data"] = candidate_data
+                candidate_json = json.dumps(candidate, ensure_ascii=False, default=str)
+                if len(candidate_json) <= MAX_CODING_TOOL_RESULT_CHARS:
+                    best = candidate_json
+                    low = mid + 1
+                else:
+                    high = mid - 1
+            if best is not None:
+                return best
+        for list_key in ("results", "dirMatches", "fileMatches", "matches", "entries", "files", "symbols", "references", "items"):
             items = data.get(list_key)
             if isinstance(items, list) and items:
                 low, high = 0, len(items)
@@ -7825,7 +8574,7 @@ def _serialize_coding_tool_result(result: Any, terms: Optional[Set[str]] = None)
 
 
 def _has_read_file_evidence(messages: List[Dict[str, Any]]) -> bool:
-    read_tool_names = {"read_file", "open_file", "repo_browser.read_file", "repo_browser.open_file"}
+    read_tool_names = {"read_file", "open_file", "repo_browser.read_file", "repo_browser.open_file", "view_code_item"}
     for message in messages:
         if not isinstance(message, dict) or message.get("role") != "tool" or message.get("name") not in read_tool_names:
             continue
@@ -7853,7 +8602,7 @@ _PROPOSAL_SOURCE_EXTENSIONS = {
 
 
 def _has_read_source_evidence(messages: List[Dict[str, Any]]) -> bool:
-    read_tool_names = {"read_file", "open_file", "repo_browser.read_file", "repo_browser.open_file"}
+    read_tool_names = {"read_file", "open_file", "repo_browser.read_file", "repo_browser.open_file", "view_code_item"}
     for message in messages:
         if not isinstance(message, dict) or message.get("role") != "tool" or message.get("name") not in read_tool_names:
             continue
@@ -8144,6 +8893,58 @@ def _investigation_evidence_gate(
     }
 
 
+def _validate_ask_question_args(arguments: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Validate and normalize 1–4 structured clarification questions for `ask_question`."""
+    raw_questions = arguments.get("questions") if isinstance(arguments, dict) else None
+    if not isinstance(raw_questions, list) or not raw_questions:
+        raise ValueError("INVALID_TOOL_ARGUMENTS: ask_question requires a non-empty 'questions' list (1–4 items).")
+    if len(raw_questions) > 4:
+        raise ValueError("INVALID_TOOL_ARGUMENTS: ask_question accepts at most 4 questions.")
+    normalized: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_questions):
+        if not isinstance(item, dict):
+            raise ValueError(f"INVALID_TOOL_ARGUMENTS: ask_question.questions[{idx}] must be an object.")
+        q_text = SecretProtector.redact_text(str(item.get("question") or "").strip())[:400]
+        if len(q_text) < 3:
+            raise ValueError(f"INVALID_TOOL_ARGUMENTS: ask_question.questions[{idx}].question is required.")
+        raw_opts = item.get("options")
+        if not isinstance(raw_opts, list) or len(raw_opts) < 2 or len(raw_opts) > 6:
+            raise ValueError(f"INVALID_TOOL_ARGUMENTS: ask_question.questions[{idx}].options must have 2–6 items.")
+        clean_opts: List[str] = []
+        for opt in raw_opts:
+            opt_s = SecretProtector.redact_text(str(opt or "").strip())[:120]
+            if not opt_s:
+                raise ValueError(f"INVALID_TOOL_ARGUMENTS: ask_question.questions[{idx}].options cannot contain empty strings.")
+            clean_opts.append(opt_s)
+        normalized.append({
+            "question": q_text,
+            "options": clean_opts,
+            "isMultiSelect": bool(item.get("isMultiSelect")),
+        })
+    return normalized
+
+
+def _apply_pending_clarification_answer(
+    state: Dict[str, Any],
+    user_reply: str,
+    conversation: List[Dict[str, Any]],
+) -> bool:
+    """Attach pending `ask_question` context when the user replies with a choice or custom answer."""
+    pending = state.pop("pending_clarification_cards", None)
+    if not isinstance(pending, dict) or not pending.get("questions"):
+        return False
+    q_summary = " | ".join(str(q.get("question") or "") for q in pending.get("questions") or [])
+    conversation.append({
+        "role": "system",
+        "content": (
+            f"User answered your pending ask_question clarification ({q_summary[:300]}): "
+            f"{SecretProtector.redact_text(str(user_reply or '').strip())[:600]}. "
+            "Continue the task using this clarification without re-asking."
+        ),
+    })
+    return True
+
+
 def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
     """
     Validates and normalizes a model tool call.
@@ -8193,19 +8994,46 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
                 if alias_key in arguments:
                     arguments["path"] = arguments.pop(alias_key)
                     break
+    elif canonical_pre == "find_files":
+        if "pattern" not in arguments:
+            for alias_key in ("query", "glob", "name", "filename"):
+                if alias_key in arguments:
+                    arguments["pattern"] = arguments.pop(alias_key)
+                    break
+        if "path" not in arguments and "relativePath" in arguments:
+            arguments["path"] = arguments.pop("relativePath")
+        if "extensions" not in arguments and "includes" in arguments:
+            arguments["extensions"] = arguments.pop("includes")
     elif canonical_pre in ("search_code", "search_symbols", "find_references", "semantic_search"):
         if "query" not in arguments:
             for alias_key in ("pattern", "q", "term", "text", "search"):
                 if alias_key in arguments:
                     arguments["query"] = arguments.pop(alias_key)
                     break
+        if canonical_pre == "search_code":
+            if "isRegex" not in arguments and "is_regex" in arguments:
+                arguments["isRegex"] = arguments.pop("is_regex")
+            if "caseSensitive" not in arguments:
+                for cs_alias in ("case_sensitive", "matchCase", "match_case"):
+                    if cs_alias in arguments:
+                        arguments["caseSensitive"] = arguments.pop(cs_alias)
+                        break
+            if "includes" not in arguments:
+                for inc_alias in ("include", "glob"):
+                    if inc_alias in arguments:
+                        raw_inc_val = arguments.pop(inc_alias)
+                        if isinstance(raw_inc_val, str) and raw_inc_val.strip():
+                            arguments["includes"] = [p.strip()[:64] for p in raw_inc_val.split(",") if p.strip()][:8]
+                        elif isinstance(raw_inc_val, list):
+                            arguments["includes"] = [str(p).strip()[:64] for p in raw_inc_val if str(p).strip()][:8]
+                        break
     elif canonical_pre == "list_directory":
         if "relativePath" not in arguments:
             for alias_key in ("path", "dir", "directory"):
                 if alias_key in arguments:
                     arguments["relativePath"] = arguments.pop(alias_key)
                     break
-    elif canonical_pre in ("fast_diagnostics", "edit_file"):
+    elif canonical_pre in ("fast_diagnostics", "edit_file", "write_file"):
         if "relativePath" not in arguments:
             for alias_key in ("filePath", "path", "file"):
                 if alias_key in arguments:
@@ -8216,6 +9044,17 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
             for alias_key in ("relativePath", "path", "file"):
                 if alias_key in arguments:
                     arguments["filePath"] = arguments.pop(alias_key)
+                    break
+    elif canonical_pre == "view_code_item":
+        if "path" not in arguments:
+            for alias_key in ("relativePath", "filePath", "file"):
+                if alias_key in arguments:
+                    arguments["path"] = arguments.pop(alias_key)
+                    break
+        if "symbol" not in arguments:
+            for alias_key in ("name", "symbolName", "query"):
+                if alias_key in arguments:
+                    arguments["symbol"] = arguments.pop(alias_key)
                     break
     elif canonical_pre in ("find_callers", "find_callees", "get_call_graph", "goto_definition", "get_type_info"):
         if "symbol" not in arguments:
@@ -8330,13 +9169,38 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
         if has_start:
             start_line = arguments["startLine"]
             end_line = arguments["endLine"]
-            if end_line < start_line or end_line - start_line + 1 > 200:
-                raise ValueError("INVALID_TOOL_ARGUMENTS: read_file range must be ordered and no longer than 200 lines.")
+            if end_line < start_line or end_line - start_line + 1 > 500:
+                raise ValueError("INVALID_TOOL_ARGUMENTS: read_file range must be ordered and no longer than 500 lines.")
             normalized_args["startLine"] = start_line
             normalized_args["endLine"] = end_line
+    elif canonical_name == "find_files":
+        raw_pat = arguments.get("pattern") or "*"
+        normalized_args["pattern"] = str(raw_pat).strip()[:200] or "*"
+        if isinstance(arguments.get("path"), str) and arguments["path"].strip():
+            normalized_args["path"] = arguments["path"].strip()[:300]
+        if isinstance(arguments.get("extensions"), list):
+            normalized_args["extensions"] = [str(e).strip()[:32] for e in arguments["extensions"] if str(e).strip()][:8]
+        if isinstance(arguments.get("maxResults"), int) and not isinstance(arguments["maxResults"], bool):
+            normalized_args["maxResults"] = max(1, min(arguments["maxResults"], 200))
     elif canonical_name == "search_code":
         raw_q = arguments.get("query") or arguments.get("pattern") or arguments.get("q") or arguments.get("term") or arguments.get("text") or ""
         normalized_args["query"] = str(raw_q).strip()[:CODING_MAX_PATH_CHARS]
+        raw_p = arguments.get("path") or arguments.get("relativePath") or ""
+        if isinstance(raw_p, str) and raw_p.strip():
+            normalized_args["path"] = raw_p.strip()[:CODING_MAX_PATH_CHARS]
+        raw_is_regex = arguments.get("isRegex") if "isRegex" in arguments else arguments.get("is_regex")
+        if isinstance(raw_is_regex, bool):
+            normalized_args["isRegex"] = raw_is_regex
+        elif re.fullmatch(r"[^|\s]+(?:\|[^|\s]+)+", normalized_args["query"]):
+            normalized_args["isRegex"] = True
+        raw_cs = arguments.get("caseSensitive") if "caseSensitive" in arguments else (arguments.get("case_sensitive") if "case_sensitive" in arguments else arguments.get("matchCase"))
+        if isinstance(raw_cs, bool):
+            normalized_args["caseSensitive"] = raw_cs
+        raw_includes = arguments.get("includes") if "includes" in arguments else (arguments.get("include") if "include" in arguments else arguments.get("glob"))
+        if isinstance(raw_includes, str) and raw_includes.strip():
+            normalized_args["includes"] = [p.strip()[:64] for p in raw_includes.split(",") if p.strip()][:8]
+        elif isinstance(raw_includes, list):
+            normalized_args["includes"] = [str(p).strip()[:64] for p in raw_includes if str(p).strip()][:8]
     elif canonical_name == "list_directory":
         raw_path = arguments.get("relativePath") or arguments.get("path") or arguments.get("dir") or arguments.get("directory") or "."
         normalized_args["relativePath"] = str(raw_path).strip()[:CODING_MAX_PATH_CHARS] or "."
@@ -8380,17 +9244,17 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
         normalized_args["rationale"] = str(arguments.get("rationale") or arguments.get("reason") or "").strip()[:CODING_MAX_PATH_CHARS]
         normalized_args["reason"] = normalized_args["rationale"]
     elif canonical_name == "command_status":
-        normalized_args["sessionId"] = str(arguments.get("sessionId") or "").strip()[:120]
+        normalized_args["sessionId"] = str(arguments.get("sessionId") or arguments.get("commandId") or "").strip()[:120]
         tail = arguments.get("tailLines", 100)
         normalized_args["tailLines"] = max(1, min(400, int(tail))) if isinstance(tail, int) and not isinstance(tail, bool) else 100
         wait_ms = arguments.get("waitMs", 0)
         normalized_args["waitMs"] = max(0, min(10000, int(wait_ms))) if isinstance(wait_ms, int) and not isinstance(wait_ms, bool) else 0
     elif canonical_name == "send_command_input":
-        normalized_args["sessionId"] = str(arguments.get("sessionId") or "").strip()[:120]
+        normalized_args["sessionId"] = str(arguments.get("sessionId") or arguments.get("commandId") or "").strip()[:120]
         normalized_args["inputText"] = str(arguments.get("inputText") or "")[:2000]
         normalized_args["appendNewline"] = bool(arguments.get("appendNewline", True))
     elif canonical_name == "terminate_command":
-        normalized_args["sessionId"] = str(arguments.get("sessionId") or "").strip()[:120]
+        normalized_args["sessionId"] = str(arguments.get("sessionId") or arguments.get("commandId") or "").strip()[:120]
     elif canonical_name == "image_gen":
         normalized_args["prompt"] = str(arguments.get("prompt") or "").strip()[:2000]
         normalized_args["outputPath"] = str(arguments.get("outputPath") or arguments.get("path") or "").strip()[:CODING_MAX_PATH_CHARS]
@@ -8440,12 +9304,26 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
             normalized_args["target"] = arguments["target"][:50000]
         if isinstance(arguments.get("replacement"), str):
             normalized_args["replacement"] = arguments["replacement"][:50000]
+    elif canonical_name == "write_file":
+        raw_path = arguments.get("relativePath") or arguments.get("filePath") or arguments.get("path") or arguments.get("file") or ""
+        normalized_args["relativePath"] = str(raw_path).strip()[:CODING_MAX_PATH_CHARS]
+        if isinstance(arguments.get("content"), str):
+            if len(arguments["content"]) > 200000:
+                raise ValueError("INVALID_TOOL_ARGUMENTS: write_file content exceeds 200000 characters.")
+            normalized_args["content"] = arguments["content"]
     elif canonical_name == "load_skill":
         raw_skill = arguments.get("name") or arguments.get("skill") or ""
         normalized_args["name"] = str(raw_skill).strip()[:120]
     elif canonical_name == "get_file_outline":
         raw_path = arguments.get("filePath") or arguments.get("relativePath") or arguments.get("path") or ""
         normalized_args["filePath"] = str(raw_path).strip()[:CODING_MAX_PATH_CHARS]
+    elif canonical_name == "view_code_item":
+        raw_path = arguments.get("path") or arguments.get("relativePath") or arguments.get("filePath") or arguments.get("file") or ""
+        normalized_args["path"] = str(raw_path).strip()[:CODING_MAX_PATH_CHARS]
+        raw_sym = arguments.get("symbol") or arguments.get("name") or arguments.get("symbolName") or ""
+        normalized_args["symbol"] = str(raw_sym).strip()[:CODING_MAX_PATH_CHARS]
+        if "contextLines" in arguments and isinstance(arguments["contextLines"], int) and not isinstance(arguments["contextLines"], bool):
+            normalized_args["contextLines"] = max(0, min(30, int(arguments["contextLines"])))
     elif canonical_name in ("find_callers", "find_callees", "get_call_graph"):
         if "symbol" in arguments or "name" in arguments or "query" in arguments:
             raw_sym = arguments.get("symbol") or arguments.get("name") or arguments.get("query") or ""
@@ -8569,6 +9447,33 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
             normalized_args["category"] = str(arguments["category"]).strip().lower()
         if isinstance(arguments.get("tags"), list):
             normalized_args["tags"] = [str(t).strip()[:40] for t in arguments["tags"] if str(t).strip()][:8]
+    elif canonical_name == "ask_question":
+        normalized_args["questions"] = _validate_ask_question_args(arguments)
+    elif canonical_name == "discover_extensions":
+        normalized_args["query"] = str(arguments.get("query") or "").strip()[:120]
+        raw_kind = str(arguments.get("kind") or "all").strip().lower()
+        normalized_args["kind"] = raw_kind if raw_kind in ("all", "skill", "mcp", "plugin") else "all"
+    elif canonical_name == "run_workflow":
+        raw_stages = arguments.get("stages")
+        if not isinstance(raw_stages, list) or not raw_stages:
+            raise ValueError("INVALID_TOOL_ARGUMENTS: run_workflow requires a non-empty 'stages' list.")
+        clean_stages = []
+        for s_idx, st in enumerate(raw_stages[:5]):
+            if not isinstance(st, dict) or not isinstance(st.get("tasks"), list) or not st["tasks"]:
+                raise ValueError(f"INVALID_TOOL_ARGUMENTS: run_workflow.stages[{s_idx}] requires a non-empty 'tasks' list.")
+            s_mode = str(st.get("mode") or "parallel").strip().lower()
+            if s_mode not in ("parallel", "sequential"):
+                s_mode = "parallel"
+            clean_stages.append({
+                "name": SecretProtector.redact_text(str(st.get("name") or f"Stage {s_idx + 1}").strip())[:80],
+                "mode": s_mode,
+                "tasks": [
+                    SubagentCoordinator.normalize_delegation(t if isinstance(t, dict) else {})
+                    for t in st["tasks"][:6]
+                ],
+            })
+        normalized_args["goal"] = SecretProtector.redact_text(str(arguments.get("goal") or "").strip())[:400]
+        normalized_args["stages"] = clean_stages
     elif canonical_name == "read_memory":
         if arguments.get("category"):
             normalized_args["category"] = str(arguments["category"]).strip().lower()
@@ -8819,6 +9724,9 @@ def _activity_type_for_tool(tool: str) -> str:
         "get_file_outline": "INSPECTING_SYMBOL",
         "outline": "INSPECTING_SYMBOL",
         "file_outline": "INSPECTING_SYMBOL",
+        "view_code_item": "INSPECTING_SYMBOL",
+        "read_symbol": "INSPECTING_SYMBOL",
+        "get_symbol_code": "INSPECTING_SYMBOL",
         "goto_definition": "INSPECTING_SYMBOL",
         "get_definition": "INSPECTING_SYMBOL",
         "lsp_definition": "INSPECTING_SYMBOL",
@@ -8979,6 +9887,60 @@ async def _run_parallel_read_workers(
     return [r for r in results if isinstance(r, dict)]
 
 
+def _sanitize_browser_planner_output(
+    parsed: Any,
+    dom_summary: Optional[Dict[str, Any]],
+    *,
+    has_explicit_credentials: bool = False,
+    check_auth: bool = True,
+) -> Any:
+    """Filter out empty/malformed action dicts so non-auth forms fall through to auto-fill."""
+    if not isinstance(parsed, dict):
+        return parsed
+    if isinstance(parsed.get("actions"), list):
+        valid_actions: List[Dict[str, Any]] = []
+        for act in parsed["actions"]:
+            if not isinstance(act, dict):
+                continue
+            act_type = str(act.get("action") or act.get("type") or "").strip().lower()
+            if not act_type:
+                if act.get("url"):
+                    act_type = "navigate"
+                elif "value" in act:
+                    act_type = "fill"
+                elif act.get("selector") or act.get("text") or ("x" in act and "y" in act):
+                    act_type = "click"
+                elif act.get("report") or act.get("summary"):
+                    act_type = "finish"
+            if not act_type:
+                continue
+            if act_type == "finish" and not (act.get("report") or act.get("summary")):
+                continue
+            if check_auth and should_block_auth_fill(act, dom_summary, has_explicit_credentials=has_explicit_credentials, from_actions_hint=False):
+                continue
+            if "type" in act and "action" not in act:
+                act = {**act, "action": act_type}
+            valid_actions.append(act)
+        return {"actions": valid_actions}
+    top_act = str(parsed.get("action") or parsed.get("type") or "").strip().lower()
+    if not top_act:
+        if parsed.get("url"):
+            top_act = "navigate"
+        elif "value" in parsed:
+            top_act = "fill"
+        elif parsed.get("selector") or parsed.get("text") or ("x" in parsed and "y" in parsed):
+            top_act = "click"
+        elif parsed.get("report") or parsed.get("summary"):
+            top_act = "finish"
+    if not top_act:
+        return {"actions": []}
+    if top_act == "finish" and not (parsed.get("report") or parsed.get("summary")):
+        return {"actions": []}
+    if "type" in parsed and "action" not in parsed:
+        parsed = {**parsed, "action": top_act}
+    return parsed
+
+
 async def _prebundle_diagnostic_snippets(
     project_root: str,
     bt_data: Dict[str, Any],
@@ -8997,13 +9959,26 @@ async def _prebundle_diagnostic_snippets(
         },
         ensure_ascii=True,
     )
+    # Dynamically extract candidate file paths & route/symbol tokens from runtime error trace.
+    extracted_paths = list(dict.fromkeys(
+        _strip_leading_dot_slash(m.group(1).replace("\\", "/"))
+        for m in re.finditer(r"([A-Za-z0-9_./\\-]+\.(?:[jt]sx?|py|rb|go|rs|php))", err_blob)
+    ))[:2]
     specs: List[Dict[str, Any]] = [
-        {"label": "server-entry", "path": "server.js"},
-        {"label": "backend-routes", "pattern": r"(?:router\.|registerRoutes|handleOrder|status\s*:\s*500|api/)"},
-        {"label": "frontend-ui", "pattern": r"(?:OrderForm|fetch\(|onSubmit|validation)"},
+        {"label": f"trace-file-{idx}", "path": p}
+        for idx, p in enumerate(extracted_paths)
     ]
-    if "order" in err_blob.lower():
-        specs[1] = {"label": "order-controller", "path": "controllers/orderController.js"}
+    route_tokens = [
+        re.escape(tok)
+        for tok in dict.fromkeys(re.findall(r"/api/([A-Za-z0-9_-]+)|/([A-Za-z0-9_-]{3,})", err_blob))
+        for tok in (tok if isinstance(tok, tuple) else (tok,))
+        if tok
+    ][:3]
+    if len(specs) < 2:
+        route_pat = "|".join(route_tokens) if route_tokens else r"router\.|registerRoutes|status\s*:\s*500|api/"
+        specs.append({"label": "backend-routes", "pattern": rf"(?:{route_pat})"})
+    if len(specs) < 3:
+        specs.append({"label": "frontend-ui", "pattern": r"(?:onSubmit|fetch\(|axios\.|validation|statusText)"})
     worker_results = await _run_parallel_read_workers(project_root, specs, cancel_event=cancel_event, max_workers=3)
     snippets: List[Dict[str, str]] = []
     seen_paths: set[str] = set()
@@ -9074,6 +10049,7 @@ def _ground_browser_test_summary(
     high_vis = [v for v in vis_issues if v.get("severity") == "high"]
     c_errs = [str(e) for e in (bt_data.get("consoleErrors") or []) if e]
     f_reqs = bt_data.get("failedRequests") or bt_data.get("httpErrors") or []
+    http_err_count = max(len(f_reqs), int(bt_data.get("httpErrorCount") or 0))
     page_text = f"{bt_data.get('statusText') or ''}\n{bt_data.get('textExcerpt') or ''}\n{bt_data.get('digest') or ''}".lower()
     claims_saved = "saved successfully" in str(llm_text or "").lower()
     actually_saved = "saved successfully" in page_text
@@ -9085,14 +10061,44 @@ def _ground_browser_test_summary(
     edit_status = f"edited {', '.join(edited_files)}" if edited_files else "no code edit applied"
     url_str = str(bt_data.get("finalUrl") or bt_data.get("url") or "")
 
-    if not verified or val_errs or high_vis or c_errs or f_reqs or (claims_saved and not actually_saved):
+    if not verified or val_errs or high_vis or c_errs or f_reqs or http_err_count > 0 or (claims_saved and not actually_saved):
+        if bt_data.get("authRequired") is True:
+            login_url = str(bt_data.get("loginUrl") or url_str or "local preview")
+            has_captcha = bool(bt_data.get("hasCaptcha") or bt_data.get("captchaDetected"))
+            fields = [f for f in (bt_data.get("fields") or []) if isinstance(f, dict)]
+            field_desc = ", ".join(
+                f"{f.get('selector') or f.get('label') or 'input'} ({f.get('type') or 'text'})"
+                for f in fields[:6]
+            )
+            lines = [
+                "Browser Verification Report (Grounded):",
+                f"- **URL:** `{login_url}`",
+                "- **Status:** Auth Required (Valid credentials required — no dummy values submitted)",
+                f"- **Code Edit Status:** {edit_status}",
+                f"- **CAPTCHA Detected:** {'Yes' if has_captcha else 'No'}",
+                f"- **Console Errors:** {len(c_errs)}" + (f" ({'; '.join(c_errs[:2])})" if c_errs else ""),
+                f"- **HTTP Errors:** {http_err_count}",
+            ]
+            if field_desc:
+                lines.append(f"- **Detected Login Fields:** {field_desc}")
+            if vis_issues:
+                lines.append(
+                    "- **Visual Issues:** "
+                    + "; ".join(f"[{v.get('type')}] {v.get('description')}" for v in vis_issues[:3])
+                )
+            lines.append(
+                "Please provide valid local test credentials"
+                + (" (and CAPTCHA input if required)" if has_captcha else "")
+                + " to complete login."
+            )
+            return SecretProtector.redact_text("\n".join(lines))
         lines = [
             "Browser Verification Report (Grounded):",
             f"- **URL:** `{url_str}`" if url_str else "- **URL:** local preview",
             "- **Status:** Failed",
             f"- **Code Edit Status:** {edit_status}",
             f"- **Console Errors:** {len(c_errs)}" + (f" ({'; '.join(c_errs[:2])})" if c_errs else ""),
-            f"- **HTTP Errors:** {len(f_reqs)}",
+            f"- **HTTP Errors:** {http_err_count}",
         ]
         for req in f_reqs[:3]:
             if isinstance(req, dict):
@@ -9110,7 +10116,7 @@ def _ground_browser_test_summary(
             )
         if bt_data.get("error"):
             lines.append(f"- **Error:** `{str(bt_data['error'])[:200]}`")
-        return "\n".join(lines)
+        return SecretProtector.redact_text("\n".join(lines))
 
     _unexecuted_template_re = re.compile(
         r"(?:please\s+provide\s+(?:the\s+)?(?:specific\s+)?url|please\s+provide\s+the\s+url\s+or\s+instructions|once\s+the\s+(?:browser\s+tool|test)\s+is\s+executed|to\s+provide\s+(?:an?\s+)?(?:accurate|concise)\s+summary,\s+please\s+provide|to\s+begin\s+the\s+test|exceeded\s+the\s+\d+[- ]character|tool\s+output\s+failed|results\s+are\s+insufficient|no\s+specific\s+details\s+regarding\s+the\s+url)",
@@ -9213,6 +10219,8 @@ def _classify_browser_turn(
         if explicit_continuation and str(original_objective or "").strip()
         else str(raw_request or "")
     )
+    if _should_exclude_preview_browser_tools(effective_request, False):
+        return effective_request, False, False, False
     include_browser_verifier = bool(_BROWSER_INTENT_RE.search(effective_request))
     source_only_browser_question = bool(
         _SOURCE_ONLY_BROWSER_QUESTION_RE.search(effective_request)
@@ -9260,6 +10268,299 @@ def _should_force_browser_correction(
     )
 
 
+def _build_run_command_guidance() -> str:
+    """Smart multi-stack entrypoint discovery and command-execution guidance for RUN_COMMAND."""
+    return (
+        "Run-command mode: inspect root files via `list_directory` first (do NOT blindly assume `package.json`). "
+        "Prefer real application entrypoints in priority order: "
+        "(1) Node: `package.json` (`dev` / `start` script); "
+        "(2) Python: `manage.py`, `app.py`, `main.py`, `server.py`, `index.py`, `wsgi.py`, `asgi.py` (or `README.md` / `pyproject.toml`) — "
+        "avoid guessing utility/diagnostic scripts (`check_*.py`, `test_*.py`, `debug_*.py`) when a real app entrypoint exists; "
+        "(3) PHP: `composer.json`, `yii`, `artisan`, `index.php`. "
+        "Once the entrypoint is identified, immediately call `execute_workspace_commands` (approval-gated) "
+        "instead of replying with manual copy-paste shell instructions. "
+        "Commands run inside Windows PowerShell — NEVER use Unix-only pipes or utilities like `head`, `tail`, `grep`, `awk`, or `sed` (e.g., `| head -50`); "
+        "use native commands without Unix pipes or PowerShell-native `Select-Object -First N` only if strictly needed."
+    )
+
+
+def _is_missing_file_result(result: Any) -> bool:
+    if not isinstance(result, dict) or result.get("ok") is True:
+        return False
+    code = str(result.get("code") or (result.get("error") or {}).get("code") if isinstance(result.get("error"), dict) else "").upper()
+    if code in ("FILE_NOT_FOUND", "NOT_FOUND", "ENOENT"):
+        return True
+    err_obj = result.get("error")
+    err_msg = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj or "").lower()
+    return any(tok in err_msg for tok in ("enoent", "no such file", "file not found", "does not exist", "not found"))
+
+
+def _short_circuit_missing_read_file(rel_path: str, missing_read_paths: Set[str]) -> Optional[Dict[str, Any]]:
+    norm = _strip_leading_dot_slash(str(rel_path or "").replace("\\", "/")).lower()
+    if not norm or norm not in missing_read_paths:
+        return None
+    return {
+        "ok": False,
+        "code": "FILE_NOT_FOUND",
+        "shortCircuitedMissingFile": True,
+        "error": f"File '{rel_path}' was already confirmed missing in this workspace. Do not retry reading it; use list_directory results to pick an existing entrypoint.",
+    }
+
+
+def _record_missing_read_path(rel_path: str, result: Any, missing_read_paths: Set[str]) -> None:
+    norm = _strip_leading_dot_slash(str(rel_path or "").replace("\\", "/")).lower()
+    if norm and _is_missing_file_result(result):
+        missing_read_paths.add(norm)
+
+
+_CLI_MIGRATION_NO_BROWSER_RE = re.compile(
+    r"(?:\b(?:php\s+yii|yii|artisan|migrate(?:/(?:new|status|up|history))?|migrationPath|composer|npm\s+test|pytest|git\s+(?:status|log|diff|pull|push))\b)",
+    re.I,
+)
+_EXPLICIT_BROWSER_PREVIEW_CUE_RE = re.compile(
+    r"\b(?:browser|playwright|screenshot|preview\s+server|web\s*server|open\s+in\s+browser|localhost:\d+|127\.0\.0\.1:\d+|visual)\b",
+    re.I,
+)
+
+
+def _should_exclude_preview_browser_tools(raw_request: Optional[str], is_browser_test_turn: bool = False) -> bool:
+    """Exclude browser/preview tools on CLI/migration turns unless UI/browser preview is explicitly requested."""
+    if is_browser_test_turn:
+        return False
+    text = raw_request or ""
+    return bool(_CLI_MIGRATION_NO_BROWSER_RE.search(text) and not _EXPLICIT_BROWSER_PREVIEW_CUE_RE.search(text))
+
+
+def _find_files_with_targeted_vendor(
+    project_root: str,
+    *,
+    pattern: str = "*",
+    path_filter: str = "",
+    extensions: Optional[List[str]] = None,
+    max_results: int = 200,
+    additional_roots: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Run _find_project_files for general scans (skipping vendor/), or walk an explicit vendor/<subpath> target."""
+    clean_filter = _strip_leading_dot_slash(str(path_filter or "").replace("\\", "/")).strip("/")
+    if not clean_filter or not (clean_filter == "vendor" or clean_filter.startswith("vendor/")):
+        return _find_project_files(
+            project_root,
+            pattern=pattern,
+            path_filter=path_filter,
+            extensions=extensions,
+            max_results=max_results,
+            additional_roots=additional_roots,
+        )
+    if not project_root or not os.path.isdir(project_root):
+        return {"ok": False, "error": "No valid projectRoot attached.", "files": []}
+    try:
+        root_resolved = Path(project_root).resolve()
+        target_dir = (root_resolved / clean_filter).resolve()
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "files": []}
+    if not (target_dir == root_resolved or root_resolved in target_dir.parents):
+        # Allow composer vendor symlink if lexical path starts under project_root/vendor
+        lexical = Path(os.path.normpath(os.path.join(str(root_resolved), clean_filter)))
+        if not (str(lexical).lower().startswith(str(root_resolved / "vendor").lower()) and os.path.isdir(str(target_dir))):
+            return {"ok": False, "error": "Target path escapes workspaceRoot.", "files": []}
+    if not target_dir.is_dir():
+        return {"ok": False, "error": f"Directory not found: {clean_filter}", "files": []}
+
+    import fnmatch
+    pat = (pattern or "*").strip() or "*"
+    pat_lower = pat.lower()
+    ext_set = {f".{str(e).lstrip('.').lower()}" for e in (extensions or []) if str(e).strip()}
+    cap = max(1, min(500, int(max_results or 200)))
+    files_out: List[str] = []
+    dirs_out: List[str] = []
+    ignore_names = {".git", "node_modules", "__pycache__", ".venv", "venv"}
+    for dirpath, dirnames, filenames in os.walk(str(target_dir), followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in ignore_names and not d.startswith(".env"))
+        rel_dir = os.path.relpath(dirpath, str(root_resolved)).replace("\\", "/")
+        if rel_dir.startswith(".."):
+            rel_dir = clean_filter + "/" + os.path.relpath(dirpath, str(target_dir)).replace("\\", "/")
+            rel_dir = rel_dir.rstrip("/.")
+        for dname in dirnames:
+            d_rel = f"{rel_dir}/{dname}".lstrip("./")
+            if fnmatch.fnmatch(dname.lower(), pat_lower) or fnmatch.fnmatch(d_rel.lower(), pat_lower):
+                dirs_out.append(d_rel)
+        for fname in sorted(filenames):
+            if fname.startswith(".env") or fname.lower().endswith((".pem", ".key")):
+                continue
+            f_rel = f"{rel_dir}/{fname}".lstrip("./")
+            if _is_blocked_relpath(f_rel):
+                continue
+            if ext_set and Path(fname).suffix.lower() not in ext_set:
+                continue
+            if fnmatch.fnmatch(fname.lower(), pat_lower) or fnmatch.fnmatch(f_rel.lower(), pat_lower):
+                files_out.append(f_rel)
+                if len(files_out) >= cap:
+                    break
+        if len(files_out) >= cap:
+            break
+    return {
+        "ok": True,
+        "files": files_out[:cap],
+        "directories": dirs_out[:cap],
+        "count": len(files_out[:cap]),
+        "truncated": len(files_out) >= cap,
+        "path": clean_filter,
+    }
+
+
+def _select_compact_toolset(
+    *,
+    loop_mode: str,
+    raw_request: str,
+    semantic_task: Dict[str, Any],
+    can_execute_commands: bool = False,
+    include_browser_verifier: bool = False,
+    is_browser_test_turn: bool = False,
+    browser_code_repair_unlocked: bool = False,
+    browser_edit_since_preview: bool = False,
+    applied_file_changes: bool = False,
+    database_routed_to_code: bool = False,
+    discovered_skills: Any = None,
+    discovered_mcp_tools: Any = None,
+) -> Set[str]:
+    """Return the minimal relevant tool subset for the active mode/intent to avoid per-round schema bloat."""
+    _exclude_preview_tools = _should_exclude_preview_browser_tools(raw_request, is_browser_test_turn)
+    browser_tools_list = (
+        ["verify_in_browser", "browser_test_url", "start_local_preview_server"]
+        if (include_browser_verifier and not _exclude_preview_tools)
+        else []
+    )
+    _browser_needs_sql = bool(
+        "DATABASE" in (semantic_task.get("resolvedResources") or [])
+        or re.search(r"\b(?:login|log\s*in|signin|sign\s*in|user|auth|database|db|sql)\b", raw_request or "", re.I)
+    )
+    _has_db_resource = "DATABASE" in (semantic_task.get("resolvedResources") or [])
+    primary_intent = str((semantic_task.get("intent") or {}).get("primary") or "")
+    _wants_swarm = bool(
+        re.search(r"\b(?:parallel|swarm|subagent|multi[- ]?(?:module|area|file)|across\s+\d+\s+modules|multiple\s+modules)\b", raw_request or "", re.I)
+    )
+    _swarm_tools = ["parallel_swarm", "delegate_subagent"] if _wants_swarm else []
+    _wants_git = bool(
+        re.search(r"\b(?:git|commit|branch|branches|stash|checkout|status|diff|log|blame|pull|push|remote|conflict)\b", raw_request or "", re.I)
+    )
+    _wants_fetch_url = bool(
+        re.search(r"(?:https?://|\b(?:fetch_url|docs?|documentation|url|webpage)\b)", raw_request or "", re.I)
+    )
+    _git_ro_tools = ["git_status", "git_log", "git_blame"] if _wants_git else []
+    _git_rw_tools = ["git_status", "git_log", "git_blame", "git_stage_commit", "git_pull", "git_push"] if _wants_git else []
+    _fetch_ro_tools = ["fetch_url"] if _wants_fetch_url else []
+
+    if is_browser_test_turn:
+        return (
+            _browser_compact_tool_names(
+                browser_code_repair_unlocked,
+                can_execute_commands=can_execute_commands,
+                awaiting_edit=bool(browser_code_repair_unlocked and not browser_edit_since_preview and not applied_file_changes),
+            )
+            | ({"execute_sql"} if _browser_needs_sql else set())
+        )
+    if loop_mode == "RUN_COMMAND":
+        _simple_cli_run = bool(
+            not _has_db_resource
+            and not browser_tools_list
+            and not re.search(r"\b(?:diagnost|lint|typecheck|outline|symbol|input|stdin)\b", raw_request or "", re.I)
+        )
+        if _simple_cli_run:
+            return {
+                "list_directory",
+                "find_files",
+                "search_code",
+                "read_file",
+                "execute_workspace_commands",
+                "command_status",
+                "terminate_command",
+            }
+        return {
+            "list_directory",
+            "find_files",
+            "search_code",
+            "get_file_outline",
+            "view_code_item",
+            "read_file",
+            "fast_diagnostics",
+            "execute_workspace_commands",
+            "command_status",
+            "send_command_input",
+            "terminate_command",
+            *(["execute_sql"] if _has_db_resource else []),
+            *browser_tools_list,
+        }
+    if (
+        loop_mode == "READ_ONLY"
+        and not database_routed_to_code
+        and "DATABASE" not in primary_intent
+        and not bool(re.search(r"\b(?:mcp|skill|memory)\b", raw_request or "", re.I))
+    ):
+        return {
+            "list_directory",
+            "find_files",
+            "search_code",
+            "get_file_outline",
+            "view_code_item",
+            "read_file",
+            *_swarm_tools,
+            *_git_ro_tools,
+            *_fetch_ro_tools,
+            *browser_tools_list,
+        }
+    if loop_mode == "EDIT_AND_VERIFY" and not can_execute_commands:
+        return {
+            "list_directory",
+            "read_file",
+            "find_files",
+            "search_code",
+            "get_file_outline",
+            "view_code_item",
+            "edit_file",
+            "write_file",
+            "delete_file",
+            "rename_file",
+            "fast_diagnostics",
+            "image_gen",
+            "save_project_memory",
+            *_swarm_tools,
+            *_git_rw_tools,
+            *(["execute_sql"] if _has_db_resource else []),
+            *(["load_skill"] if discovered_skills else []),
+            *browser_tools_list,
+            *(["call_mcp_tool"] if discovered_mcp_tools else []),
+        }
+    return {
+        "list_directory",
+        "read_file",
+        "find_files",
+        "search_code",
+        "get_file_outline",
+        "view_code_item",
+        "get_repository_map",
+        "fast_diagnostics",
+        "edit_file",
+        "write_file",
+        "delete_file",
+        "rename_file",
+        "image_gen",
+        "save_project_memory",
+        "execute_workspace_commands",
+        "run_verification",
+        "command_status",
+        "send_command_input",
+        "terminate_command",
+        *_swarm_tools,
+        *_git_rw_tools,
+        *_fetch_ro_tools,
+        *(["execute_sql"] if _has_db_resource else []),
+        *(["load_skill"] if discovered_skills else []),
+        *browser_tools_list,
+        *(["call_mcp_tool"] if discovered_mcp_tools else []),
+        *(["list_mcp_tools"] if discovered_mcp_tools else []),
+    }
+
+
 def _browser_compact_tool_names(
     repair_unlocked: bool,
     can_execute_commands: bool = True,
@@ -9267,6 +10568,7 @@ def _browser_compact_tool_names(
 ) -> set[str]:
     """Return browser-test + codebase-inspection tools, expanding to code-repair tools on runtime failure."""
     base = {
+        "find_files",
         "list_directory",
         "read_file",
         "search_code",
@@ -9277,11 +10579,412 @@ def _browser_compact_tool_names(
     if not repair_unlocked:
         return base
     if awaiting_edit:
-        return {"list_directory", "search_code", "search_symbols", "read_file", "edit_file", "write_file", "delete_file", "rename_file"}
+        return {"find_files", "list_directory", "search_code", "search_symbols", "read_file", "edit_file", "write_file", "delete_file", "rename_file"}
     expanded = set(base) | {"edit_file", "write_file", "delete_file", "rename_file"}
     if can_execute_commands:
         expanded.add("execute_workspace_commands")
     return expanded
+
+
+def _build_shell_search_redirect_message(cmds: List[str]) -> str:
+    """Build a concrete search_code/find_files redirect message from intercepted shell search commands."""
+    sample_cmd = cmds[0] if cmds else ""
+    term = ""
+    target_dir = ""
+    m_q = re.search(r"""(?:-Pattern\s+|["'])([^"']{2,80})["']""", sample_cmd, re.I)
+    if m_q:
+        term = m_q.group(1).strip()
+    for tok in re.split(r"\s+", sample_cmd):
+        clean_tok = tok.strip("\"',;")
+        if ("/" in clean_tok or "\\" in clean_tok) and not clean_tok.startswith("-"):
+            target_dir = clean_tok.replace("\\", "/")
+            break
+    m_inc = re.search(r"-Include\s+([^\s|]+)", sample_cmd, re.I)
+    if m_inc:
+        inc_items = [tok.strip("\"'") for tok in m_inc.group(1).split(",") if tok.strip("\"'")]
+        inc_arg = f", includes={json.dumps(inc_items)}" if inc_items else ""
+    else:
+        inc_arg = ""
+    if term and target_dir:
+        example = f'Call search_code(query="{term}", path="{target_dir}", isRegex=True, caseSensitive=True{inc_arg})'
+    elif term:
+        example = f'Call search_code(query="{term}", isRegex=True, caseSensitive=True{inc_arg})'
+    else:
+        example = f'Call search_code(query="<symbol_or_regex>", path="<dir>", isRegex=True{inc_arg}) or find_files(pattern="*...", path="<dir>")'
+    return (
+        "Do NOT use shell grep/rg/findstr/Select-String/Get-ChildItem for file or code search. "
+        f"{example} directly — it runs in <2s without shell approval."
+    )
+
+
+def _directory_query_hint_if_applicable(
+    query: str,
+    path_filter: str,
+    project_root: Optional[str],
+    res_dict: Optional[Dict[str, Any]],
+) -> Optional[str]:
+    """Return a corrective hint if query looks like a directory path with 0 content matches."""
+    q_s = str(query or "").strip()
+    if (
+        not q_s
+        or path_filter
+        or not ("/" in q_s or "\\" in q_s)
+        or any(ch in q_s for ch in (" ", "\t", "|", "(", ")", "^", "$", "+", "?"))
+    ):
+        return None
+    if project_root and os.path.isdir(project_root):
+        cand = Path(os.path.normpath(os.path.join(project_root, q_s.lstrip("/\\"))))
+        if not cand.is_dir():
+            return None
+    matches = (res_dict or {}).get("results") or (res_dict or {}).get("matches") or []
+    if matches:
+        return None
+    return (
+        "Pass the symbol/regex in 'query' (e.g. 'propA|prop_a') and the directory in 'path', "
+        "with optional 'includes' (e.g. ['*.php']) and 'caseSensitive'."
+    )
+
+
+def _extract_candidate_module_token(raw_request: str, guessed_path: str = "") -> str:
+    """Extract a likely module/package token from the guessed path or user prompt (zero hardcoding)."""
+    if guessed_path:
+        tail = guessed_path.strip("/\\").split("/")[-1].split("\\")[-1].strip()
+        if tail and tail not in (".", "..", "modules", "src", "models", "views", "controllers", "vendor"):
+            return tail
+    for m in re.finditer(r"\b(?:module|package|plugin|folder|dir)\s+([A-Za-z0-9_-]{3,40})\b", raw_request or "", re.I):
+        cand = m.group(1).strip()
+        if cand.lower() not in ("ke", "ka", "ki", "in", "of", "the", "and", "for", "name"):
+            return cand
+    return ""
+
+
+def _detect_workspace_framework(project_root: Optional[str]) -> Optional[Dict[str, str]]:
+    """Lightweight evidence-based framework detector from root marker files (Yii2, Laravel, Django)."""
+    if not project_root or not os.path.isdir(project_root):
+        return None
+    root = Path(project_root)
+    composer_text = ""
+    composer_path = root / "composer.json"
+    if composer_path.is_file():
+        try:
+            composer_text = composer_path.read_text(encoding="utf-8", errors="replace")[:32768].lower()
+        except Exception:
+            composer_text = ""
+
+    if (root / "yii").is_file() or "yiisoft/yii2" in composer_text:
+        return {
+            "framework": "Yii2",
+            "cli": "php yii migrate --migrationPath=... --db=...",
+            "note": (
+                "Detected framework: Yii2 (`yii` / `yiisoft/yii2`). Use `php yii` commands "
+                "(NEVER suggest `php artisan`). Never tell the user to manually run `ls <dir>` when "
+                "`list_directory` / `find_files` is available."
+            ),
+        }
+    if (root / "artisan").is_file() or "laravel/framework" in composer_text:
+        return {
+            "framework": "Laravel",
+            "cli": "php artisan migrate",
+            "note": (
+                "Detected framework: Laravel (`artisan` / `laravel/framework`). Use `php artisan` commands. "
+                "Never tell the user to manually run `ls <dir>` when `list_directory` / `find_files` is available."
+            ),
+        }
+    if (root / "manage.py").is_file():
+        return {
+            "framework": "Django",
+            "cli": "python manage.py migrate",
+            "note": (
+                "Detected framework: Django (`manage.py`). Use `python manage.py` commands. "
+                "Never tell the user to manually run `ls <dir>` when `list_directory` / `find_files` is available."
+            ),
+        }
+    return None
+
+
+def _preflight_discover_migration_context(
+    project_root: Optional[str],
+    request_text: str,
+    framework_info: Optional[Dict[str, str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Fast in-process discovery (<50ms) of module migration paths and module DB configs for CLI turns."""
+    if not project_root or not os.path.isdir(project_root):
+        return None
+    fw = str((framework_info or {}).get("framework") or "")
+    if fw != "Yii2" and not os.path.isfile(os.path.join(project_root, "yii")):
+        return None
+    mod_match = re.search(r"\bmodule\s+([a-zA-Z0-9_-]{2,64})\b", request_text or "", re.I)
+    if not mod_match:
+        return None
+    module_name = mod_match.group(1).strip()
+    mod_lower = module_name.lower()
+    migration_paths: List[str] = []
+    # Check 1) modules/<module>/migrations and 2) vendor/<org>/<module>/**/migrations (bounded)
+    direct_mod = os.path.join(project_root, "modules", module_name, "migrations")
+    if os.path.isdir(direct_mod):
+        migration_paths.append(f"@app/modules/{module_name}/migrations")
+    vendor_dir = os.path.join(project_root, "vendor")
+    if os.path.isdir(vendor_dir):
+        try:
+            for org_entry in os.scandir(vendor_dir):
+                if not org_entry.is_dir():
+                    continue
+                pkg_candidate = os.path.join(org_entry.path, module_name)
+                if not os.path.isdir(pkg_candidate):
+                    # Also try case-insensitive match inside vendor/<org>
+                    try:
+                        for pkg_entry in os.scandir(org_entry.path):
+                            if pkg_entry.is_dir() and pkg_entry.name.lower() == mod_lower:
+                                pkg_candidate = pkg_entry.path
+                                break
+                    except OSError:
+                        pass
+                if os.path.isdir(pkg_candidate):
+                    for cur_root, dirs, _files in os.walk(pkg_candidate, followlinks=True):
+                        rel_depth = os.path.relpath(cur_root, pkg_candidate).count(os.sep)
+                        if os.path.basename(cur_root).lower() == "migrations":
+                            rel_from_vendor = os.path.relpath(cur_root, vendor_dir).replace("\\", "/")
+                            migration_paths.append(f"@vendor/{rel_from_vendor}")
+                        if rel_depth >= 4:
+                            dirs[:] = []
+                        else:
+                            dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "tests", "assets")]
+        except OSError:
+            pass
+    db_configs: List[str] = []
+    db_component: Optional[str] = None
+    config_dir = os.path.join(project_root, "config")
+    if os.path.isdir(config_dir):
+        try:
+            for cfg in os.scandir(config_dir):
+                if not cfg.is_file() or not cfg.name.lower().endswith(".php"):
+                    continue
+                stem = cfg.name[:-4]
+                if stem.lower() == f"db_{mod_lower}" or (stem.lower().startswith("db_") and mod_lower in stem.lower()):
+                    db_configs.append(f"config/{cfg.name}")
+                    if db_component is None or stem.lower() == f"db_{mod_lower}":
+                        db_component = stem
+        except OSError:
+            pass
+    if not migration_paths and not db_configs:
+        return None
+    primary_path = migration_paths[0] if migration_paths else None
+    is_apply = bool(re.search(r"\bmigrate/up\b|\bapply\s+migrations?\b", request_text or "", re.I)) and not bool(
+        re.search(r"\bwithout\s+(?:modifying|editing|changing)\b|\bread-only\b|\bpending\b|\bmigrate/new\b", request_text or "", re.I)
+    )
+    subcmd = "migrate/up" if is_apply else "migrate/new"
+    suggested_cmd = None
+    if primary_path:
+        db_flag = f" --db={db_component}" if db_component else ""
+        suggested_cmd = f"php yii {subcmd} --migrationPath={primary_path}{db_flag} --interactive=0"
+    return {
+        "module": module_name,
+        "migrationPaths": migration_paths,
+        "dbConfigs": db_configs,
+        "dbComponent": db_component,
+        "suggestedCommand": suggested_cmd,
+    }
+
+
+def _build_safe_migration_guidance(framework_info: Optional[Dict[str, str]]) -> str:
+    """Return Antigravity-style approval-gated migration execution guidance for the detected framework."""
+    fw = str((framework_info or {}).get("framework") or "")
+    if fw == "Yii2":
+        return (
+            "[SAFE MIGRATION WORKFLOW (Yii2)]\n"
+            "1. When a module name is mentioned, call `find_files(pattern=\"*<module>*\")` FIRST (or `find_files(pattern=\"*migrations*\", path=<discovered_module_dir>)`, plus `list_directory` and `read_file` on `config/console.php` + `config/db*.php` — especially `config/db_<module>.php` such as `config/db_admissionnov26.php`) BEFORE calling `execute_workspace_commands` — a root-wide `*migrations*` glob can hit result caps before reaching the target module, and NEVER guess `@app/modules/.../migrations` without verifying the exact directory exists.\n"
+            "2. Once the exact path is verified, directly propose `php yii migrate/new --migrationPath=<detected_path> --interactive=0` (ALWAYS include `--db=<component>`, e.g. `--db=db_admissionnov26`, whenever `config/db_<module>.php` or `config/console.php` defines a module-specific DB component) on the first `execute_workspace_commands` call (approval-gated) — do NOT waste an approval round running `php yii help migrate` or `php -v` first.\n"
+            "3. Then propose the exact non-interactive apply command via `execute_workspace_commands` (approval-gated, NEVER omit `--interactive=0`):\n"
+            "   `php yii migrate/up --migrationPath=<detected_path> --interactive=0` (with `--db=<component>` if applicable)\n"
+            "4. If `execute_workspace_commands` returns `SANDBOX_EXTERNAL_PATH_BLOCKED`, do NOT retry the blocked command — report the exact external path blocker and continue any remaining read-only model/config inspection.\n"
+            "5. NEVER suggest `php artisan` and NEVER use Unix pipes like `| head` / `| grep` in Windows PowerShell."
+        )
+    if fw == "Laravel":
+        return (
+            "[SAFE MIGRATION WORKFLOW (Laravel)]\n"
+            "1. Locate the exact migration directory and inspect `.env` / `config/database.php` first.\n"
+            "2. Check/preview pending migrations first via `execute_workspace_commands` (approval-gated):\n"
+            "   `php artisan migrate --path=<detected_path> --pretend`\n"
+            "3. Then propose apply via `execute_workspace_commands` (approval-gated):\n"
+            "   `php artisan migrate --path=<detected_path> --force`"
+        )
+    if fw == "Django":
+        return (
+            "[SAFE MIGRATION WORKFLOW (Django)]\n"
+            "1. Inspect `settings.py` / `manage.py` and locate the app migrations directory first.\n"
+            "2. Check migration status first via `execute_workspace_commands` (approval-gated):\n"
+            "   `python manage.py showmigrations`\n"
+            "3. Then propose apply via `execute_workspace_commands` (approval-gated):\n"
+            "   `python manage.py migrate`"
+        )
+    return ""
+
+
+def _attach_shallow_discovery_fallback_hint(
+    tool_name: str,
+    arguments: Dict[str, Any],
+    result: Dict[str, Any],
+    raw_request: str,
+) -> Dict[str, Any]:
+    """Guide the model to root-wide find_files/search_code and vendor/ fallbacks when discovery misses."""
+    if not isinstance(result, dict):
+        return result
+    if tool_name == "list_directory":
+        rel_dir = str(arguments.get("relativePath") or arguments.get("path") or "").strip()
+        tok = _extract_candidate_module_token(raw_request, rel_dir)
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        entries = data.get("entries") if isinstance(data.get("entries"), list) else []
+        entry_names = {str(e.get("name") or "").lower() for e in entries if isinstance(e, dict)}
+        missed_dir = not result.get("ok") or (bool(tok) and rel_dir in ("modules", "src", ".") and tok.lower() not in entry_names)
+        if missed_dir and tok:
+            hint = (
+                f"Guessed path had no match — check composer.json and vendor/*/{tok}, or call find_files(pattern='*{tok}*') / "
+                f"search_code(query='{tok}') without a narrow 'path' to locate the real directory "
+                "(e.g. under vendor/, packages/, src/, or attached sibling roots) before concluding it does not exist."
+            )
+            return {**result, "hint": hint}
+    elif tool_name in ("search_code", "find_files"):
+        path_val = str(arguments.get("path") or arguments.get("relativePath") or "").strip()
+        query_val = str(arguments.get("query") or arguments.get("pattern") or "").strip().strip("*")
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        has_any_hit = bool(
+            data.get("results") or data.get("matches") or data.get("fileMatches") or data.get("dirMatches") or data.get("files")
+        )
+        if not has_any_hit:
+            tok = query_val if (query_val and " " not in query_val and len(query_val) >= 3) else (_extract_candidate_module_token(raw_request, path_val) or "")
+            is_pkg_or_mig = bool(tok) or ("migrat" in raw_request.lower()) or ("migrat" in query_val.lower())
+            if path_val or is_pkg_or_mig:
+                label = tok or query_val or "<module>"
+                hint = (
+                    f"No matches found for '{label}'"
+                    + (f" under '{path_val}'" if path_val else "")
+                    + f". Do not stop at 'No matches': inspect composer.json / package.json, check vendor/*/{label}, "
+                    f"or call find_files(pattern='*{label}*') / find_files(pattern='*migrations*') without a narrow 'path'."
+                )
+                new_data = {**data, "hint": hint}
+                return {**result, "data": new_data, "hint": hint}
+    return result
+
+
+async def _execute_backend_search_code(
+    project_root: Optional[str],
+    arguments: Dict[str, Any],
+    *,
+    additional_roots: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Fast bounded backend search_code supporting path, isRegex, and includes globs."""
+    query = str(arguments.get("query") or arguments.get("pattern") or arguments.get("q") or "").strip()
+    if not query:
+        return {"ok": False, "error": "Search query is required.", "data": {"matches": []}}
+    if not project_root or not os.path.isdir(project_root):
+        return {"ok": False, "error": "An attached project root is required for search_code.", "data": {"matches": []}}
+    path_filter = str(arguments.get("path") or arguments.get("relativePath") or "").strip()
+    is_regex = bool(arguments.get("isRegex") or arguments.get("is_regex"))
+    case_sensitive = bool(arguments.get("caseSensitive") or arguments.get("case_sensitive") or arguments.get("matchCase"))
+    raw_inc = arguments.get("includes") or arguments.get("include") or arguments.get("glob")
+    includes = (
+        [p.strip() for p in raw_inc.split(",") if p.strip()]
+        if isinstance(raw_inc, str)
+        else [str(p).strip() for p in raw_inc if str(p).strip()]
+        if isinstance(raw_inc, list)
+        else None
+    )
+    res = await asyncio.to_thread(
+        _fast_search_project_code,
+        project_root,
+        query,
+        path_filter=path_filter,
+        is_regex=is_regex,
+        case_sensitive=case_sensitive,
+        includes=includes,
+        additional_roots=additional_roots,
+    )
+    if not res.get("ok"):
+        return {"ok": False, "error": str(res.get("error") or "Search failed."), "data": res}
+    matches = list(res.get("matches") or [])
+    res["results"] = matches
+    res["count"] = len(matches)
+    dir_hint = _directory_query_hint_if_applicable(query, path_filter, project_root, res)
+    if dir_hint:
+        res["hint"] = dir_hint
+    return {"ok": True, "data": res}
+
+
+def _resolve_backend_db_info(project_root: str, session_id: str) -> Optional[Dict[str, Any]]:
+    """Resolve active database connection metadata from session, credentials, or project config."""
+    db_info: Optional[Dict[str, Any]] = None
+    try:
+        sess = DatabaseSessionManager.get_session(project_root=project_root, session_id=session_id)
+        if isinstance(sess, dict) and (sess.get("engine") or sess.get("database_type")):
+            db_info = sess
+        elif sess is not None and (getattr(sess, "engine", None) or getattr(sess, "database_type", None)):
+            db_info = {
+                "engine": getattr(sess, "engine", None) or getattr(sess, "database_type", None),
+                "database": getattr(sess, "database", None) or getattr(sess, "database_name", None),
+                "host": getattr(sess, "host", None) or getattr(sess, "safe_host", None),
+                "port": getattr(sess, "port", None) or getattr(sess, "safe_port", None),
+                "username": getattr(sess, "username", None),
+                "password": getattr(sess, "password", None),
+            }
+    except Exception:
+        pass
+    if not db_info:
+        try:
+            cred = ConfigurationSymbolResolver.get_credential(project_root)
+            if isinstance(cred, dict) and (cred.get("engine") or cred.get("database")):
+                db_info = cred
+        except Exception:
+            pass
+    if not db_info:
+        try:
+            disc = DatabaseIntelligenceEngine.discover_database_configuration(project_root)
+            if isinstance(disc, dict) and (disc.get("engine") or disc.get("database")):
+                db_info = disc
+        except Exception:
+            pass
+    return db_info
+
+
+async def _execute_backend_sql_tool(
+    project_root: Optional[str],
+    session_id: str,
+    arguments: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Execute read-only SQL on the backend without hanging on Web renderer IPC."""
+    raw_sql = str(arguments.get("sql") or arguments.get("query") or arguments.get("command") or "").strip()
+    if not raw_sql:
+        return {"ok": False, "error": "SQL query is required.", "data": {"ok": False}}
+    if not project_root or not os.path.isdir(project_root):
+        return {"ok": False, "error": "An attached project root is required for execute_sql.", "data": {"ok": False}}
+
+    def _run_sync() -> Dict[str, Any]:
+        db_info = _resolve_backend_db_info(project_root, session_id)
+        return DatabaseIntelligenceEngine.execute_safe_query(project_root, raw_sql, db_info=db_info)
+
+    sql_res = await asyncio.to_thread(_run_sync)
+    if isinstance(sql_res, dict) and isinstance(sql_res.get("rows"), list):
+        sensitive_cols = ("password", "password_hash", "passwd", "secret", "auth_key", "access_token", "token")
+        sanitized_rows = []
+        for row in sql_res["rows"]:
+            if isinstance(row, dict):
+                sanitized_rows.append({
+                    k: ("[REDACTED]" if any(s in str(k).lower() for s in sensitive_cols) else v)
+                    for k, v in row.items()
+                })
+            else:
+                sanitized_rows.append(row)
+        sql_res["rows"] = sanitized_rows
+    ok = bool(isinstance(sql_res, dict) and sql_res.get("ok"))
+    err_obj = sql_res.get("error") if isinstance(sql_res, dict) else None
+    err_msg = (
+        str(err_obj.get("message") or err_obj) if isinstance(err_obj, dict)
+        else str(err_obj or "")
+    )
+    return {
+        "ok": ok,
+        "data": sql_res if isinstance(sql_res, dict) else {"ok": False},
+        **({"error": err_msg} if (not ok and err_msg) else {}),
+    }
 
 
 def _should_force_browser_test_on_round(
@@ -9293,16 +10996,19 @@ def _should_force_browser_test_on_round(
     last_browser_conn_refused: bool,
     has_started_preview_server: bool,
     round_number: int,
+    has_read_evidence: bool = True,
 ) -> bool:
-    """Allow initial codebase/DB inspection rounds before forcing browser_test_url."""
+    """Allow sufficient codebase/auth/DB inspection rounds before forcing browser_test_url."""
+    round_cutoff = 6 if has_read_evidence else 3
     return (
         is_browser_test_turn
         and not has_called_browser_test_url
         and not proposal_required
         and not repair_awaiting_edit
         and (
-            (last_browser_conn_refused and not has_started_preview_server)
-            or round_number >= 3
+            has_started_preview_server
+            or (last_browser_conn_refused and not has_started_preview_server)
+            or round_number >= round_cutoff
         )
     )
 
@@ -9332,12 +11038,12 @@ def _build_think_first_browser_system_prompt(
     )
     return (
         "Browser testing & app-verification mode (Think & Inspect First):\n"
-        "1) UNDERSTAND FIRST: Do NOT stop after only listing directories or reading `composer.json`/`package.json`. "
-        "Before calling `browser_test_url`, use `search_code` and `read_file` to inspect root entry points, route definitions, "
-        "and the actual auth/login controller or view (and use `execute_sql` with `SELECT ... LIMIT 1` if real user credentials are needed and not in code/config) to determine:\n"
+        "1) UNDERSTAND FIRST (PARALLEL READS + FULL AUTH TRACE): Do NOT stop after only listing directories or reading `composer.json`/`package.json`. "
+        "Batch independent read-only inspections (`search_code` + `read_file` on entry points, route/config files, auth model, and auth controller) in parallel. "
+        "Before calling `browser_test_url`, inspect the actual auth/login controller and view/model (never stop at line 400 of a large controller — search `function action` / `->login(` or `read_file` past line 400 for dev/test login helpers, and use `execute_sql` with `SELECT ... LIMIT 1` for read-only username/role lookup when needed without assuming plaintext passwords or leaking secrets/hashes) to determine:\n"
         "   - How the app is served (already-running local server vs. a local preview command + docroot/port),\n"
         "   - The exact target URL and route path (e.g., `/`, `/login`, `/index.php/site/login`),\n"
-        "   - Real form fields, buttons, or real test credentials/flow needed (never guess `'admin'` or `'Test Item'` when real users exist in code/DB)."
+        "   - Real form fields, buttons, or real test credentials/flow needed (never guess `'admin'`, `'testuser'`, or `'Test Item'` on login fields; if no verified credentials/dev-login route exist, inspect visually and ask the user)."
         + live_clause
         + "\n2) SERVE IF NEEDED: Only call `start_local_preview_server(command, port)` if the target URL is not already reachable or needs a local preview process. "
         "Do NOT guess `localhost:3000` blindly and do NOT run server commands in `execute_workspace_commands`."
@@ -9345,6 +11051,138 @@ def _build_think_first_browser_system_prompt(
         + (f"{pkg_hint}" if pkg_hint else "")
         + "\n3) EXECUTE & VERIFY: Call `browser_test_url(url, goal, actions_hint)` with your reasoned URL and concrete step-by-step `actions_hint` / goal."
     )
+
+
+def _build_deterministic_auth_preflight_summary(
+    project_root: Optional[str],
+    partial_auth_reads: Dict[str, int],
+) -> Optional[Dict[str, Any]]:
+    """Deterministically scan large auth controllers (>400 lines) and login models read-only."""
+    if not project_root or not partial_auth_reads:
+        return None
+    root_path = Path(str(project_root)).resolve()
+    actions_found: List[str] = []
+    scanned_files: List[str] = []
+    for rel_path in list(partial_auth_reads.keys())[:3]:
+        try:
+            fp = (root_path / rel_path).resolve()
+            fp.relative_to(root_path)
+            if not fp.is_file():
+                continue
+            lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+            scanned_files.append(f"{rel_path} ({len(lines)} lines)")
+            for idx, line in enumerate(lines, start=1):
+                m_act = re.search(r"\bfunction\s+(action[A-Z][A-Za-z0-9_]*)\s*\(([^)]*)\)", line)
+                if m_act:
+                    sig = f"{m_act.group(1)} (L{idx})"
+                    if sig not in actions_found:
+                        actions_found.append(sig)
+        except Exception:
+            continue
+    login_fields: List[str] = []
+    for rel_model in (
+        "models/LoginForm.php",
+        "app/models/LoginForm.php",
+        "app/Models/User.php",
+        "models/User.php",
+        "models/user.py",
+        "auth/models.py",
+        "users/models.py",
+        "models/User.js",
+        "src/models/User.ts",
+    ):
+        try:
+            mp = (root_path / rel_model).resolve()
+            mp.relative_to(root_path)
+            if mp.is_file():
+                m_txt = mp.read_text(encoding="utf-8", errors="replace")[:12000]
+                for fld in ("username", "email", "password", "otp", "verifyCode", "reCaptcha"):
+                    if re.search(rf"(?:\${fld}\b|['\"]{fld}['\"]|\b{fld}\s*[:=])", m_txt):
+                        login_fields.append(fld)
+                break
+        except Exception:
+            continue
+    if not actions_found and not login_fields:
+        return None
+    tail_actions = [a for a in actions_found if not a.startswith("actionLogin ")]
+    summary_parts = []
+    if scanned_files:
+        summary_parts.append("Scanned: " + ", ".join(scanned_files))
+    if actions_found:
+        summary_parts.append("Controller actions: " + ", ".join(actions_found[:16]))
+    if tail_actions:
+        summary_parts.append("Notable helper/other actions (require explicit user approval before opening): " + ", ".join(tail_actions[-6:]))
+    if login_fields:
+        summary_parts.append("Login model fields: " + ", ".join(login_fields))
+    return {
+        "scannedFiles": scanned_files,
+        "actions": actions_found[:20],
+        "loginFields": login_fields,
+        "summary": SecretProtector.redact_text(" | ".join(summary_parts)),
+    }
+
+
+def _build_yii2_404_retry_hint(
+    project_root: Optional[str],
+    target_url: str,
+    bt_data: Optional[Dict[str, Any]],
+) -> Optional[str]:
+    """Suggest '/index.php/<route>' or 'php yii serve --port=8080' when a Yii2 URL 404s without '/index.php/'."""
+    from urllib.parse import urlparse
+    if not project_root or not isinstance(bt_data, dict):
+        return None
+    parsed = urlparse(str(target_url or ""))
+    path_lower = (parsed.path or "").lower()
+    if "/index.php" in path_lower:
+        return None
+    errs = list(bt_data.get("httpErrors") or []) + list(bt_data.get("failedRequests") or [])
+    has_404 = any(isinstance(e, dict) and int(e.get("status") or 0) == 404 for e in errs)
+    if not has_404:
+        blob = f"{bt_data.get('title') or ''} {bt_data.get('textExcerpt') or ''}".lower()
+        has_404 = "404" in blob and "not found" in blob
+    if not has_404:
+        return None
+    root_path = Path(str(project_root))
+    is_yii2 = (root_path / "yii").is_file()
+    if not is_yii2 and (root_path / "composer.json").is_file():
+        try:
+            is_yii2 = "yiisoft/yii2" in (root_path / "composer.json").read_text(encoding="utf-8", errors="replace")[:8000].lower()
+        except Exception:
+            is_yii2 = False
+    if not is_yii2:
+        return None
+    return (
+        f"HTTP 404 on Yii2 URL '{target_url}' without '/index.php/'. "
+        "Retry browser_test_url with '/index.php/<route>' inserted after the web root (e.g., '.../web/index.php/site/login'), "
+        "or start 'php yii serve --port=8080' via start_local_preview_server."
+    )
+
+
+def _check_login_preflight_read_guard(
+    *,
+    has_login_intent: bool,
+    partial_auth_reads: Dict[str, int],
+    has_deep_auth_search: bool,
+    preflight_nudged: int,
+    project_root: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Deterministically scan past line 400 of large auth controllers and inject factual context."""
+    if not has_login_intent or has_deep_auth_search or preflight_nudged >= 1 or not partial_auth_reads:
+        return None
+    sample_path, max_end = next(iter(partial_auth_reads.items()))
+    scan_info = _build_deterministic_auth_preflight_summary(project_root, partial_auth_reads)
+    scan_note = f" {scan_info['summary']}" if scan_info and scan_info.get("summary") else ""
+    return {
+        "ok": False,
+        "preflightRequired": True,
+        "preflightBlocked": True,
+        "status": "skipped_preflight",
+        "authControllerScan": scan_info,
+        "error": (
+            f"Auth/controller file '{sample_path}' was only read up to line {max_end}.{scan_note} "
+            "Review the discovered controller actions/fields (do NOT auto-invoke helper routes without explicit user approval, and do NOT submit dummy credentials) before calling browser_test_url."
+        ),
+    }
 
 
 def _activity_status_for_result(tool: str, result: Any) -> str:
@@ -9519,14 +11357,15 @@ def _activity_target_for_tool(tool: str, arguments: Dict[str, Any]) -> str:
     ):
         return "database operation"
     if tool in ("search_code", "repo_browser.search_code", "find_code", "search_files",
+                "find_files", "find_by_name",
                 "search_symbols", "repo_browser.search_symbols", "find_symbols", "find_references",
                 "semantic_search", "vector_search", "rag_search", "grep_search", "grep"):
         target = (
-            arguments.get("relativePath")
+            arguments.get("pattern")
+            or arguments.get("relativePath")
             or arguments.get("path")
             or arguments.get("query")
             or arguments.get("term")
-            or arguments.get("pattern")
             or arguments.get("symbol")
         )
         return _redact_activity_text(target, 300) if isinstance(target, str) and target else "project code"
@@ -9573,6 +11412,10 @@ def _activity_target_for_tool(tool: str, arguments: Dict[str, Any]) -> str:
     if tool in ("get_file_outline", "outline", "file_outline"):
         target = arguments.get("filePath") or arguments.get("relativePath") or arguments.get("path")
         return _redact_activity_text(target, 300) if isinstance(target, str) and target else "file outline"
+    if tool in ("view_code_item", "read_symbol", "get_symbol_code"):
+        p = arguments.get("path") or arguments.get("relativePath") or arguments.get("filePath") or ""
+        s = arguments.get("symbol") or ""
+        return _redact_activity_text(f"{p}::{s}" if p and s else (p or s or "code item"), 300)
     if tool in ("goto_definition", "get_definition", "lsp_definition", "get_type_info", "lsp_hover", "hover_info"):
         target = arguments.get("symbol") or arguments.get("filePath") or arguments.get("relativePath") or arguments.get("name")
         return _redact_activity_text(target, 300) if isinstance(target, str) and target else "symbol lsp info"
@@ -9751,6 +11594,8 @@ def _activity_event_payload(
                 safe_result["exitCode"] = 0
             if status == "SKIPPED" or data.get("skipped") is True:
                 safe_result["executionStatus"] = "SKIPPED"
+                if isinstance(data, dict) and data.get("code") == "USE_SEARCH_TOOL":
+                    safe_result["redirectedToSearchTool"] = True
             else:
                 verification_status = data.get("verificationStatus") or data.get("status")
                 if status == "PASSED" or (isinstance(verification_status, str) and verification_status.upper() == "PASSED"):
@@ -9825,9 +11670,12 @@ def _activity_event_payload(
                 paths = []
                 seen_paths = set()
                 for item in collection:
-                    if not isinstance(item, dict):
+                    if isinstance(item, str):
+                        path = item
+                    elif isinstance(item, dict):
+                        path = item.get("path") or item.get("name")
+                    else:
                         continue
-                    path = item.get("path") or item.get("name")
                     if not isinstance(path, str) or not path:
                         continue
                     safe_path = _redact_activity_text(path, 300)
@@ -9844,11 +11692,26 @@ def _activity_event_payload(
                 "grep_search",
                 "search_symbols",
                 "repo_browser.search_symbols",
+                "find_files",
+                "find_by_name",
             ):
+                if bool(action_args.get("isRegex") or action_args.get("is_regex")):
+                    safe_result["isRegex"] = True
+                if bool(action_args.get("caseSensitive") or action_args.get("case_sensitive") or action_args.get("matchCase")):
+                    safe_result["caseSensitive"] = True
+                raw_inc_ev = action_args.get("includes") or action_args.get("extensions")
+                if isinstance(raw_inc_ev, list):
+                    inc_list = [_redact_activity_text(str(x).strip(), 48) for x in raw_inc_ev[:4] if str(x).strip()]
+                    if inc_list:
+                        safe_result["includes"] = inc_list
                 safe_result["matchCount"] = len(collection)
                 distinct_files = set()
                 previews: List[Dict[str, Any]] = []
                 for item in collection:
+                    if isinstance(item, str) and item.strip():
+                        safe_file = _redact_activity_text(item.strip(), 200)
+                        distinct_files.add(safe_file)
+                        continue
                     if not isinstance(item, dict):
                         continue
                     f_val = item.get("relPath") or item.get("path") or item.get("file") or item.get("name")
@@ -10329,9 +12192,14 @@ def _execute_coding_memory_tool(
 class SwarmMessageBoard:
     """Async-safe bounded inter-worker message board for a single parallel_swarm run."""
 
-    def __init__(self, max_entries: int = 40) -> None:
+    def __init__(
+        self,
+        max_entries: int = 40,
+        on_post: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
+    ) -> None:
         self._lock = asyncio.Lock()
         self._max_entries = max(1, int(max_entries))
+        self._on_post = on_post
         self._seq = 0
         self._entries: List[Dict[str, Any]] = []
 
@@ -10345,16 +12213,709 @@ class SwarmMessageBoard:
                 "fromWorker": str(from_worker or "worker")[:48],
                 "topic": clean_topic or "finding",
                 "content": clean_content,
+                "createdAt": round(time.time(), 3),
             }
             self._entries.append(entry)
             if len(self._entries) > self._max_entries:
                 del self._entries[:-self._max_entries]
-            return dict(entry)
+            snapshot_entry = dict(entry)
+        if self._on_post is not None:
+            try:
+                await self._on_post(snapshot_entry)
+            except Exception:
+                pass
+        return snapshot_entry
 
     async def read_recent(self, limit: int = 10, since_seq: int = 0) -> List[Dict[str, Any]]:
         async with self._lock:
             filtered = [e for e in self._entries if e["seq"] > since_seq]
             return [dict(e) for e in filtered[-max(1, int(limit)):]]
+
+    async def snapshot(self) -> List[Dict[str, Any]]:
+        async with self._lock:
+            return [dict(e) for e in self._entries]
+
+
+_ALLOWLISTED_TOOLCHAIN_EXES = (
+    "php.exe",
+    "composer.bat",
+    "composer.phar",
+    "mysql.exe",
+    "mysqldump.exe",
+    "node.exe",
+    "npm.cmd",
+    "npx.cmd",
+    "python.exe",
+    "git.exe",
+)
+_COMMAND_TOOLCHAIN_BINS = {
+    "php": ("php.exe",),
+    "composer": ("composer.bat", "composer.phar"),
+    "mysql": ("mysql.exe",),
+    "mysqldump": ("mysqldump.exe",),
+    "node": ("node.exe",),
+    "npm": ("npm.cmd",),
+    "npx": ("npx.cmd",),
+    "python": ("python.exe",),
+    "python3": ("python.exe",),
+    "git": ("git.exe",),
+}
+_SANDBOX_SECRET_ENV_RE = re.compile(
+    r"(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|CREDENTIAL|AUTH|DATABASE_URL|^(?:AWS|AZURE|GCP|OPENAI|ANTHROPIC|GEMINI)_)",
+    re.I,
+)
+_SANDBOX_SAFE_BASE_ENV_KEYS = (
+    "SystemRoot", "WINDIR", "ComSpec", "OS", "PATHEXT",
+    "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+    "TEMP", "TMP", "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "APPDATA",
+)
+
+
+def discover_allowlisted_toolchains(
+    env: Optional[Dict[str, str]] = None,
+    extra_dirs: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Deterministically discover existing local toolchain directories containing allowlisted executables."""
+    src_env = env if env is not None else dict(os.environ)
+    candidates: List[str] = list(extra_dirs or [])
+    prog_files = src_env.get("ProgramFiles") or r"C:\Program Files"
+    local_app = src_env.get("LOCALAPPDATA") or ""
+    app_data = src_env.get("APPDATA") or ""
+    candidates.extend([
+        r"C:\xampp\php",
+        r"C:\xampp\mysql\bin",
+        r"C:\php",
+        r"C:\composer",
+        os.path.join(prog_files, "nodejs"),
+        os.path.join(prog_files, "Git", "cmd"),
+        os.path.join(prog_files, "MySQL", "MySQL Server 8.4", "bin"),
+        os.path.join(prog_files, "MySQL", "MySQL Server 8.0", "bin"),
+    ])
+    if app_data:
+        candidates.extend([
+            os.path.join(app_data, "Composer", "vendor", "bin"),
+            os.path.join(app_data, "npm"),
+        ])
+    if local_app:
+        py_root = os.path.join(local_app, "Programs", "Python")
+        if os.path.isdir(py_root):
+            try:
+                py_dirs = sorted(
+                    (d for d in os.listdir(py_root) if d.lower().startswith("python") and os.path.isdir(os.path.join(py_root, d))),
+                    reverse=True,
+                )
+                candidates.extend(os.path.join(py_root, d) for d in py_dirs)
+            except OSError:
+                pass
+    for seg in str(src_env.get("PATH") or src_env.get("Path") or "").split(os.pathsep):
+        if seg.strip():
+            candidates.append(seg.strip().strip('"'))
+
+    seen: Set[str] = set()
+    searched_dirs: List[str] = []
+    resolved_dirs: List[str] = []
+    binaries: Dict[str, str] = {}
+    for raw_d in candidates:
+        clean = str(raw_d or "").strip()
+        if not clean:
+            continue
+        norm_key = os.path.normcase(os.path.abspath(clean))
+        if norm_key in seen:
+            continue
+        seen.add(norm_key)
+        searched_dirs.append(clean)
+        if not os.path.isdir(clean):
+            continue
+        matched = False
+        for exe in _ALLOWLISTED_TOOLCHAIN_EXES:
+            exe_path = os.path.join(clean, exe)
+            if os.path.isfile(exe_path):
+                matched = True
+                binaries.setdefault(exe, exe_path)
+        if matched:
+            resolved_dirs.append(clean)
+    return {
+        "resolvedDirs": resolved_dirs,
+        "binaries": binaries,
+        "searchedDirs": searched_dirs,
+        "pathString": os.pathsep.join(resolved_dirs),
+    }
+
+
+def build_sanitized_sandbox_env(
+    base_env: Optional[Dict[str, str]] = None,
+    discovered: Optional[Dict[str, Any]] = None,
+) -> Dict[str, str]:
+    """Build a secret-scrubbed sandbox environment containing only safe base vars and allowlisted toolchain PATH."""
+    src = base_env if base_env is not None else dict(os.environ)
+    disc = discovered if discovered is not None else discover_allowlisted_toolchains(src)
+    clean_env: Dict[str, str] = {}
+    for k in _SANDBOX_SAFE_BASE_ENV_KEYS:
+        val = src.get(k)
+        if isinstance(val, str) and val and not _SANDBOX_SECRET_ENV_RE.search(k):
+            clean_env[k] = val
+    deduped: List[str] = []
+    seen_p: Set[str] = set()
+    for d in list(disc.get("resolvedDirs") or []):
+        nk = os.path.normcase(os.path.abspath(d))
+        if nk not in seen_p:
+            seen_p.add(nk)
+            deduped.append(d)
+    for sys_d in (r"C:\Windows\System32", r"C:\Windows"):
+        if os.path.isdir(sys_d):
+            nk = os.path.normcase(os.path.abspath(sys_d))
+            if nk not in seen_p:
+                seen_p.add(nk)
+                deduped.append(sys_d)
+    clean_env["PATH"] = os.pathsep.join(deduped)
+    return clean_env
+
+
+def check_requested_toolchain_availability(command: str, discovered: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Verify whether a requested allowlisted CLI binary exists on the machine, or return TOOLCHAIN_NOT_FOUND."""
+    trimmed = str(command or "").strip()
+    if not trimmed:
+        return {"available": True}
+    first_tok = trimmed.split()[0].strip("\"'")
+    base_name = Path(first_tok).name.lower()
+    for suf in (".exe", ".cmd", ".bat"):
+        if base_name.endswith(suf):
+            base_name = base_name[:-len(suf)]
+            break
+    expected = _COMMAND_TOOLCHAIN_BINS.get(base_name)
+    if not expected:
+        return {"available": True}
+    disc = discovered if discovered is not None else discover_allowlisted_toolchains()
+    bins = disc.get("binaries") or {}
+    for exe in expected:
+        if bins.get(exe):
+            return {"available": True, "binary": exe, "resolvedPath": bins[exe]}
+    return {
+        "available": False,
+        "code": "TOOLCHAIN_NOT_FOUND",
+        "binary": base_name,
+        "expectedExecutables": list(expected),
+        "resolvedToolchains": bins,
+        "searchedDirsCount": len(disc.get("searchedDirs") or []),
+        "message": f"Toolchain binary '{base_name}' ({' / '.join(expected)}) was not found in allowlisted local toolchain directories.",
+    }
+
+
+def _has_inspected_db_config(session_data: Dict[str, Any], files_read: Optional[Dict[str, Any]] = None) -> bool:
+    """Return True if a DB/console/env configuration file has been read in the session."""
+    cfg_re = re.compile(
+        r"(?:^|[\\/])(?:\.env[^\\/]*|config[\\/][^\\/]+|settings\.py|alembic\.ini|prisma[\\/]schema\.prisma"
+        r"|knexfile\.[^\\/]+|drizzle\.config\.[^\\/]+|ormconfig\.[^\\/]+|database\.[^\\/]+"
+        r"|db[^\\/]*\.(?:php|py|ts|js|json|ya?ml|toml)|console\.php)$",
+        re.I,
+    )
+    for k in (files_read or {}).keys():
+        if isinstance(k, str) and cfg_re.search(k.strip()):
+            return True
+    for ev in (session_data.get("evidence") or []):
+        if isinstance(ev, dict):
+            tgt = str(ev.get("target") or "").strip()
+            if tgt and cfg_re.search(tgt):
+                return True
+    for hist in (session_data.get("toolHistory") or []):
+        if not isinstance(hist, dict):
+            continue
+        if hist.get("name") in ("read_file", "view_code_item", "search_code"):
+            args = hist.get("arguments") if isinstance(hist.get("arguments"), dict) else {}
+            for key in ("path", "relativePath", "filePath"):
+                val = str(args.get(key) or "").strip()
+                if val and cfg_re.search(val):
+                    return True
+    return False
+
+
+def _is_migration_cli_command(commands: List[str]) -> bool:
+    """Return True when commands invoke a framework migration CLI."""
+    mig_re = re.compile(
+        r"\b(?:yii(?:\.bat)?\s+migrate|artisan\s+migrate|prisma\s+migrate|alembic\s+(?:upgrade|downgrade|current|history)"
+        r"|manage\.py\s+migrate|knex\s+migrate|typeorm\s+migration)\b",
+        re.I,
+    )
+    return any(isinstance(c, str) and mig_re.search(c) for c in (commands or []))
+
+
+def _is_readonly_migration_precheck_command(commands: List[str]) -> bool:
+    """Return True when every command is a read-only migration status/new/history check."""
+    ro_mig_re = re.compile(
+        r"\b(?:yii(?:\.bat)?\s+migrate/(?:new|status|history)|artisan\s+migrate:status"
+        r"|prisma\s+migrate\s+status|alembic\s+(?:current|history)|manage\.py\s+showmigrations)\b",
+        re.I,
+    )
+    return bool(commands) and all(isinstance(c, str) and ro_mig_re.search(c) for c in commands)
+
+
+_EXTERNAL_READONLY_POLICY_LOCK = threading.Lock()
+_EXTERNAL_READONLY_POLICY_PATHS: Dict[str, List[str]] = {}
+_WORKSPACE_ANCESTOR_TRAVERSE_LOCK = threading.Lock()
+_WORKSPACE_ANCESTOR_TRAVERSE_MEMO: Set[str] = set()
+_DANGEROUS_EXTERNAL_PREFIXES = (
+    "c:\\windows",
+    "c:\\program files",
+    "c:\\program files (x86)",
+    "c:\\programdata",
+)
+
+
+def ensure_workspace_ancestor_traverse_acl(
+    workspace_root: Optional[str],
+    *,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Grant non-inheriting This-folder-only (RX) on workspace ancestor dirs so AppContainer realpath() works."""
+    ws_str = str(workspace_root or "").strip()
+    if not ws_str:
+        return {"ok": False, "ancestors": [], "cached": False}
+    try:
+        norm_ws = os.path.normpath(os.path.abspath(ws_str))
+    except Exception:
+        return {"ok": False, "ancestors": [], "cached": False}
+    ws_key = os.path.normcase(norm_ws)
+    if runner is None:
+        with _WORKSPACE_ANCESTOR_TRAVERSE_LOCK:
+            if ws_key in _WORKSPACE_ANCESTOR_TRAVERSE_MEMO:
+                return {"ok": True, "workspaceRoot": norm_ws, "ancestors": [], "cached": True}
+
+    ancestors: List[str] = []
+    curr = os.path.dirname(norm_ws)
+    while curr:
+        curr_norm = os.path.normpath(curr)
+        curr_lower = os.path.normcase(curr_norm)
+        parent = os.path.dirname(curr_norm)
+        if len(curr_lower) <= 3 or parent == curr_norm:
+            break
+        is_sys = any(
+            curr_lower == prefix or curr_lower.startswith(prefix + "\\")
+            for prefix in _DANGEROUS_EXTERNAL_PREFIXES
+        ) or any(
+            seg in curr_lower or curr_lower.endswith(seg.rstrip("\\"))
+            for seg in ("\\windows\\", "\\system32\\", "\\syswow64\\")
+        )
+        if not is_sys:
+            ancestors.append(curr_norm)
+        curr = parent
+    ancestors.reverse()
+
+    exec_fn = runner or subprocess.run
+    granted: List[str] = []
+    for anc in ancestors:
+        if runner is None and not os.path.isdir(anc):
+            continue
+        try:
+            proc = exec_fn(
+                ["icacls", anc, "/grant", "*S-1-15-2-1:(RX)"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if getattr(proc, "returncode", 1) == 0:
+                granted.append(anc)
+        except Exception:
+            pass
+    if runner is None:
+        with _WORKSPACE_ANCESTOR_TRAVERSE_LOCK:
+            _WORKSPACE_ANCESTOR_TRAVERSE_MEMO.add(ws_key)
+    return {"ok": True, "workspaceRoot": norm_ws, "ancestors": granted, "cached": False}
+
+
+def is_safe_external_readonly_candidate(
+    path_str: Any,
+    project_root: Optional[str] = None,
+    *,
+    require_exists: bool = True,
+) -> Optional[str]:
+    """Validate an external local path for read-only AppContainer ACL grant (never system/root/UNC/traversal)."""
+    if not isinstance(path_str, str):
+        return None
+    raw = path_str.strip().strip("\"'")
+    if not raw or raw.startswith(("\\\\", "//")):
+        return None
+    if any(part == ".." for part in re.split(r"[\\/]+", raw)):
+        return None
+    if not re.match(r"^[A-Za-z]:[\\/]", raw):
+        return None
+    try:
+        norm_path = os.path.normpath(os.path.abspath(raw))
+    except Exception:
+        return None
+    norm_lower = os.path.normcase(norm_path)
+    # Reject drive roots like C:\ or D:\
+    if len(norm_lower) <= 3 or os.path.dirname(norm_lower) == norm_lower:
+        return None
+    for prefix in _DANGEROUS_EXTERNAL_PREFIXES:
+        if norm_lower == prefix or norm_lower.startswith(prefix + "\\"):
+            return None
+    for seg in ("\\windows\\", "\\system32\\", "\\syswow64\\"):
+        if seg in norm_lower or norm_lower.endswith(seg.rstrip("\\")):
+            return None
+    if isinstance(project_root, str) and project_root.strip():
+        try:
+            norm_root = os.path.normcase(os.path.normpath(os.path.abspath(project_root.strip())))
+            if norm_lower == norm_root or norm_lower.startswith(norm_root + os.sep):
+                return None
+        except Exception:
+            return None
+    if require_exists and not os.path.exists(norm_path):
+        return None
+    return norm_path
+
+
+def extract_blocked_external_paths(
+    combined_text: str,
+    project_root: Optional[str] = None,
+    *,
+    require_exists: bool = True,
+) -> List[str]:
+    """Extract unique external paths referenced in permission-denied command output."""
+    if not isinstance(combined_text, str) or not combined_text.strip():
+        return []
+    perm_line_re = re.compile(
+        r"permission denied|failed to open stream|failed opening required|access is denied|eacces|errno 13",
+        re.I,
+    )
+    if not perm_line_re.search(combined_text):
+        return []
+
+    patterns = (
+        re.compile(r"(?:require_once|include_once|require|include)\(\s*['\"]?([A-Za-z]:\\[^\"'()\r\n]+?)['\"]?\s*\)", re.I),
+        re.compile(r"EACCES:\s*permission denied,\s*(?:open|stat|access|scandir)\s+['\"]([A-Za-z]:\\[^\"'\r\n]+?)['\"]", re.I),
+        re.compile(r"PermissionError:\s*\[Errno\s*13\]\s*Permission denied:\s*['\"]([A-Za-z]:\\[^\"'\r\n]+?)['\"]", re.I),
+        re.compile(r"([A-Za-z]:\\[^\s\"'<>|*?()\r\n]+)"),
+    )
+    lines = combined_text.splitlines()
+    prioritized = [ln for ln in lines if perm_line_re.search(ln)]
+    found: List[str] = []
+    seen: Set[str] = set()
+    for ln in prioritized + lines:
+        for pat in patterns:
+            for m in pat.finditer(ln):
+                cand = m.group(1).strip().rstrip(".,:;)")
+                cand = re.sub(r":\d+$", "", cand)
+                safe = is_safe_external_readonly_candidate(
+                    cand,
+                    project_root,
+                    require_exists=require_exists,
+                )
+                if not safe:
+                    continue
+                key = os.path.normcase(safe)
+                if key not in seen:
+                    seen.add(key)
+                    found.append(safe)
+                    if len(found) >= 10:
+                        return found
+    return found
+
+
+def allow_external_readonly_path(
+    workspace_root: str,
+    path: str,
+    retry_command: Optional[str] = None,
+    *,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Grant AppContainer read-only ACL (*S-1-15-2-1 RX on parent, R on file) for an approved external path."""
+    ws_str = str(workspace_root or "").strip()
+    if not ws_str or not os.path.isdir(ws_str):
+        return {"ok": False, "code": "INVALID_WORKSPACE", "error": "A valid attached workspaceRoot is required."}
+    validated = is_safe_external_readonly_candidate(path, ws_str, require_exists=True)
+    if not validated:
+        return {
+            "ok": False,
+            "code": "UNSAFE_OR_MISSING_EXTERNAL_PATH",
+            "error": "Target path must exist, lie outside the workspace, and not target a protected system/root directory.",
+        }
+    parent_dir = os.path.dirname(validated)
+    if not parent_dir or len(parent_dir) <= 3 or not os.path.isdir(parent_dir):
+        return {
+            "ok": False,
+            "code": "UNSAFE_PARENT_DIRECTORY",
+            "error": "Refusing to grant ACL on a drive root or invalid parent directory.",
+        }
+    if runner is None and sys.platform == "win32":
+        try:
+            import index as _server_index
+            sup_fn = getattr(_server_index, "grant_external_readonly_path_via_supervisor", None)
+            if callable(sup_fn):
+                sup_res = sup_fn(ws_str, validated)
+                if isinstance(sup_res, dict) and sup_res.get("ok"):
+                    ws_key = os.path.normcase(os.path.normpath(os.path.abspath(ws_str)))
+                    with _EXTERNAL_READONLY_POLICY_LOCK:
+                        existing = _EXTERNAL_READONLY_POLICY_PATHS.setdefault(ws_key, [])
+                        if validated not in existing:
+                            existing.append(validated)
+                    return {
+                        "ok": True,
+                        "grantedPath": str(sup_res.get("grantedPath") or validated),
+                        "parentDir": str(sup_res.get("parentDir") or parent_dir),
+                        "mode": "READ_ONLY",
+                        "canRetry": True,
+                        "via": "supervisor",
+                        **({"retryCommand": retry_command.strip()} if isinstance(retry_command, str) and retry_command.strip() else {}),
+                    }
+                if isinstance(sup_res, dict) and sup_res.get("code") not in (None, "SUPERVISOR_UNAVAILABLE", "SUPERVISOR_UNVERIFIED"):
+                    return {
+                        "ok": False,
+                        "code": str(sup_res.get("reasonCode") or sup_res.get("code") or "ACL_GRANT_FAILED"),
+                        "error": str(sup_res.get("reason") or sup_res.get("error") or "Supervisor read-only ACL grant failed."),
+                    }
+        except Exception:
+            pass
+    exec_fn = runner or subprocess.run
+    cmds: List[List[str]] = [
+        ["icacls", parent_dir, "/grant", "*S-1-15-2-1:(RX)"],
+    ]
+    if os.path.isfile(validated):
+        cmds.append(["icacls", validated, "/grant", "*S-1-15-2-1:(R)"])
+    elif os.path.isdir(validated):
+        cmds.append(["icacls", validated, "/grant", "*S-1-15-2-1:(RX)"])
+    for cmd in cmds:
+        try:
+            proc = exec_fn(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "code": "ACL_GRANT_FAILED",
+                "error": f"Failed to execute icacls: {str(exc)[:240]}",
+            }
+        rc = getattr(proc, "returncode", 1)
+        if rc != 0:
+            err_msg = (getattr(proc, "stderr", None) or getattr(proc, "stdout", None) or "icacls failed").strip()
+            return {
+                "ok": False,
+                "code": "ACL_GRANT_FAILED",
+                "error": err_msg[:300],
+            }
+    ws_key = os.path.normcase(os.path.normpath(os.path.abspath(ws_str)))
+    with _EXTERNAL_READONLY_POLICY_LOCK:
+        existing = _EXTERNAL_READONLY_POLICY_PATHS.setdefault(ws_key, [])
+        if validated not in existing:
+            existing.append(validated)
+    return {
+        "ok": True,
+        "grantedPath": validated,
+        "parentDir": parent_dir,
+        "mode": "READ_ONLY",
+        "canRetry": True,
+        **({"retryCommand": retry_command.strip()} if isinstance(retry_command, str) and retry_command.strip() else {}),
+    }
+
+
+def _attach_sandbox_external_path_diagnostic(
+    result: Any,
+    project_root: Optional[str],
+) -> Any:
+    """Attach SANDBOX_EXTERNAL_PATH_BLOCKED or APPCONTAINER_DB_NETWORK_BLOCKED when a failed command hits OS isolation."""
+    if not isinstance(result, dict):
+        return result
+    raw_data = dict(result.get("data")) if isinstance(result.get("data"), dict) else {}
+    entries = _extract_workspace_command_entries(raw_data)
+
+    exit_codes: List[int] = []
+    for src in (raw_data, *entries):
+        for k in ("exitCode", "actualExitCode"):
+            val = src.get(k)
+            if isinstance(val, int) and not isinstance(val, bool):
+                exit_codes.append(val)
+    has_nonzero_exit = any(ec != 0 for ec in exit_codes) or (result.get("ok") is False and not exit_codes)
+    if not has_nonzero_exit:
+        return result
+
+    chunks: List[str] = []
+    for src in (raw_data, *entries):
+        for field in ("stdout", "stderr", "output", "error"):
+            v = src.get(field)
+            if isinstance(v, str) and v.strip():
+                chunks.append(v)
+    if isinstance(result.get("error"), str) and result["error"].strip():
+        chunks.append(result["error"])
+    elif isinstance(result.get("error"), dict):
+        msg = result["error"].get("message")
+        if isinstance(msg, str) and msg.strip():
+            chunks.append(msg)
+    combined_text = "\n".join(chunks)
+
+    norm_root = ""
+    if isinstance(project_root, str) and project_root.strip():
+        try:
+            norm_root = os.path.normcase(os.path.normpath(os.path.abspath(project_root.strip())))
+        except Exception:
+            norm_root = ""
+
+    def _is_external_win_path(cand: str) -> bool:
+        if not norm_root:
+            return True
+        try:
+            norm_cand = os.path.normcase(os.path.normpath(os.path.abspath(cand)))
+            return not (norm_cand == norm_root or norm_cand.startswith(norm_root + os.sep))
+        except Exception:
+            return False
+
+    if re.search(r"permission denied|failed to open stream|failed opening required|access is denied|eacces|errno 13", combined_text, re.I):
+        existing_external_paths = extract_blocked_external_paths(
+            combined_text,
+            project_root,
+            require_exists=True,
+        )
+        candidate_external_paths = existing_external_paths or extract_blocked_external_paths(
+            combined_text,
+            project_root,
+            require_exists=False,
+        )
+        blocked_path: Optional[str] = candidate_external_paths[0] if candidate_external_paths else None
+        if blocked_path:
+            redacted_path = SecretProtector.redact_text(blocked_path)[:260]
+            raw_data["code"] = raw_data.get("code") or "SANDBOX_EXTERNAL_PATH_BLOCKED"
+            raw_data["sandboxBlockerKind"] = "EXTERNAL_PATH_BLOCKED"
+            raw_data["blockedPath"] = redacted_path
+            raw_data["blockedTarget"] = redacted_path
+            raw_data["blockedExternalPaths"] = [SecretProtector.redact_text(p)[:260] for p in existing_external_paths]
+            raw_data["hostFallback"] = "ZERO"
+            raw_data["hint"] = (
+                f"AppContainer sandbox blocked read access to '{redacted_path}' outside the attached workspace "
+                "(HOST_EXECUTION_FALLBACK: ZERO). Do not retry the same blocked command in a loop; "
+                "report this external-path AppContainer boundary to the user and provide the exact verified host terminal command to run manually if desired."
+            )
+            return {**result, "data": raw_data}
+
+    db_net_re = re.compile(
+        r"(?:can't connect to (?:mysql|mariadb|postgres|postgresql|sql server|mongodb|redis)"
+        r"|sqlstate\[hy000\].*(?:2002|2003|connection refused|actively refused)"
+        r"|connection refused|actively refused|network is unreachable|socket.*permission denied"
+        r"|could not connect to server|failed to connect to (?:localhost|127\.0\.0\.1|\S+):?(?:3306|5432|1433|27017|6379))",
+        re.I,
+    )
+    if db_net_re.search(combined_text):
+        host_port_m = re.search(
+            r"\b((?:127\.0\.0\.1|localhost|[A-Za-z0-9._-]+):(?:3306|5432|1433|27017|6379))\b",
+            combined_text,
+            re.I,
+        )
+        blocked_target = SecretProtector.redact_text(host_port_m.group(1) if host_port_m else "database_socket")[:160]
+        mysql_stopped = False
+        if re.search(r"mysql|3306|2002|2003|pdo", combined_text, re.I):
+            try:
+                import socket as _sock
+                with _sock.create_connection(("127.0.0.1", 3306), timeout=0.35):
+                    mysql_stopped = False
+            except OSError:
+                mysql_stopped = True
+        if mysql_stopped:
+            raw_data["code"] = "MYSQL_NOT_RUNNING_ON_3306"
+            raw_data["sandboxBlockerKind"] = "MYSQL_NOT_RUNNING_ON_3306"
+            raw_data["blockedTarget"] = "127.0.0.1:3306"
+            raw_data["hostFallback"] = "ZERO"
+            raw_data["hint"] = (
+                "MYSQL_NOT_RUNNING_ON_3306: Start MySQL in XAMPP (127.0.0.1:3306 is not listening) "
+                "and retry the command."
+            )
+            return {**result, "data": raw_data}
+        raw_data["code"] = raw_data.get("code") or "APPCONTAINER_DB_NETWORK_BLOCKED"
+        raw_data["sandboxBlockerKind"] = "APPCONTAINER_DB_NETWORK_BLOCKED"
+        raw_data["blockedTarget"] = blocked_target
+        raw_data["hostFallback"] = "ZERO"
+        raw_data["hint"] = (
+            f"AppContainer sandbox blocked outbound/loopback database socket access to '{blocked_target}' "
+            "(APPCONTAINER_NO_NETWORK_CAPABILITY, HOST_EXECUTION_FALLBACK: ZERO). "
+            "Do not retry the same blocked command in a loop; report this AppContainer network boundary to the user "
+            "and provide the exact verified host terminal command (with inspected DB/path flags) to run manually if desired."
+        )
+        return {**result, "data": raw_data}
+
+    return result
+
+
+def _bound_multiline_output(text: str, max_chars: int = 4000, max_lines: int = 60) -> str:
+    """Preserve multi-line command output up to safe bounds instead of collapsing to 200 chars."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    lines = raw.splitlines()
+    truncated_lines = 0
+    if len(lines) > max_lines:
+        truncated_lines = len(lines) - max_lines
+        lines = lines[:max_lines]
+    joined = "\n".join(lines)
+    if len(joined) > max_chars:
+        joined = joined[:max_chars].rstrip()
+        return f"{joined}\n... (truncated, total {len(raw)} chars)"
+    if truncated_lines > 0:
+        return f"{joined}\n... (truncated {truncated_lines} more lines)"
+    return joined
+
+
+def _format_run_command_fast_reply(v_cmd: str, exit_code_val: Optional[int], v_data: Dict[str, Any]) -> str:
+    """Format the RUN_COMMAND fast-path chat summary, preserving full multi-line stdout/stderr."""
+    fast_stdout = SecretProtector.redact_text(str((v_data or {}).get("stdout") or "").strip())
+    fast_stderr = SecretProtector.redact_text(str((v_data or {}).get("stderr") or "").strip())
+    bounded_out = _bound_multiline_output(fast_stdout)
+    bounded_err = _bound_multiline_output(fast_stderr)
+    if bounded_out and (exit_code_val == 0 or not bounded_err):
+        if "\n" in bounded_out or len(bounded_out) > 120:
+            base = f"Executed `{v_cmd}` (exit `{exit_code_val}`):\n```text\n{bounded_out}\n```"
+        else:
+            base = f"Executed `{v_cmd}` (exit `{exit_code_val}`) — output: `{bounded_out}`."
+    elif bounded_err and bounded_out:
+        base = (
+            f"Executed `{v_cmd}` (exit `{exit_code_val}`):\n"
+            f"```text\n{bounded_out}\n```\n"
+            f"**stderr:**\n```text\n{bounded_err}\n```"
+        )
+    elif bounded_err:
+        if "\n" in bounded_err or len(bounded_err) > 120:
+            base = f"Executed `{v_cmd}` (exit `{exit_code_val}`) — stderr:\n```text\n{bounded_err}\n```"
+        else:
+            base = f"Executed `{v_cmd}` (exit `{exit_code_val}`) — stderr: `{bounded_err}`."
+    else:
+        base = f"Executed `{v_cmd}` (exit `{exit_code_val}`)."
+    code = str((v_data or {}).get("code") or "")
+    hint = str((v_data or {}).get("hint") or "").strip()
+    if exit_code_val != 0 and code in (
+        "MYSQL_NOT_RUNNING_ON_3306",
+        "APPCONTAINER_DB_NETWORK_BLOCKED",
+        "SANDBOX_EXTERNAL_PATH_BLOCKED",
+    ) and hint:
+        return f"{base}\n\n{hint}"
+    return base
+
+
+def _format_sandbox_blocker_final_message(semantic_task: Dict[str, Any]) -> Optional[str]:
+    """Return a concise user-facing blocker summary if a command hit AppContainer isolation."""
+    for hist in reversed(semantic_task.get("toolHistory") or []):
+        if not isinstance(hist, dict):
+            continue
+        res = hist.get("result") if isinstance(hist.get("result"), dict) else {}
+        data = res.get("data") if isinstance(res.get("data"), dict) else res
+        code = str(data.get("code") or res.get("code") or "")
+        if code not in ("SANDBOX_EXTERNAL_PATH_BLOCKED", "APPCONTAINER_DB_NETWORK_BLOCKED", "MYSQL_NOT_RUNNING_ON_3306"):
+            continue
+        target = str(data.get("blockedTarget") or data.get("blockedPath") or "").strip()
+        hint = str(data.get("hint") or "").strip()
+        cmd_args = hist.get("arguments") if isinstance(hist.get("arguments"), dict) else {}
+        cmds = cmd_args.get("commands") if isinstance(cmd_args.get("commands"), list) else []
+        cmd_preview = "; ".join(str(c).strip() for c in cmds if str(c).strip())
+        lines = [
+            f"Command blocked by Windows AppContainer isolation (`{code}` · `hostFallback: ZERO`).",
+        ]
+        if target:
+            lines.append(f"- Blocked target outside workspace: `{target}`")
+        if cmd_preview:
+            lines.append(f"- Command attempted: `{cmd_preview}`")
+        if hint:
+            lines.append(f"- Next step: {hint}")
+        return "\n".join(lines)
+    return None
 
 
 async def _create_temp_swarm_worktree(repo_root: str, wt_id: str) -> Optional[Path]:
@@ -10395,6 +12956,340 @@ async def _remove_temp_swarm_worktree(repo_root: str, wt_dir: Optional[Path]) ->
         pass
 
 
+async def _harvest_worktree_git_diff(wt_dir: Optional[Path]) -> List[Dict[str, Any]]:
+    """Harvest modified and untracked file diffs from a temporary git worktree before cleanup."""
+    if wt_dir is None or not wt_dir.is_dir():
+        return []
+    harvested: List[Dict[str, Any]] = []
+    seen_paths: Set[str] = set()
+    try:
+        proc_names = await asyncio.create_subprocess_exec(
+            "git", "-C", str(wt_dir), "diff", "--name-only",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_names, _ = await proc_names.communicate()
+        for raw_rel in out_names.decode("utf-8", errors="replace").splitlines():
+            rel = _strip_leading_dot_slash(raw_rel.strip().replace("\\", "/"))
+            if not rel or rel in seen_paths or _is_blocked_relpath(rel):
+                continue
+            proc_diff = await asyncio.create_subprocess_exec(
+                "git", "-C", str(wt_dir), "diff", "--no-color", "--unified=3", "--", rel,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out_diff, _ = await proc_diff.communicate()
+            diff_text = out_diff.decode("utf-8", errors="replace").strip()
+            if diff_text:
+                seen_paths.add(rel)
+                harvested.append({
+                    "filePath": rel,
+                    "stagedDiff": diff_text,
+                    "source": "worktree_git_diff",
+                })
+        proc_status = await asyncio.create_subprocess_exec(
+            "git", "-C", str(wt_dir), "status", "--porcelain", "-uall",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_status, _ = await proc_status.communicate()
+        for line in out_status.decode("utf-8", errors="replace").splitlines():
+            if not line.startswith("?? "):
+                continue
+            rel = _strip_leading_dot_slash(line[3:].strip().replace("\\", "/"))
+            if not rel or rel in seen_paths or _is_blocked_relpath(rel):
+                continue
+            target_file = wt_dir / rel
+            if target_file.is_file():
+                try:
+                    content = target_file.read_text(encoding="utf-8", errors="replace")
+                    plus_lines = "\n".join(f"+{ln}" for ln in content.splitlines()[:200])
+                    diff_text = f"--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{max(1, len(content.splitlines()))} @@\n{plus_lines}"
+                    seen_paths.add(rel)
+                    harvested.append({
+                        "filePath": rel,
+                        "stagedDiff": diff_text,
+                        "source": "worktree_git_diff",
+                    })
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return harvested
+
+
+def _resolve_readonly_subagent_path(
+    rel_path: str,
+    project_root: Optional[str],
+    additional_roots: Optional[List[str]] = None,
+) -> tuple[bool, Dict[str, Any]]:
+    """Confine read-only subagent paths inside workspaceRoot, additional_roots, or vendor/ Composer symlinks."""
+    if not project_root or not os.path.isdir(project_root):
+        return False, {"ok": False, "code": "INVALID_WORKSPACE", "error": "Active workspaceRoot is required."}
+    rel = _strip_leading_dot_slash(str(rel_path or ".").replace("\\", "/")).rstrip("/") or "."
+    p_raw = Path(rel)
+    if p_raw.is_absolute() or ".." in p_raw.parts:
+        return False, {"ok": False, "code": "INVALID_PATH", "error": f"Rejected invalid path: {rel}"}
+    norm_parts = [pt.lower() for pt in p_raw.parts if pt not in (".", "")]
+    if rel != "." and (not norm_parts or _is_blocked_relpath(rel)):
+        return False, {"ok": False, "code": "SENSITIVE_PATH_BLOCKED", "error": f"Protected path blocked: {rel}"}
+    root_resolved = Path(project_root).resolve()
+    lexical = root_resolved if rel == "." else Path(os.path.abspath(str(root_resolved / rel)))
+    if lexical != root_resolved and root_resolved not in lexical.parents:
+        return False, {"ok": False, "code": "INVALID_PATH", "error": f"Path escapes workspaceRoot: {rel}"}
+    resolved = lexical.resolve()
+    in_main_root = resolved == root_resolved or root_resolved in resolved.parents
+    in_additional = False
+    for ar in (additional_roots or []):
+        if isinstance(ar, str) and ar.strip() and os.path.isdir(ar.strip()):
+            ar_res = Path(ar.strip()).resolve()
+            if resolved == ar_res or ar_res in resolved.parents:
+                in_additional = True
+                break
+    is_vendor_symlink = bool(norm_parts and "vendor" in norm_parts and lexical != root_resolved and root_resolved in lexical.parents)
+    if not (in_main_root or in_additional or is_vendor_symlink):
+        return False, {"ok": False, "code": "INVALID_PATH", "error": f"Path escapes workspaceRoot: {rel}"}
+    if in_main_root and resolved != root_resolved:
+        if _is_blocked_relpath(str(resolved.relative_to(root_resolved))):
+            return False, {"ok": False, "code": "SENSITIVE_PATH_BLOCKED", "error": f"Symlink target is protected: {rel}"}
+    elif rel != "." and _is_blocked_relpath(resolved.name):
+        return False, {"ok": False, "code": "SENSITIVE_PATH_BLOCKED", "error": f"Symlink target is protected: {rel}"}
+    norm_rel = "." if rel == "." else str(lexical.relative_to(root_resolved)).replace("\\", "/")
+    return True, {"resolved": resolved, "rel": norm_rel, "root_resolved": root_resolved}
+
+
+def _list_subagent_dir_in_process(
+    rel_path: str,
+    project_root: Optional[str],
+    additional_roots: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Read-only in-process directory listing for subagents, supporting vendor/ symlinks & additional_roots."""
+    ok, info = _resolve_readonly_subagent_path(rel_path, project_root, additional_roots=additional_roots)
+    if not ok:
+        return info
+    target: Path = info["resolved"]
+    norm_rel: str = info["rel"]
+    if not target.is_dir():
+        return {"ok": False, "code": "NOT_DIRECTORY", "error": f"Directory not found: {norm_rel}"}
+    entries: List[Dict[str, str]] = []
+    try:
+        for child in sorted(target.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
+            if child.name == ".git":
+                continue
+            entries.append({"name": child.name, "type": "directory" if child.is_dir() else "file"})
+            if len(entries) >= 200:
+                break
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "data": {"path": norm_rel, "entries": entries}}
+
+
+def _flatten_outline_items(items: List[Dict[str, Any]], out: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    acc = out if out is not None else []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        acc.append(item)
+        children = item.get("children")
+        if isinstance(children, list) and children:
+            _flatten_outline_items(children, acc)
+    return acc
+
+
+def _compact_outline_list(items: List[Dict[str, Any]], limit: int = 60) -> List[Dict[str, Any]]:
+    compact: List[Dict[str, Any]] = []
+    for item in _flatten_outline_items(items)[:limit]:
+        compact.append({
+            "name": str(item.get("fullName") or item.get("name") or ""),
+            "kind": str(item.get("kind") or "symbol"),
+            "startLine": int(item.get("line") or 1),
+            "endLine": int(item.get("endLine") or item.get("line") or 1),
+            **({"signature": str(item.get("signature") or "")[:120]} if item.get("signature") else {}),
+        })
+    return compact
+
+
+def _infer_brace_block_end(lines: List[str], start_line: int) -> int:
+    """Fallback brace-depth scan when regex outline endLine equals startLine (e.g. Allman braces)."""
+    n = len(lines)
+    depth = 0
+    saw_brace = False
+    for idx in range(max(1, start_line), min(n, start_line + 350) + 1):
+        line = lines[idx - 1]
+        opens = line.count("{")
+        closes = line.count("}")
+        if opens > 0:
+            saw_brace = True
+        depth += opens - closes
+        if saw_brace and depth <= 0:
+            return idx
+    return start_line
+
+
+def _execute_view_code_item(
+    arguments: Dict[str, Any],
+    project_root: Optional[str],
+    additional_roots: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Read ONLY the exact implementation of a class, function, or method inside workspaceRoot."""
+    rel_path = str(arguments.get("path") or arguments.get("relativePath") or arguments.get("filePath") or "").strip()
+    symbol_query = str(arguments.get("symbol") or arguments.get("name") or "").strip()
+    if not rel_path:
+        return {"ok": False, "code": "INVALID_PATH", "error": "path is required."}
+    if not symbol_query:
+        return {"ok": False, "code": "INVALID_SYMBOL", "error": "symbol is required."}
+
+    ok, info = _resolve_readonly_subagent_path(rel_path, project_root, additional_roots=additional_roots)
+    if not ok:
+        return info
+    resolved: Path = info["resolved"]
+    norm_rel: str = info["rel"]
+    if resolved.is_dir():
+        return {"ok": False, "code": "IS_DIRECTORY", "error": f"Target is a directory, not a file: {norm_rel}"}
+    if not resolved.exists():
+        return {"ok": False, "code": "FILE_NOT_FOUND", "error": f"File not found: {norm_rel}"}
+
+    try:
+        raw_text = resolved.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    lines = raw_text.splitlines()
+    total_lines = len(lines)
+    outlines, _calls = UNIVERSAL_INDEX.extract_outline_and_calls(norm_rel, raw_text, resolved.suffix.lower())
+    flat = _flatten_outline_items(outlines)
+    compact_outline = _compact_outline_list(outlines)
+
+    q_clean = symbol_query.strip()
+    q_low = q_clean.lower()
+    matched = None
+    for item in flat:
+        full_n = str(item.get("fullName") or item.get("name") or "")
+        short_n = str(item.get("name") or "")
+        if full_n == q_clean or short_n == q_clean:
+            matched = item
+            break
+    if matched is None:
+        for item in flat:
+            full_n = str(item.get("fullName") or item.get("name") or "").lower()
+            short_n = str(item.get("name") or "").lower()
+            if full_n == q_low or short_n == q_low or full_n.endswith(f".{q_low}"):
+                matched = item
+                break
+
+    if matched is None:
+        return {
+            "ok": False,
+            "code": "SYMBOL_NOT_FOUND",
+            "error": f"Symbol '{symbol_query}' not found in '{norm_rel}'. Pick a symbol from outline.",
+            "path": norm_rel,
+            "totalLines": total_lines,
+            "outline": compact_outline,
+        }
+
+    sym_start = max(1, int(matched.get("line") or 1))
+    sym_end = max(sym_start, int(matched.get("endLine") or sym_start))
+    if sym_end == sym_start and resolved.suffix.lower() != ".py":
+        sym_end = max(sym_start, _infer_brace_block_end(lines, sym_start))
+
+    raw_ctx = arguments.get("contextLines", 5)
+    ctx_lines = max(0, min(30, int(raw_ctx))) if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) else 5
+    slice_start = max(1, sym_start - ctx_lines)
+    slice_end = min(total_lines, sym_end + ctx_lines) if total_lines > 0 else 0
+    if slice_end - slice_start + 1 > 350:
+        slice_end = slice_start + 349
+
+    numbered = "\n".join(
+        f"{ln}: {lines[ln - 1]}"
+        for ln in range(slice_start, slice_end + 1)
+    ) if total_lines > 0 and slice_end >= slice_start else ""
+    numbered = SecretProtector.redact_text(numbered)
+    matched_name = str(matched.get("fullName") or matched.get("name") or symbol_query)
+    return {
+        "ok": True,
+        "data": {
+            "path": norm_rel,
+            "symbol": matched_name,
+            "kind": str(matched.get("kind") or "symbol"),
+            "content": numbered,
+            "lineRange": {
+                "startLine": slice_start,
+                "endLine": slice_end,
+                "totalLines": total_lines,
+                "symbolStartLine": sym_start,
+                "symbolEndLine": sym_end,
+            },
+        },
+    }
+
+
+def _read_subagent_file_in_process(
+    rel_path: str,
+    project_root: Optional[str],
+    start_line: Optional[int] = None,
+    end_line: Optional[int] = None,
+    additional_roots: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Read-only in-process file slice reader for subagents with vendor/ symlink & sensitive guards."""
+    ok, info = _resolve_readonly_subagent_path(rel_path, project_root, additional_roots=additional_roots)
+    if not ok:
+        return info
+    resolved: Path = info["resolved"]
+    norm_rel: str = info["rel"]
+    if resolved.is_dir():
+        return {"ok": False, "code": "IS_DIRECTORY", "error": f"Target is a directory, not a file: {norm_rel}"}
+    if not resolved.exists():
+        return {"ok": False, "code": "FILE_NOT_FOUND", "error": f"File not found: {norm_rel}"}
+    try:
+        raw_text = resolved.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+    lines = raw_text.splitlines()
+    total_lines = len(lines)
+    has_targeted_range = (
+        (isinstance(start_line, int) and not isinstance(start_line, bool))
+        or (isinstance(end_line, int) and not isinstance(end_line, bool))
+    )
+    if not has_targeted_range and total_lines > 250:
+        preview_end = min(total_lines, 120)
+        preview_content = "\n".join(
+            f"{ln}: {lines[ln - 1]}" for ln in range(1, preview_end + 1)
+        )
+        preview_content = SecretProtector.redact_text(preview_content)
+        outlines, _calls = UNIVERSAL_INDEX.extract_outline_and_calls(norm_rel, raw_text, resolved.suffix.lower())
+        return {
+            "ok": True,
+            "data": {
+                "path": norm_rel,
+                "content": preview_content,
+                "lineRange": {"startLine": 1, "endLine": preview_end, "totalLines": total_lines, "complete": False},
+                "lineCount": total_lines,
+                "totalLines": total_lines,
+                "truncatedForOnDemand": True,
+                "outline": _compact_outline_list(outlines),
+                "hint": f"File has {total_lines} lines. Use view_code_item(path, symbol) or read_file(path, startLine, endLine) to fetch only the exact code section you need.",
+            },
+        }
+    s_ln = max(1, int(start_line)) if isinstance(start_line, int) and not isinstance(start_line, bool) else 1
+    default_end = total_lines if has_targeted_range else min(total_lines, s_ln + 399) if total_lines else 0
+    e_ln = min(total_lines, int(end_line)) if isinstance(end_line, int) and not isinstance(end_line, bool) else default_end
+    if e_ln < s_ln and total_lines > 0:
+        e_ln = s_ln
+    if e_ln - s_ln + 1 > 500:
+        e_ln = s_ln + 499
+    sliced = "\n".join(lines[s_ln - 1:e_ln]) if total_lines > 0 else ""
+    sliced = SecretProtector.redact_text(sliced)
+    return {
+        "ok": True,
+        "data": {
+            "path": norm_rel,
+            "content": sliced,
+            "lineRange": {"startLine": s_ln, "endLine": e_ln, "totalLines": total_lines},
+            "lineCount": total_lines,
+        },
+    }
+
+
 async def _execute_subagent_delegation(
     *,
     state: Dict[str, Any],
@@ -10416,8 +13311,10 @@ async def _execute_subagent_delegation(
     write_lock: Optional[asyncio.Lock] = None,
     swarm_shared_context: Optional[Dict[str, Any]] = None,
     swarm_board: Optional[SwarmMessageBoard] = None,
-    cancel_event: Optional[asyncio.Event] = None,
     emit_checklist: bool = True,
+    cancel_event: Optional[asyncio.Event] = None,
+    additional_roots: Optional[List[str]] = None,
+    read_cache_out: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Run a bounded role-scoped micro-ReAct subtask under the single Coding Agent owner."""
     delegation = SubagentCoordinator.normalize_delegation(arguments)
@@ -10476,12 +13373,18 @@ async def _execute_subagent_delegation(
 
     tools_executed: List[Dict[str, Any]] = []
     files_inspected: List[str] = []
+    read_ranges: List[str] = []
     staged_diffs: List[Dict[str, Any]] = []
     final_summary = ""
     rounds_used = 0
-    active_provider_id = selected_provider_id
+    active_provider_id = (
+        swarm_shared_context.get("preferredProviderId")
+        if isinstance(swarm_shared_context, dict) and swarm_shared_context.get("preferredProviderId")
+        else (state.get("last_healthy_provider_id") or selected_provider_id)
+    )
     board_cursor = 0
     max_role_rounds = SubagentCoordinator.max_rounds_for_role(sub_role)
+    supports_cancel_kwarg = "cancel_event" in inspect.signature(complete_coding_model).parameters
 
     for sub_round in range(max_role_rounds):
         if _is_cancelled():
@@ -10502,8 +13405,8 @@ async def _execute_subagent_delegation(
                     })
         rounds_used = sub_round + 1
         try:
-            call_kwargs = {"cancel_event": cancel_event} if cancel_event is not None else {}
-            sub_msg, _ = await asyncio.to_thread(
+            call_kwargs = {"cancel_event": cancel_event} if (cancel_event is not None and supports_cancel_kwarg) else {}
+            sub_msg, _sub_prov = await asyncio.to_thread(
                 complete_coding_model,
                 registry,
                 config_path,
@@ -10515,16 +13418,42 @@ async def _execute_subagent_delegation(
                 session_id,
                 **call_kwargs,
             )
+            _sub_pid = str(getattr(_sub_prov, "id", "") or "")
+            if _sub_pid:
+                active_provider_id = _sub_pid
+                state["last_healthy_provider_id"] = _sub_pid
+                if isinstance(swarm_shared_context, dict):
+                    swarm_shared_context["preferredProviderId"] = _sub_pid
         except Exception as sub_err:
             if _is_cancelled() or sub_err.__class__.__name__ == "CodingRequestCancelledError":
                 break
-            err_str = str(sub_err)
-            if "429" in err_str or "rate limit" in err_str.lower():
-                alt_pid = _pick_failover_provider(active_provider_id)
-                if alt_pid and not _is_cancelled():
-                    active_provider_id = alt_pid
+            err_l = str(sub_err).lower()
+            is_transient = any(
+                tok in err_l
+                for tok in ("429", "503", "502", "504", "404", "rate limit", "resource_exhausted", "high demand", "timed out", "timeout", "overloaded")
+            )
+            if is_transient:
+                tried_pids = {str(active_provider_id or "")}
+                for _attempt in range(2):
+                    if _is_cancelled():
+                        break
+                    alt_pid = None
+                    for prov in (getattr(registry, "providers", None) or []):
+                        pid = str(getattr(prov, "id", "") or "")
+                        st_val = str(getattr(getattr(prov, "status", None), "value", getattr(prov, "status", "")) or "").lower()
+                        if pid and pid not in tried_pids and st_val in ("", "ready", "configured", "healthy", "active"):
+                            alt_pid = pid
+                            break
+                    if alt_pid:
+                        tried_pids.add(alt_pid)
+                        active_provider_id = alt_pid
+                        state["last_healthy_provider_id"] = alt_pid
+                        if isinstance(swarm_shared_context, dict):
+                            swarm_shared_context["preferredProviderId"] = alt_pid
+                    else:
+                        await asyncio.sleep(0.8)
                     try:
-                        sub_msg, _ = await asyncio.to_thread(
+                        sub_msg, _retry_prov = await asyncio.to_thread(
                             complete_coding_model,
                             registry,
                             config_path,
@@ -10538,10 +13467,19 @@ async def _execute_subagent_delegation(
                         )
                     except Exception as retry_err:
                         if _is_cancelled() or retry_err.__class__.__name__ == "CodingRequestCancelledError":
+                            sub_err = retry_err
                             break
                         sub_err = retry_err
+                        err_l = str(retry_err).lower()
                     else:
+                        _r_pid = str(getattr(_retry_prov, "id", "") or "")
+                        if _r_pid:
+                            active_provider_id = _r_pid
+                            state["last_healthy_provider_id"] = _r_pid
+                            if isinstance(swarm_shared_context, dict):
+                                swarm_shared_context["preferredProviderId"] = _r_pid
                         sub_err = None
+                        break
             if sub_err is not None:
                 if emit_checklist:
                     await _emit_checklist_update(send_json, request_id, [
@@ -10565,18 +13503,18 @@ async def _execute_subagent_delegation(
             final_summary = str(sub_msg.get("content") or "").strip()
             break
 
+        _SUBAGENT_READONLY_PARALLEL = {
+            "find_files", "search_code", "list_directory", "read_file",
+            "search_symbols", "find_references", "get_file_outline", "view_code_item",
+            "find_callers", "find_callees", "get_call_graph",
+            "goto_definition", "get_type_info", "fast_diagnostics", "read_memory",
+        }
+        _prepared_sub_calls: List[Dict[str, Any]] = []
         for sub_idx, sub_call in enumerate(sub_calls[:4]):
             if _is_cancelled():
                 break
             fn = (sub_call.get("function") or {}) if isinstance(sub_call, dict) else {}
             raw_sub_name = str(fn.get("name") or "")
-            try:
-                raw_sub_args = json.loads(fn.get("arguments") or "{}")
-            except (TypeError, json.JSONDecodeError):
-                raw_sub_args = {}
-            if not isinstance(raw_sub_args, dict):
-                raw_sub_args = {}
-
             sub_call_id = str(sub_call.get("id") or f"{parent_tool_call_id}:call:{sub_round}:{sub_idx}")
             try:
                 sub_name, sub_args = _validate_tool_call(sub_call)
@@ -10613,11 +13551,73 @@ async def _execute_subagent_delegation(
                 "role": sub_role,
             }
             semantic_task.setdefault("actions", []).append(sub_action)
+            _prepared_sub_calls.append({
+                "sub_call_id": sub_call_id,
+                "sub_name": sub_name,
+                "sub_args": sub_args,
+                "sub_action_id": sub_action_id,
+                "sub_action": sub_action,
+            })
+
+        async def _execute_prepared_sub_call(item: Dict[str, Any]) -> Dict[str, Any]:
+            sub_name = item["sub_name"]
+            sub_args = item["sub_args"]
+            sub_action_id = item["sub_action_id"]
+            sub_action = item["sub_action"]
             try:
-                if sub_name in ("save_memory", "read_memory"):
+                if sub_name == "find_files":
+                    await _publish_activity_event(send_json, sub_action, request_id, session_id, "STARTED")
+                    _ff_res = await asyncio.to_thread(
+                        _find_project_files,
+                        project_root or "",
+                        pattern=str(sub_args.get("pattern") or "*"),
+                        path_filter=str(sub_args.get("path") or ""),
+                        extensions=sub_args.get("extensions") if isinstance(sub_args.get("extensions"), list) else None,
+                        max_results=int(sub_args.get("maxResults") or 200),
+                        additional_roots=additional_roots,
+                    )
+                    sub_result = {"ok": bool(_ff_res.get("ok")), "data": _ff_res}
+                elif sub_name == "search_code":
+                    await _publish_activity_event(send_json, sub_action, request_id, session_id, "STARTED")
+                    sub_result = await _execute_backend_search_code(sub_args, project_root, additional_roots=additional_roots)
+                elif sub_name == "list_directory" and swarm_board is not None and project_root and os.path.isdir(project_root):
+                    await _publish_activity_event(send_json, sub_action, request_id, session_id, "STARTED")
+                    sub_result = await asyncio.to_thread(
+                        _list_subagent_dir_in_process,
+                        str(sub_args.get("relativePath") or sub_args.get("path") or "."),
+                        project_root,
+                        additional_roots,
+                    )
+                elif sub_name == "view_code_item" and project_root and os.path.isdir(project_root):
+                    await _publish_activity_event(send_json, sub_action, request_id, session_id, "STARTED")
+                    sub_result = await asyncio.to_thread(
+                        _execute_view_code_item,
+                        sub_args,
+                        project_root,
+                        additional_roots,
+                    )
+                elif sub_name == "read_file" and swarm_board is not None and project_root and os.path.isdir(project_root):
+                    await _publish_activity_event(send_json, sub_action, request_id, session_id, "STARTED")
+                    _rf_ckey = _normalized_tool_cache_key("read_file", sub_args)
+                    _shared_slices = swarm_shared_context.get("sliceResults") if isinstance(swarm_shared_context, dict) else None
+                    if isinstance(_shared_slices, dict) and _rf_ckey in _shared_slices:
+                        sub_result = dict(_shared_slices[_rf_ckey])
+                    else:
+                        sub_result = await asyncio.to_thread(
+                            _read_subagent_file_in_process,
+                            str(sub_args.get("relativePath") or sub_args.get("path") or ""),
+                            project_root,
+                            sub_args.get("startLine"),
+                            sub_args.get("endLine"),
+                            additional_roots,
+                        )
+                        if isinstance(swarm_shared_context, dict) and isinstance(sub_result, dict) and sub_result.get("ok"):
+                            swarm_shared_context.setdefault("sliceResults", {})[_rf_ckey] = dict(sub_result)
+                elif sub_name in ("save_memory", "read_memory"):
                     await _publish_activity_event(send_json, sub_action, request_id, session_id, "STARTED")
                     sub_result = _execute_coding_memory_tool(sub_name, sub_args, project_root)
-                elif sub_name in ("edit_file", "delete_file", "rename_file"):
+                elif sub_name in ("edit_file", "write_file", "delete_file", "rename_file"):
+                    blocked_by_guard = False
                     if sub_name == "delete_file":
                         edit_target = str(sub_args.get("path") or sub_args.get("relativePath") or "").strip()
                         claim_targets = [edit_target] if edit_target else []
@@ -10634,6 +13634,13 @@ async def _execute_subagent_delegation(
                         if not v_ok:
                             sub_result = v_info
                             edit_target = ""
+                            blocked_by_guard = True
+                    elif sub_name in ("edit_file", "write_file"):
+                        v_ok, v_info = _validate_file_write_op(sub_name, edit_target, project_root)
+                        if not v_ok:
+                            sub_result = v_info
+                            edit_target = ""
+                            blocked_by_guard = True
                     if ownership_registry is not None and worker_id and claim_targets and edit_target:
                         try:
                             ownership_registry.claim(worker_id, claim_targets)
@@ -10644,13 +13651,14 @@ async def _execute_subagent_delegation(
                                 "error": str(own_err),
                             }
                             edit_target = ""
-                    if edit_target or (ownership_registry is None and sub_name == "edit_file"):
-                        if sub_name in ("delete_file", "rename_file"):
+                            blocked_by_guard = True
+                    if not blocked_by_guard and edit_target:
+                        if sub_name in ("edit_file", "write_file", "delete_file", "rename_file") and (claim_targets or edit_target):
                             CODING_TASK_STORE.save_checkpoint(
                                 session_id,
-                                label=f"Pre-{sub_name}: {edit_target}",
+                                label=f"Pre-{sub_name}: {edit_target or (claim_targets[0] if claim_targets else '')}",
                                 project_root=project_root,
-                                paths=claim_targets,
+                                paths=claim_targets or [edit_target],
                             )
                         if write_lock is not None:
                             async with write_lock:
@@ -10664,7 +13672,7 @@ async def _execute_subagent_delegation(
                                     sub_name,
                                     sub_args,
                                 )
-                                sub_result = await _wait_for_tool(state, request_id, sub_action_id)
+                                sub_result = await _wait_for_tool(state, request_id, sub_action_id, send_json=send_json, tool_name=sub_name)
                         else:
                             await _dispatch_coding_tool(
                                 send_json,
@@ -10676,7 +13684,11 @@ async def _execute_subagent_delegation(
                                 sub_name,
                                 sub_args,
                             )
-                            sub_result = await _wait_for_tool(state, request_id, sub_action_id)
+                            sub_result = await _wait_for_tool(state, request_id, sub_action_id, send_json=send_json, tool_name=sub_name)
+                        if isinstance(sub_result, dict) and sub_result.get("ok"):
+                            for _inv_p in (claim_targets or ([edit_target] if edit_target else [])):
+                                if _inv_p:
+                                    UNIVERSAL_INDEX.invalidate_file(_inv_p)
                 else:
                     await _dispatch_coding_tool(
                         send_json,
@@ -10688,9 +13700,26 @@ async def _execute_subagent_delegation(
                         sub_name,
                         sub_args,
                     )
-                    sub_result = await _wait_for_tool(state, request_id, sub_action_id)
+                    sub_result = await _wait_for_tool(state, request_id, sub_action_id, send_json=send_json, tool_name=sub_name)
             except Exception as exec_err:
                 sub_result = {"ok": False, "error": SecretProtector.redact_text(str(exec_err))[:500]}
+            return {**item, "sub_result": sub_result}
+
+        if len(_prepared_sub_calls) >= 2 and all(it["sub_name"] in _SUBAGENT_READONLY_PARALLEL for it in _prepared_sub_calls):
+            executed_batch = await asyncio.gather(*[_execute_prepared_sub_call(it) for it in _prepared_sub_calls])
+        else:
+            executed_batch = []
+            for it in _prepared_sub_calls:
+                if _is_cancelled():
+                    break
+                executed_batch.append(await _execute_prepared_sub_call(it))
+
+        for ex_item in executed_batch:
+            sub_call_id = ex_item["sub_call_id"]
+            sub_name = ex_item["sub_name"]
+            sub_args = ex_item["sub_args"]
+            sub_action = ex_item["sub_action"]
+            sub_result = ex_item["sub_result"]
 
             sub_ok = isinstance(sub_result, dict) and sub_result.get("ok") is True
             tools_executed.append({"tool": sub_name, "role": sub_role, "ok": sub_ok})
@@ -10700,6 +13729,10 @@ async def _execute_subagent_delegation(
                 c = sub_data.get("content")
                 if isinstance(p, str) and p:
                     files_inspected.append(p)
+                    lr = sub_data.get("lineRange") if isinstance(sub_data.get("lineRange"), dict) else {}
+                    s_ln = lr.get("startLine") or sub_args.get("startLine")
+                    e_ln = lr.get("endLine") or sub_args.get("endLine")
+                    read_ranges.append(f"{p}:{s_ln}-{e_ln}" if (s_ln is not None and e_ln is not None) else p)
                     if isinstance(c, str):
                         subagent_read_files[p] = c
                         if isinstance(swarm_shared_context, dict):
@@ -10715,7 +13748,7 @@ async def _execute_subagent_delegation(
                             "message": _redact_activity_text(f"[{sub_role}] Shared finding: inspected {p}", 300),
                             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                         })
-            elif sub_ok and sub_name == "edit_file" and isinstance(sub_data.get("stagedDiff"), str) and sub_data["stagedDiff"].strip():
+            elif sub_ok and sub_name in ("edit_file", "write_file") and isinstance(sub_data.get("stagedDiff"), str) and sub_data["stagedDiff"].strip():
                 staged_path = str(sub_data.get("filePath") or sub_args.get("relativePath") or "")
                 staged_diffs.append({
                     "filePath": staged_path,
@@ -10723,7 +13756,7 @@ async def _execute_subagent_delegation(
                     "diagnostics": sub_data.get("diagnostics"),
                 })
                 if swarm_board is not None and staged_path:
-                    await swarm_board.post(worker_id or sub_role, "staged_diff", f"Staged edit for {staged_path}")
+                    await swarm_board.post(worker_id or sub_role, "staged_diff", f"Staged {sub_name} for {staged_path}")
                 await _send(send_json, {
                     "type": "diff_preview",
                     "requestId": request_id,
@@ -10733,6 +13766,13 @@ async def _execute_subagent_delegation(
                 })
 
             sub_serialized = _serialize_coding_tool_result(sub_result)
+            if sub_ok and sub_name == "read_file" and isinstance(read_cache_out, dict):
+                _rc_key = _normalized_tool_cache_key("read_file", sub_args)
+                read_cache_out[_rc_key] = sub_serialized
+                if "startLine" not in sub_args and "endLine" not in sub_args:
+                    _rc_path = str(sub_data.get("path") or sub_args.get("relativePath") or sub_args.get("path") or "")
+                    if _rc_path:
+                        read_cache_out[_normalized_tool_cache_key("read_file", {"relativePath": _rc_path})] = sub_serialized
             _update_task_from_tool_result(semantic_task, sub_action, sub_result, sub_serialized, session_id)
             await _publish_activity_event(
                 send_json,
@@ -10751,16 +13791,20 @@ async def _execute_subagent_delegation(
 
     if not final_summary and tools_executed:
         try:
+            _synth_kwargs: Dict[str, Any] = {}
+            if cancel_event is not None and supports_cancel_kwarg:
+                _synth_kwargs["cancel_event"] = cancel_event
             synth_msg, _ = await asyncio.to_thread(
                 complete_coding_model,
                 registry,
                 config_path,
                 sub_messages,
                 None,
-                selected_provider_id,
+                active_provider_id,
                 False,
                 request_id,
                 session_id,
+                **_synth_kwargs,
             )
             final_summary = str(synth_msg.get("content") or "").strip()
         except Exception:
@@ -10794,6 +13838,7 @@ async def _execute_subagent_delegation(
             "roundsUsed": rounds_used,
             "toolsExecuted": tools_executed,
             "filesInspected": list(dict.fromkeys(files_inspected)),
+            "readRanges": list(dict.fromkeys(read_ranges)),
             "stagedDiffs": staged_diffs,
             "summary": SecretProtector.redact_text(final_summary)[:4000],
         },
@@ -10812,11 +13857,13 @@ async def _execute_parallel_swarm(
     turn_id: str,
     session_id: str,
     project_root: str,
-    scope: Dict[str, Any],
+    scope: str,
     parent_tool_call_id: str,
     arguments: Dict[str, Any],
     subagent_read_files: Dict[str, str],
     cancel_event: Optional[asyncio.Event] = None,
+    additional_roots: Optional[List[str]] = None,
+    read_cache_out: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     raw_tasks = arguments.get("tasks")
     if not isinstance(raw_tasks, list) or not raw_tasks:
@@ -10827,20 +13874,30 @@ async def _execute_parallel_swarm(
     ]
     goal_text = SecretProtector.redact_text(str(arguments.get("goal") or "").strip())[:400]
     use_worktrees = bool(arguments.get("useWorktrees"))
+    if use_worktrees and (not project_root or not (Path(project_root) / ".git").exists()):
+        return {
+            "ok": False,
+            "tool": "parallel_swarm",
+            "code": "WORKTREE_REQUIRES_GIT_REPO",
+            "error": (
+                "parallel_swarm with useWorktrees=True requires an attached Git repository (.git). "
+                "Omit useWorktrees to run in shared-lock mode."
+            ),
+            "data": {
+                "goal": goal_text,
+                "useWorktrees": True,
+                "workerCount": len(bounded_tasks),
+                "completedCount": 0,
+                "failedCount": len(bounded_tasks),
+                "filesInspected": [],
+                "stagedDiffs": [],
+                "results": [],
+            },
+        }
 
     ownership_registry = FileOwnershipRegistry()
     write_lock = asyncio.Lock()
     swarm_shared_context: Dict[str, Any] = {"files": {}, "findings": []}
-    swarm_board = SwarmMessageBoard()
-
-    healthy_providers: List[str] = []
-    for prov in (getattr(registry, "providers", None) or []):
-        pid = str(getattr(prov, "id", "") or "")
-        st_val = str(getattr(getattr(prov, "status", None), "value", getattr(prov, "status", "")) or "").lower()
-        if pid and st_val in ("", "ready", "configured", "healthy", "active"):
-            healthy_providers.append(pid)
-    if selected_provider_id and selected_provider_id not in healthy_providers:
-        healthy_providers.insert(0, selected_provider_id)
 
     checklist_steps: List[Dict[str, Any]] = [
         {
@@ -10851,7 +13908,55 @@ async def _execute_parallel_swarm(
         }
         for idx, spec in enumerate(bounded_tasks)
     ]
+
+    async def _emit_swarm_board(board_status: str = "running") -> None:
+        if send_json is None:
+            return
+        try:
+            entries = await swarm_board.snapshot()
+            workers_payload = [
+                {
+                    "id": checklist_steps[idx]["id"],
+                    "role": str(spec.get("role") or "worker"),
+                    "task": str(spec.get("task") or "")[:140],
+                    "status": checklist_steps[idx]["status"],
+                    "elapsedMs": checklist_steps[idx].get("elapsedMs"),
+                    "targetPaths": [str(p) for p in (spec.get("targetPaths") or [])[:8]],
+                }
+                for idx, spec in enumerate(bounded_tasks)
+            ]
+            await send_json({
+                "type": "swarm_board",
+                "requestId": request_id,
+                "goal": goal_text[:240],
+                "status": board_status,
+                "workers": workers_payload,
+                "ownership": ownership_registry.snapshot(),
+                "entries": entries,
+            })
+        except Exception:
+            pass
+
+    async def _on_board_post(_entry: Dict[str, Any]) -> None:
+        await _emit_swarm_board("running")
+
+    swarm_board = SwarmMessageBoard(on_post=_on_board_post)
+
+    healthy_providers: List[str] = []
+    for prov in (getattr(registry, "providers", None) or []):
+        pid = str(getattr(prov, "id", "") or "")
+        st_val = str(getattr(getattr(prov, "status", None), "value", getattr(prov, "status", "")) or "").lower()
+        if pid and st_val in ("", "ready", "configured", "healthy", "active"):
+            healthy_providers.append(pid)
+    if selected_provider_id and selected_provider_id not in healthy_providers:
+        healthy_providers.insert(0, selected_provider_id)
+
     await _emit_checklist_update(send_json, request_id, [dict(s) for s in checklist_steps])
+    await swarm_board.post(
+        "coordinator",
+        "brief",
+        f"Assigned {len(bounded_tasks)} workers for: {goal_text[:180]}",
+    )
 
     preclaimed_conflicts: Dict[int, str] = {}
     for idx, spec in enumerate(bounded_tasks):
@@ -10861,6 +13966,11 @@ async def _execute_parallel_swarm(
                 ownership_registry.claim(wid, list(spec["targetPaths"]))
             except FileOwnershipConflictError as conf_err:
                 preclaimed_conflicts[idx] = str(conf_err)
+
+    worktree_coder_sem = asyncio.Semaphore(3)
+
+    provider_sems: Dict[str, asyncio.Semaphore] = {}
+    multi_provider_mode = len({p for p in healthy_providers if p}) > 1
 
     async def _run_worker(worker_index: int, worker_args: Dict[str, Any]) -> Dict[str, Any]:
         worker_call_id = f"{parent_tool_call_id}:swarm:{worker_index}"
@@ -10882,48 +13992,81 @@ async def _execute_parallel_swarm(
             return {"ok": False, "cancelled": True, "data": {"role": worker_args.get("role", "researcher"), "summary": "Cancelled."}}
 
         if worker_index > 0:
-            await asyncio.sleep(0.12 * worker_index)
+            await asyncio.sleep((0.15 if multi_provider_mode else 0.5) * worker_index)
 
         checklist_steps[worker_index]["status"] = "running"
         await _emit_checklist_update(send_json, request_id, [dict(s) for s in checklist_steps])
+        await _emit_swarm_board("running")
         w_t0 = time.monotonic()
         worker_pid = (
             healthy_providers[worker_index % len(healthy_providers)]
             if healthy_providers
             else selected_provider_id
         )
+        sem_key = worker_pid or "__default__"
+        if sem_key not in provider_sems:
+            provider_sems[sem_key] = asyncio.Semaphore(2)
         wt_dir: Optional[Path] = None
         effective_root = project_root
         try:
             if use_worktrees and worker_args.get("role") == "coder" and project_root:
                 wt_dir = await _create_temp_swarm_worktree(project_root, f"{request_id[:8]}-{worker_index}")
-                if wt_dir is not None:
-                    effective_root = str(wt_dir)
-            outcome = await _execute_subagent_delegation(
-                state=state,
-                send_json=send_json,
-                semantic_task=semantic_task,
-                registry=registry,
-                config_path=config_path,
-                selected_provider_id=worker_pid,
-                request_id=request_id,
-                turn_id=turn_id,
-                session_id=session_id,
-                project_root=effective_root,
-                scope=scope,
-                parent_tool_call_id=worker_call_id,
-                arguments=worker_args,
-                subagent_read_files=subagent_read_files,
-                ownership_registry=ownership_registry,
-                worker_id=wid,
-                write_lock=write_lock,
-                swarm_shared_context=swarm_shared_context,
-                swarm_board=swarm_board,
-                cancel_event=cancel_event,
-                emit_checklist=False,
-            )
+                if wt_dir is None:
+                    return {
+                        "ok": False,
+                        "code": "WORKTREE_CREATION_FAILED",
+                        "error": "Failed to create isolated temporary git worktree for coder worker.",
+                        "data": {"role": worker_args.get("role", "coder"), "task": worker_args.get("task", ""), "summary": ""},
+                    }
+                effective_root = str(wt_dir)
+            async with (worktree_coder_sem if wt_dir is not None else provider_sems[sem_key]):
+                outcome = await _execute_subagent_delegation(
+                    state=state,
+                    send_json=send_json,
+                    semantic_task=semantic_task,
+                    registry=registry,
+                    config_path=config_path,
+                    selected_provider_id=worker_pid,
+                    request_id=request_id,
+                    turn_id=turn_id,
+                    session_id=session_id,
+                    project_root=effective_root,
+                    scope=scope,
+                    parent_tool_call_id=worker_call_id,
+                    arguments=worker_args,
+                    subagent_read_files=subagent_read_files,
+                    ownership_registry=None if wt_dir is not None else ownership_registry,
+                    worker_id=wid,
+                    write_lock=asyncio.Lock() if wt_dir is not None else write_lock,
+                    swarm_shared_context=swarm_shared_context,
+                    swarm_board=swarm_board,
+                    cancel_event=cancel_event,
+                    emit_checklist=False,
+                    additional_roots=additional_roots,
+                    read_cache_out=read_cache_out,
+                )
             if wt_dir is not None and isinstance(outcome, dict) and isinstance(outcome.get("data"), dict):
                 outcome["data"]["worktreeIsolated"] = True
+                if not (cancel_event is not None and cancel_event.is_set()):
+                    harvested_diffs = await _harvest_worktree_git_diff(wt_dir)
+                    if harvested_diffs:
+                        existing_diffs = list(outcome["data"].get("stagedDiffs") or [])
+                        by_path: Dict[str, Dict[str, Any]] = {}
+                        for d in existing_diffs:
+                            if isinstance(d, dict) and d.get("filePath"):
+                                by_path[str(d["filePath"])] = d
+                        for hd in harvested_diffs:
+                            hp = str(hd.get("filePath") or "")
+                            if hp:
+                                by_path[hp] = hd
+                                await _send(send_json, {
+                                    "type": "diff_preview",
+                                    "requestId": request_id,
+                                    "filePath": hp,
+                                    "diff": hd["stagedDiff"],
+                                    "isFinal": False,
+                                })
+                        outcome["data"]["stagedDiffs"] = list(by_path.values())
         except Exception as worker_exc:
             outcome = {
                 "ok": False,
@@ -10939,6 +14082,11 @@ async def _execute_parallel_swarm(
         checklist_steps[worker_index]["status"] = "done" if w_ok else ("skipped" if (cancel_event and cancel_event.is_set()) else "failed")
         checklist_steps[worker_index]["elapsedMs"] = w_elapsed
         await _emit_checklist_update(send_json, request_id, [dict(s) for s in checklist_steps])
+        await swarm_board.post(
+            f"{worker_args.get('role', 'worker')}-{worker_index + 1}",
+            "completed" if w_ok else "failed",
+            str((outcome.get("data") or {}).get("summary") or outcome.get("error") or ("Completed" if w_ok else "Failed"))[:220],
+        )
         return outcome if isinstance(outcome, dict) else {"ok": False, "data": {"role": worker_args.get("role", "researcher"), "summary": ""}}
 
     worker_tasks = [asyncio.create_task(_run_worker(idx, spec)) for idx, spec in enumerate(bounded_tasks)]
@@ -10957,33 +14105,58 @@ async def _execute_parallel_swarm(
 
     worker_results: List[Dict[str, Any]] = []
     merged_files: List[str] = []
+    merged_read_ranges: List[str] = []
     merged_diffs: List[Dict[str, Any]] = []
+    failed_workers: List[Dict[str, Any]] = []
+    uninspected_targets: List[str] = []
     ok_count = 0
     failed_count = 0
     swarm_findings = semantic_task.setdefault("swarmFindings", [])
+    await _emit_swarm_board("completed" if all(s.get("status") == "done" for s in checklist_steps) else "failed")
+    worktree_file_owners: Dict[str, List[str]] = {}
     for idx, outcome in enumerate(gathered):
         spec = bounded_tasks[idx]
         if isinstance(outcome, Exception):
             failed_count += 1
+            err_msg = SecretProtector.redact_text(str(outcome))[:300]
+            w_role = str(spec.get("role") or "researcher")
+            w_task = str(spec.get("task") or "")
             worker_results.append({
                 "index": idx,
-                "role": spec.get("role", "researcher"),
-                "task": spec.get("task", ""),
+                "role": w_role,
+                "task": w_task,
                 "ok": False,
-                "error": SecretProtector.redact_text(str(outcome))[:400],
+                "error": err_msg,
             })
+            failed_workers.append({"index": idx, "role": w_role, "task": w_task[:120], "error": err_msg or "Worker exception."})
+            for tp in (spec.get("targetPaths") or []):
+                if isinstance(tp, str) and tp:
+                    uninspected_targets.append(tp)
+            if not (spec.get("targetPaths") or []) and w_task:
+                uninspected_targets.append(w_task[:120])
             continue
         data = outcome.get("data") if isinstance(outcome, dict) and isinstance(outcome.get("data"), dict) else {}
         worker_ok = bool(outcome.get("ok", True)) if isinstance(outcome, dict) else False
+        worker_err = ""
         if worker_ok:
             ok_count += 1
         else:
             failed_count += 1
+            worker_err = SecretProtector.redact_text(str((outcome or {}).get("error") or data.get("error") or ""))[:300]
         for fp in data.get("filesInspected") or []:
             if isinstance(fp, str) and fp and fp not in merged_files:
                 merged_files.append(fp)
+        for rr in data.get("readRanges") or []:
+            if isinstance(rr, str) and rr and rr not in merged_read_ranges:
+                merged_read_ranges.append(rr)
         for diff_item in data.get("stagedDiffs") or []:
             if isinstance(diff_item, dict):
+                df_path = str(diff_item.get("filePath") or "").strip()
+                if use_worktrees and df_path:
+                    w_tag = f"{spec.get('role', 'coder')}-{idx + 1}"
+                    worktree_file_owners.setdefault(df_path, [])
+                    if w_tag not in worktree_file_owners[df_path]:
+                        worktree_file_owners[df_path].append(w_tag)
                 merged_diffs.append(diff_item)
         summary_text = SecretProtector.redact_text(str(data.get("summary") or ""))[:2000]
         entry = {
@@ -10994,8 +14167,22 @@ async def _execute_parallel_swarm(
             "roundsUsed": int(data.get("roundsUsed") or 0),
             "toolsExecuted": list(data.get("toolsExecuted") or []),
             "filesInspected": list(data.get("filesInspected") or []),
+            "readRanges": list(data.get("readRanges") or []),
             "summary": summary_text,
         }
+        if not worker_ok:
+            entry["error"] = worker_err or "Worker failed without completing."
+            failed_workers.append({
+                "index": idx,
+                "role": entry["role"],
+                "task": entry["task"][:120],
+                "error": entry["error"],
+            })
+            for tp in (spec.get("targetPaths") or []):
+                if isinstance(tp, str) and tp:
+                    uninspected_targets.append(tp)
+            if not (spec.get("targetPaths") or []) and entry["task"]:
+                uninspected_targets.append(entry["task"][:120])
         worker_results.append(entry)
         if len(swarm_findings) < 20:
             swarm_findings.append({
@@ -11004,18 +14191,270 @@ async def _execute_parallel_swarm(
                 "summary": summary_text[:500],
             })
 
+    dedup_uninspected = list(dict.fromkeys(uninspected_targets))
     semantic_task["swarmUsed"] = True
+    semantic_task["swarmGrounding"] = {
+        "verifiedFiles": merged_files,
+        "readRanges": merged_read_ranges,
+        "failedCount": failed_count,
+        "failedWorkers": failed_workers,
+        "uninspectedTargets": dedup_uninspected,
+    }
+    merge_conflicts = [
+        {"filePath": fp, "workers": owners}
+        for fp, owners in worktree_file_owners.items()
+        if len(owners) > 1
+    ]
+    conflict_paths = {c["filePath"] for c in merge_conflicts}
+    if conflict_paths:
+        merged_diffs = [d for d in merged_diffs if str(d.get("filePath") or "") not in conflict_paths]
+
+    swarm_payload_data: Dict[str, Any] = {
+        "goal": goal_text,
+        "useWorktrees": use_worktrees,
+        "workerCount": len(bounded_tasks),
+        "completedCount": ok_count,
+        "failedCount": failed_count,
+        "filesInspected": merged_files,
+        "readRanges": merged_read_ranges,
+        "stagedDiffs": merged_diffs,
+        "results": worker_results,
+        **(
+            {
+                "multiWorktreeMerge": {
+                    "cleanFiles": sorted(fp for fp in worktree_file_owners if fp not in conflict_paths),
+                    "mergeConflicts": merge_conflicts,
+                    "requiresApproval": True,
+                }
+            }
+            if use_worktrees
+            else {}
+        ),
+    }
+    if failed_count > 0:
+        swarm_payload_data["failedWorkers"] = failed_workers
+        swarm_payload_data["uninspectedTargets"] = dedup_uninspected
     return {
         "ok": ok_count > 0,
         "tool": "parallel_swarm",
+        "data": swarm_payload_data,
+    }
+
+
+async def _execute_run_workflow(
+    *,
+    state: Dict[str, Any],
+    send_json: Any,
+    semantic_task: Dict[str, Any],
+    registry: Any,
+    config_path: Any,
+    selected_provider_id: Optional[str],
+    request_id: str,
+    turn_id: str,
+    session_id: str,
+    project_root: Optional[str],
+    scope: str,
+    parent_tool_call_id: str,
+    arguments: Dict[str, Any],
+    subagent_read_files: Dict[str, str],
+    cancel_event: Optional[asyncio.Event] = None,
+    additional_roots: Optional[List[str]] = None,
+    read_cache_out: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Execute a multi-stage (parallel/sequential) workflow with stage handoff, ownership, and Stop cancellation."""
+    raw_stages = arguments.get("stages")
+    if not isinstance(raw_stages, list) or not raw_stages:
+        raise ValueError("INVALID_TOOL_ARGUMENTS: run_workflow requires a non-empty 'stages' list")
+    goal_text = SecretProtector.redact_text(str(arguments.get("goal") or "").strip())[:400]
+    stages: List[Dict[str, Any]] = []
+    for s_idx, st in enumerate(raw_stages[:5]):
+        st_obj = st if isinstance(st, dict) else {}
+        s_mode = str(st_obj.get("mode") or "parallel").strip().lower()
+        if s_mode not in ("parallel", "sequential"):
+            s_mode = "parallel"
+        s_tasks = [
+            SubagentCoordinator.normalize_delegation(t if isinstance(t, dict) else {})
+            for t in (st_obj.get("tasks") or [])[:6]
+        ]
+        if s_tasks:
+            stages.append({
+                "name": SecretProtector.redact_text(str(st_obj.get("name") or f"Stage {s_idx + 1}").strip())[:80],
+                "mode": s_mode,
+                "tasks": s_tasks,
+            })
+    if not stages:
+        raise ValueError("INVALID_TOOL_ARGUMENTS: run_workflow requires at least one valid stage with tasks")
+
+    ownership_registry = FileOwnershipRegistry()
+    write_lock = asyncio.Lock()
+    swarm_shared_context: Dict[str, Any] = {"files": {}, "findings": []}
+
+    checklist_steps: List[Dict[str, Any]] = []
+    step_index_map: Dict[tuple[int, int], int] = {}
+    for s_idx, st in enumerate(stages):
+        for w_idx, spec in enumerate(st["tasks"]):
+            flat_idx = len(checklist_steps)
+            step_index_map[(s_idx, w_idx)] = flat_idx
+            checklist_steps.append({
+                "id": f"wf-{s_idx}-{w_idx}",
+                "title": f"[{st['name']}] {spec.get('role', 'worker')}: {str(spec.get('task') or '')[:36]}",
+                "workerLabel": str(spec.get("role") or "worker"),
+                "status": "pending",
+            })
+    await _emit_checklist_update(send_json, request_id, [dict(s) for s in checklist_steps])
+
+    def _is_cancelled() -> bool:
+        return bool(
+            (cancel_event is not None and cancel_event.is_set())
+            or request_id in state.get("cancelled_request_ids", [])
+        )
+
+    prior_stage_findings: List[str] = []
+    stage_reports: List[Dict[str, Any]] = []
+    merged_files: List[str] = []
+    merged_read_ranges: List[str] = []
+    merged_diffs: List[Dict[str, Any]] = []
+    completed_stages = 0
+    failed_stages = 0
+    was_cancelled = False
+
+    for s_idx, st in enumerate(stages):
+        if _is_cancelled():
+            was_cancelled = True
+            for step in checklist_steps:
+                if step["status"] in ("pending", "running"):
+                    step["status"] = "skipped"
+            await _emit_checklist_update(send_json, request_id, [dict(s) for s in checklist_steps])
+            break
+
+        handoff_note = ""
+        if prior_stage_findings:
+            handoff_note = "\n\nPrior stage findings:\n" + "\n".join(f"- {f}" for f in prior_stage_findings[-6:])
+
+        async def _run_stage_worker(w_idx: int, spec: Dict[str, Any]) -> Dict[str, Any]:
+            flat_idx = step_index_map[(s_idx, w_idx)]
+            wid = f"{parent_tool_call_id}:s{s_idx}:w{w_idx}"
+            if _is_cancelled():
+                checklist_steps[flat_idx]["status"] = "skipped"
+                await _emit_checklist_update(send_json, request_id, [dict(s) for s in checklist_steps])
+                return {"ok": False, "cancelled": True, "data": {"role": spec.get("role", "researcher"), "summary": "Cancelled."}}
+
+            if spec.get("role") == "coder" and spec.get("targetPaths"):
+                try:
+                    ownership_registry.claim(wid, list(spec["targetPaths"]))
+                except FileOwnershipConflictError as conf_err:
+                    checklist_steps[flat_idx]["status"] = "failed"
+                    await _emit_checklist_update(send_json, request_id, [dict(s) for s in checklist_steps])
+                    return {"ok": False, "code": "FILE_OWNERSHIP_CONFLICT", "error": str(conf_err), "data": {"role": "coder", "summary": ""}}
+
+            checklist_steps[flat_idx]["status"] = "running"
+            await _emit_checklist_update(send_json, request_id, [dict(s) for s in checklist_steps])
+            worker_args = dict(spec)
+            if handoff_note:
+                worker_args["task"] = f"{spec.get('task', '')}{handoff_note}"[:2000]
+            t0 = time.monotonic()
+            try:
+                outcome = await _execute_subagent_delegation(
+                    state=state,
+                    send_json=send_json,
+                    semantic_task=semantic_task,
+                    registry=registry,
+                    config_path=config_path,
+                    selected_provider_id=selected_provider_id,
+                    request_id=request_id,
+                    turn_id=turn_id,
+                    session_id=session_id,
+                    project_root=project_root,
+                    scope=scope,
+                    parent_tool_call_id=f"{parent_tool_call_id}:wf:{s_idx}:{w_idx}",
+                    arguments=worker_args,
+                    subagent_read_files=subagent_read_files,
+                    ownership_registry=ownership_registry,
+                    worker_id=wid,
+                    write_lock=write_lock,
+                    swarm_shared_context=swarm_shared_context,
+                    cancel_event=cancel_event,
+                    emit_checklist=False,
+                    additional_roots=additional_roots,
+                    read_cache_out=read_cache_out,
+                )
+            except Exception as w_exc:
+                outcome = {"ok": False, "error": SecretProtector.redact_text(str(w_exc))[:300], "data": {"role": spec.get("role", "researcher"), "summary": ""}}
+            finally:
+                ownership_registry.release(wid)
+            w_ok = isinstance(outcome, dict) and bool(outcome.get("ok", True))
+            checklist_steps[flat_idx]["status"] = "done" if w_ok else ("skipped" if _is_cancelled() else "failed")
+            checklist_steps[flat_idx]["elapsedMs"] = int((time.monotonic() - t0) * 1000)
+            await _emit_checklist_update(send_json, request_id, [dict(s) for s in checklist_steps])
+            return outcome if isinstance(outcome, dict) else {"ok": False, "data": {"summary": ""}}
+
+        if st["mode"] == "parallel":
+            stage_outcomes = await asyncio.gather(
+                *(_run_stage_worker(w_idx, spec) for w_idx, spec in enumerate(st["tasks"])),
+                return_exceptions=True,
+            )
+        else:
+            stage_outcomes = []
+            for w_idx, spec in enumerate(st["tasks"]):
+                if _is_cancelled():
+                    was_cancelled = True
+                    break
+                stage_outcomes.append(await _run_stage_worker(w_idx, spec))
+
+        stage_ok = True
+        stage_summaries: List[str] = []
+        for out in stage_outcomes:
+            if isinstance(out, Exception) or not isinstance(out, dict) or not out.get("ok", False):
+                stage_ok = False
+                if isinstance(out, dict) and out.get("cancelled"):
+                    was_cancelled = True
+                continue
+            d = out.get("data") if isinstance(out.get("data"), dict) else {}
+            for fp in d.get("filesInspected") or []:
+                if isinstance(fp, str) and fp and fp not in merged_files:
+                    merged_files.append(fp)
+            for rr in d.get("readRanges") or []:
+                if isinstance(rr, str) and rr and rr not in merged_read_ranges:
+                    merged_read_ranges.append(rr)
+            for sd in d.get("stagedDiffs") or []:
+                if isinstance(sd, dict):
+                    merged_diffs.append(sd)
+            summ = SecretProtector.redact_text(str(d.get("summary") or "").strip())[:400]
+            if summ:
+                stage_summaries.append(summ)
+                prior_stage_findings.append(f"[{st['name']}] {summ}")
+
+        if stage_ok and not was_cancelled:
+            completed_stages += 1
+        else:
+            failed_stages += 1
+        stage_reports.append({
+            "name": st["name"],
+            "mode": st["mode"],
+            "ok": stage_ok,
+            "findings": stage_summaries,
+        })
+        if was_cancelled:
+            for step in checklist_steps:
+                if step["status"] in ("pending", "running"):
+                    step["status"] = "skipped"
+            await _emit_checklist_update(send_json, request_id, [dict(s) for s in checklist_steps])
+            break
+
+    return {
+        "ok": completed_stages > 0 and not was_cancelled,
+        "tool": "run_workflow",
+        "cancelled": was_cancelled,
         "data": {
             "goal": goal_text,
-            "workerCount": len(bounded_tasks),
-            "completedCount": ok_count,
-            "failedCount": failed_count,
+            "stageCount": len(stages),
+            "completedStages": completed_stages,
+            "failedStages": failed_stages,
+            "cancelled": was_cancelled,
             "filesInspected": merged_files,
+            "readRanges": merged_read_ranges,
             "stagedDiffs": merged_diffs,
-            "results": worker_results,
+            "stages": stage_reports,
         },
     }
 
@@ -11071,7 +14510,7 @@ class ProjectCheckpointManager:
         p_raw = Path(rel)
         if p_raw.is_absolute() or ".." in p_raw.parts:
             return None
-        if any(part in cls.EXCLUDED_DIRS for part in p_raw.parts):
+        if any(part.lower() in cls.EXCLUDED_DIRS for part in p_raw.parts):
             return None
         resolved = (root_resolved / rel).resolve()
         try:
@@ -11095,7 +14534,7 @@ class ProjectCheckpointManager:
         files_manifest: Dict[str, Dict[str, Any]] = {}
         total_bytes = 0
         for raw_rel in (paths or [])[:25]:
-            rel_norm = str(raw_rel or "").strip().replace("\\", "/").lstrip("./")
+            rel_norm = _strip_leading_dot_slash(str(raw_rel or "").replace("\\", "/"))
             target = self._safe_rel_path(root_resolved, rel_norm)
             if target is None:
                 continue
@@ -11222,6 +14661,7 @@ class BackgroundCommandManager:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._sessions: Dict[str, Dict[str, Any]] = {}
+        self._stopped_sessions: Dict[str, Dict[str, Any]] = {}
 
     @staticmethod
     def _norm_root(project_root: Optional[str]) -> str:
@@ -11236,6 +14676,10 @@ class BackgroundCommandManager:
         for sid in expired:
             self._sessions.pop(sid, None)
 
+    def has_session(self, session_id: str) -> bool:
+        with self._lock:
+            return session_id in self._sessions
+
     def register_session(
         self,
         *,
@@ -11246,10 +14690,15 @@ class BackgroundCommandManager:
         stdin_writer: Optional[Callable[[str], Any]] = None,
         status_reader: Optional[Callable[[], Dict[str, Any]]] = None,
         terminator: Optional[Callable[[], Any]] = None,
+        pid: Optional[int] = None,
+        job_id: Optional[str] = None,
+        port: Optional[int] = None,
+        url: Optional[str] = None,
     ) -> Dict[str, Any]:
         norm_root = self._norm_root(project_root)
         with self._lock:
             self._prune_expired_locked()
+            self._stopped_sessions.pop(session_id, None)
             active_for_proj = sum(
                 1 for r in self._sessions.values()
                 if r.get("normRoot") == norm_root and r.get("status") == "running"
@@ -11265,6 +14714,10 @@ class BackgroundCommandManager:
                 "approved": bool(approved),
                 "status": "running",
                 "exitCode": None,
+                "pid": pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else None,
+                "jobId": str(job_id)[:80] if job_id else None,
+                "port": port if isinstance(port, int) and not isinstance(port, bool) and port > 0 else None,
+                "url": str(url)[:240] if url else None,
                 "lines": [],
                 "truncated": False,
                 "startedAt": now,
@@ -11274,7 +14727,7 @@ class BackgroundCommandManager:
                 "terminator": terminator,
             }
             self._sessions[session_id] = rec
-            return {"ok": True, "sessionId": session_id, "status": "running"}
+            return {"ok": True, "sessionId": session_id, "commandId": session_id, "status": "running"}
 
     def append_output(self, session_id: str, text: str) -> None:
         with self._lock:
@@ -11312,12 +14765,23 @@ class BackgroundCommandManager:
                     with self._lock:
                         rec = self._sessions.get(session_id)
                         if rec:
-                            if live.get("output"):
-                                self.append_output(session_id, str(live["output"]))
+                            for out_key in ("output", "stdout", "stderr"):
+                                if live.get(out_key):
+                                    self.append_output(session_id, str(live[out_key]))
                             if live.get("status") in ("running", "exited", "killed", "timed_out"):
                                 rec["status"] = live["status"]
+                            elif isinstance(live.get("running"), bool):
+                                rec["status"] = "running" if live["running"] else "exited"
                             if "exitCode" in live:
                                 rec["exitCode"] = live["exitCode"]
+                            if isinstance(live.get("pid"), int) and not isinstance(live.get("pid"), bool) and live["pid"] > 0:
+                                rec["pid"] = live["pid"]
+                            if live.get("jobId"):
+                                rec["jobId"] = str(live["jobId"])[:80]
+                            if isinstance(live.get("port"), int) and not isinstance(live.get("port"), bool) and live["port"] > 0:
+                                rec["port"] = live["port"]
+                            if live.get("url"):
+                                rec["url"] = str(live["url"])[:240]
                             rec["updatedAt"] = time.time()
             except Exception:
                 pass
@@ -11327,13 +14791,28 @@ class BackgroundCommandManager:
                 return {"ok": False, "code": "SESSION_NOT_FOUND", "error": f"Background session '{session_id}' not found."}
             n = max(1, min(self.MAX_BUFFER_LINES, int(tail_lines)))
             tail = "\n".join(rec["lines"][-n:])
+            redacted_tail = SecretProtector.redact_text(tail)
+            last_line = redacted_tail.splitlines()[-1].strip() if redacted_tail.strip() else ""
+            awaiting_input = bool(
+                rec["status"] == "running"
+                and last_line
+                and re.search(r"(?:\[y/n\]|\(y/n\)|\(yes/no\)|enter\s+[^:]{1,40}:|password:|passphrase:|continue\?|overwrite\?|[?:>]\s*$)", last_line, re.I)
+            )
             return {
                 "ok": True,
                 "sessionId": session_id,
+                "commandId": session_id,
                 "command": rec["command"],
                 "status": rec["status"],
+                "running": rec["status"] == "running",
                 "exitCode": rec["exitCode"],
-                "outputTail": SecretProtector.redact_text(tail),
+                "pid": rec.get("pid"),
+                "jobId": rec.get("jobId"),
+                "port": rec.get("port"),
+                "url": rec.get("url"),
+                "outputTail": redacted_tail,
+                "awaitingInput": awaiting_input,
+                "promptHint": last_line[:160] if awaiting_input else "",
                 "elapsedMs": int((time.time() - float(rec["startedAt"])) * 1000),
                 "truncated": bool(rec.get("truncated")),
             }
@@ -11379,16 +14858,47 @@ class BackgroundCommandManager:
         with self._lock:
             rec = self._sessions.get(session_id)
             if not rec or (norm_root and rec.get("normRoot") != norm_root):
+                stopped = self._stopped_sessions.get(session_id)
+                if stopped and (not norm_root or stopped.get("normRoot") == norm_root):
+                    return {
+                        "ok": True,
+                        "sessionId": session_id,
+                        "commandId": session_id,
+                        "status": stopped.get("status", "killed"),
+                        "terminated": False,
+                        "alreadyStopped": True,
+                        "exitCode": stopped.get("exitCode"),
+                    }
                 return {"ok": False, "code": "SESSION_NOT_FOUND", "error": f"Background session '{session_id}' not found."}
             term_fn = rec.get("terminator")
+            rec_norm = rec.get("normRoot", "")
+            rec_exit = rec.get("exitCode")
+        term_res: Any = None
         if callable(term_fn):
             try:
-                term_fn()
+                term_res = term_fn()
             except Exception:
-                pass
+                term_res = None
+        if isinstance(term_res, dict) and "exitCode" in term_res:
+            rec_exit = term_res["exitCode"]
         with self._lock:
             rec = self._sessions.pop(session_id, None)
-        return {"ok": True, "sessionId": session_id, "status": "killed", "terminated": bool(rec)}
+            self._stopped_sessions[session_id] = {
+                "normRoot": rec_norm,
+                "status": "killed",
+                "exitCode": rec_exit,
+            }
+            if len(self._stopped_sessions) > 100:
+                oldest_key = next(iter(self._stopped_sessions))
+                self._stopped_sessions.pop(oldest_key, None)
+        return {
+            "ok": True,
+            "sessionId": session_id,
+            "commandId": session_id,
+            "status": "killed",
+            "terminated": bool(rec),
+            "exitCode": rec_exit,
+        }
 
     def cleanup_project(self, project_root: Optional[str] = None) -> int:
         norm_root = self._norm_root(project_root)
@@ -11411,7 +14921,11 @@ BACKGROUND_COMMAND_MANAGER = BackgroundCommandManager()
 _IMAGE_GEN_ALLOWED_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 
 
-def _validate_image_gen_path(output_path: str, project_root: Optional[str]) -> tuple[bool, Dict[str, Any]]:
+def _validate_image_gen_path(
+    output_path: str,
+    project_root: Optional[str],
+    allow_svg: bool = False,
+) -> tuple[bool, Dict[str, Any]]:
     """Confine image_gen outputPath strictly inside workspaceRoot with allowed image extensions."""
     if not project_root or not Path(project_root).is_dir():
         return False, {"ok": False, "code": "INVALID_WORKSPACE", "error": "Active workspaceRoot is required."}
@@ -11425,11 +14939,12 @@ def _validate_image_gen_path(output_path: str, project_root: Optional[str]) -> t
     if not norm_parts or norm_parts[0] == ".git":
         return False, {"ok": False, "code": "PATH_OUTSIDE_WORKSPACE", "error": "Invalid or forbidden outputPath."}
     ext = p_raw.suffix.lower()
-    if ext not in _IMAGE_GEN_ALLOWED_EXTS:
+    allowed_exts = _IMAGE_GEN_ALLOWED_EXTS | ({".svg"} if allow_svg else set())
+    if ext not in allowed_exts:
         return False, {
             "ok": False,
             "code": "INVALID_IMAGE_EXTENSION",
-            "error": f"Unsupported image extension '{ext}'. Allowed: .png, .jpg, .jpeg, .webp.",
+            "error": f"Unsupported image extension '{ext}'. Allowed: .png, .jpg, .jpeg, .webp" + (", .svg." if allow_svg else "."),
         }
     root_resolved = Path(project_root).resolve()
     resolved = (root_resolved / rel).resolve()
@@ -11440,6 +14955,34 @@ def _validate_image_gen_path(output_path: str, project_root: Optional[str]) -> t
     if resolved == root_resolved:
         return False, {"ok": False, "code": "INVALID_PATH", "error": "outputPath cannot be workspaceRoot."}
     return True, {"outputPath": rel, "resolved": str(resolved), "ext": ext}
+
+
+def _build_structured_svg_asset(prompt: str, size: str = "1024x1024", style: Optional[str] = None) -> bytes:
+    """Create a clean, bounded SVG asset when allowSvgFallback=True is explicitly requested."""
+    import html
+
+    label = html.escape(SecretProtector.redact_text(str(prompt or "Generated SVG Asset"))[:80])
+    style_note = html.escape(SecretProtector.redact_text(str(style or "vector"))[:40])
+    dims = size.split("x") if "x" in str(size) else ["512", "512"]
+    try:
+        w = max(128, min(1536, int(dims[0])))
+        h = max(128, min(1536, int(dims[1])))
+    except Exception:
+        w, h = 512, 512
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">\n'
+        f'  <defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">'
+        f'<stop offset="0%" stop-color="#0f172a"/><stop offset="100%" stop-color="#1e293b"/>'
+        f'</linearGradient></defs>\n'
+        f'  <rect width="{w}" height="{h}" rx="16" fill="url(#bg)"/>\n'
+        f'  <circle cx="{w // 2}" cy="{h // 2 - 20}" r="{min(w, h) // 6}" fill="#38bdf8" opacity="0.22"/>\n'
+        f'  <text x="{w // 2}" y="{h // 2 + 48}" text-anchor="middle" fill="#e2e8f0" '
+        f'font-family="system-ui, sans-serif" font-size="18">{label}</text>\n'
+        f'  <text x="{w // 2}" y="{h // 2 + 74}" text-anchor="middle" fill="#94a3b8" '
+        f'font-family="system-ui, sans-serif" font-size="12">SVG fallback ({style_note})</text>\n'
+        f'</svg>\n'
+    )
+    return svg.encode("utf-8")
 
 
 def _execute_image_gen(
@@ -11453,8 +14996,9 @@ def _execute_image_gen(
     """Validate path, call configured image provider honestly, and stage/write only with approval."""
     from coding_provider import generate_coding_image
 
+    allow_svg = bool(arguments.get("allowSvgFallback"))
     output_path = str(arguments.get("outputPath") or arguments.get("path") or "").strip()
-    v_ok, v_info = _validate_image_gen_path(output_path, project_root)
+    v_ok, v_info = _validate_image_gen_path(output_path, project_root, allow_svg=allow_svg)
     if not v_ok:
         return v_info
     img_res = generate_coding_image(
@@ -11465,8 +15009,24 @@ def _execute_image_gen(
         style=arguments.get("style"),
         cancel_event=cancel_event,
     )
+    svg_fallback_used = False
     if not img_res.get("ok"):
-        return img_res
+        if allow_svg and img_res.get("imageGenUnavailable"):
+            svg_fallback_used = True
+            raw_bytes = _build_structured_svg_asset(
+                str(arguments.get("prompt") or ""),
+                size=str(arguments.get("size") or "1024x1024"),
+                style=arguments.get("style"),
+            )
+            img_res = {
+                "ok": True,
+                "imageBytes": raw_bytes,
+                "mimeType": "image/svg+xml",
+                "providerType": "local-svg-fallback",
+                "model": "svg-generator",
+            }
+        else:
+            return img_res
     raw_bytes = img_res.get("imageBytes") or b""
     if len(raw_bytes) > 10 * 1024 * 1024:
         return {"ok": False, "code": "IMAGE_TOO_LARGE", "error": "Generated image exceeds 10 MB limit."}
@@ -11487,25 +15047,744 @@ def _execute_image_gen(
             "ok": True,
             "staged": True,
             "requiresApproval": True,
+            "svgFallback": svg_fallback_used,
             "outputPath": output_path,
             "mimeType": img_res.get("mimeType", "image/png"),
             "bytes": len(raw_bytes),
             "providerType": img_res.get("providerType"),
             "model": img_res.get("model"),
             "stagedPath": str(staged_path),
-            "message": f"Image generated and staged for '{output_path}'. Explicit user approval is required before writing to workspace.",
+            "message": (
+                f"SVG fallback asset staged for '{output_path}'. Explicit user approval via IPC is required before writing to workspace."
+                if svg_fallback_used
+                else f"Image generated and staged for '{output_path}'. Explicit user approval via IPC is required before writing to workspace."
+            ),
         }
     resolved_target.parent.mkdir(parents=True, exist_ok=True)
     resolved_target.write_bytes(raw_bytes)
     return {
         "ok": True,
         "staged": False,
+        "svgFallback": svg_fallback_used,
         "outputPath": output_path,
         "mimeType": img_res.get("mimeType", "image/png"),
         "bytes": len(raw_bytes),
         "providerType": img_res.get("providerType"),
         "model": img_res.get("model"),
     }
+
+
+def _is_git_secret_or_forbidden_path(rel_path: str) -> bool:
+    norm = str(rel_path or "").strip().replace("\\", "/").lower()
+    if not norm:
+        return False
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if any(p.startswith(".env") for p in parts):
+        return True
+    if any(p.endswith((".pem", ".key", ".p12", ".pfx", ".sqlite3")) for p in parts):
+        return True
+    if "playwright-browsers" in parts or "node_modules" in parts:
+        return True
+    return False
+
+
+def _execute_git_inspect_tool(arguments: Dict[str, Any], project_root: Optional[str]) -> Dict[str, Any]:
+    if not project_root or not Path(project_root).is_dir():
+        return {"ok": False, "code": "INVALID_WORKSPACE", "error": "Active workspaceRoot is required."}
+    root_p = Path(project_root).resolve()
+    action = str(arguments.get("action") or "status").strip().lower()
+    try:
+        br_res = subprocess.run(
+            ["git", "-C", str(root_p), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, timeout=8,
+        )
+        if br_res.returncode != 0:
+            inside_res = subprocess.run(
+                ["git", "-C", str(root_p), "rev-parse", "--is-inside-work-tree"],
+                capture_output=True, text=True, timeout=8,
+            )
+            if inside_res.returncode != 0 or inside_res.stdout.strip().lower() != "true":
+                return {"ok": False, "code": "NOT_A_GIT_REPO", "error": (br_res.stderr or "Not a Git repository.").strip()}
+            sym_res = subprocess.run(
+                ["git", "-C", str(root_p), "symbolic-ref", "--short", "HEAD"],
+                capture_output=True, text=True, timeout=8,
+            )
+            branch = (sym_res.stdout or "").strip() or "HEAD (unborn)"
+        else:
+            branch = (br_res.stdout or "").strip()
+        if action == "branches":
+            b_list = subprocess.run(
+                ["git", "-C", str(root_p), "branch", "--format=%(refname:short)"],
+                capture_output=True, text=True, timeout=8,
+            )
+            branches = [ln.strip() for ln in (b_list.stdout or "").splitlines() if ln.strip()][:50]
+            return {"ok": True, "action": "branches", "currentBranch": branch, "branches": branches}
+        if action == "diff":
+            diff_args = ["git", "-C", str(root_p), "diff"]
+            if bool(arguments.get("staged")):
+                diff_args.append("--cached")
+            d_res = subprocess.run(diff_args, capture_output=True, text=True, timeout=10)
+            diff_txt = SecretProtector.redact_text(d_res.stdout or "")
+            return {
+                "ok": True,
+                "action": "diff",
+                "currentBranch": branch,
+                "diff": diff_txt[:12000],
+                "truncated": len(diff_txt) > 12000,
+            }
+        st_res = subprocess.run(
+            ["git", "-C", str(root_p), "status", "--porcelain"],
+            capture_output=True, text=True, timeout=8,
+        )
+        entries = []
+        conflicts = []
+        for raw_ln in (st_res.stdout or "").splitlines():
+            if len(raw_ln) >= 4:
+                code = raw_ln[:2]
+                fpath = raw_ln[3:].strip()
+                is_unmerged = code in ("UU", "AA", "DD", "AU", "UA", "DU", "UD")
+                has_markers = False
+                if not _is_git_secret_or_forbidden_path(fpath):
+                    try:
+                        cand_p = (root_p / fpath).resolve()
+                        if cand_p.is_file() and (cand_p == root_p or root_p in cand_p.parents) and cand_p.stat().st_size <= 512_000:
+                            raw_txt = cand_p.read_text(encoding="utf-8", errors="replace")
+                            if "<<<<<<<" in raw_txt and "=======" in raw_txt and ">>>>>>>" in raw_txt:
+                                has_markers = True
+                    except Exception:
+                        pass
+                if is_unmerged or has_markers:
+                    conflicts.append({"path": fpath, "status": code, "hasMarkers": has_markers})
+                entries.append({"status": code, "path": fpath, "secretBlocked": _is_git_secret_or_forbidden_path(fpath), "hasConflict": is_unmerged or has_markers})
+        return {
+            "ok": True,
+            "action": "status",
+            "currentBranch": branch,
+            "changedCount": len(entries),
+            "entries": entries[:100],
+            "conflicts": conflicts[:50],
+            "hasConflicts": bool(conflicts),
+        }
+    except Exception as exc:
+        return {"ok": False, "error": SecretProtector.redact_text(str(exc))[:300]}
+
+
+def _confine_git_rel_path(project_root: Optional[str], rel_path: str) -> Tuple[Optional[Path], Optional[Path], Optional[Dict[str, Any]]]:
+    if not project_root or not Path(project_root).is_dir():
+        return None, None, {"ok": False, "code": "INVALID_WORKSPACE", "error": "Active workspaceRoot is required."}
+    root_p = Path(project_root).resolve()
+    rel = str(rel_path or "").strip().replace("\\", "/")
+    if rel.startswith("./"):
+        rel = rel[2:]
+    if not rel:
+        return root_p, None, None
+    p_raw = Path(rel)
+    if p_raw.is_absolute() or ".." in p_raw.parts:
+        return None, None, {"ok": False, "code": "PATH_OUTSIDE_WORKSPACE", "error": f"Rejected absolute or traversal path: {rel}"}
+    norm_parts = [pt.lower() for pt in p_raw.parts if pt not in (".", "")]
+    if ".git" in norm_parts or _is_blocked_relpath(rel) or _is_git_secret_or_forbidden_path(rel):
+        return None, None, {"ok": False, "code": "GIT_SECRET_PATH_BLOCKED", "error": f"Protected sensitive path blocked: {rel}"}
+    cand = (root_p / rel).resolve()
+    if cand != root_p and root_p not in cand.parents:
+        return None, None, {"ok": False, "code": "PATH_OUTSIDE_WORKSPACE", "error": f"Path escapes workspaceRoot: {rel}"}
+    return root_p, cand, None
+
+
+def _execute_git_log_tool(arguments: Dict[str, Any], project_root: Optional[str]) -> Dict[str, Any]:
+    raw_path = str(arguments.get("path") or "").strip()
+    root_p, cand_p, err = _confine_git_rel_path(project_root, raw_path)
+    if err is not None:
+        return err
+    limit = max(1, min(50, int(arguments.get("limit") or 15)))
+    fmt = "%H%x1f%h%x1f%an%x1f%ar%x1f%s"
+    cmd = ["git", "-C", str(root_p), "log", f"-n{limit}", f"--pretty=format:{fmt}"]
+    if cand_p is not None:
+        cmd.extend(["--", str(cand_p.relative_to(root_p))])
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        if res.returncode != 0:
+            return {"ok": False, "error": SecretProtector.redact_text(res.stderr or res.stdout or "git log failed")[:400]}
+        commits = []
+        for ln in (res.stdout or "").splitlines():
+            parts = ln.split("\x1f")
+            if len(parts) >= 5:
+                commits.append({
+                    "hash": parts[0].strip(),
+                    "shortHash": parts[1].strip(),
+                    "author": SecretProtector.redact_text(parts[2].strip())[:80],
+                    "relativeDate": parts[3].strip(),
+                    "subject": SecretProtector.redact_text(parts[4].strip())[:240],
+                })
+        return {"ok": True, "count": len(commits), "commits": commits}
+    except Exception as exc:
+        return {"ok": False, "error": SecretProtector.redact_text(str(exc))[:300]}
+
+
+def _execute_git_blame_tool(arguments: Dict[str, Any], project_root: Optional[str]) -> Dict[str, Any]:
+    raw_path = str(arguments.get("path") or "").strip()
+    if not raw_path:
+        return {"ok": False, "code": "INVALID_PATH", "error": "path is required for git_blame."}
+    root_p, cand_p, err = _confine_git_rel_path(project_root, raw_path)
+    if err is not None:
+        return err
+    if cand_p is None or not cand_p.is_file():
+        return {"ok": False, "code": "FILE_NOT_FOUND", "error": f"File not found: {raw_path}"}
+    start_line = max(1, int(arguments.get("startLine") or 1))
+    end_line = max(start_line, min(start_line + 199, int(arguments.get("endLine") or (start_line + 99))))
+    rel = str(cand_p.relative_to(root_p)).replace("\\", "/")
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(root_p), "blame", f"-L{start_line},{end_line}", "--line-porcelain", "--", rel],
+            capture_output=True, text=True, timeout=10,
+        )
+        if res.returncode != 0:
+            return {"ok": False, "error": SecretProtector.redact_text(res.stderr or res.stdout or "git blame failed")[:400]}
+        lines_out = []
+        cur_hash = ""
+        cur_author = ""
+        cur_line = start_line
+        for ln in (res.stdout or "").splitlines():
+            if re.match(r"^[0-9a-f]{40}\s+\d+\s+(\d+)", ln):
+                m = re.match(r"^([0-9a-f]{40})\s+\d+\s+(\d+)", ln)
+                if m:
+                    cur_hash = m.group(1)[:8]
+                    cur_line = int(m.group(2))
+            elif ln.startswith("author "):
+                cur_author = SecretProtector.redact_text(ln[7:].strip())[:60]
+            elif ln.startswith("\t"):
+                lines_out.append({
+                    "line": cur_line,
+                    "hash": cur_hash,
+                    "author": cur_author,
+                    "text": SecretProtector.redact_text(ln[1:])[:240],
+                })
+        return {"ok": True, "path": rel, "startLine": start_line, "endLine": end_line, "lines": lines_out}
+    except Exception as exc:
+        return {"ok": False, "error": SecretProtector.redact_text(str(exc))[:300]}
+
+
+def _execute_git_mutate_tool(
+    arguments: Dict[str, Any],
+    project_root: Optional[str],
+    approved: bool = False,
+) -> Dict[str, Any]:
+    if not project_root or not Path(project_root).is_dir():
+        return {"ok": False, "code": "INVALID_WORKSPACE", "error": "Active workspaceRoot is required."}
+    root_p = Path(project_root).resolve()
+    action = str(arguments.get("action") or "commit").strip().lower()
+    raw_paths = [str(p).strip() for p in (arguments.get("paths") or []) if str(p).strip()]
+    for rp in raw_paths:
+        if Path(rp).is_absolute() or ".." in Path(rp).parts:
+            return {"ok": False, "code": "PATH_OUTSIDE_WORKSPACE", "error": f"Rejected path outside workspace: {rp}"}
+        if _is_git_secret_or_forbidden_path(rp):
+            return {"ok": False, "code": "GIT_SECRET_PATH_BLOCKED", "error": f"Refusing to stage/commit protected secret or binary path: {rp}"}
+    if not raw_paths and action == "commit":
+        st_res = subprocess.run(["git", "-C", str(root_p), "status", "--porcelain"], capture_output=True, text=True, timeout=8)
+        for ln in (st_res.stdout or "").splitlines():
+            if len(ln) >= 4:
+                fp = ln[3:].strip()
+                if _is_git_secret_or_forbidden_path(fp):
+                    return {"ok": False, "code": "GIT_SECRET_PATH_BLOCKED", "error": f"Working tree contains protected secret/binary path '{fp}'. Specify safe paths explicitly."}
+
+    if not approved:
+        return {
+            "ok": True,
+            "staged": True,
+            "requiresApproval": True,
+            "action": action,
+            "paths": raw_paths,
+            "message": SecretProtector.redact_text(str(arguments.get("message") or ""))[:300],
+            "branch": str(arguments.get("branch") or "")[:120],
+            "note": f"Explicit user approval is required before executing git {action}.",
+        }
+
+    try:
+        if action == "stash":
+            msg = SecretProtector.redact_text(str(arguments.get("message") or "AI Help Agent stash"))[:200]
+            res = subprocess.run(["git", "-C", str(root_p), "stash", "push", "-m", msg], capture_output=True, text=True, timeout=15)
+            return {"ok": res.returncode == 0, "action": "stash", "output": SecretProtector.redact_text((res.stdout or "") + (res.stderr or ""))[:1000]}
+        if action == "checkout":
+            br = str(arguments.get("branch") or "").strip()
+            if not br or not re.match(r"^[A-Za-z0-9._/-]{1,120}$", br):
+                return {"ok": False, "code": "INVALID_BRANCH", "error": "Invalid branch name."}
+            cmd = ["git", "-C", str(root_p), "checkout"]
+            if bool(arguments.get("createBranch")):
+                cmd.append("-b")
+            cmd.append(br)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            return {"ok": res.returncode == 0, "action": "checkout", "branch": br, "output": SecretProtector.redact_text((res.stdout or "") + (res.stderr or ""))[:1000]}
+        if action == "commit":
+            msg = SecretProtector.redact_text(str(arguments.get("message") or "")).strip()[:300]
+            if not msg:
+                return {"ok": False, "code": "EMPTY_COMMIT_MESSAGE", "error": "Commit message is required."}
+            add_cmd = ["git", "-C", str(root_p), "add", "--"] + (raw_paths if raw_paths else ["."])
+            add_res = subprocess.run(add_cmd, capture_output=True, text=True, timeout=15)
+            if add_res.returncode != 0:
+                return {"ok": False, "error": SecretProtector.redact_text(add_res.stderr or add_res.stdout or "git add failed")[:500]}
+            c_res = subprocess.run(["git", "-C", str(root_p), "commit", "-m", msg], capture_output=True, text=True, timeout=20)
+            return {"ok": c_res.returncode == 0, "action": "commit", "output": SecretProtector.redact_text((c_res.stdout or "") + (c_res.stderr or ""))[:1500]}
+        return {"ok": False, "code": "UNSUPPORTED_GIT_ACTION", "error": f"Unsupported git action: {action}"}
+    except Exception as exc:
+        return {"ok": False, "error": SecretProtector.redact_text(str(exc))[:300]}
+
+
+def _confine_git_rel_path(project_root: Optional[str], rel_path: str) -> Tuple[Optional[Path], Optional[Path], Optional[Dict[str, Any]]]:
+    if not project_root or not Path(project_root).is_dir():
+        return None, None, {"ok": False, "code": "INVALID_WORKSPACE", "error": "Active workspaceRoot is required."}
+    root_p = Path(project_root).resolve()
+    rel = str(rel_path or "").strip().replace("\\", "/")
+    if rel.startswith("./"):
+        rel = rel[2:]
+    if not rel:
+        return root_p, None, None
+    p_raw = Path(rel)
+    if p_raw.is_absolute() or ".." in p_raw.parts:
+        return None, None, {"ok": False, "code": "PATH_OUTSIDE_WORKSPACE", "error": f"Rejected absolute or traversal path: {rel}"}
+    norm_parts = [pt.lower() for pt in p_raw.parts if pt not in (".", "")]
+    if ".git" in norm_parts or _is_blocked_relpath(rel) or _is_git_secret_or_forbidden_path(rel):
+        return None, None, {"ok": False, "code": "GIT_SECRET_PATH_BLOCKED", "error": f"Protected sensitive path blocked: {rel}"}
+    cand = (root_p / rel).resolve()
+    if cand != root_p and root_p not in cand.parents:
+        return None, None, {"ok": False, "code": "PATH_OUTSIDE_WORKSPACE", "error": f"Path escapes workspaceRoot: {rel}"}
+    return root_p, cand, None
+
+
+def _execute_git_log_tool(arguments: Dict[str, Any], project_root: Optional[str]) -> Dict[str, Any]:
+    raw_path = str(arguments.get("path") or "").strip()
+    root_p, cand_p, err = _confine_git_rel_path(project_root, raw_path)
+    if err is not None:
+        return err
+    limit = max(1, min(50, int(arguments.get("limit") or 15)))
+    fmt = "%H%x1f%h%x1f%an%x1f%ar%x1f%s"
+    cmd = ["git", "-C", str(root_p), "log", f"-n{limit}", f"--pretty=format:{fmt}"]
+    if cand_p is not None:
+        cmd.extend(["--", str(cand_p.relative_to(root_p))])
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        if res.returncode != 0:
+            return {"ok": False, "error": SecretProtector.redact_text(res.stderr or res.stdout or "git log failed")[:400]}
+        commits = []
+        for ln in (res.stdout or "").splitlines():
+            parts = ln.split("\x1f")
+            if len(parts) >= 5:
+                commits.append({
+                    "hash": parts[0].strip(),
+                    "shortHash": parts[1].strip(),
+                    "author": SecretProtector.redact_text(parts[2].strip())[:80],
+                    "relativeDate": parts[3].strip(),
+                    "subject": SecretProtector.redact_text(parts[4].strip())[:240],
+                })
+        return {"ok": True, "count": len(commits), "commits": commits}
+    except Exception as exc:
+        return {"ok": False, "error": SecretProtector.redact_text(str(exc))[:300]}
+
+
+def _execute_git_blame_tool(arguments: Dict[str, Any], project_root: Optional[str]) -> Dict[str, Any]:
+    raw_path = str(arguments.get("path") or "").strip()
+    if not raw_path:
+        return {"ok": False, "code": "INVALID_PATH", "error": "path is required for git_blame."}
+    root_p, cand_p, err = _confine_git_rel_path(project_root, raw_path)
+    if err is not None:
+        return err
+    if cand_p is None or not cand_p.is_file():
+        return {"ok": False, "code": "FILE_NOT_FOUND", "error": f"File not found: {raw_path}"}
+    start_line = max(1, int(arguments.get("startLine") or 1))
+    end_line = max(start_line, min(start_line + 199, int(arguments.get("endLine") or (start_line + 99))))
+    rel = str(cand_p.relative_to(root_p)).replace("\\", "/")
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(root_p), "blame", f"-L{start_line},{end_line}", "--line-porcelain", "--", rel],
+            capture_output=True, text=True, timeout=10,
+        )
+        if res.returncode != 0:
+            return {"ok": False, "error": SecretProtector.redact_text(res.stderr or res.stdout or "git blame failed")[:400]}
+        lines_out = []
+        cur_hash = ""
+        cur_author = ""
+        cur_line = start_line
+        for ln in (res.stdout or "").splitlines():
+            if re.match(r"^[0-9a-f]{40}\s+\d+\s+(\d+)", ln):
+                m = re.match(r"^([0-9a-f]{40})\s+\d+\s+(\d+)", ln)
+                if m:
+                    cur_hash = m.group(1)[:8]
+                    cur_line = int(m.group(2))
+            elif ln.startswith("author "):
+                cur_author = SecretProtector.redact_text(ln[7:].strip())[:60]
+            elif ln.startswith("\t"):
+                lines_out.append({
+                    "line": cur_line,
+                    "hash": cur_hash,
+                    "author": cur_author,
+                    "text": SecretProtector.redact_text(ln[1:])[:240],
+                })
+        return {"ok": True, "path": rel, "startLine": start_line, "endLine": end_line, "lines": lines_out}
+    except Exception as exc:
+        return {"ok": False, "error": SecretProtector.redact_text(str(exc))[:300]}
+
+
+def _redact_git_remote_urls(text: str) -> str:
+    redacted = re.sub(r"(https?://)[^/\s:@]+:[^/\s@]+@", r"\1***:***@", str(text or ""))
+    return SecretProtector.redact_text(redacted)
+
+
+def _execute_git_remote_sync_tool(
+    action: str,
+    arguments: Dict[str, Any],
+    project_root: Optional[str],
+    approved: bool = False,
+) -> Dict[str, Any]:
+    if not project_root or not Path(project_root).is_dir():
+        return {"ok": False, "code": "INVALID_WORKSPACE", "error": "Active workspaceRoot is required."}
+    root_p = Path(project_root).resolve()
+    act = str(action or "").strip().lower()
+    if act not in ("pull", "push"):
+        return {"ok": False, "code": "UNSUPPORTED_GIT_ACTION", "error": f"Unsupported remote action: {act}"}
+    if bool(arguments.get("force")) or bool(arguments.get("forceWithLease")):
+        return {"ok": False, "code": "FORCE_PUSH_FORBIDDEN", "error": "Force push (--force) is blocked for safety."}
+    remote = str(arguments.get("remote") or "origin").strip()
+    branch = str(arguments.get("branch") or "").strip()
+    if not re.match(r"^[A-Za-z0-9._-]{1,80}$", remote):
+        return {"ok": False, "code": "INVALID_REMOTE", "error": "Invalid remote name (credentialed URLs are not allowed)."}
+    if branch and (branch.startswith("+") or branch.startswith("-") or not re.match(r"^[A-Za-z0-9._/-]{1,120}$", branch)):
+        return {"ok": False, "code": "INVALID_BRANCH", "error": "Invalid branch name."}
+    set_upstream = bool(arguments.get("setUpstream", False)) and act == "push"
+
+    if not approved:
+        return {
+            "ok": True,
+            "staged": True,
+            "requiresApproval": True,
+            "action": act,
+            "remote": remote,
+            "branch": branch,
+            "setUpstream": set_upstream,
+            "note": f"Explicit user approval is required before executing git {act}.",
+        }
+
+    cmd = ["git", "-C", str(root_p), act]
+    if set_upstream:
+        cmd.append("-u")
+    cmd.append(remote)
+    if branch:
+        cmd.append(branch)
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        out = _redact_git_remote_urls((res.stdout or "") + "\n" + (res.stderr or ""))[:1500].strip()
+        return {"ok": res.returncode == 0, "action": act, "remote": remote, "branch": branch, "output": out}
+    except Exception as exc:
+        return {"ok": False, "error": _redact_git_remote_urls(str(exc))[:300]}
+
+
+def _execute_git_resolve_conflict_tool(
+    path_rel: str,
+    strategy: str,
+    project_root: Optional[str],
+    approved: bool = False,
+) -> Dict[str, Any]:
+    root_p, cand_p, err = _confine_git_rel_path(project_root, path_rel)
+    if err is not None:
+        return err
+    if cand_p is None or not cand_p.is_file():
+        return {"ok": False, "code": "FILE_NOT_FOUND", "error": f"File not found: {path_rel}"}
+    strat = str(strategy or "").strip().lower()
+    if strat not in ("ours", "theirs"):
+        return {"ok": False, "code": "INVALID_STRATEGY", "error": "strategy must be 'ours' or 'theirs'."}
+    if not approved:
+        return {"ok": True, "requiresApproval": True, "path": path_rel, "strategy": strat}
+    raw = cand_p.read_text(encoding="utf-8", errors="replace")
+    pattern = re.compile(r"<<<<<<<[^\n]*\r?\n([\s\S]*?)=======\r?\n([\s\S]*?)>>>>>>>[^\n]*(?:\r?\n)?")
+    count = 0
+
+    def _pick(m: re.Match[str]) -> str:
+        nonlocal count
+        count += 1
+        return m.group(1) if strat == "ours" else m.group(2)
+
+    resolved_txt = pattern.sub(_pick, raw)
+    if count == 0:
+        return {"ok": False, "code": "NO_CONFLICT_MARKERS", "error": "No git conflict markers found in file."}
+    cand_p.write_text(resolved_txt, encoding="utf-8")
+    return {"ok": True, "path": str(cand_p.relative_to(root_p)).replace("\\", "/"), "strategy": strat, "resolvedHunks": count}
+
+
+def _is_safe_fetch_url(raw_url: str) -> Tuple[bool, str]:
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+
+    parsed = urlparse(str(raw_url or "").strip())
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False, f"Blocked URL scheme '{parsed.scheme}': only http:// and https:// are allowed."
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False, "URL hostname is missing."
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return True, ""
+    if host == "169.254.169.254" or host.endswith(".internal"):
+        return False, f"Blocked metadata/internal host: {host}"
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if ip_obj.is_private or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast or ip_obj.is_loopback:
+            return False, f"Blocked private/link-local IP: {host}"
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            for info in infos:
+                addr = info[4][0]
+                ip_obj = ipaddress.ip_address(addr)
+                if ip_obj.is_private or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast or ip_obj.is_loopback:
+                    return False, f"Blocked private/link-local resolved IP ({addr}) for host {host}"
+        except Exception:
+            pass
+    return True, ""
+
+
+def _extract_readable_html_text(html_text: str, selector: str = "") -> Tuple[str, str]:
+    import html as html_mod
+
+    title_m = re.search(r"<title[^>]*>([\s\S]*?)</title>", html_text, re.I)
+    title = html_mod.unescape(re.sub(r"\s+", " ", title_m.group(1)).strip()) if title_m else ""
+    body = html_text
+    sel = str(selector or "").strip()
+    if sel:
+        tag_m = None
+        if sel.startswith("#"):
+            eid = re.escape(sel[1:])
+            tag_m = re.search(rf"<([a-z0-9]+)\b[^>]*\bid\s*=\s*['\"]{eid}['\"][^>]*>([\s\S]*?)</\1>", html_text, re.I)
+        elif sel.startswith("."):
+            cls = re.escape(sel[1:])
+            tag_m = re.search(rf"<([a-z0-9]+)\b[^>]*\bclass\s*=\s*['\"][^'\"]*\b{cls}\b[^'\"]*['\"][^>]*>([\s\S]*?)</\1>", html_text, re.I)
+        else:
+            tag = re.escape(sel)
+            tag_m = re.search(rf"<{tag}\b[^>]*>([\s\S]*?)</{tag}>", html_text, re.I)
+        if tag_m:
+            body = tag_m.group(tag_m.lastindex or 1)
+    cleaned = re.sub(r"<(?:script|style|nav|noscript|svg)\b[^>]*>[\s\S]*?</(?:script|style|nav|noscript|svg)>", " ", body, flags=re.I)
+    cleaned = re.sub(r"</(?:p|div|h[1-6]|li|tr|section|article|pre|blockquote)>", "\n", cleaned, flags=re.I)
+    cleaned = re.sub(r"<br\s*/?>", "\n", cleaned, flags=re.I)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = html_mod.unescape(cleaned)
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines()]
+    text = "\n".join(ln for ln in lines if ln)
+    return title, text
+
+
+def _execute_fetch_url_tool(arguments: Dict[str, Any]) -> Dict[str, Any]:
+    import urllib.request
+
+    raw_url = str(arguments.get("url") or "").strip()
+    ok_url, reason = _is_safe_fetch_url(raw_url)
+    if not ok_url:
+        return {"ok": False, "code": "SSRF_BLOCKED", "error": reason}
+    max_chars = max(500, min(24000, int(arguments.get("maxChars") or 12000)))
+    selector = str(arguments.get("selector") or "").strip()
+    try:
+        req = urllib.request.Request(raw_url, headers={"User-Agent": "AiHelpAgent-DocsReader/1.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            final_url = str(resp.geturl() or raw_url)
+            ok_final, reason_final = _is_safe_fetch_url(final_url)
+            if not ok_final:
+                return {"ok": False, "code": "SSRF_BLOCKED", "error": reason_final}
+            status_code = int(getattr(resp, "status", 200) or 200)
+            content_type = str(resp.headers.get("Content-Type") or "").lower()
+            raw_bytes = resp.read(max_chars * 8)
+            decoded = raw_bytes.decode("utf-8", errors="replace")
+        if "html" in content_type or "<html" in decoded[:512].lower() or "<body" in decoded[:1024].lower():
+            title, text = _extract_readable_html_text(decoded, selector=selector)
+        else:
+            title, text = "", decoded.strip()
+        safe_text = SecretProtector.redact_text(text)
+        truncated = len(safe_text) > max_chars
+        return {
+            "ok": True,
+            "url": raw_url,
+            "finalUrl": final_url,
+            "statusCode": status_code,
+            "title": SecretProtector.redact_text(title)[:200],
+            "content": safe_text[:max_chars],
+            "truncated": truncated,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": SecretProtector.redact_text(str(exc))[:300]}
+
+
+def parse_test_runner_output(raw_output: str, command: str = "") -> Optional[Dict[str, Any]]:
+    """Parse pytest, jest/vitest, node --test, or phpunit output into structured test summary + failures."""
+    text = SecretProtector.redact_text(str(raw_output or ""))
+    if not text.strip():
+        return None
+    cmd_l = str(command or "").lower()
+    failures: List[Dict[str, Any]] = []
+    passed = 0
+    failed = 0
+    skipped = 0
+    suite = "unknown"
+
+    # Pytest / Python unittest
+    if "pytest" in cmd_l or "=== FAILURES ===" in text or re.search(r"\d+\s+passed", text):
+        suite = "pytest"
+        m_p = re.search(r"(\d+)\s+passed", text)
+        m_f = re.search(r"(\d+)\s+failed", text)
+        m_s = re.search(r"(\d+)\s+skipped", text)
+        if m_p:
+            passed = int(m_p.group(1))
+        if m_f:
+            failed = int(m_f.group(1))
+        if m_s:
+            skipped = int(m_s.group(1))
+        for m in re.finditer(r"_{3,}\s+([^\s_][^\n]*?)\s+_{3,}[\s\S]*?([A-Za-z0-9_./\\-]+\.py):(\d+):\s*([^\n]+)", text):
+            failures.append({"name": m.group(1).strip(), "file": m.group(2).replace("\\", "/"), "line": int(m.group(3)), "message": m.group(4).strip()[:240]})
+        if not failures:
+            for m in re.finditer(r"FAILED\s+([^\s:]+\.py)::([^\s]+)(?:\s*-\s*([^\n]+))?", text):
+                f_path = m.group(1).replace("\\", "/")
+                line_m = re.search(rf'(?:File\s+"[^"]*{re.escape(f_path)}",\s*line\s+|{re.escape(f_path)}:)(\d+)', text)
+                failures.append({"name": m.group(2), "file": f_path, "line": int(line_m.group(1)) if line_m else 1, "message": (m.group(3) or "Failed").strip()[:240]})
+        if passed or failed or skipped or failures:
+            return {"suite": suite, "passed": passed, "failed": failed or len(failures), "skipped": skipped, "failures": failures[:30]}
+
+    # Jest / Vitest
+    if "jest" in cmd_l or "vitest" in cmd_l or re.search(r"Tests:\s+\d+\s+(?:failed|passed)", text):
+        suite = "vitest" if "vitest" in cmd_l else "jest"
+        m_line = re.search(r"Tests:\s+(?:(\d+)\s+failed,\s*)?(?:(\d+)\s+skipped,\s*)?(\d+)\s+passed", text)
+        if m_line:
+            failed = int(m_line.group(1) or 0)
+            skipped = int(m_line.group(2) or 0)
+            passed = int(m_line.group(3) or 0)
+        for m in re.finditer(r"FAIL\s+([^\s\n]+\.(?:ts|tsx|js|jsx|mjs))", text):
+            f_path = m.group(1).replace("\\", "/")
+            line_m = re.search(rf"{re.escape(m.group(1))}:(\d+):\d+", text)
+            failures.append({"name": Path(f_path).name, "file": f_path, "line": int(line_m.group(1)) if line_m else 1, "message": "Test suite failed"})
+        if passed or failed or skipped or failures:
+            return {"suite": suite, "passed": passed, "failed": failed or len(failures), "skipped": skipped, "failures": failures[:30]}
+
+    # Node --test / TAP
+    if "node --test" in cmd_l or re.search(r"ℹ\s+tests\s+\d+", text):
+        suite = "node-test"
+        m_p = re.search(r"ℹ\s+pass\s+(\d+)", text)
+        m_f = re.search(r"ℹ\s+fail\s+(\d+)", text)
+        m_s = re.search(r"ℹ\s+skipped\s+(\d+)", text)
+        if m_p:
+            passed = int(m_p.group(1))
+        if m_f:
+            failed = int(m_f.group(1))
+        if m_s:
+            skipped = int(m_s.group(1))
+        for m in re.finditer(r"✖\s+([^\n]+?)(?:\s+\([\d.]+ms\))?[\s\S]{0,400}?(?:at\s+|\()([A-Za-z0-9_./\\-]+\.(?:mjs|js|ts)):(\d+):\d+", text):
+            failures.append({"name": m.group(1).strip(), "file": m.group(2).replace("\\", "/"), "line": int(m.group(3)), "message": "Node test failed"})
+        if passed or failed or skipped or failures:
+            return {"suite": suite, "passed": passed, "failed": failed or len(failures), "skipped": skipped, "failures": failures[:30]}
+
+    # PHPUnit
+    if "phpunit" in cmd_l or re.search(r"OK\s+\(\d+\s+tests?", text) or re.search(r"Tests:\s+\d+,\s+Assertions:\s+\d+,\s+Failures:\s+\d+", text):
+        suite = "phpunit"
+        m_ok = re.search(r"OK\s+\((\d+)\s+tests?", text)
+        m_sum = re.search(r"Tests:\s+(\d+),\s+Assertions:\s+\d+(?:,\s+Failures:\s+(\d+))?(?:,\s+Errors:\s+(\d+))?(?:,\s+Skipped:\s+(\d+))?", text)
+        if m_ok:
+            passed = int(m_ok.group(1))
+        elif m_sum:
+            total = int(m_sum.group(1))
+            failed = int(m_sum.group(2) or 0) + int(m_sum.group(3) or 0)
+            skipped = int(m_sum.group(4) or 0)
+            passed = max(0, total - failed - skipped)
+        for m in re.finditer(r"\d+\)\s+([^\n]+)(?:\n([^\n]+))?\s*([A-Za-z0-9_./\\:-]+\.php):(\d+)", text):
+            failures.append({"name": m.group(1).strip(), "file": m.group(3).replace("\\", "/"), "line": int(m.group(4)), "message": (m.group(2) or "PHPUnit test failed").strip()[:240]})
+        if passed or failed or skipped or failures:
+            return {"suite": suite, "passed": passed, "failed": failed or len(failures), "skipped": skipped, "failures": failures[:30]}
+
+    return None
+
+
+def _is_blocked_relpath(rel_path: str) -> bool:
+    """Return True if rel_path targets .git metadata or sensitive credential/key/.env files."""
+    norm_rel = str(rel_path or "").strip().replace("\\", "/")
+    norm_parts = [pt.lower() for pt in Path(norm_rel).parts if pt not in (".", "")]
+    if not norm_parts or ".git" in norm_parts:
+        return True
+    if PolicyGate.SENSITIVE_FILES_PATTERN.search(norm_rel):
+        return True
+    return any(
+        pt.startswith(".env") or pt.endswith((".pem", ".key", ".p12", ".pfx"))
+        for pt in norm_parts
+    )
+
+
+def _format_pinned_context(raw_pinned: Any, project_root: Optional[str]) -> str:
+    """Format bounded, workspace-confined, secret-redacted pinnedContext items from @-mentions."""
+    if not isinstance(raw_pinned, list) or not raw_pinned:
+        return ""
+    root_path = Path(project_root).resolve() if project_root else None
+    sections: List[str] = []
+    for item in raw_pinned[:6]:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "file").strip().lower()
+        if kind not in ("file", "symbol", "terminal", "document"):
+            kind = "file"
+        label = SecretProtector.redact_text(str(item.get("label") or kind).strip())[:160]
+        rel_path = str(item.get("path") or "").strip().replace("\\", "/")
+        if rel_path.startswith("./"):
+            rel_path = rel_path[2:]
+        content = str(item.get("content") or "").strip()
+        line_num = item.get("line") if isinstance(item.get("line"), int) and item.get("line") >= 1 else None
+
+        if rel_path:
+            if Path(rel_path).is_absolute() or ".." in Path(rel_path).parts or _is_blocked_relpath(rel_path):
+                continue
+            if not content and root_path and root_path.is_dir():
+                try:
+                    candidate = (root_path / rel_path).resolve()
+                    if candidate.is_file() and (candidate == root_path or root_path in candidate.parents):
+                        lines = candidate.read_text(encoding="utf-8", errors="replace").splitlines()
+                        start_idx = max(0, (line_num - 15) if line_num else 0)
+                        end_idx = min(len(lines), start_idx + 40)
+                        numbered = [f"{i + 1}: {lines[i]}" for i in range(start_idx, end_idx)]
+                        content = "\n".join(numbered)
+                except Exception:
+                    content = ""
+
+        safe_content = SecretProtector.redact_text(content)[:1200] if content else ""
+        header = f"[{kind.upper()}: {label}]" + (f" ({rel_path})" if rel_path and rel_path != label else "")
+        sections.append(f"{header}\n{safe_content}" if safe_content else header)
+
+    if not sections:
+        return ""
+    return "[PINNED @-MENTION CONTEXT]\n" + "\n\n".join(sections)
+
+
+def _validate_file_write_op(
+    name: str,
+    target_rel: str,
+    project_root: Optional[str],
+) -> tuple[bool, Dict[str, Any]]:
+    """Confine edit_file / write_file strictly inside workspaceRoot; allow new files for write_file."""
+    if not project_root or not Path(project_root).is_dir():
+        return False, {"ok": False, "code": "INVALID_WORKSPACE", "error": "Active workspaceRoot is required."}
+    rel = str(target_rel or "").strip()
+    if not rel:
+        return False, {"ok": False, "code": "INVALID_PATH", "error": "Path is required."}
+    p_raw = Path(rel)
+    if p_raw.is_absolute() or ".." in p_raw.parts:
+        return False, {"ok": False, "code": "INVALID_PATH", "error": f"Rejected absolute or traversal path: {rel}"}
+    norm_parts = [pt.lower() for pt in p_raw.parts if pt not in (".", "")]
+    if not norm_parts or ".git" in norm_parts:
+        return False, {"ok": False, "code": "INVALID_PATH", "error": f"Rejected protected or root path: {rel}"}
+    root_resolved = Path(project_root).resolve()
+    lexical = Path(os.path.abspath(str(root_resolved / rel)))
+    if lexical == root_resolved or root_resolved not in lexical.parents:
+        return False, {"ok": False, "code": "INVALID_PATH", "error": f"Path escapes workspaceRoot: {rel}"}
+    if _is_blocked_relpath(rel):
+        return False, {"ok": False, "code": "SENSITIVE_PATH_BLOCKED", "error": f"Protected sensitive file blocked: {rel}"}
+    resolved = lexical.resolve()
+    if resolved == root_resolved or root_resolved not in resolved.parents:
+        return False, {"ok": False, "code": "INVALID_PATH", "error": f"Symlink escapes workspaceRoot: {rel}"}
+    resolved_rel = str(resolved.relative_to(root_resolved))
+    if _is_blocked_relpath(resolved_rel):
+        return False, {"ok": False, "code": "SENSITIVE_PATH_BLOCKED", "error": f"Symlink target is protected: {rel}"}
+    if lexical.is_dir() or resolved.is_dir():
+        return False, {"ok": False, "code": "IS_DIRECTORY", "error": f"Target is a directory, not a file: {rel}"}
+    if name == "edit_file" and not resolved.exists():
+        return False, {"ok": False, "code": "FILE_NOT_FOUND", "error": f"Cannot edit non-existent file: {rel}"}
+    return True, {"path": rel, "resolved": str(resolved)}
 
 
 def _validate_destructive_file_op(
@@ -11528,15 +15807,19 @@ def _validate_destructive_file_op(
         norm_parts = [pt.lower() for pt in p_raw.parts if pt not in (".", "")]
         if not norm_parts:
             return None, "Cannot operate on workspace root itself."
-        if norm_parts[0] == ".git":
+        if ".git" in norm_parts:
             return None, "Operations inside .git/** are forbidden."
+        if _is_blocked_relpath(rel):
+            return None, f"Protected sensitive file blocked: {rel}"
         resolved = (root_resolved / rel).resolve()
         try:
-            resolved.relative_to(root_resolved)
+            resolved_rel = str(resolved.relative_to(root_resolved))
         except ValueError:
             return None, f"Path escapes workspaceRoot via symlink or resolution: {rel}"
         if resolved == root_resolved:
             return None, "Cannot operate on workspace root itself."
+        if _is_blocked_relpath(resolved_rel):
+            return None, f"Symlink target is protected: {rel}"
         return resolved, None
 
     if name == "delete_file":
@@ -11746,6 +16029,7 @@ async def _wait_for_tool(
     tool_call_id: str,
     send_json: Any = None,
     tool_name: str = "",
+    timeout_override: Optional[float] = None,
 ) -> Any:
     key = f"{request_id}:{tool_call_id}"
     if key in state["completed"]:
@@ -11756,12 +16040,19 @@ async def _wait_for_tool(
     approval_wait_map = state.setdefault("approval_waiting", {})
     is_command_tool = tool_name in ("execute_workspace_commands", "edit_file", "write_file", "delete_file", "rename_file")
     human_wait_ceiling = 900.0
-    base_timeout = max(float(CODING_TOOL_WAIT_TIMEOUT_SECONDS), 30.0)
+    base_timeout = float(timeout_override) if timeout_override is not None else max(float(CODING_TOOL_WAIT_TIMEOUT_SECONDS), 30.0)
     elapsed = 0.0
     sent_approval_notice = False
+    approval_wait_started: Optional[float] = None
+    approval_wait_seconds = 0.0
     try:
         while not future.done():
             waiting_for_approval = bool(approval_wait_map.get(key))
+            if waiting_for_approval and approval_wait_started is None:
+                approval_wait_started = time.monotonic()
+            elif not waiting_for_approval and approval_wait_started is not None:
+                approval_wait_seconds += max(0.0, time.monotonic() - approval_wait_started)
+                approval_wait_started = None
             max_wait = human_wait_ceiling if (waiting_for_approval or is_command_tool) else base_timeout
             if elapsed >= max_wait:
                 raise TimeoutError("Timed out waiting for the renderer to complete the Coding Agent tool call.")
@@ -11792,6 +16083,9 @@ async def _wait_for_tool(
                         pass
         return await future
     finally:
+        if approval_wait_started is not None:
+            approval_wait_seconds += max(0.0, time.monotonic() - approval_wait_started)
+        state["last_approval_wait_ms"] = int(round(approval_wait_seconds * 1000))
         state["pending"].pop(key, None)
         approval_wait_map.pop(key, None)
 
@@ -11936,9 +16230,26 @@ async def handle_coding_payload(raw: str, send_json, state: Dict[str, Any], regi
         if request_id not in state["cancelled_request_ids"]:
             state["cancelled_request_ids"].append(request_id)
             del state["cancelled_request_ids"][:-256]
+        cancel_ev = state.get("cancel_events", {}).get(request_id)
+        if cancel_ev is not None:
+            cancel_ev.set()
         task.cancel()
         try:
+            request_browser_subagent_stop(project_root=state.get("project_root"))
+        except Exception:
+            pass
+        try:
             BACKGROUND_COMMAND_MANAGER.cleanup_project(state.get("project_root"))
+        except Exception:
+            pass
+        try:
+            _main_m = sys.modules.get("__main__")
+            _term_fn = getattr(_main_m, "terminate_active_isolated_workers", None) if _main_m is not None else None
+            if _term_fn is None:
+                import index as _idx_m
+                _term_fn = getattr(_idx_m, "terminate_active_isolated_workers", None)
+            if callable(_term_fn):
+                asyncio.create_task(asyncio.to_thread(_term_fn, state.get("project_root"), "user_cancelled"))
         except Exception:
             pass
         for key, future in list(state["pending"].items()):
@@ -12054,8 +16365,8 @@ async def handle_coding_payload(raw: str, send_json, state: Dict[str, Any], regi
     if payload.get("type") == "set_project_state":
         new_root = payload.get("projectRoot")
         state_resp = await asyncio.to_thread(set_backend_project_state, new_root)
-        if state_resp.get("attached"):
-            await asyncio.to_thread(UNIVERSAL_INDEX.scan_and_update, new_root, max_files=150)
+        if state_resp.get("attached") and state_resp.get("projectRoot"):
+            await asyncio.to_thread(UNIVERSAL_INDEX.scan_and_update, state_resp.get("projectRoot"), max_files=150)
         await _send(send_json, {
             "type": "project_state",
             "requestId": request_id,
@@ -12179,10 +16490,14 @@ async def _run_coding_turn(payload: Dict[str, Any], send_json, state: Dict[str, 
             pass
         if not context_preexisted:
             clear_coding_request_context(request_id)
+        state.get("cancel_events", {}).pop(request_id, None)
 
 
 async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[str, Any], registry: Any, config_path: Any) -> None:
     request_id = str(payload.get("requestId") or "")
+    cancel_event = asyncio.Event()
+    if request_id:
+        state.setdefault("cancel_events", {})[request_id] = cancel_event
     selected_provider_id = None
     configured_provider_id = None
     supplied = [
@@ -12222,6 +16537,16 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
     )
     if re.match(r"^\s*/schedule(?:\s+|$)", str(raw_request or ""), re.I):
         from scheduler import PROJECT_SCHEDULER
+        _sched_db_sess = DatabaseSessionManager.get_session(project_root="", session_id=session_id)
+        _sched_backend_state = get_backend_project_state()
+        project_root = ProjectContextLock.resolve_authoritative_root(
+            session_id=session_id,
+            session_root=getattr(_sched_db_sess, "project_root", None) if _sched_db_sess else None,
+            backend_root=_sched_backend_state.get("projectRoot") if isinstance(_sched_backend_state, dict) else None,
+            explicit_root=payload.get("projectRoot") or state.get("project_root"),
+        )
+        if project_root:
+            state["project_root"] = project_root
         sched_body = re.sub(r"^\s*/schedule\b", "", str(raw_request or ""), count=1, flags=re.I).strip()
         if not sched_body or sched_body.lower() == "list":
             jobs = PROJECT_SCHEDULER.list_jobs(project_root)
@@ -12235,17 +16560,18 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 reply = "\n".join(lines)
         elif "|" in sched_body:
             expr_part, prompt_part = [p.strip() for p in sched_body.split("|", 1)]
+            sched_approved = bool(payload.get("scheduleApproved") or payload.get("approved"))
             try:
                 job = PROJECT_SCHEDULER.create_job(
                     project_root=project_root,
                     prompt=prompt_part,
                     schedule_expr=expr_part,
-                    approved=True,
+                    approved=sched_approved,
                     read_only=True,
                 )
                 reply = f"Created read-only schedule `{job['id']}` (`{expr_part}`): `{job['prompt']}`. Use the **Schedules** panel to pause, run now, or delete."
             except Exception as sched_err:
-                reply = f"Could not create schedule: {sched_err}"
+                reply = f"Schedule approval required or invalid schedule: {sched_err} Open the **Schedules** panel above the composer to confirm and create it."
         else:
             reply = "Usage: `/schedule list` or `/schedule every 15m | Run npm test`"
         await _send(send_json, {
@@ -12400,6 +16726,27 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         backend_root=backend_project_state.get("projectRoot") if isinstance(backend_project_state, dict) else None,
         explicit_root=payload.get("projectRoot"),
     )
+    prev_root_norm = os.path.normcase(os.path.abspath(str(state.get("project_root")))) if state.get("project_root") else ""
+    curr_root_norm = os.path.normcase(os.path.abspath(str(project_root))) if project_root else ""
+    if not curr_root_norm or (prev_root_norm and prev_root_norm != curr_root_norm):
+        state.pop("additional_roots", None)
+    attached_norm_set = {
+        os.path.normcase(os.path.abspath(p))
+        for p in get_attached_backend_projects()
+        if isinstance(p, str) and p.strip()
+    }
+    raw_additional_roots = payload.get("additionalRoots") if isinstance(payload.get("additionalRoots"), list) else state.get("additional_roots")
+    additional_roots: List[str] = [
+        str(r).strip() for r in (raw_additional_roots or [])
+        if isinstance(r, str)
+        and str(r).strip()
+        and os.path.isdir(str(r).strip())
+        and os.path.normcase(os.path.abspath(str(r).strip())) in attached_norm_set
+    ][:8]
+    if additional_roots:
+        state["additional_roots"] = additional_roots
+    else:
+        state.pop("additional_roots", None)
     raw_worktree_path = payload.get("worktreePath")
     if project_root and isinstance(raw_worktree_path, str) and raw_worktree_path.strip():
         try:
@@ -12557,7 +16904,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         recovery = prior_semantic_task.get("providerRecovery") or {}
         provider_id = recovery.get("providerId")
         if isinstance(provider_id, str) and provider_id:
-            clear_coding_provider_quota_block(provider_id)
+            clear_coding_provider_quota_block(provider_id, keep_daily_quota=True)
     provider_recovery = (
         prior_semantic_task.get("providerRecovery")
         if isinstance(prior_semantic_task, dict)
@@ -12810,7 +17157,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         logger.info("coding.timing request_id=%s stage=request_received", request_id)
         is_explicit_browser_test_prompt = bool(
             re.search(
-                r"(?:browser_test_url|start_local_preview_server|\b(?:browser|playwright|localhost|127\.0\.0\.1)\b)",
+                r"(?:browser_test_url|start_local_preview_server|\b(?:browser|playwright|localhost|127\.0\.0\.1|viewport|layout\s+check|form\s+fill|ui\s+test|e2e)\b)",
                 str(request or ""),
                 re.I,
             )
@@ -12820,7 +17167,23 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 re.I,
             )
         )
-        if is_explicit_browser_test_prompt:
+        _req_text = str(request or "")
+        _req_has_cli_cue = _has_code_or_cli_action_cue(_req_text)
+        _req_has_db_cue = bool(re.search(
+            r"\b(?:database|db|sql|table|tables|schema|migration|migrations|migrate|mysql|postgres|sqlite)\b",
+            _req_text,
+            re.I,
+        ))
+        is_explicit_run_command_prompt = bool(
+            project_root
+            and not is_explicit_browser_test_prompt
+            and (
+                _classify_coding_loop_mode(_req_text, "", False) == "RUN_COMMAND"
+                or _req_has_cli_cue
+            )
+        )
+        if is_explicit_browser_test_prompt or is_explicit_run_command_prompt:
+            _fast_resources = ["CODE", "REPOSITORY", "DATABASE"] if _req_has_db_cue else ["CODE", "REPOSITORY"]
             db_det = {
                 "is_deterministic": False,
                 "route_to_code": True,
@@ -12828,11 +17191,15 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 "semanticTask": {
                     "intent": "RUN_COMMAND",
                     "goal": request,
-                    "resourceCandidates": ["CODE", "REPOSITORY"],
-                    "resolvedResources": ["CODE", "REPOSITORY"],
+                    "resourceCandidates": _fast_resources,
+                    "resolvedResources": _fast_resources,
                     "resourceDetails": [{
                         "type": "CODE",
-                        "reason": "Run and verify the local project UI in the browser.",
+                        "reason": (
+                            "Run and verify the local project UI in the browser."
+                            if is_explicit_browser_test_prompt
+                            else "Execute the requested workspace CLI command in the isolated sandbox."
+                        ),
                         "confidence": 0.95,
                     }],
                 },
@@ -12840,9 +17207,9 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         try:
             _sem_t0 = time.monotonic()
             _sem_outcome = "ok"
-            _sem_action = "ROUTE_TO_CODE" if is_explicit_browser_test_prompt else "unknown"
+            _sem_action = "ROUTE_TO_CODE" if (is_explicit_browser_test_prompt or is_explicit_run_command_prompt) else "unknown"
             try:
-                if not is_explicit_browser_test_prompt:
+                if not is_explicit_browser_test_prompt and not is_explicit_run_command_prompt:
                     db_det = await _resolve_semantic_task_with_model(
                         registry,
                         config_path,
@@ -12852,6 +17219,46 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         request_id,
                         session_id,
                     )
+                    if (
+                        isinstance(db_det, dict)
+                        and db_det.get("is_deterministic")
+                        and _has_explicit_code_resource_cue(request)
+                        and not DatabaseSessionManager.resolve_database_intent(request).get("is_deterministic")
+                    ):
+                        _keep_db_res = bool(re.search(r"\b(?:database|db|sql|table|tables|schema|query)\b", request, re.I))
+                        _guard_res = ["CODE", "REPOSITORY", "DATABASE"] if _keep_db_res else ["CODE", "REPOSITORY"]
+                        db_det = {
+                            "is_deterministic": False,
+                            "route_to_code": True,
+                            "resolved_by_model": False,
+                            "semanticTask": {
+                                **(db_det.get("semanticTask") if isinstance(db_det.get("semanticTask"), dict) else {}),
+                                "intent": "BUG_INVESTIGATION",
+                                "goal": request,
+                                "resourceCandidates": _guard_res,
+                                "resolvedResources": _guard_res,
+                            },
+                        }
+                    elif (
+                        isinstance(db_det, dict)
+                        and db_det.get("is_deterministic")
+                        and db_det.get("capability") == DatabaseCapability.DATABASE_LIST_DATABASES
+                        and not DatabaseSessionManager.resolve_database_intent(request).get("is_deterministic")
+                        and not re.search(
+                            r"\b(?:database|databases|db|sql|table|tables|schema|schemas|query|select|mysql|postgres|sqlite|mongodb|rows?|records?|connection)\b",
+                            request or "",
+                            re.I,
+                        )
+                        and not RECENT_DATABASE_CONTEXT_PATTERN.search(request or "")
+                        and not (prior_semantic_task and intent_info.get("is_continuation"))
+                        and not active_database_task
+                    ):
+                        db_det = {
+                            "is_deterministic": False,
+                            "route_to_code": True,
+                            "resolved_by_model": False,
+                            "semanticTask": None,
+                        }
                     _sem_action = (
                         "ANSWER" if db_det.get("answer")
                         else ("CLARIFY" if db_det.get("clarification")
@@ -13141,9 +17548,10 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             })
             return
         database_routed_to_code = bool(db_det.get("route_to_code"))
-    _browser_turn_kind, _, _, _ = _classify_browser_turn(raw_request or "")
+    _, _inc_b, _, _is_b = _classify_browser_turn(raw_request or "")
     _is_login_or_browser_action = bool(
-        _browser_turn_kind == "BROWSER_TEST"
+        _is_b
+        or _inc_b
         or re.search(r"\b(?:login|log\s*in|signin|sign\s*in|signup|sign\s*up)\b", raw_request or "", re.I)
         or (
             re.search(r"\b(?:open|kholo|run|chalao|test)\b", raw_request or "", re.I)
@@ -13153,7 +17561,14 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
     _has_explicit_db_req = bool(
         re.search(r"\b(?:database|db|sql|table|tables|schema|query|select|mysql|postgres|sqlite|mongodb|rows?|records?|connection|user)\b", raw_request or "", re.I)
     )
-    if not database_routed_to_code and _is_login_or_browser_action:
+    _has_explicit_browser_phrase = bool(
+        re.search(r"\b(?:browser|localhost|127\.0\.0\.1|http://|https://|playwright|open\s+in\s+browser)\b", raw_request or "", re.I)
+    )
+    _is_db_only_prompt = bool(
+        (isinstance(db_det, dict) and db_det.get("is_deterministic"))
+        or ((_has_explicit_db_req or str((db_det.get("semanticTask") or {}).get("intent") or "").upper().startswith("DATABASE")) and not _has_explicit_browser_phrase)
+    )
+    if not database_routed_to_code and _is_login_or_browser_action and not _is_db_only_prompt:
         database_routed_to_code = True
         prev_sem = dict(db_det.get("semanticTask") or {}) if isinstance(db_det, dict) else {}
         if _has_explicit_db_req:
@@ -13167,36 +17582,80 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             "resolved_by_model": False,
             "semanticTask": prev_sem or None,
         }
+    elif (
+        not database_routed_to_code
+        and re.search(r"\b(?:parallel_swarm|delegate_subagent)\b", raw_request or "", re.I)
+        and _has_explicit_code_resource_cue(raw_request or "")
+    ):
+        database_routed_to_code = True
+        db_det = {
+            "is_deterministic": False,
+            "route_to_code": True,
+            "resolved_by_model": False,
+            "semanticTask": None,
+        }
     selected_semantics = db_det.get("semanticTask") if isinstance(db_det, dict) else None
     selected_intent = str((selected_semantics or {}).get("intent") or "").upper()
-    if db_det.get("is_deterministic") and proposal_required:
-        if project_root and not latest_db_intent.get("is_deterministic"):
+    _prior_req_text = str((prior_semantic_task or {}).get("rawRequest") or "")
+    _prior_turn_intent = str((prior_semantic_task or {}).get("turnIntent") or "")
+    _has_code_cli_cue = _has_code_or_cli_action_cue(raw_request or "") or bool(
+        intent_info.get("is_continuation")
+        and prior_semantic_task
+        and (
+            _prior_turn_intent in ("RUN_COMMAND", "EDIT_AND_VERIFY")
+            or _has_code_or_cli_action_cue(_prior_req_text)
+        )
+    )
+    _has_no_edit_phrase = bool(re.search(
+        r"\b(?:(?:do\s+not|don't|never)\s+(?:edit|modify|change|write|update|create|delete)|without\s+(?:modifying|editing|changing|writing|updating|creating|deleting))\b",
+        raw_request or "",
+        re.I,
+    ))
+    if _has_no_edit_phrase and _has_code_cli_cue:
+        proposal_required = False
+        intent_info["proposal_required"] = False
+    if (
+        _has_code_cli_cue
+        and not proposal_required
+        and not _has_no_edit_phrase
+        and re.search(
+            r"\b(?:add|create|write|edit|modify|update|fix|implement|refactor|patch|delete|rename|remove)\b",
+            raw_request or "",
+            re.I,
+        )
+    ):
+        proposal_required = True
+    if db_det.get("is_deterministic") and (proposal_required or _has_code_cli_cue):
+        if project_root:
             database_routed_to_code = True
+            has_db_signal = bool(latest_db_intent.get("is_deterministic") or db_det.get("is_deterministic"))
+            resolved_resources = ["CODE", "REPOSITORY", "DATABASE"] if has_db_signal else ["CODE", "REPOSITORY"]
+            routed_intent = "SOURCE_CHANGE" if proposal_required else "RUN_PROJECT"
             db_det = {
                 "is_deterministic": False,
                 "route_to_code": True,
                 "resolved_by_model": False,
                 "semanticTask": {
-                    "intent": "SOURCE_CHANGE",
+                    "intent": routed_intent,
                     "goal": request,
-                    "resourceCandidates": ["CODE", "REPOSITORY"],
-                    "resolvedResources": ["CODE", "REPOSITORY"],
+                    "resourceCandidates": resolved_resources,
+                    "resolvedResources": resolved_resources,
                     "resourceDetails": [
                         {
                             "type": resource,
                             "reason": (
-                                "The request independently requires a source-code change; inspect "
-                                "repository evidence before considering other resources."
+                                "The request requires a source-code change"
+                                + (" alongside database context; inspect repository and safe DB evidence." if has_db_signal else "; inspect repository evidence before considering other resources.")
                             ),
                             "confidence": 0.8,
                         }
-                        for resource in ("CODE", "REPOSITORY")
+                        for resource in resolved_resources
                     ],
                     "requiredEvidence": [],
                     "reasoningSummary": (
-                        "The model-selected database read conflicts with the independently classified "
-                        "source-change request. Route to read-only repository investigation; do not access "
-                        "the database unless inspected source establishes that it is required."
+                        "The request requires a source-code change"
+                        + (" (with database context)" if has_db_signal else "")
+                        + ". Route to repository investigation and coding tools (`write_file`, `edit_file`, `execute_sql`)."
                     ),
                     "confidence": 0.8,
                     "selectedAction": "ROUTE_TO_CODE",
@@ -13367,6 +17826,9 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             if restored_loop_mode == "EDIT_AND_VERIFY":
                 proposal_required = True
                 intent_info["proposal_required"] = True
+            elif restored_loop_mode == "RUN_COMMAND":
+                proposal_required = False
+                intent_info["proposal_required"] = False
     elif continue_active_task and prior_semantic_task:
         semantic_task["taskId"] = prior_semantic_task.get("taskId") or request_id
         semantic_task["conversationContext"]["continuityDetected"] = True
@@ -14499,6 +18961,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             and final_reasoning_status != "NEEDS_CLARIFICATION"
             else ()
         )
+        _handoff_to_code_loop = False
         for reasoning_cycle in reasoning_cycles:
             safe_task_context = {
                 "projectAttached": bool(project_root),
@@ -14560,6 +19023,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             semantic_task["timestamps"]["lastReasonedAt"] = time.strftime(
                 "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
             )
+            if (
+                project_root
+                and _classify_coding_loop_mode(raw_request or "", selected_intent, proposal_required) == "RUN_COMMAND"
+                and (next_decision.get("answer") or action_name == "ANSWER")
+            ):
+                _handoff_to_code_loop = True
+                break
             if next_decision.get("answer"):
                 content = SecretProtector.redact_text(str(next_decision["answer"]))[:12000]
                 final_reasoning_status = "COMPLETED"
@@ -14575,6 +19045,9 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 final_reasoning_status = "NEEDS_CLARIFICATION"
                 break
             if next_decision.get("route_to_code"):
+                if project_root and (proposal_required or _has_code_or_cli_action_cue(raw_request or "")):
+                    _handoff_to_code_loop = True
+                    break
                 content = (
                     "I gathered the database evidence, but the task also requires repository investigation. "
                     "That code investigation has not been completed yet."
@@ -14695,6 +19168,14 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         final_reasoning_status = "BLOCKED"
                         break
                 else:
+                    if project_root and (
+                        proposal_required
+                        or _has_code_or_cli_action_cue(raw_request or "")
+                        or restored_loop_mode in ("RUN_COMMAND", "EDIT_AND_VERIFY")
+                        or _has_code_or_cli_action_cue(str((prior_semantic_task or {}).get("rawRequest") or ""))
+                    ):
+                        _handoff_to_code_loop = True
+                        break
                     content = (
                         "The next proposed database action was already performed. I stopped rather than retrying it "
                         "without new evidence."
@@ -14895,117 +19376,134 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             content = SecretProtector.redact_text(str(followup_result.get("content") or ""))
             _persist_agent_task_state(session, semantic_task, session_id, "ACTION_RESULT_RECORDED")
 
-        if final_reasoning_status == "BLOCKED":
-            semantic_task["status"] = "BLOCKED"
-            semantic_task["nextAction"] = semantic_task.get("nextAction") or {
-                "tool": "REPLAN",
-                "arguments": {},
-                "reason": "The bounded reasoning cycles ended without evidence-backed task completion.",
-                "expectedEvidence": semantic_task.get("requiredEvidence"),
-                "confidence": semantic_task.get("confidence", 0.5),
-            }
-            semantic_task["nextActionName"] = semantic_task["nextAction"]["tool"]
-        elif final_reasoning_status == "NEEDS_CLARIFICATION":
-            semantic_task["status"] = "NEEDS_CLARIFICATION"
-            semantic_task["nextAction"] = {
-                "tool": "CLARIFY",
-                "arguments": {},
-                "reason": semantic_task["clarification"].get("reason"),
-                "expectedEvidence": None,
-                "confidence": semantic_task.get("confidence", 0.5),
-            }
-            semantic_task["nextActionName"] = "CLARIFY"
+        if _handoff_to_code_loop and project_root:
+            database_routed_to_code = True
+            if _has_code_or_cli_action_cue(raw_request or ""):
+                proposal_required = True
+            semantic_task["resolvedResources"] = ["CODE", "REPOSITORY", "DATABASE"]
+            semantic_task["resourceCandidates"] = ["CODE", "REPOSITORY", "DATABASE"]
+            semantic_task["selectedAction"] = "ROUTE_TO_CODE"
+            semantic_task["nextActionName"] = "ROUTE_TO_CODE"
+            selected_intent = "SOURCE_CHANGE"
+            semantic_task["intent"] = {**(semantic_task.get("intent") or {}), "primary": "SOURCE_CHANGE"}
+            db_summary_note = SecretProtector.redact_text(str(cap_res.get("content") or content or ""))[:1200]
+            if db_summary_note:
+                conversation.append({
+                    "role": "system",
+                    "content": f"[PRIOR DATABASE DISCOVERY EVIDENCE]\n{db_summary_note}",
+                })
         else:
-            semantic_task["status"] = "COMPLETED"
-        semantic_task["assistantContent"] = SecretProtector.redact_text(str(content or ""))
-        if final_reasoning_status == "COMPLETED":
-            semantic_task["workingMemory"]["completedInvestigations"].append(
-                f"{final_database_capability}:{semantic_task.get('resolvedTarget') or 'database'}"
-            )
-            semantic_task["timestamps"]["completedAt"] = time.strftime(
-                "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
-            )
-        if final_reasoning_status == "COMPLETED":
-            semantic_task["nextAction"] = None
-            semantic_task["nextActionName"] = None
-        session["agentTaskState"] = semantic_task
-        _persist_agent_task_state(session, semantic_task, session_id)
-        CODING_TASK_STORE.emit_lifecycle_event(session_id, "EVIDENCE_CAPTURED", {
-            "target": cap_res.get("databaseType") or "database",
-            "type": "database",
-            "metadata": {
-                "capability": db_det["capability"],
-                "rowCount": cap_res.get("rowCount", 0),
-            },
-        })
-        if final_reasoning_status == "COMPLETED":
-            CODING_TASK_STORE.emit_lifecycle_event(session_id, "TASK_COMPLETED", {
-                "taskId": semantic_task.get("taskId"),
-                "intent": final_database_capability,
-                "deterministic": True,
+            if final_reasoning_status == "BLOCKED":
+                semantic_task["status"] = "BLOCKED"
+                semantic_task["nextAction"] = semantic_task.get("nextAction") or {
+                    "tool": "REPLAN",
+                    "arguments": {},
+                    "reason": "The bounded reasoning cycles ended without evidence-backed task completion.",
+                    "expectedEvidence": semantic_task.get("requiredEvidence"),
+                    "confidence": semantic_task.get("confidence", 0.5),
+                }
+                semantic_task["nextActionName"] = semantic_task["nextAction"]["tool"]
+            elif final_reasoning_status == "NEEDS_CLARIFICATION":
+                semantic_task["status"] = "NEEDS_CLARIFICATION"
+                semantic_task["nextAction"] = {
+                    "tool": "CLARIFY",
+                    "arguments": {},
+                    "reason": semantic_task["clarification"].get("reason"),
+                    "expectedEvidence": None,
+                    "confidence": semantic_task.get("confidence", 0.5),
+                }
+                semantic_task["nextActionName"] = "CLARIFY"
+            else:
+                semantic_task["status"] = "COMPLETED"
+            semantic_task["assistantContent"] = SecretProtector.redact_text(str(content or ""))
+            if final_reasoning_status == "COMPLETED":
+                semantic_task["workingMemory"]["completedInvestigations"].append(
+                    f"{final_database_capability}:{semantic_task.get('resolvedTarget') or 'database'}"
+                )
+                semantic_task["timestamps"]["completedAt"] = time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
+                )
+            if final_reasoning_status == "COMPLETED":
+                semantic_task["nextAction"] = None
+                semantic_task["nextActionName"] = None
+            session["agentTaskState"] = semantic_task
+            _persist_agent_task_state(session, semantic_task, session_id)
+            CODING_TASK_STORE.emit_lifecycle_event(session_id, "EVIDENCE_CAPTURED", {
+                "target": cap_res.get("databaseType") or "database",
+                "type": "database",
+                "metadata": {
+                    "capability": db_det["capability"],
+                    "rowCount": cap_res.get("rowCount", 0),
+                },
             })
+            if final_reasoning_status == "COMPLETED":
+                CODING_TASK_STORE.emit_lifecycle_event(session_id, "TASK_COMPLETED", {
+                    "taskId": semantic_task.get("taskId"),
+                    "intent": final_database_capability,
+                    "deterministic": True,
+                })
 
-        active_table = cap_res.get("table")
-        if not active_table:
-            active_table_match = re.search(
-                r"\bFROM\s+[`'\"]?([A-Za-z0-9_$.-]+)",
-                str((db_det.get("arguments") or {}).get("sql") or ""),
-                re.I,
-            )
-            active_table = active_table_match.group(1) if active_table_match else None
-        active_arguments = dict(final_database_arguments)
-        if active_table and final_database_capability == DatabaseCapability.DATABASE_COUNT_RECORDS:
-            active_arguments["entity"] = active_table
-        session["activeDatabaseTask"] = {
-            "capability": final_database_capability,
-            "arguments": SecretProtector.redact_data(active_arguments),
-            "table": active_table or active_arguments.get("entity"),
-            "projectRoot": str(effective_root or ""),
-            "assistantContent": SecretProtector.redact_text(str(content or "")),
-        }
+            active_table = cap_res.get("table")
+            if not active_table:
+                active_table_match = re.search(
+                    r"\bFROM\s+[`'\"]?([A-Za-z0-9_$.-]+)",
+                    str((db_det.get("arguments") or {}).get("sql") or ""),
+                    re.I,
+                )
+                active_table = active_table_match.group(1) if active_table_match else None
+            active_arguments = dict(final_database_arguments)
+            if active_table and final_database_capability == DatabaseCapability.DATABASE_COUNT_RECORDS:
+                active_arguments["entity"] = active_table
+            session["activeDatabaseTask"] = {
+                "capability": final_database_capability,
+                "arguments": SecretProtector.redact_data(active_arguments),
+                "table": active_table or active_arguments.get("entity"),
+                "projectRoot": str(effective_root or ""),
+                "assistantContent": SecretProtector.redact_text(str(content or "")),
+            }
 
-        if content and _is_unified_diff_response(content):
+            if content and _is_unified_diff_response(content):
+                await _send(send_json, {
+                    "type": "diff_preview",
+                    "requestId": request_id,
+                    "diff": content,
+                    "isFinal": True,
+                })
             await _send(send_json, {
-                "type": "diff_preview",
+                "type": "token",
                 "requestId": request_id,
-                "diff": content,
-                "isFinal": True,
+                "content": content,
             })
-        await _send(send_json, {
-            "type": "token",
-            "requestId": request_id,
-            "content": content,
-        })
-        await _send(send_json, {
-            "type": "done",
-            "requestId": request_id,
-            "content": content,
-            "status": final_reasoning_status,
-            "needsClarification": final_reasoning_status == "NEEDS_CLARIFICATION",
-            "clarificationOptions": (
-                (session.get("pendingDatabaseClarification") or {}).get("options", [])
-                if final_reasoning_status == "NEEDS_CLARIFICATION"
-                else []
-            ),
-            "readOnly": True,
-            "writeRequired": False,
-            "proposalRequired": False,
-            "applyRequired": False,
-            "approvalRequired": False,
-            "plan": plan,
-            "intent": final_database_capability,
-            "confidence": performance_confidence,
-            "evidenceQuality": performance_investigation.get("evidenceQuality"),
-            "databaseConfig": sess_obj.to_safe_dict(),
-            "databaseCapabilities": sess_obj.connection_capabilities,
-            "databaseSession": sess_obj.to_safe_dict(),
-            "semanticTask": semantic_task,
-            "agentTaskState": semantic_task,
-            "providerId": getattr(response_provider, "id", None),
-            "provider": getattr(response_provider, "type", None),
-            "model": getattr(response_provider, "model", None),
-        })
-        return
+            await _send(send_json, {
+                "type": "done",
+                "requestId": request_id,
+                "content": content,
+                "status": final_reasoning_status,
+                "needsClarification": final_reasoning_status == "NEEDS_CLARIFICATION",
+                "clarificationOptions": (
+                    (session.get("pendingDatabaseClarification") or {}).get("options", [])
+                    if final_reasoning_status == "NEEDS_CLARIFICATION"
+                    else []
+                ),
+                "readOnly": True,
+                "writeRequired": False,
+                "proposalRequired": False,
+                "applyRequired": False,
+                "approvalRequired": False,
+                "plan": plan,
+                "intent": final_database_capability,
+                "confidence": performance_confidence,
+                "evidenceQuality": performance_investigation.get("evidenceQuality"),
+                "databaseConfig": sess_obj.to_safe_dict(),
+                "databaseCapabilities": sess_obj.connection_capabilities,
+                "databaseSession": sess_obj.to_safe_dict(),
+                "semanticTask": semantic_task,
+                "agentTaskState": semantic_task,
+                "providerId": getattr(response_provider, "id", None),
+                "provider": getattr(response_provider, "type", None),
+                "model": getattr(response_provider, "model", None),
+            })
+            return
 
     try:
         UNIVERSAL_EVENT_STREAM.emit("TASK_CREATED", {
@@ -15073,15 +19571,32 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         "If those measurements are unavailable, say so explicitly, explain the evidence behind any likely candidate, "
         "and state what measurement would confirm it. Never imply that a query was benchmarked or executed. "
         "Autonomous investigation rules: "
-        "1. Discover target files automatically from the user's natural-language request using search_code, search_symbols, or read_file. Never stop prematurely or declare that a file is missing simply because a colloquial class/file name from the prompt was not found literally. Decompose requests into feature concepts, module names, symbols, forms, models, and persistence references. Never ask the user for paths you can find. "
+        "Progressive 4-step funnel: (1) `find_files` / `search_code` -> locate exact `file:line`; "
+        "(2) `get_file_outline` -> see symbols & line ranges in large files; "
+        "(3) `view_code_item(path, symbol)` or `read_file(path, startLine, endLine)` -> fetch ONLY the exact needed code slice (never dump >250-line files blindly); "
+        "(4) Expand adjacent lines only if needed, then edit surgically and run only relevant verification; "
+        "(5) When a task spans 3+ independent modules, directories, or investigation tracks, delegate read-only scoped slices via delegate_subagent/parallel_swarm so each worker searches only its assigned path and returns a compact file:line + root-cause summary instead of flooding the main context. "
+        "1. Discover target files automatically from the user's natural-language request using find_files, search_code (with path, includes globs like ['*.php', '*Search*.php'], isRegex, and caseSensitive), search_symbols, or read_file. Never run shell Get-ChildItem, Select-String, grep, or findstr via execute_workspace_commands for file/code search when find_files or search_code can do it directly without approval prompts. Never stop prematurely or declare that a file is missing simply because a colloquial class/file name from the prompt was not found literally. Decompose requests into feature concepts, module names, symbols, forms, models, and persistence references. Never ask the user for paths you can find. "
         "2. Trace code relationships end-to-end (multi-hop): map route/entrypoint -> controller/handler -> form model/validation -> persistence/transactions -> response/view. When inspecting a method or class, trace its queries, callers, callees, validation errors, and helpers. "
-        "If a read result marks sourceContextTruncated or includes a compaction marker, do not treat the file as fully inspected: use search result line references and read_file startLine/endLine ranges (up to 200 lines per call) to retrieve the relevant declaration and continue adjacent ranges until its body is complete. "
+        "If a read result marks sourceContextTruncated or includes a compaction marker, do not treat the file as fully inspected: use search result line references and read_file startLine/endLine ranges (up to 500 lines per call) to retrieve the relevant declaration and continue adjacent ranges until its body is complete. "
         "Treat search matches as candidate references, not proof of a declaration; verify the declaration and body in returned source, and report incomplete retrieval or exact tool errors instead of repeating equivalent searches. "
         "3. Inspect validation, error propagation, transaction rollbacks before exit, null-checks, and debug/probe statements left in production paths. For performance questions, inspect all queries in the method, check for loop executions (N+1), scope overrides (such as ->where() overriding default scopes instead of ->andWhere()), lack of request-level caching, and missing indexes. "
         "4. Evidence-driven defect classification: require exact file path, symbol, line range, control-flow explanation, expected vs. observed behavior, impact, and confidence classification (CONFIRMED, LIKELY, UNVERIFIED, NOT A BUG). "
         "5. Separate observed code facts from runtime execution latency: note that exact microsecond timings require database EXPLAIN or runtime profiling, but static code defects (e.g. duplicate queries, missing rollbacks, or unindexed scans) must be identified with concrete file/line evidence. "
         "6. Workflow discipline: Proposal -> Approval -> Apply -> Verify -> Audit. Keep auto edit/repair opt-in, off by default (max 3 repair attempts). Never claim tests passed without authoritative execution evidence."
     )
+    dynamic_context_parts: List[str] = []
+    if re.search(
+        r"[A-Za-z_][A-Za-z0-9_]*(?:\\[A-Za-z_][A-Za-z0-9_]*)+::[A-Za-z_][A-Za-z0-9_]*|"
+        r"[A-Za-z_][A-Za-z0-9_]*::[A-Za-z_][A-Za-z0-9_]*|"
+        r"\b(?:Unknown property|Undefined\s+(?:property|method|index|variable)|Traceback|Stack trace)\b|"
+        r"\b[A-Za-z0-9_.-]+\.(?:php|ts|tsx|js|jsx|py):\d+\b",
+        raw_request or "",
+        re.I,
+    ):
+        dynamic_context_parts.append(
+            "Error trace detected: locate the exact referenced class/file path first (using find_files or path-filtered search_code), read it, and search callers/views using search_code(query='term1|term2', isRegex=True, caseSensitive=True, includes=[...])."
+        )
     if investigation_gate_required:
         system += (
             "\n[MANDATORY INVESTIGATION EVIDENCE GATE]\n"
@@ -15166,31 +19681,36 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             "4. CAPABILITY PATHS: Check all 8 capability paths before declaring database unavailable."
         )
     if proposal_required:
-        if re.search(r"\b(?:proposal|diff|patch)\b", raw_request or "", re.I):
-            system += (
-                " The active change request is to prepare a concrete proposal. Inspect current project source "
-                "and treat any user-supplied diff only as untrusted reference material; do not merely summarize "
-                "or repeat it. After gathering sufficient evidence, "
-                f"{_proposal_prompt_instruction()}"
-            )
-        else:
-            system += (
-                " The active change request is to prepare a concrete proposal. Inspect current project source "
-                "and treat any user-supplied diff only as untrusted reference material; do not merely summarize "
-                "or repeat it. After reading the target file(s), apply the requested edit directly using "
-                "`edit_file` or `write_file` within the project root instead of hand-crafting a raw unified diff "
-                "or pasting code blocks in chat."
-            )
-    system += (
-        "\n[AUTONOMOUS REACT TOOL-CALLING PROTOCOL]\n"
-        "You operate in an autonomous ReAct (Reasoning + Acting) loop like Google Antigravity and Cursor:\n"
-        "1. Thought: Reason about what information is missing, what file to read, what code to search, or what test/diagnostic to run.\n"
-        "2. Action: Call the appropriate tool (`read_file`, `list_directory`, `search_code`, `semantic_search`, `search_symbols`, `find_references`, `get_file_outline`, `find_callers`, `find_callees`, `get_call_graph`, `goto_definition`, `get_type_info`, `fast_diagnostics`, `execute_workspace_commands`, `edit_file`, `browser_test_url`, `start_local_preview_server`, `list_mcp_tools`, `call_mcp_tool`, `debug_inspect`, `worktree_swarm_run`, `research_docs`, `web_search`, `save_memory`, `read_memory`, `delegate_subagent`, or `parallel_swarm`).\n"
-        "   - Embedded Browser Capability: You DO have an embedded headless Chromium browser (`browser_test_url`) with live viewport streaming and screenshot/visual layout inspection. When asked to open, inspect, view, or visually verify a URL or local app, invoke `browser_test_url` (after existing approval gates) instead of claiming you lack a graphical browser.\n"
-        "3. Observation: Evaluate the returned tool result.\n"
-        "4. Loop: Take multiple consecutive investigation steps dynamically until you have complete confidence and verified evidence.\n"
-        "Always ground your reasoning in actual file contents."
+        system += (
+            " The active change request is to prepare a concrete proposal. Inspect current project source "
+            "and treat any user-supplied diff only as untrusted reference material; do not merely summarize "
+            "or repeat it. After reading the target file(s), apply the requested edit directly using "
+            "`edit_file` or `write_file` within the project root instead of hand-crafting a raw unified diff "
+            "or pasting code blocks in chat."
+        )
+    _pre_loop_mode = _classify_coding_loop_mode(raw_request, selected_intent, proposal_required)
+    _is_lean_run_command = (
+        _pre_loop_mode == "RUN_COMMAND"
+        and not proposal_required
+        and not re.search(r"\b(?:browser|playwright|screenshot|visual|ui|preview)\b", raw_request or "", re.I)
     )
+    if _is_lean_run_command:
+        system += (
+            "\n[COMMAND EXECUTION PROTOCOL]\n"
+            "Execute the requested workspace command via `execute_workspace_commands` (approval-gated) "
+            "and report the observed `exitCode`, `stdout`, and `stderr` directly."
+        )
+    else:
+        system += (
+            "\n[AUTONOMOUS REACT TOOL-CALLING PROTOCOL]\n"
+            "You operate in an autonomous ReAct (Reasoning + Acting) loop like Google Antigravity and Cursor:\n"
+            "1. Thought: Reason about what information is missing, what file to read, what code to search, or what test/diagnostic to run.\n"
+            "2. Action: Call the appropriate tool (`read_file`, `list_directory`, `search_code`, `semantic_search`, `search_symbols`, `find_references`, `get_file_outline`, `find_callers`, `find_callees`, `get_call_graph`, `goto_definition`, `get_type_info`, `fast_diagnostics`, `execute_workspace_commands`, `edit_file`, `browser_test_url`, `start_local_preview_server`, `list_mcp_tools`, `call_mcp_tool`, `debug_inspect`, `worktree_swarm_run`, `research_docs`, `web_search`, `save_memory`, `read_memory`, `delegate_subagent`, or `parallel_swarm`).\n"
+            "   - Embedded Browser Capability: You DO have an embedded headless Chromium browser (`browser_test_url`) with live viewport streaming and screenshot/visual layout inspection. When asked to open, inspect, view, or visually verify a URL or local app, invoke `browser_test_url` (after existing approval gates) instead of claiming you lack a graphical browser.\n"
+            "3. Observation: Evaluate the returned tool result.\n"
+            "4. Loop: Take multiple consecutive investigation steps dynamically until you have complete confidence and verified evidence.\n"
+            "Always ground your reasoning in actual file contents."
+        )
     if targetless_change_request:
         system += (
             "\n[TARGETLESS CHANGE DISCOVERY]\n"
@@ -15204,11 +19724,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 else "Ask for clarification if the requested change cannot be identified."
             )
         )
-    if sandbox_verified or is_project_attached:
+    if _is_lean_run_command:
+        execution_note = "Verified Windows AppContainer isolation is ACTIVE (`execute_workspace_commands` allowed)."
+    elif sandbox_verified or is_project_attached or _pre_loop_mode == "RUN_COMMAND":
         execution_note = (
             "Verified Windows supervisor process isolation is ACTIVE and ALLOWED (NT AUTHORITY\\SYSTEM). "
             "You have live access to execute_workspace_commands in a verified isolated Windows supervisor sandbox. "
-            "When the user asks to install dependencies, build, test, or run the project, inspect package.json if needed and call execute_workspace_commands directly—do NOT write a manual 'What you need to do' tutorial. "
+            "When the user asks to install dependencies, build, test, or run the project, inspect root files via list_directory first if needed and call execute_workspace_commands directly—do NOT write a manual 'What you need to do' tutorial. "
             "Never state or imply that you cannot execute shell commands or run scripts in this environment."
         )
     else:
@@ -15224,7 +19746,12 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
     working_memory = semantic_task["workingMemory"]
     if arch.get("languages") or arch.get("frameworks"):
         context += f"\nProject Architecture: Languages={arch.get('languages')}, Frameworks={arch.get('frameworks')}"
-    if db_config and db_caps:
+    _needs_db_ctx_for_run = (
+        not _is_lean_run_command
+        or "DATABASE" in semantic_task.get("resolvedResources", [])
+        or bool(re.search(r"\b(?:sql|db|database|migrat|table|mysql|postgres|sqlite)\b", raw_request or "", re.I))
+    )
+    if db_config and db_caps and _needs_db_ctx_for_run:
         avail_paths = ", ".join(db_caps.get("available_paths", [])) or "None identified"
         context += (
             "\n[DATABASE AUTONOMOUS DISCOVERY & EXECUTION CONTRACT]\n"
@@ -15249,7 +19776,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         else ""
     )
     if continuation_context:
-        context += f"\nPersistent session knowledge from earlier in this task:\n{continuation_context}"
+        dynamic_context_parts.append(f"Persistent session knowledge from earlier in this task:\n{continuation_context}")
     optional_budget_chars = 1200
     try:
         active_prov = registry.get_active_provider() if hasattr(registry, "get_active_provider") else None
@@ -15272,7 +19799,11 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         optional_used_chars += len(trimmed)
         context += trimmed
 
-    persistent_project_memory = UNIVERSAL_MEMORY.format_project_memory_context(project_root)
+    persistent_project_memory = (
+        UNIVERSAL_MEMORY.format_project_memory_context(project_root)
+        if not _is_lean_run_command
+        else ""
+    )
     if persistent_project_memory:
         _append_optional_context(
             "\n[PERSISTENT PROJECT MEMORY & SCRATCHPAD]\n"
@@ -15280,8 +19811,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         )
     if active_database_task and semantic_task["conversationContext"].get("continuityDetected"):
         active_arguments = active_database_task.get("arguments") or {}
-        context += (
-            "\nCurrent task-scoped database reference (use only when the user's wording refers to the current "
+        dynamic_context_parts.append(
+            "Current task-scoped database reference (use only when the user's wording refers to the current "
             "task, such as 'this', 'same', or 'how many'): "
             f"operation={active_database_task.get('capability')}; "
             f"table={active_database_task.get('table') or active_arguments.get('entity') or 'UNRESOLVED'}."
@@ -15289,13 +19820,16 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
     if proposal_goal and proposal_goal != request:
         context += f"\nActive change request from earlier in this conversation:\n{proposal_goal}"
     preloaded_files_payload: List[Dict[str, str]] = []
+    root_resolved: Optional[Path] = None
+    discovered_skills: List[Dict[str, str]] = []
     if project_root and os.path.isdir(project_root):
+        state["project_root"] = project_root
         mentioned_files = list(dict.fromkeys(
             re.findall(r"@([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+)", raw_request or "")
         ))[:4]
         root_resolved = Path(project_root).resolve()
         for mf in mentioned_files:
-            clean_mf = mf.replace("\\", "/").lstrip("./")
+            clean_mf = _strip_leading_dot_slash(mf.replace("\\", "/"))
             try:
                 mf_path = (root_resolved / clean_mf).resolve()
                 if (
@@ -15307,7 +19841,9 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     mf_lines = raw_mf_text.splitlines()
                     excerpt = "\n".join(mf_lines[:300])
                     rel_mf = str(mf_path.relative_to(root_resolved)).replace("\\", "/")
-                    context += f"\n[PRIORITY FILE CONTEXT: @{rel_mf} (lines 1-{min(len(mf_lines), 300)} of {len(mf_lines)})]\n{excerpt}"
+                    dynamic_context_parts.append(
+                        f"[PRIORITY FILE CONTEXT: @{rel_mf} (lines 1-{min(len(mf_lines), 300)} of {len(mf_lines)})]\n{excerpt}"
+                    )
                     preloaded_files_payload.append({"path": rel_mf, "content": raw_mf_text})
                     CODING_TASK_STORE.record_source_evidence(
                         session_id,
@@ -15320,10 +19856,9 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             except Exception:
                 pass
         # Load scoped workspace & global rules (AGENTS.md, GEMINI.md, .agents/rules/*.md) within optional budget
-        discovered_skills: List[Dict[str, str]] = []
         try:
             active_hint_files = [
-                m.group(1).strip().lstrip("./\\")
+                _strip_leading_dot_slash(m.group(1))
                 for m in re.finditer(r"(?:^|\s)@([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+)", raw_request or "")
             ]
             matched_rules = ScopedRulesManager.match_applicable_rules(
@@ -15338,15 +19873,16 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         except Exception:
             pass
         # Progressive-disclosure skill discovery: inject only name + description (~1 line per skill)
-        try:
-            discovered_skills = AgentSkillsManager.discover_skills(str(root_resolved))
-            if discovered_skills:
-                skill_lines = "\n".join(
-                    f"- {s['name']}: {s['description']}" for s in discovered_skills[:12]
-                )
-                _append_optional_context(f"\n[AVAILABLE SKILLS — call load_skill(name) when needed]\n{skill_lines}")
-        except Exception:
-            discovered_skills = []
+        if not _is_lean_run_command or re.search(r"\bskill\b", raw_request or "", re.I):
+            try:
+                discovered_skills = AgentSkillsManager.discover_skills(str(root_resolved))
+                if discovered_skills:
+                    skill_lines = "\n".join(
+                        f"- {s['name']}: {s['description']}" for s in discovered_skills[:12]
+                    )
+                    _append_optional_context(f"\n[AVAILABLE SKILLS — call load_skill(name) when needed]\n{skill_lines}")
+            except Exception:
+                discovered_skills = []
         # Support @git / @diff context in composer
         if re.search(r"(?:^|\s)@(?:git|diff)\b", raw_request or "", re.I):
             try:
@@ -15369,7 +19905,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 git_out = (st_res.stdout or "").strip()
                 diff_out = (df_res.stdout or "").strip()[:3072]
                 if git_out or diff_out:
-                    context += f"\n[GIT WORKSPACE CONTEXT]\nStatus:\n{git_out[:1024]}\nDiff:\n{diff_out}"
+                    dynamic_context_parts.append(f"[GIT WORKSPACE CONTEXT]\nStatus:\n{git_out[:1024]}\nDiff:\n{diff_out}")
             except Exception:
                 pass
         # Auto-load <projectRoot>/.agents/memory.md (capped at 1500 chars)
@@ -15382,15 +19918,21 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         # Support @terminal context from composer
         terminal_ctx = payload.get("terminalContext")
         if isinstance(terminal_ctx, str) and terminal_ctx.strip():
-            context += f"\n[TERMINAL CONTEXT (recent output)]\n{terminal_ctx.strip()[:6000]}"
+            dynamic_context_parts.append(f"[TERMINAL CONTEXT (recent output)]\n{terminal_ctx.strip()[:6000]}")
         # Support @codebase context from composer
         if re.search(r"(?:^|\s)@codebase\b", raw_request or "", re.I):
             try:
                 cb_ctx = await asyncio.to_thread(_build_codebase_context, str(root_resolved), raw_request or "", 2500)
                 if cb_ctx:
-                    context += f"\n{cb_ctx}"
+                    dynamic_context_parts.append(cb_ctx)
             except Exception:
                 pass
+        # Support structured pinnedContext from @file / @symbol / @terminal mentions
+        raw_pinned = payload.get("pinnedContext")
+        if isinstance(raw_pinned, list) and raw_pinned:
+            pinned_block = await asyncio.to_thread(_format_pinned_context, raw_pinned, str(root_resolved))
+            if pinned_block:
+                dynamic_context_parts.append(pinned_block)
     mcp_config_runtime: Dict[str, Any] = {"mcpServers": {}}
     discovered_mcp_tools: List[Dict[str, Any]] = []
     if root_resolved:
@@ -15411,7 +19953,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         except Exception:
             discovered_mcp_tools = []
     task_state_context_message = {
-        "role": "system",
+        "role": "user",
         "content": (
             "Current bounded AgentTaskState (authoritative; update your next action from this state):\n"
             + json.dumps(_compile_agent_task_context(semantic_task), ensure_ascii=False)
@@ -15441,12 +19983,14 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     }
                     break
 
-    conversation = [
-        {"role": "system", "content": system},
-        {"role": "system", "content": context},
-        task_state_context_message,
-        *task_conversation_messages,
-    ]
+    conversation = build_cache_friendly_coding_conversation(
+        static_system=system,
+        static_context=context,
+        history_messages=task_conversation_messages,
+        dynamic_context_parts=dynamic_context_parts,
+        task_state_message=task_state_context_message,
+    )
+    _apply_pending_clarification_answer(state, raw_request, conversation)
     tool_calls = []
     tool_result_cache: Dict[str, str] = {}
     subagent_read_files: Dict[str, str] = {}
@@ -15455,17 +19999,24 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
     configured_provider_id = getattr(active_provider, "id", None)
     consecutive_no_progress = 0
     applied_file_changes: List[Dict[str, Any]] = []
+    pre_edit_diagnostics_by_file: Dict[str, List[Dict[str, Any]]] = {}
     edit_followup_sent = False
     self_heal_attempts = 0
     max_coding_rounds = _adaptive_coding_round_limit(raw_request, semantic_task)
     round_streamed_live = False
     run_command_nudged = False
+    missing_read_paths: Set[str] = set()
     browser_test_nudged = False
     emitted_fallback_thoughts: set[str] = set()
     browser_claim_corrected = False
     browser_access_denied_or_cancelled = False
     browser_repair_nudged = 0
     has_called_browser_test_url = False
+    yii2_404_retried = False
+    partial_auth_reads: Dict[str, int] = {}
+    has_deep_auth_search = False
+    login_preflight_nudged = 0
+    has_login_intent = bool(re.search(r"\b(?:login|log\s*in|signin|sign\s*in|authenticate|auth)\b", raw_request or "", re.I))
     last_browser_test_result: Optional[Dict[str, Any]] = None
     browser_code_repair_unlocked = False
     consecutive_tool_failures = 0
@@ -15479,10 +20030,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
     has_started_preview_server = False
     expected_preview_url = ""
     started_preview_commands: Dict[tuple[str, str], Dict[str, Any]] = {}
+    executed_commands_in_turn: Dict[str, Dict[str, Any]] = {}
     stage_timings: Dict[str, int] = {
         "startupMs": 0,
         "browserMs": 0,
         "llmWaitMs": 0,
+        "execMs": 0,
+        "approvalWaitMs": 0,
         "editMs": 0,
         "reverifyMs": 0,
         "totalMs": 0,
@@ -15490,6 +20044,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
     turn_t0 = time.monotonic()
     try:
         round_number = -1
+        emitted_failover_notes: set[str] = set()
         while round_number + 1 < max_coding_rounds:
             round_number += 1
             round_streamed_live = False
@@ -15545,7 +20100,6 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             )
             is_project_attached = bool(project_root) or _active_backend_project.get("status") == "PROJECT_ATTACHED"
             is_slash_plan = _is_slash_plan_request(raw_request)
-            emitted_failover_notes: set[str] = set()
             loop_mode = (
                 "READ_ONLY"
                 if is_slash_plan
@@ -15560,7 +20114,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     force_workspace_command_tool=force_workspace_command_tool,
                 )
             )
-            if is_slash_plan:
+            if is_slash_plan or loop_mode == "RUN_COMMAND":
                 proposal_required = False
             (
                 effective_browser_request,
@@ -15575,13 +20129,14 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             )
             if is_browser_test_turn:
                 proposal_required = False
+                if max_coding_rounds < 14:
+                    max_coding_rounds = 14
             can_execute_commands = (
                 (is_project_attached or sandbox_verified)
-                and loop_mode == "RUN_COMMAND"
-                and not is_browser_test_turn
+                and (loop_mode in ("RUN_COMMAND", "EDIT_AND_VERIFY") or browser_code_repair_unlocked)
             )
             primary_intent = str((semantic_task.get("intent") or {}).get("primary") or "").upper()
-            selected_action = str(semantic_task.get("action") or semantic_task.get("operation") or "").upper()
+            selected_action = str(semantic_task.get("selectedAction") or semantic_task.get("action") or semantic_task.get("operation") or "").upper()
             has_resources = bool(semantic_task.get("resources"))
             has_target_files = bool((semantic_task.get("requestedTargets") or {}).get("files"))
             next_action_tool = str((semantic_task.get("nextAction") or {}).get("tool") or "").strip().lower()
@@ -15592,10 +20147,16 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             ))
             is_non_project_intent = (
                 not is_slash_plan
+                and not proposal_required
                 and not mentions_project_context
                 and not re.search(
                     r"(?:browser_test_url|start_local_preview_server|\b(?:browser|playwright|localhost|127\.0\.0\.1)\b)",
                     effective_browser_request,
+                    re.I,
+                )
+                and not re.search(
+                    r"(?:\b(?:diff|proposal|patch|fix|bug|error|implement|refactor)\b|[A-Za-z0-9_/-]+\.[A-Za-z0-9]{1,6}\b)",
+                    raw_request or "",
                     re.I,
                 )
                 and (
@@ -15605,8 +20166,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         primary_intent in ("EXPLANATION", "CODE_QUESTION", "QUESTION")
                         and not has_resources
                         and not has_target_files
+                        and selected_action != "ROUTE_TO_CODE"
                     )
-                    or (selected_action == "ROUTE_TO_CODE" and not has_resources and not has_target_files and next_action_tool in ("", "none"))
                 )
             )
             if is_non_project_intent:
@@ -15650,12 +20211,14 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 "read_file",
                 "repo_browser.read_file",
                 "repo_browser.open_file",
+                "find_files",
                 "search_code",
                 "grep_search",
                 "semantic_search",
                 "search_symbols",
                 "find_references",
                 "get_file_outline",
+                "view_code_item",
                 "find_callers",
                 "find_callees",
                 "get_call_graph",
@@ -15670,85 +20233,29 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 "research_docs",
                 "web_search",
                 "load_skill",
+                "git_status",
+                "git_log",
+                "git_blame",
                 "verify_in_browser",
                 "browser_test_url",
                 "start_local_preview_server",
+                "fetch_url",
             }
-            browser_tools_list = ["verify_in_browser", "browser_test_url", "start_local_preview_server"] if include_browser_verifier else []
-            _browser_needs_sql = bool(
-                "DATABASE" in semantic_task.get("resolvedResources", [])
-                or re.search(r"\b(?:login|log\s*in|signin|sign\s*in|user|auth|database|db|sql)\b", raw_request or "", re.I)
+            compact_core_tools = _select_compact_toolset(
+                loop_mode=loop_mode,
+                raw_request=raw_request or "",
+                semantic_task=semantic_task,
+                can_execute_commands=can_execute_commands,
+                include_browser_verifier=include_browser_verifier,
+                is_browser_test_turn=is_browser_test_turn,
+                browser_code_repair_unlocked=browser_code_repair_unlocked,
+                browser_edit_since_preview=browser_edit_since_preview,
+                applied_file_changes=applied_file_changes,
+                database_routed_to_code=database_routed_to_code,
+                discovered_skills=discovered_skills,
+                discovered_mcp_tools=discovered_mcp_tools,
             )
-            compact_core_tools = (
-                _browser_compact_tool_names(
-                    browser_code_repair_unlocked,
-                    can_execute_commands=can_execute_commands,
-                    awaiting_edit=bool(browser_code_repair_unlocked and not browser_edit_since_preview and not applied_file_changes),
-                )
-                | ({"execute_sql"} if _browser_needs_sql else set())
-            ) if is_browser_test_turn else {
-                "list_directory",
-                "read_file",
-                "execute_workspace_commands",
-                "command_status",
-                "send_command_input",
-                "terminate_command",
-                *browser_tools_list,
-            } if loop_mode == "RUN_COMMAND" else {
-                "list_directory",
-                "read_file",
-                "search_code",
-                *browser_tools_list,
-            } if (
-                loop_mode == "READ_ONLY"
-                and not database_routed_to_code
-                and "DATABASE" not in primary_intent
-                and not bool(re.search(r"\b(?:mcp|skill|memory)\b", raw_request or "", re.I))
-            ) else {
-                "list_directory",
-                "read_file",
-                "search_code",
-                "edit_file",
-                "write_file",
-                "delete_file",
-                "rename_file",
-                "image_gen",
-                "save_project_memory",
-                *(["load_skill"] if discovered_skills else []),
-                *browser_tools_list,
-                *(["call_mcp_tool"] if discovered_mcp_tools else []),
-            } if (loop_mode == "EDIT_AND_VERIFY" and not can_execute_commands) else {
-                "list_directory",
-                "read_file",
-                "search_code",
-                "get_repository_map",
-                "fast_diagnostics",
-                "edit_file",
-                "write_file",
-                "delete_file",
-                "rename_file",
-                "image_gen",
-                "save_project_memory",
-                "execute_workspace_commands",
-                "command_status",
-                "send_command_input",
-                "terminate_command",
-                *(["load_skill"] if discovered_skills else []),
-                *browser_tools_list,
-                *(["call_mcp_tool"] if discovered_mcp_tools else []),
-            }
-            use_compact_toolset = is_browser_test_turn or (
-                loop_mode in ("RUN_COMMAND", "READ_ONLY")
-                and not database_routed_to_code
-                and "DATABASE" not in primary_intent
-                and not bool(re.search(r"(?:browser_test_url|start_local_preview_server|\b(?:browser|playwright|mcp|swarm|subagent|web\s+search|docs)\b)", effective_browser_request, re.I))
-            ) or (
-                loop_mode == "RUN_COMMAND"
-            ) or (
-                not database_routed_to_code
-                and "DATABASE" not in primary_intent
-                and not bool(re.search(r"(?:browser_test_url|start_local_preview_server|\b(?:browser|playwright|mcp|swarm|subagent|web\s+search|docs)\b)", effective_browser_request, re.I))
-            )
+            use_compact_toolset = True
             inspection_tools = [] if is_non_project_intent else [
                 tool for tool in CODING_TOOLS
                 if (
@@ -15757,6 +20264,55 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     and (can_execute_commands or tool.get("function", {}).get("name") != "execute_workspace_commands")
                 )
             ]
+            if round_number == 0 and project_root and os.path.isdir(project_root):
+                _fw_info = _detect_workspace_framework(project_root)
+                if _fw_info:
+                    conversation.append({
+                        "role": "system",
+                        "content": f"[FRAMEWORK CONTEXT]\n{_fw_info['note']}",
+                    })
+                    if re.search(r"\b(?:migrat\w*|db:migrate)\b", raw_request or "", re.I) and loop_mode in ("EDIT_AND_VERIFY", "RUN_COMMAND"):
+                        _mig_guide = _build_safe_migration_guidance(_fw_info)
+                        if _mig_guide:
+                            conversation.append({
+                                "role": "system",
+                                "content": _mig_guide,
+                            })
+                        _preflight_mig = _preflight_discover_migration_context(project_root, raw_request or "", _fw_info)
+                        if _preflight_mig and _preflight_mig.get("suggestedCommand"):
+                            _pf_lines = [
+                                "[VERIFIED PRE-FLIGHT MIGRATION DISCOVERY]",
+                                f"Module: {_preflight_mig.get('module')}",
+                            ]
+                            if _preflight_mig.get("migrationPaths"):
+                                _pf_lines.append(f"Verified migration path: {', '.join(_preflight_mig['migrationPaths'])}")
+                            if _preflight_mig.get("dbConfigs"):
+                                _pf_lines.append(f"Verified DB config: {', '.join(_preflight_mig['dbConfigs'])} (component: {_preflight_mig.get('dbComponent')})")
+                            _pf_lines.append(
+                                "These paths are already verified on disk. Skip redundant search/list/read rounds and directly call "
+                                f"`execute_workspace_commands` on this turn with: `{_preflight_mig['suggestedCommand']}`"
+                            )
+                            conversation.append({
+                                "role": "system",
+                                "content": "\n".join(_pf_lines),
+                            })
+            if round_number == 0 and (
+                "DATABASE" in (semantic_task.get("resolvedResources") or [])
+                or re.search(r"\b(migrat\w*|seeder|seed)\b", raw_request or "", re.I)
+            ) and loop_mode in ("EDIT_AND_VERIFY", "RUN_COMMAND"):
+                conversation.append({
+                    "role": "system",
+                    "content": (
+                        "[DATABASE + CODE WORKFLOW]\n"
+                        "1. Inspect config before proposing CLI commands: read the project's CLI entrypoint and DB/console config files (`read_file` / `view_code_item`) FIRST to determine the exact target DB connection/component flag (e.g., `--db=<component>`, `--database=...`), migration path/namespace, and whether config files include any path outside `workspaceRoot`.\n"
+                        "2. Read-only pre-check before mutating migrations: when asked to find and run migrations, first list/report the discovered migration files and run a read-only status/history check (e.g., `migrate/history`, `migrate/status`, `migrate:status`, `prisma migrate status`, `alembic current`) before proposing a mutating `migrate/up` or `migrate` command.\n"
+                        "3. For DB migrations, seeds, schema changes, CRUD checks, or DB scripts, run project-native CLI commands via `execute_workspace_commands` "
+                        "(e.g., `php yii migrate`, `php artisan migrate`, `npx prisma migrate dev`, `python manage.py migrate`, `sqlite3`, `mysql`, `psql`, `node`/`python` one-liners) "
+                        "so every execution uses user approval and AppContainer isolation.\n"
+                        "4. Keep `execute_sql` only as an optional quick read-only inspector (`SELECT` / `SHOW` / `EXPLAIN`).\n"
+                        "5. Never embed raw passwords in echoed logs or run unapproved destructive DDL (`DROP DATABASE`, `TRUNCATE`)."
+                    ),
+                })
             if round_number == 0 and is_slash_plan:
                 conversation.append({
                     "role": "system",
@@ -15808,11 +20364,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             elif round_number == 0 and loop_mode == "RUN_COMMAND" and can_execute_commands:
                 conversation.append({
                     "role": "system",
-                    "content": (
-                        "Run-command mode: inspect `package.json` or the project entrypoint if needed, then "
-                        "immediately call `execute_workspace_commands` with the detected start/dev/test command "
-                        "(e.g. `npm start`, `npm run dev`, `npm test`). Do NOT reply with manual copy-paste shell instructions."
-                    ),
+                    "content": _build_run_command_guidance(),
                 })
             if round_number == 0 and include_browser_verifier and not is_browser_test_turn:
                 conversation.append({
@@ -15873,8 +20425,15 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 )
             )
             has_inspected_package_or_root = bool(has_read_evidence)
+            _explicit_no_command_prompt = bool(re.search(
+                r"\b(?:do\s+not|don't|never)\s+(?:run|execute|start|launch)\b|"
+                r"\b(?:koi\s+(?:bhi\s+)?command\s+(?:execute|run)\s+mat\s+karo|(?:execute|run|chalao)\s+mat\s+karo)\b",
+                raw_request or "",
+                re.I,
+            ))
             should_force_workspace_commands = (
                 can_execute_commands
+                and not _explicit_no_command_prompt
                 and not has_executed_workspace_commands
                 and not proposal_required
                 and (
@@ -15895,6 +20454,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 last_browser_conn_refused=last_browser_conn_refused,
                 has_started_preview_server=has_started_preview_server,
                 round_number=round_number,
+                has_read_evidence=has_read_evidence,
             )
             if evidence_sufficiency["sufficient"] and (
                 (
@@ -15911,7 +20471,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     and has_read_evidence
                     and (not (loop_mode == "READ_ONLY" and mentions_project_context) or has_file_read_evidence or round_number >= 4)
                     and (not is_operational_cmd_intent or has_executed_workspace_commands or round_number >= 4)
-                    and (not is_browser_test_turn or (has_called_browser_test_url and not (browser_code_repair_unlocked and not browser_edit_since_preview and not applied_file_changes)) or round_number >= (12 if browser_heal_cycles > 0 else 6))
+                    and (not is_browser_test_turn or (has_called_browser_test_url and not (browser_code_repair_unlocked and not browser_edit_since_preview and not applied_file_changes)) or (not has_started_preview_server and round_number >= (14 if browser_heal_cycles > 0 else 10)))
                 )
             ):
                 final_message = None
@@ -15930,6 +20490,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     "search_symbols",
                     "find_references",
                     "get_file_outline",
+                    "view_code_item",
                     "find_callers",
                     "find_callees",
                     "get_call_graph",
@@ -15952,6 +20513,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     "save_memory",
                     "read_memory",
                     "list_directory",
+                    "find_files",
                     "repo_browser.list_directory",
                     "get_repository_map",
                     "get_context",
@@ -15966,7 +20528,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     _ro_allowed = set(read_only_tool_names)
                     if "DATABASE" in semantic_task.get("resolvedResources", []):
                         _ro_allowed.add("execute_sql")
-                    if include_browser_verifier:
+                    if include_browser_verifier and not _should_exclude_preview_browser_tools(raw_request, is_browser_test_turn):
                         _ro_allowed.update({"browser_test_url", "start_local_preview_server"})
                     allowed_tool_names = allowed_tool_names & _ro_allowed
                 inspection_tools = [
@@ -15982,7 +20544,11 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 is_browser_test_turn and re.search(r"\b(?:login|log\s*in|signin|sign\s*in|user|auth)\b", raw_request or "", re.I)
             ):
                 _ensure_tools.append("execute_sql")
-            if include_browser_verifier and not (_SOURCE_ONLY_BROWSER_QUESTION_RE.search(raw_request or "") and not _LIVE_BROWSER_ACTION_RE.search(raw_request or "")):
+            if (
+                include_browser_verifier
+                and not _should_exclude_preview_browser_tools(raw_request, is_browser_test_turn)
+                and not (_SOURCE_ONLY_BROWSER_QUESTION_RE.search(raw_request or "") and not _LIVE_BROWSER_ACTION_RE.search(raw_request or ""))
+            ):
                 _ensure_tools.extend(["browser_test_url", "start_local_preview_server"])
             for _tname in _ensure_tools:
                 if not any((t.get("function") or {}).get("name") == _tname for t in inspection_tools):
@@ -16007,7 +20573,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 if should_force_workspace_commands:
                     forced_tools = [
                         t for t in CODING_TOOLS
-                        if (t.get("function") or {}).get("name") in ("execute_workspace_commands", "read_file")
+                        if (t.get("function") or {}).get("name") in ("execute_workspace_commands", "read_file", "list_directory", "find_files")
                     ]
                     if forced_tools:
                         inspection_tools = forced_tools
@@ -16025,12 +20591,28 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 ]
                 if forced_browser_tools:
                     inspection_tools = forced_browser_tools
+            is_explicit_swarm_slash = bool(re.match(r"^\s*/swarm(?:\s+|$)", raw_request or "", re.I))
+            if round_number == 0 and is_explicit_swarm_slash and not semantic_task.get("swarmUsed"):
+                forced_swarm_tools = [
+                    t for t in CODING_TOOLS
+                    if (t.get("function") or {}).get("name") == "parallel_swarm"
+                ]
+                if forced_swarm_tools:
+                    inspection_tools = forced_swarm_tools
             require_tool = (
-                (proposal_required and round_number > 0 and not has_relevant_source_evidence)
-                or (gate_requires_more_evidence and not (can_execute_commands and has_read_evidence))
+                (proposal_required and 0 < round_number < 12 and not has_relevant_source_evidence)
+                or (gate_requires_more_evidence and round_number < 12 and not (can_execute_commands and has_read_evidence))
                 or force_workspace_command_tool
                 or should_force_workspace_commands
+                or (
+                    loop_mode == "RUN_COMMAND"
+                    and can_execute_commands
+                    and not _explicit_no_command_prompt
+                    and not has_executed_workspace_commands
+                    and round_number < 2
+                )
                 or should_force_browser_test
+                or (round_number == 0 and is_explicit_swarm_slash and not semantic_task.get("swarmUsed"))
                 or (is_browser_test_turn and browser_code_repair_unlocked and not has_called_browser_test_url and round_number < 11)
             )
             credential_fallback_active = (
@@ -16243,28 +20825,23 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     else:
                         active_tools = [
                             t for t in CODING_TOOLS
-                            if (t.get("function") or {}).get("name") in ("execute_workspace_commands", "read_file")
+                            if (t.get("function") or {}).get("name") in ("execute_workspace_commands", "read_file", "list_directory")
                         ] if (should_force_workspace_commands and can_execute_commands) else inspection_tools
-                        message, selected_provider, round_streamed_live = await _with_coding_heartbeat(
+                        message, selected_provider, round_streamed_live = await _complete_coding_model_streaming(
                             send_json,
+                            registry,
+                            config_path,
+                            _compact_coding_conversation(conversation),
+                            active_tools,
+                            selected_provider_id,
+                            require_tool,
                             request_id,
-                            _complete_coding_model_streaming(
-                                send_json,
-                                registry,
-                                config_path,
-                                _compact_coding_conversation(conversation),
-                                active_tools,
-                                selected_provider_id,
-                                require_tool,
-                                request_id,
-                                session_id,
-                            ),
-                            status="generating",
+                            session_id,
                         )
             else:
                 active_tools = [
                     t for t in CODING_TOOLS
-                    if (t.get("function") or {}).get("name") in ("execute_workspace_commands", "read_file")
+                    if (t.get("function") or {}).get("name") in ("execute_workspace_commands", "read_file", "list_directory")
                 ] if (should_force_workspace_commands and can_execute_commands) else inspection_tools
                 _mc_t0 = time.monotonic()
                 _mc_outcome = "ok"
@@ -16292,6 +20869,27 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         pkg_hint = ""
                     non_sys_msgs = [m for m in round_conv if isinstance(m, dict) and m.get("role") != "system"]
                     first_user_msg = next((m for m in non_sys_msgs if m.get("role") == "user"), None)
+                    preserved_sys_msgs = [
+                        m for m in round_conv
+                        if isinstance(m, dict)
+                        and m.get("role") == "system"
+                        and any(
+                            marker in str(m.get("content") or "")
+                            for marker in (
+                                "Deterministic read-only auth controller scan",
+                                "Correction: You DO have an embedded headless Chromium browser",
+                                "Local preview server is now running at",
+                                "Browser verification on",
+                                "Post-edit verification failed",
+                                "Yii2",
+                                "/index.php/",
+                                "RULE",
+                                "SKILL",
+                                "memory.md",
+                                "PRIORITY FILE CONTEXT",
+                            )
+                        )
+                    ]
                     _active_prov_obj = registry.get_active_provider() if (registry and hasattr(registry, "get_active_provider")) else None
                     _active_prov_type = str(getattr(_active_prov_obj, "type", "") or "").lower()
                     _is_high_context_provider = _active_prov_type in {
@@ -16302,14 +20900,11 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         if browser_code_repair_unlocked
                         else (-12 if _is_high_context_provider else -6)
                     )
-                    tail_msgs = [m for m in non_sys_msgs[tail_window:] if m is not first_user_msg]
-                    repair_prompt = (
-                        " CLOSED-LOOP SELF-HEALING ACTIVE: A runtime console/HTTP error was observed in the browser. "
-                        "Do NOT output a raw diff in text. "
-                        "1) Use search_code/read_file to inspect the failing controller/handler file referenced by the route or stack trace. "
-                        "2) Fix the bug directly using edit_file (normal approval flow). "
-                        "3) After edit_file succeeds, call browser_test_url on the same URL to restart and verify consoleErrors === 0 and httpErrors === 0."
-                    ) if browser_code_repair_unlocked else ""
+                    # Group-safe slicing: never split an assistant tool_calls + role:"tool" group.
+                    start_idx = max(0, len(non_sys_msgs) + tail_window)
+                    while start_idx > 0 and non_sys_msgs[start_idx].get("role") == "tool":
+                        start_idx -= 1
+                    tail_msgs = [m for m in non_sys_msgs[start_idx:] if m is not first_user_msg]
                     bt_evidence_msg = None
                     if isinstance(last_browser_test_result, dict) and has_called_browser_test_url:
                         bt_d_ctx = last_browser_test_result.get("data") if isinstance(last_browser_test_result.get("data"), dict) else last_browser_test_result
@@ -16351,6 +20946,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                 )
                             ),
                         },
+                        *preserved_sys_msgs,
                         *([first_user_msg] if first_user_msg else []),
                         *([bt_evidence_msg] if bt_evidence_msg else []),
                         *tail_msgs,
@@ -16366,39 +20962,48 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     _phase_thought = _phase_thought_raw if _phase_thought_raw not in emitted_fallback_thoughts else None
                     if _phase_thought:
                         emitted_fallback_thoughts.add(_phase_thought)
-                    message, selected_provider, round_streamed_live = await _with_coding_heartbeat(
+                    message, selected_provider, round_streamed_live = await _complete_coding_model_streaming(
                         send_json,
+                        registry,
+                        config_path,
+                        round_conv,
+                        active_tools,
+                        selected_provider_id,
+                        require_tool,
                         request_id,
-                        _complete_coding_model_streaming(
-                            send_json,
-                            registry,
-                            config_path,
-                            round_conv,
-                            active_tools,
-                            selected_provider_id,
-                            require_tool,
-                            request_id,
-                            session_id,
-                            phase_thought_hint=_phase_thought,
-                            execution_context={
-                                "escalateFromLite": bool(
-                                    browser_code_repair_unlocked
-                                    or consecutive_tool_failures >= 2
-                                    or shallow_reasoning_count >= 2
-                                ),
-                            },
-                        ),
-                        status="generating",
+                        session_id,
+                        phase_thought_hint=_phase_thought,
+                        execution_context={
+                            "loopMode": loop_mode,
+                            "complexity": (
+                                "high"
+                                if (
+                                    loop_mode in ("EDIT_AND_VERIFY", "RUN_COMMAND")
+                                    or browser_code_repair_unlocked
+                                    or len(applied_file_changes) > 0
+                                )
+                                else "light"
+                                if loop_mode == "READ_ONLY"
+                                else "normal"
+                            ),
+                            "escalateFromLite": bool(
+                                browser_code_repair_unlocked
+                                or consecutive_tool_failures >= 2
+                                or shallow_reasoning_count >= 2
+                            ),
+                        },
                     )
                 except Exception as _mc_err:
                     _mc_outcome = f"error:{type(_mc_err).__name__}"
                     raise
                 finally:
+                    _mc_elapsed_ms = int((time.monotonic() - _mc_t0) * 1000)
+                    stage_timings["llmWaitMs"] += _mc_elapsed_ms
                     logger.info(
                         "coding.timing request_id=%s stage=model_call round=%d duration_ms=%d provider=%s outcome=%s",
                         request_id,
                         round_number + 1,
-                        int((time.monotonic() - _mc_t0) * 1000),
+                        _mc_elapsed_ms,
                         selected_provider_id or "default",
                         _mc_outcome,
                     )
@@ -16724,11 +21329,21 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     and round_number < max_coding_rounds - 1
                 ):
                     browser_test_nudged = True
+                    _det_nudge = detect_project_preview_config(project_root or "") if project_root else {}
+                    _nudge_url = str(
+                        expected_preview_url
+                        or _det_nudge.get("alreadyLiveUrl")
+                        or (f"http://127.0.0.1:{int(_det_nudge['port'])}/" if _det_nudge.get("port") else "")
+                    ).strip()
                     conversation.append({
                         "role": "user",
                         "content": (
                             "The user asked to test/open the project in the browser. Do NOT write manual instructions. "
-                            "Call `browser_test_url(url=\"http://127.0.0.1:5000/\", goal=\"Test the live app UI\")` now."
+                            + (
+                                f"Call `browser_test_url(url={json.dumps(_nudge_url)}, goal=\"Test the live app UI\")` now."
+                                if _nudge_url
+                                else "Inspect the project's entry/preview config first, start the preview server if needed, and then call `browser_test_url`."
+                            )
                         ),
                     })
                     continue
@@ -16762,10 +21377,9 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     run_command_nudged = True
                     force_workspace_command_tool = True
                     conversation.append({
-                        "role": "user",
+                        "role": "system",
                         "content": (
-                            "The user asked to run the project. Call `execute_workspace_commands` now with the "
-                            "detected start script instead of only writing instructions."
+                            "Do NOT output a tutorial. Call execute_workspace_commands now with the detected start command."
                         ),
                     })
                     continue
@@ -16917,6 +21531,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             PARALLEL_SAFE_CODING_TOOLS = {
                 "read_file",
                 "list_directory",
+                "find_files",
                 "search_code",
                 "semantic_search",
                 "get_context",
@@ -16924,6 +21539,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 "search_symbols",
                 "find_references",
                 "get_file_outline",
+                "view_code_item",
                 "find_callers",
                 "find_callees",
                 "get_call_graph",
@@ -16932,10 +21548,12 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 "fast_diagnostics",
                 "research_docs",
                 "web_search",
+                "fetch_url",
+                "git_status",
+                "git_log",
+                "git_blame",
                 "read_memory",
                 "list_mcp_tools",
-                "delegate_subagent",
-                "parallel_swarm",
             }
             prefetched_tool_outcomes: Dict[str, Tuple[Any, bool]] = {}
             if len(calls) > 1:
@@ -17011,47 +21629,31 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         p_tc_id, p_name, p_args, p_action, _p_role, _p_action_id = spec
                         async with fanout_sem:
                             try:
-                                if p_name == "delegate_subagent":
+                                if p_name == "find_files":
                                     await _publish_activity_event(send_json, p_action, request_id, session_id, "STARTED")
-                                    res = await _execute_subagent_delegation(
-                                        state=state,
-                                        send_json=send_json,
-                                        semantic_task=semantic_task,
-                                        registry=registry,
-                                        config_path=config_path,
-                                        selected_provider_id=selected_provider_id,
-                                        request_id=request_id,
-                                        turn_id=str(payload.get("turnId") or request_id),
-                                        session_id=session_id,
-                                        project_root=project_root,
-                                        scope=scope,
-                                        parent_tool_call_id=p_tc_id,
-                                        arguments=p_args,
-                                        subagent_read_files=subagent_read_files,
-                                        cancel_event=cancel_event,
+                                    _ff_res = await asyncio.to_thread(
+                                        _find_project_files,
+                                        project_root or "",
+                                        pattern=str(p_args.get("pattern") or "*"),
+                                        path_filter=str(p_args.get("path") or ""),
+                                        extensions=p_args.get("extensions") if isinstance(p_args.get("extensions"), list) else None,
+                                        max_results=int(p_args.get("maxResults") or 200),
+                                        additional_roots=additional_roots,
                                     )
-                                elif p_name == "parallel_swarm":
+                                    res = {"ok": bool(_ff_res.get("ok")), "data": _ff_res}
+                                elif p_name == "view_code_item" and project_root and os.path.isdir(project_root):
                                     await _publish_activity_event(send_json, p_action, request_id, session_id, "STARTED")
-                                    res = await _execute_parallel_swarm(
-                                        state=state,
-                                        send_json=send_json,
-                                        semantic_task=semantic_task,
-                                        registry=registry,
-                                        config_path=config_path,
-                                        selected_provider_id=selected_provider_id,
-                                        request_id=request_id,
-                                        turn_id=str(payload.get("turnId") or request_id),
-                                        session_id=session_id,
-                                        project_root=project_root,
-                                        scope=scope,
-                                        parent_tool_call_id=p_tc_id,
-                                        arguments=p_args,
-                                        subagent_read_files=subagent_read_files,
-                                        cancel_event=cancel_event,
-                                    )
+                                    res = await asyncio.to_thread(_execute_view_code_item, p_args, project_root, additional_roots)
                                 elif p_name in ("save_memory", "read_memory"):
                                     await _publish_activity_event(send_json, p_action, request_id, session_id, "STARTED")
                                     res = _execute_coding_memory_tool(p_name, p_args, project_root)
+                                elif p_name == "read_file" and (
+                                    _sc_miss := _short_circuit_missing_read_file(
+                                        str(p_args.get("relativePath") or p_args.get("path") or ""),
+                                        missing_read_paths,
+                                    )
+                                ) is not None:
+                                    res = _sc_miss
                                 else:
                                     await _dispatch_coding_tool(
                                         send_json,
@@ -17063,7 +21665,60 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                         p_name,
                                         p_args,
                                     )
-                                    res = await _wait_for_tool(state, request_id, p_tc_id)
+                                    try:
+                                        res = await _wait_for_tool(
+                                            state,
+                                            request_id,
+                                            p_tc_id,
+                                            send_json=send_json,
+                                            tool_name=p_name,
+                                            timeout_override=6.0 if p_name == "search_code" else None,
+                                        )
+                                    except TimeoutError:
+                                        if p_name == "search_code" and project_root and os.path.isdir(project_root):
+                                            _sc_res = await asyncio.to_thread(
+                                                _fast_search_project_code,
+                                                project_root,
+                                                str(p_args.get("query") or ""),
+                                                path_filter=str(p_args.get("path") or p_args.get("relativePath") or ""),
+                                                is_regex=bool(p_args.get("isRegex") or p_args.get("is_regex")),
+                                                case_sensitive=bool(p_args.get("caseSensitive") or p_args.get("case_sensitive") or p_args.get("matchCase")),
+                                                includes=p_args.get("includes") if isinstance(p_args.get("includes"), list) else None,
+                                                additional_roots=additional_roots,
+                                            )
+                                            res = {
+                                                "ok": bool(_sc_res.get("ok")),
+                                                "data": _sc_res,
+                                                **({"error": str(_sc_res.get("error"))} if _sc_res.get("error") else {}),
+                                            }
+                                        else:
+                                            raise
+                                    if p_name == "read_file":
+                                        _record_missing_read_path(
+                                            str(p_args.get("relativePath") or p_args.get("path") or ""),
+                                            res,
+                                            missing_read_paths,
+                                        )
+                                    if p_name == "search_code" and isinstance(res, dict) and project_root and os.path.isdir(project_root):
+                                        _r_data = res.get("data") if isinstance(res.get("data"), dict) else {}
+                                        if not _r_data.get("dirMatches") and len(_r_data.get("fileMatches") or []) < 5:
+                                            _aug_res = await asyncio.to_thread(
+                                                _fast_search_project_code,
+                                                project_root,
+                                                str(p_args.get("query") or ""),
+                                                path_filter=str(p_args.get("path") or p_args.get("relativePath") or ""),
+                                                is_regex=bool(p_args.get("isRegex") or p_args.get("is_regex")),
+                                                case_sensitive=bool(p_args.get("caseSensitive") or p_args.get("case_sensitive") or p_args.get("matchCase")),
+                                                includes=p_args.get("includes") if isinstance(p_args.get("includes"), list) else None,
+                                                additional_roots=additional_roots,
+                                            )
+                                            if _aug_res.get("ok") and (_aug_res.get("dirMatches") or _aug_res.get("fileMatches")):
+                                                _merged = dict(_r_data)
+                                                _merged["dirMatches"] = _aug_res.get("dirMatches") or []
+                                                _merged["fileMatches"] = list(dict.fromkeys(list(_r_data.get("fileMatches") or []) + list(_aug_res.get("fileMatches") or [])))
+                                                if not _merged.get("matches"):
+                                                    _merged["matches"] = _aug_res.get("matches") or []
+                                                res = {"ok": True, "data": _merged}
                                 return p_tc_id, res, False
                             except Exception as exc:
                                 return p_tc_id, exc, True
@@ -17407,6 +22062,40 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         result = prefetched_val
                         if semantic_task.get("swarmUsed"):
                             max_coding_rounds = max(max_coding_rounds, LONG_HORIZON_TOOL_ROUNDS)
+                    elif name == "run_workflow":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = await _execute_run_workflow(
+                            state=state,
+                            send_json=send_json,
+                            semantic_task=semantic_task,
+                            registry=registry,
+                            config_path=config_path,
+                            selected_provider_id=selected_provider_id,
+                            request_id=request_id,
+                            turn_id=str(payload.get("turnId") or request_id),
+                            session_id=session_id,
+                            project_root=project_root,
+                            scope=scope,
+                            parent_tool_call_id=tool_call_id,
+                            arguments=arguments,
+                            subagent_read_files=subagent_read_files,
+                            cancel_event=cancel_event,
+                            additional_roots=additional_roots,
+                            read_cache_out=tool_result_cache,
+                        )
+                        _wf_staged = ((result.get("data") or {}).get("stagedDiffs") or []) if isinstance(result, dict) else []
+                        if _wf_staged:
+                            conversation.append({
+                                "role": "system",
+                                "content": (
+                                    f"run_workflow harvested {len(_wf_staged)} stagedDiff(s). Present the proposed changes "
+                                    "for user 1–4 approval through the standard proposal/approval flow."
+                                ),
+                            })
+                        max_coding_rounds = max(max_coding_rounds, LONG_HORIZON_TOOL_ROUNDS)
+                    elif name == "view_code_item" and project_root and os.path.isdir(project_root):
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = await asyncio.to_thread(_execute_view_code_item, arguments, project_root, additional_roots)
                     elif name == "load_skill":
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         loaded_skill = AgentSkillsManager.load_skill(project_root or "", str(arguments.get("name") or ""))
@@ -17452,6 +22141,49 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             **({"error": str(mcp_res.get("error"))} if mcp_res.get("error") else {}),
                         }
                     elif name == "browser_test_url":
+                        preflight_block = _check_login_preflight_read_guard(
+                            has_login_intent=has_login_intent,
+                            partial_auth_reads=partial_auth_reads,
+                            has_deep_auth_search=has_deep_auth_search,
+                            preflight_nudged=login_preflight_nudged,
+                            project_root=project_root,
+                        )
+                        if preflight_block is not None:
+                            login_preflight_nudged += 1
+                            has_called_browser_test_url = False
+                            if isinstance(preflight_block.get("authControllerScan"), dict) and preflight_block["authControllerScan"].get("summary"):
+                                conversation.append({
+                                    "role": "system",
+                                    "content": (
+                                        "Deterministic read-only auth controller scan (no credentials leaked, no helper auto-invoked): "
+                                        + str(preflight_block["authControllerScan"]["summary"])
+                                    ),
+                                })
+                            await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                            result = preflight_block
+                            action["status"] = "SKIPPED"
+                            active_activities.pop(active_activity_key, None)
+                            await _publish_activity_event(
+                                send_json,
+                                action,
+                                request_id,
+                                session_id,
+                                "SKIPPED",
+                                result={
+                                    "ok": False,
+                                    "preflightBlocked": True,
+                                    "status": "skipped_preflight",
+                                    "data": preflight_block,
+                                },
+                                error={"code": "PREFLIGHT_REQUIRED", "message": preflight_block["error"]},
+                            )
+                            conversation.append({
+                                "role": "tool",
+                                "tool_call_id": tool_call_id,
+                                "name": name,
+                                "content": json.dumps(preflight_block, ensure_ascii=False),
+                            })
+                            continue
                         has_called_browser_test_url = True
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         target_url = str(arguments.get("url") or "")
@@ -17479,7 +22211,16 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             except Exception:
                                 target_url = expected_preview_url
                         goal_text = str(arguments.get("goal") or "Inspect and test the live web UI.")
-                        actions_hint = arguments.get("actions_hint") if isinstance(arguments.get("actions_hint"), list) else None
+                        raw_actions_hint = arguments.get("actions_hint") if isinstance(arguments.get("actions_hint"), list) else None
+                        if raw_actions_hint is not None:
+                            _sanitized_hint = _sanitize_browser_planner_output(
+                                {"actions": raw_actions_hint},
+                                None,
+                                check_auth=False,
+                            )
+                            actions_hint = (_sanitized_hint.get("actions") or None) if isinstance(_sanitized_hint, dict) else None
+                        else:
+                            actions_hint = None
                         subagent_run_id = f"browser-{tool_call_id}"
                         try:
                             origin = extract_url_origin(target_url)
@@ -17530,9 +22271,9 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                     _goal_l = str(goal_text or "").lower()
                                     _is_complex_flow = any(
                                         k in _goal_l
-                                        for k in ("multi", "page", "paginat", "modal", "drawer", "tab", "login", "auth", "filter", "search", "wizard", "flow")
+                                        for k in ("multi", "page", "paginat", "modal", "drawer", "tab", "login", "auth", "filter", "search", "wizard", "flow", "audit", "debug", "css", "layout", "network", "ajax", "redirect", "datepicker", "select2", "step")
                                     )
-                                    _max_planner_rounds = 8 if _is_complex_flow else 5
+                                    _max_planner_rounds = 18 if _is_complex_flow else 8
                                     if round_idx >= _max_planner_rounds:
                                         return {"action": "finish", "report": "Completed interactive browser check."}
                                     _act_prov = registry.get_active_provider() if (registry and hasattr(registry, "get_active_provider")) else None
@@ -17547,14 +22288,32 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                         f"Round: {round_idx}\n"
                                         + (f"Done so far: {prior_brief}\n" if prior_brief else "")
                                         + f"DOM:\n{digest}\n\n"
-                                        "Use ONLY exact selectors shown in Interactive above (without any '(row N)' suffix). "
-                                        "You MUST fill ALL EMPTY inputs currently listed in Interactive (including itemName, quantity with a number like '2', price with a number like '10') BEFORE clicking Submit/Save. "
-                                        "Do NOT click 'Add item', 'Remove', or 'Delete' unless item fields are completely absent from Interactive. "
-                                        "For multi-page, modal/drawer, tab, or pagination flows, interact step-by-step and verify the resulting state. "
-                                        "For <canvas> or iframe elements, you can use coordinate actions like "
-                                        '{"action": "click", "x": 120, "y": 240} or {"action": "fill", "selector": "...", "value": "...", "frame": "iframe#..."}. '
-                                        "Do NOT return 'finish' while ANY input in Interactive is marked EMPTY or while Status shows a validation/error message (e.g. 'required', 'must contain', 'must be'); fill the empty fields and click Submit again until 'Saved successfully.' or a clean success response appears. "
-                                        "Return ONLY valid JSON: either "
+                                        + (
+                                            "This page contains an authentication/login form and NO valid credentials were provided. "
+                                            "Do NOT fill or guess username, email, password, OTP, or captcha fields. "
+                                            "Return {\"action\": \"finish\", \"report\": \"Login form reached; valid credentials required.\"} immediately.\n"
+                                            if (is_login_form_dom(dom_summary) and not has_explicit_auth_credentials(actions_hint, goal_text))
+                                            else (
+                                                "Use ONLY exact selectors shown in Interactive above (without any '(row N)' suffix). "
+                                                "You MUST fill ALL EMPTY inputs currently listed in Interactive (including itemName, quantity with a number like '2', price with a number like '10') BEFORE clicking Submit/Save. "
+                                                "Do NOT click 'Add item', 'Remove', or 'Delete' unless item fields are completely absent from Interactive. "
+                                                "For multi-page, modal/drawer, tab, or pagination flows, interact step-by-step and verify the resulting state. "
+                                                "For multi-page, modal/drawer, tab, Select2/datepicker, CSS/layout, or network/AJAX audit flows, you can also use: "
+                                                '{"action": "resize_viewport", "width": 1280, "height": 800}, '
+                                                '{"action": "evaluate", "script": "..."}, '
+                                                '{"action": "get_network_requests", "filter": ""}, '
+                                                '{"action": "get_console_logs"}, '
+                                                '{"action": "new_tab", "url": "..."}, '
+                                                '{"action": "switch_tab", "index": 0}, '
+                                                '{"action": "close_tab"}, '
+                                                '{"action": "reload", "hard": true}, '
+                                                '{"action": "wait", "selector": "..."} or {"action": "wait", "loadState": "networkidle"}. '
+                                                "For <canvas> or iframe elements, you can use coordinate actions like "
+                                                '{"action": "click", "x": 120, "y": 240} or {"action": "fill", "selector": "...", "value": "...", "frame": "iframe#..."}. '
+                                                "Do NOT return 'finish' while ANY input in Interactive is marked EMPTY or while Status shows a validation/error message (e.g. 'required', 'must contain', 'must be'); fill the empty fields and click Submit again until a clean success indicator (e.g. 'Saved successfully.', 'created', 'updated', 'success', or HTTP 200/201) appears. "
+                                            )
+                                        )
+                                        + "Return ONLY valid JSON: either "
                                         '{"actions": [{"action": "fill", "selector": "...", "value": "..."}, {"action": "click", "text": "..."}]} '
                                         "to test the main form/buttons in one batch, or "
                                         '{"action": "finish", "report": "short summary of what appeared"}'
@@ -17562,7 +22321,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                     )
                                     try:
                                         user_msg_content: Any = step_prompt
-                                        if round_idx == 0 and dom_summary.get("screenshotDataUrl"):
+                                        if dom_summary.get("screenshotDataUrl"):
                                             user_msg_content = [
                                                 {"type": "text", "text": step_prompt},
                                                 {"type": "image_url", "image_url": {"url": str(dom_summary["screenshotDataUrl"])}},
@@ -17580,7 +22339,6 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                             False,
                                             f"{request_id}:bt:{round_idx}",
                                             session_id,
-                                            None,
                                         )
                                         raw_json = str((step_msg or {}).get("content") or "").strip()
                                         if raw_json.startswith("```"):
@@ -17621,11 +22379,19 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                         lbl_single = f"{parsed.get('text') or ''} {parsed.get('selector') or ''}".lower()
                                         if "add item" in lbl_single and (has_item_fields or has_any_empty_item_field or prior_add_clicks >= 1):
                                             parsed = {"actions": []}
+                                    explicit_creds_bt = has_explicit_auth_credentials(actions_hint, goal_text)
+                                    parsed = _sanitize_browser_planner_output(
+                                        parsed,
+                                        dom_summary,
+                                        has_explicit_credentials=explicit_creds_bt,
+                                    )
                                     if isinstance(parsed, dict) and isinstance(parsed.get("actions"), list):
                                         filtered_actions = []
                                         add_clicks_in_batch = 0
                                         for act in parsed["actions"]:
                                             if not isinstance(act, dict):
+                                                continue
+                                            if should_block_auth_fill(act, dom_summary, has_explicit_credentials=explicit_creds_bt, from_actions_hint=False):
                                                 continue
                                             if str(act.get("action") or "").lower() == "click":
                                                 lbl = f"{act.get('text') or ''} {act.get('selector') or ''}".lower()
@@ -17637,6 +22403,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                                     add_clicks_in_batch += 1
                                             filtered_actions.append(act)
                                         parsed = {"actions": filtered_actions}
+                                    elif isinstance(parsed, dict) and should_block_auth_fill(parsed, dom_summary, has_explicit_credentials=explicit_creds_bt, from_actions_hint=False):
+                                        parsed = {"action": "finish", "report": "Login form reached; valid credentials required."}
 
                                     is_finish = isinstance(parsed, dict) and (
                                         str(parsed.get("action") or "").lower() == "finish"
@@ -17648,6 +22416,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                         and el.get("tag") in ("input", "textarea")
                                         and not str(el.get("value") or "").strip()
                                         and str(el.get("type") or "").lower() not in ("hidden", "submit", "button", "checkbox", "radio")
+                                        and not is_auth_credential_field(el)
                                     ]
                                     page_text_lower = f"{digest}\n{dom_summary.get('textExcerpt') or ''}".lower()
                                     has_saved_text = "saved successfully" in page_text_lower
@@ -17690,7 +22459,21 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                     try:
                                         _cmd_l = str(last_preview_args.get("command") or "").lower()
                                         _port_n = int(last_preview_args.get("port") or 0)
-                                        _is_vite_like = ("vite" in _cmd_l) or (_port_n in (5173, 5174, 4173)) or ("dev" in _cmd_l and (Path(project_root) / "vite.config.ts").is_file() or (Path(project_root) / "vite.config.js").is_file())
+                                        _is_standalone_backend = bool(re.match(r"^\s*(?:node|python|python3|php|uvicorn|gunicorn|flask)\b", _cmd_l))
+                                        _is_vite_like = (
+                                            not _is_standalone_backend
+                                            and (
+                                                ("vite" in _cmd_l)
+                                                or (_port_n in (5173, 5174, 4173))
+                                                or (
+                                                    "dev" in _cmd_l
+                                                    and (
+                                                        (Path(project_root) / "vite.config.ts").is_file()
+                                                        or (Path(project_root) / "vite.config.js").is_file()
+                                                    )
+                                                )
+                                            )
+                                        )
                                         _edited_paths = [
                                             str(item.get("path") or item.get("filePath") or "")
                                             for item in (applied_file_changes if "applied_file_changes" in locals() else [])
@@ -17733,6 +22516,11 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                 })
                                 bt_t0 = time.monotonic()
                                 try:
+                                    _goal_l_outer = str(goal_text or "").lower()
+                                    _bt_max_rounds = 18 if any(
+                                        k in _goal_l_outer
+                                        for k in ("multi", "page", "paginat", "modal", "drawer", "tab", "login", "auth", "filter", "search", "wizard", "flow", "audit", "debug", "css", "layout", "network", "ajax", "redirect", "datepicker", "select2", "step")
+                                    ) else 8
                                     bt_data = await asyncio.wait_for(
                                         run_browser_tester_subagent(
                                             url=target_url,
@@ -17742,8 +22530,9 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                             on_event=_forward_browser_event,
                                             run_id=subagent_run_id,
                                             project_root=project_root,
+                                            max_rounds=_bt_max_rounds,
                                         ),
-                                        timeout=120.0,
+                                        timeout=160.0,
                                     )
                                 except asyncio.TimeoutError:
                                     request_browser_subagent_stop(subagent_run_id)
@@ -17752,7 +22541,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                         "requestId": request_id,
                                         "runId": subagent_run_id,
                                         "phase": "error",
-                                        "label": "Browser Tester timed out after 120s (post-approval watchdog).",
+                                        "label": "Browser Tester timed out after 160s (post-approval watchdog).",
                                     })
                                     bt_data = {
                                         "ok": False,
@@ -17764,7 +22553,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                         "postApprovalTimeout": True,
                                         "consoleErrors": [],
                                         "httpErrors": [],
-                                        "error": "Post-approval browser_test_url watchdog timed out after 120s.",
+                                        "error": "Post-approval browser_test_url watchdog timed out after 160s.",
                                     }
                                 bt_elapsed_ms = int((time.monotonic() - bt_t0) * 1000)
                                 if browser_heal_cycles > 0:
@@ -17796,7 +22585,12 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                     )
                                     and not bt_data.get("blankPage")
                                 )
-                                if is_browser_test_turn and _should_unlock_browser_code_repair(bt_data) and browser_heal_cycles < 3:
+                                yii2_404_hint = _build_yii2_404_retry_hint(project_root, target_url, bt_data)
+                                if yii2_404_hint and not yii2_404_retried:
+                                    yii2_404_retried = True
+                                    has_called_browser_test_url = False
+                                    bt_data["selfHealHint"] = yii2_404_hint
+                                elif is_browser_test_turn and _should_unlock_browser_code_repair(bt_data) and browser_heal_cycles < 3:
                                     browser_heal_cycles += 1
                                     browser_code_repair_unlocked = True
                                     has_called_browser_test_url = False
@@ -17869,7 +22663,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                         request_id,
                                         session_id,
                                         "CANCELLED",
-                                        tool_result=result,
+                                        result=result,
                                     )
                                     await _send(send_json, {
                                         "type": "done",
@@ -17987,14 +22781,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                         browser_preview_restarts += 1
                                     last_preview_args = {"command": srv_cmd, "port": int(live_port or srv_port)}
                                     started_preview_commands[preview_key] = {"url": live_url, "port": live_port}
-                                    # Keep first_user + a compact preview-ready marker instead of wiping context.
-                                    first_user = next((m for m in conversation if isinstance(m, dict) and m.get("role") == "user"), None)
+                                    # Append compact preview-ready marker while preserving existing conversation context.
                                     if not browser_code_repair_unlocked:
                                         preview_note = {
                                             "role": "system",
                                             "content": f"Local preview server is now running at {live_url} (port {live_port}). Call browser_test_url(url={json.dumps(live_url)}, goal=\"Test the live app UI\") next.",
                                         }
-                                        conversation[:] = [m for m in (first_user, preview_note) if m is not None]
+                                        conversation.append(preview_note)
                                     has_called_browser_test_url = False
                                     result = {
                                         "ok": True,
@@ -18013,6 +22806,12 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                         "data": srv_data,
                                         **({"error": str(srv_data.get("error"))} if srv_data.get("error") else {}),
                                     }
+                    elif name in ("search_code", "repo_browser.search_code") and is_browser_test_turn:
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = await _execute_backend_search_code(project_root, arguments, additional_roots=additional_roots)
+                    elif name == "execute_sql":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = await _execute_backend_sql_tool(project_root, session_id, arguments)
                     elif name == "verify_in_browser":
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         try:
@@ -18046,6 +22845,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             arguments=arguments,
                             subagent_read_files=subagent_read_files,
                             cancel_event=cancel_event,
+                            additional_roots=additional_roots,
+                            read_cache_out=tool_result_cache,
                         )
                     elif name == "parallel_swarm":
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
@@ -18065,15 +22866,152 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             arguments=arguments,
                             subagent_read_files=subagent_read_files,
                             cancel_event=cancel_event,
+                            additional_roots=additional_roots,
+                            read_cache_out=tool_result_cache,
                         )
+                        _ps_staged = ((result.get("data") or {}).get("stagedDiffs") or []) if isinstance(result, dict) else []
+                        if _ps_staged:
+                            conversation.append({
+                                "role": "system",
+                                "content": (
+                                    f"parallel_swarm harvested {len(_ps_staged)} stagedDiff(s) from isolated git worktree(s); "
+                                    "the main workspace has NOT been modified yet. Present the proposed changes for user "
+                                    "1–4 approval through the standard proposal/approval flow — never auto-commit or silently write to disk."
+                                ),
+                            })
+                        elif (
+                            isinstance(result, dict)
+                            and result.get("ok") is True
+                            and int((result.get("data") or {}).get("failedCount") or 0) == 0
+                            and not proposal_required
+                        ):
+                            conversation.append({
+                                "role": "system",
+                                "content": (
+                                    "All parallel_swarm workers completed and their verified file:line findings are already in the tool result above. "
+                                    "Synthesize your final answer directly from those findings in ONE pass — do NOT re-read or re-list files "
+                                    "that workers already inspected unless a specific unread slice is missing."
+                                ),
+                            })
                         max_coding_rounds = max(max_coding_rounds, LONG_HORIZON_TOOL_ROUNDS)
+                    elif name == "run_workflow":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = await _execute_run_workflow(
+                            state=state,
+                            send_json=send_json,
+                            semantic_task=semantic_task,
+                            registry=registry,
+                            config_path=config_path,
+                            selected_provider_id=selected_provider_id,
+                            request_id=request_id,
+                            turn_id=str(payload.get("turnId") or request_id),
+                            session_id=session_id,
+                            project_root=project_root,
+                            scope=scope,
+                            parent_tool_call_id=tool_call_id,
+                            arguments=arguments,
+                            subagent_read_files=subagent_read_files,
+                            cancel_event=cancel_event,
+                            additional_roots=additional_roots,
+                            read_cache_out=tool_result_cache,
+                        )
+                        _wf_staged = ((result.get("data") or {}).get("stagedDiffs") or []) if isinstance(result, dict) else []
+                        if _wf_staged:
+                            conversation.append({
+                                "role": "system",
+                                "content": (
+                                    f"run_workflow harvested {len(_wf_staged)} stagedDiff(s). Present the proposed changes "
+                                    "for user 1–4 approval through the standard proposal/approval flow."
+                                ),
+                            })
+                        max_coding_rounds = max(max_coding_rounds, LONG_HORIZON_TOOL_ROUNDS)
+                    elif name == "find_files":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        _ff_res = await asyncio.to_thread(
+                            _find_files_with_targeted_vendor,
+                            project_root or "",
+                            pattern=str(arguments.get("pattern") or "*"),
+                            path_filter=str(arguments.get("path") or ""),
+                            extensions=arguments.get("extensions") if isinstance(arguments.get("extensions"), list) else None,
+                            max_results=int(arguments.get("maxResults") or 200),
+                            additional_roots=additional_roots,
+                        )
+                        result = {"ok": bool(_ff_res.get("ok")), "data": _ff_res}
                     elif name in ("save_memory", "read_memory"):
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         result = _execute_coding_memory_tool(name, arguments, project_root)
+                    elif name == "discover_extensions":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = discover_local_extensions(
+                            project_root or "",
+                            query=str(arguments.get("query") or ""),
+                            kind=str(arguments.get("kind") or "all"),
+                        )
+                    elif name == "git_status":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = await asyncio.to_thread(_execute_git_inspect_tool, arguments, project_root)
+                    elif name == "git_log":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = await asyncio.to_thread(_execute_git_log_tool, arguments, project_root)
+                    elif name == "git_blame":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = await asyncio.to_thread(_execute_git_blame_tool, arguments, project_root)
+                    elif name in ("git_pull", "git_push"):
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        _remote_act = "pull" if name == "git_pull" else "push"
+                        result = await asyncio.to_thread(_execute_git_remote_sync_tool, _remote_act, arguments, project_root, False)
+                    elif name == "fetch_url":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = await asyncio.to_thread(_execute_fetch_url_tool, arguments)
+                    elif name == "git_stage_commit":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = await asyncio.to_thread(_execute_git_mutate_tool, arguments, project_root, False)
+                    elif name == "rename_symbol":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        def _stage_symbol_rename() -> Dict[str, Any]:
+                            from index import coding_rename_symbol_endpoint
+                            return coding_rename_symbol_endpoint({
+                                "projectRoot": project_root or "",
+                                "filePath": str(arguments.get("filePath") or ""),
+                                "oldName": str(arguments.get("oldName") or ""),
+                                "newName": str(arguments.get("newName") or ""),
+                            })
+                        try:
+                            result = await asyncio.to_thread(_stage_symbol_rename)
+                        except Exception as exc:
+                            result = {"ok": False, "error": str(exc)}
+                    elif name == "ask_question":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        _aq_questions = _validate_ask_question_args(arguments)
+                        await _send(send_json, {
+                            "type": "clarification_cards",
+                            "requestId": request_id,
+                            "sessionId": session_id,
+                            "toolCallId": tool_call_id,
+                            "questions": _aq_questions,
+                        })
+                        state["pending_clarification_cards"] = {
+                            "requestId": request_id,
+                            "toolCallId": tool_call_id,
+                            "questions": _aq_questions,
+                        }
+                        result = {
+                            "ok": True,
+                            "tool": "ask_question",
+                            "data": {
+                                "awaitingUserResponse": True,
+                                "questionCount": len(_aq_questions),
+                                "questions": _aq_questions,
+                            },
+                        }
+                        await _publish_activity_event(send_json, action, request_id, session_id, "PASSED", result=result)
+                        _aq_lines = [q["question"] for q in _aq_questions]
+                        final_text = "Clarification needed:\n" + "\n".join(f"- {ql}" for ql in _aq_lines)
+                        break
                     elif name == "command_status":
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         result = await BACKGROUND_COMMAND_MANAGER.get_status(
-                            str(arguments.get("sessionId") or ""),
+                            str(arguments.get("sessionId") or arguments.get("commandId") or ""),
                             project_root,
                             tail_lines=int(arguments.get("tailLines") or 100),
                             wait_ms=int(arguments.get("waitMs") or 0),
@@ -18081,7 +23019,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     elif name == "send_command_input":
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         result = BACKGROUND_COMMAND_MANAGER.send_input(
-                            str(arguments.get("sessionId") or ""),
+                            str(arguments.get("sessionId") or arguments.get("commandId") or ""),
                             project_root,
                             str(arguments.get("inputText") or ""),
                             append_newline=bool(arguments.get("appendNewline", True)),
@@ -18089,7 +23027,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     elif name == "terminate_command":
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         result = BACKGROUND_COMMAND_MANAGER.terminate(
-                            str(arguments.get("sessionId") or ""),
+                            str(arguments.get("sessionId") or arguments.get("commandId") or ""),
                             project_root,
                         )
                     elif name == "image_gen":
@@ -18131,63 +23069,284 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             )
                             result = await _wait_for_tool(state, request_id, tool_call_id, send_json=send_json, tool_name=name)
                             if isinstance(result, dict) and result.get("ok"):
+                                browser_edit_since_preview = True
                                 for _inv_p in ckpt_paths:
                                     if _inv_p:
                                         UNIVERSAL_INDEX.invalidate_file(_inv_p)
+                                        WORKSPACE_DIAGNOSTICS_CACHE.invalidate(project_root, _inv_p)
+                                        if not any(c.get("path") == _inv_p for c in applied_file_changes):
+                                            applied_file_changes.append({"path": _inv_p, "additions": 0, "deletions": 0})
                     elif name in ("edit_file", "write_file"):
                         target_rel = str(arguments.get("relativePath") or arguments.get("path") or "").strip()
-                        if target_rel and project_root:
-                            CODING_TASK_STORE.save_checkpoint(
+                        v_ok, v_info = _validate_file_write_op(name, target_rel, project_root)
+                        if not v_ok:
+                            result = v_info
+                        else:
+                            if target_rel and project_root:
+                                CODING_TASK_STORE.save_checkpoint(
+                                    session_id,
+                                    label=f"Pre-{name}: {target_rel}",
+                                    project_root=project_root,
+                                    paths=[target_rel],
+                                )
+                            await _dispatch_coding_tool(
+                                send_json,
+                                action,
+                                request_id,
+                                str(payload.get("turnId") or request_id),
                                 session_id,
-                                label=f"Pre-{name}: {target_rel}",
-                                project_root=project_root,
-                                paths=[target_rel],
+                                tool_call_id,
+                                name,
+                                arguments,
                             )
-                        await _dispatch_coding_tool(
-                            send_json,
-                            action,
-                            request_id,
-                            str(payload.get("turnId") or request_id),
-                            session_id,
-                            tool_call_id,
-                            name,
-                            arguments,
-                        )
-                        result = await _wait_for_tool(state, request_id, tool_call_id, send_json=send_json, tool_name=name)
-                        if target_rel and isinstance(result, dict) and result.get("ok"):
-                            UNIVERSAL_INDEX.invalidate_file(target_rel)
+                            result = await _wait_for_tool(state, request_id, tool_call_id, send_json=send_json, tool_name=name)
+                            if target_rel and isinstance(result, dict) and result.get("ok"):
+                                UNIVERSAL_INDEX.invalidate_file(target_rel)
+                                WORKSPACE_DIAGNOSTICS_CACHE.invalidate(project_root, target_rel)
                     else:
                         _cmd_started_at = time.monotonic()
                         if name == "execute_workspace_commands":
                             _term_cmds = [str(c).strip() for c in (arguments.get("commands") or []) if str(c).strip()]
                             if not _term_cmds and isinstance(arguments.get("command"), str) and arguments["command"].strip():
                                 _term_cmds = [arguments["command"].strip()]
-                            try:
-                                await _send(send_json, {
-                                    "type": "agent_terminal_event",
-                                    "phase": "start",
-                                    "requestId": request_id,
-                                    "sessionId": session_id,
-                                    "runId": tool_call_id,
-                                    "projectRoot": project_root or "",
-                                    "commands": _term_cmds,
-                                    "cwd": str(arguments.get("cwd") or project_root or ""),
-                                    "isolation": "APPCONTAINER_JOB_CONTAINED",
-                                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            _is_pure_shell_search = bool(_term_cmds) and all(
+                                re.match(r"^\s*(?:grep|rg|ripgrep|findstr|Select-String|Get-ChildItem)\b", seg.strip(), re.I)
+                                and not re.search(r"(?:>>?|\b(?:rm|del|remove-item|set-content|out-file|sed\s+-i)\b)", seg, re.I)
+                                for cmd_item in _term_cmds
+                                for seg in re.split(r"\s*(?:&&|;|\|\|)\s*", cmd_item)
+                                if seg.strip()
+                            )
+                            if _is_pure_shell_search:
+                                result = {
+                                    "ok": False,
+                                    "code": "USE_SEARCH_TOOL",
+                                    "error": _build_shell_search_redirect_message(_term_cmds),
+                                }
+                                action["status"] = "SKIPPED"
+                                active_activities.pop(active_activity_key, None)
+                                await _publish_activity_event(
+                                    send_json,
+                                    action,
+                                    request_id,
+                                    session_id,
+                                    "SKIPPED",
+                                    result=result,
+                                    error={"code": "USE_SEARCH_TOOL", "message": result["error"]},
+                                )
+                                conversation.append({
+                                    "role": "tool",
+                                    "tool_call_id": tool_call_id,
+                                    "name": name,
+                                    "content": json.dumps(result, ensure_ascii=False),
                                 })
-                            except Exception:
-                                pass
-                        await _dispatch_coding_tool(
-                            send_json,
-                            action,
-                            request_id,
-                            str(payload.get("turnId") or request_id),
-                            session_id,
-                            tool_call_id,
-                            name,
-                            arguments,
+                                continue
+                            if (
+                                _is_migration_cli_command(_term_cmds)
+                                and not _is_readonly_migration_precheck_command(_term_cmds)
+                                and not _has_inspected_db_config(semantic_task, subagent_read_files)
+                                and not any(
+                                    isinstance(h, dict)
+                                    and isinstance(h.get("result"), dict)
+                                    and h["result"].get("code") == "INSPECT_DB_CONFIG_FIRST"
+                                    for h in (semantic_task.get("toolHistory") or [])
+                                )
+                            ):
+                                result = {
+                                    "ok": False,
+                                    "code": "INSPECT_DB_CONFIG_FIRST",
+                                    "error": (
+                                        "Inspect the project's DB/console config file(s) (e.g., config/console.php, config/db*.php, .env, "
+                                        "alembic.ini, prisma/schema.prisma, settings.py) with read_file/search_code BEFORE running migration commands, "
+                                        "so you use the exact --db/--database flag and detect any external config includes."
+                                    ),
+                                }
+                                _update_task_from_tool_result(
+                                    semantic_task,
+                                    action,
+                                    result,
+                                    json.dumps(result, ensure_ascii=False),
+                                    session_id,
+                                )
+                                action["status"] = "SKIPPED"
+                                active_activities.pop(active_activity_key, None)
+                                await _publish_activity_event(
+                                    send_json,
+                                    action,
+                                    request_id,
+                                    session_id,
+                                    "SKIPPED",
+                                    result=result,
+                                    error={"code": "INSPECT_DB_CONFIG_FIRST", "message": result["error"]},
+                                )
+                                conversation.append({
+                                    "role": "tool",
+                                    "tool_call_id": tool_call_id,
+                                    "name": name,
+                                    "content": json.dumps(result, ensure_ascii=False),
+                                })
+                                continue
+                            if name != "execute_workspace_commands":
+                                try:
+                                    await _send(send_json, {
+                                        "type": "agent_terminal_event",
+                                        "phase": "start",
+                                        "requestId": request_id,
+                                        "sessionId": session_id,
+                                        "runId": tool_call_id,
+                                        "projectRoot": project_root or "",
+                                        "commands": _term_cmds,
+                                        "cwd": str(arguments.get("cwd") or project_root or ""),
+                                        "isolation": "APPCONTAINER_JOB_CONTAINED",
+                                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                    })
+                                except Exception:
+                                    pass
+                        _seq_rf_rel = str(arguments.get("relativePath") or arguments.get("path") or "")
+                        _seq_miss = _short_circuit_missing_read_file(_seq_rf_rel, missing_read_paths) if name == "read_file" else None
+                        _cached_diag = (
+                            WORKSPACE_DIAGNOSTICS_CACHE.get_cached(project_root, _seq_rf_rel)
+                            if (name == "fast_diagnostics" and not arguments.get("content"))
+                            else None
                         )
-                        result = await _wait_for_tool(state, request_id, tool_call_id, send_json=send_json, tool_name=name)
+                        if _seq_miss is not None:
+                            result = _seq_miss
+                        elif _cached_diag is not None:
+                            result = {
+                                "ok": True,
+                                "tool": "fast_diagnostics",
+                                "data": {
+                                    "filePath": _cached_diag["filePath"],
+                                    "cached": True,
+                                    "diagnostics": _cached_diag["diagnostics"],
+                                    "structuredDiagnostics": _cached_diag["diagnostics"],
+                                    "diagnosticsStatus": WORKSPACE_DIAGNOSTICS_CACHE.get_status(project_root),
+                                },
+                            }
+                        else:
+                            if (
+                                name == "execute_workspace_commands"
+                                and "_term_cmds" in locals()
+                                and _term_cmds
+                                and " && ".join(_term_cmds).strip() in executed_commands_in_turn
+                            ):
+                                result = executed_commands_in_turn[" && ".join(_term_cmds).strip()]
+                            else:
+                                if name == "execute_workspace_commands" and project_root:
+                                    await asyncio.to_thread(ensure_workspace_ancestor_traverse_acl, project_root)
+                                await _dispatch_coding_tool(
+                                    send_json,
+                                    action,
+                                    request_id,
+                                    str(payload.get("turnId") or request_id),
+                                    session_id,
+                                    tool_call_id,
+                                    name,
+                                    arguments,
+                                )
+                                try:
+                                    _tool_t0 = time.monotonic()
+                                    result = await _wait_for_tool(
+                                        state,
+                                        request_id,
+                                        tool_call_id,
+                                        send_json=send_json,
+                                        tool_name=name,
+                                        timeout_override=6.0 if name == "search_code" else None,
+                                    )
+                                    _tool_approval_ms = int(state.pop("last_approval_wait_ms", 0) or 0)
+                                    stage_timings["approvalWaitMs"] += _tool_approval_ms
+                                    if name == "execute_workspace_commands":
+                                        stage_timings["execMs"] += max(0, int((time.monotonic() - _tool_t0) * 1000) - _tool_approval_ms)
+                                except TimeoutError:
+                                    if name == "search_code" and project_root and os.path.isdir(project_root):
+                                        _sc_res = await asyncio.to_thread(
+                                            _fast_search_project_code,
+                                            project_root,
+                                            str(arguments.get("query") or ""),
+                                            path_filter=str(arguments.get("path") or arguments.get("relativePath") or ""),
+                                            is_regex=bool(arguments.get("isRegex") or arguments.get("is_regex")),
+                                            case_sensitive=bool(arguments.get("caseSensitive") or arguments.get("case_sensitive") or arguments.get("matchCase")),
+                                            includes=arguments.get("includes") if isinstance(arguments.get("includes"), list) else None,
+                                            additional_roots=additional_roots,
+                                        )
+                                        result = {
+                                            "ok": bool(_sc_res.get("ok")),
+                                            "data": _sc_res,
+                                            **({"error": str(_sc_res.get("error"))} if _sc_res.get("error") else {}),
+                                        }
+                                    else:
+                                        raise
+                        if name == "read_file":
+                            _record_missing_read_path(_seq_rf_rel, result, missing_read_paths)
+                        if name == "read_file" and isinstance(result, dict) and result.get("ok") and isinstance(result.get("data"), dict):
+                            _rf_data = result["data"]
+                            if _rf_data.get("truncatedForOnDemand") and "outline" not in _rf_data and project_root and os.path.isdir(project_root):
+                                _rf_rel = str(_rf_data.get("path") or arguments.get("relativePath") or arguments.get("path") or "")
+                                _ok_rf, _info_rf = _resolve_readonly_subagent_path(_rf_rel, project_root, additional_roots=additional_roots)
+                                if _ok_rf and _info_rf["resolved"].is_file():
+                                    try:
+                                        _rf_text = _info_rf["resolved"].read_text(encoding="utf-8", errors="replace")
+                                        _rf_outlines, _ = UNIVERSAL_INDEX.extract_outline_and_calls(
+                                            _info_rf["rel"], _rf_text, _info_rf["resolved"].suffix.lower()
+                                        )
+                                        _rf_data["outline"] = _compact_outline_list(_rf_outlines)
+                                    except Exception:
+                                        pass
+                        if name == "search_code" and isinstance(result, dict) and project_root and os.path.isdir(project_root):
+                            _r_data = result.get("data") if isinstance(result.get("data"), dict) else {}
+                            _dir_hint = _directory_query_hint_if_applicable(
+                                str(arguments.get("query") or ""),
+                                str(arguments.get("path") or arguments.get("relativePath") or ""),
+                                project_root,
+                                _r_data,
+                            )
+                            if _dir_hint:
+                                _r_data = dict(_r_data)
+                                _r_data["hint"] = _dir_hint
+                                result = {**result, "data": _r_data}
+                            if not _r_data.get("dirMatches") and len(_r_data.get("fileMatches") or []) < 5:
+                                _aug_res = await asyncio.to_thread(
+                                    _fast_search_project_code,
+                                    project_root,
+                                    str(arguments.get("query") or ""),
+                                    path_filter=str(arguments.get("path") or arguments.get("relativePath") or ""),
+                                    is_regex=bool(arguments.get("isRegex") or arguments.get("is_regex")),
+                                    case_sensitive=bool(arguments.get("caseSensitive") or arguments.get("case_sensitive") or arguments.get("matchCase")),
+                                    includes=arguments.get("includes") if isinstance(arguments.get("includes"), list) else None,
+                                    additional_roots=additional_roots,
+                                )
+                                if _aug_res.get("ok") and (_aug_res.get("dirMatches") or _aug_res.get("fileMatches")):
+                                    _merged = dict(_r_data)
+                                    _merged["dirMatches"] = _aug_res.get("dirMatches") or []
+                                    _merged["fileMatches"] = list(dict.fromkeys(list(_r_data.get("fileMatches") or []) + list(_aug_res.get("fileMatches") or [])))
+                                    if not _merged.get("matches"):
+                                        _merged["matches"] = _aug_res.get("matches") or []
+                                    result = {"ok": True, "data": _merged}
+                        if name in ("list_directory", "search_code") and isinstance(result, dict):
+                            result = _attach_shallow_discovery_fallback_hint(name, arguments, result, raw_request)
+                except asyncio.CancelledError:
+                    if name == "execute_workspace_commands":
+                        try:
+                            BACKGROUND_COMMAND_MANAGER.terminate(tool_call_id, project_root)
+                        except Exception:
+                            pass
+                        try:
+                            await _send(send_json, {
+                                "type": "agent_terminal_event",
+                                "phase": "exit",
+                                "requestId": request_id,
+                                "sessionId": session_id,
+                                "runId": tool_call_id,
+                                "projectRoot": project_root or "",
+                                "exitCode": -1,
+                                "status": "CANCELLED",
+                                "durationMs": int((time.monotonic() - _cmd_started_at) * 1000) if "_cmd_started_at" in locals() else 0,
+                                "detectedUrls": [],
+                            })
+                        except Exception:
+                            pass
+                    active_activities.pop(active_activity_key, None)
+                    raise
                 except Exception as tool_error:
                     if name == "execute_workspace_commands":
                         try:
@@ -18208,6 +23367,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     active_activities.pop(active_activity_key, None)
                     consecutive_tool_failures += 1
                     failed_result = {"ok": False, "error": SecretProtector.redact_text(str(tool_error))[:500]}
+                    if name in ("list_directory", "search_code"):
+                        failed_result = _attach_shallow_discovery_fallback_hint(name, arguments, failed_result, raw_request)
                     _update_task_from_tool_result(
                         semantic_task,
                         action,
@@ -18217,6 +23378,27 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     )
                     action["signature"] = action_signature
                     action["failureKnowledgeRevision"] = semantic_task.get("knowledgeRevision", 0)
+                    if isinstance(tool_error, TimeoutError):
+                        await _publish_activity_event(
+                            send_json,
+                            action,
+                            request_id,
+                            session_id,
+                            "UNVERIFIED",
+                            error=tool_error,
+                        )
+                        result = {
+                            "ok": False,
+                            "timedOut": True,
+                            "error": f"Tool '{name}' timed out waiting for completion (not a provider error). Try narrowing the search path or using read_file/search_code directly.",
+                        }
+                        conversation.append({
+                            "role": "tool",
+                            "tool_call_id": tool_call_id,
+                            "name": name,
+                            "content": json.dumps(result, ensure_ascii=False),
+                        })
+                        continue
                     await _publish_activity_event(
                         send_json,
                         action,
@@ -18225,17 +23407,23 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         "UNVERIFIED",
                         error=tool_error,
                     )
-                    await _publish_activity_event(
-                        send_json,
-                        action,
-                        request_id,
-                        session_id,
-                        "SKIPPED",
-                        result={"ok": True, "data": {"evidenceIds": action["resultEvidenceIds"]}},
-                    )
                     _persist_agent_task_state(session, semantic_task, session_id, "ACTION_EXECUTED")
                     raise
                 active_activities.pop(active_activity_key, None)
+                if name == "list_directory" and isinstance(result, dict) and result.get("ok") and isinstance(result.get("data"), dict):
+                    _ld_dir = str(arguments.get("relativePath") or arguments.get("path") or ".").strip() or "."
+                    if not result["data"].get("directory") and not result["data"].get("path"):
+                        result = {**result, "data": {**result["data"], "directory": _ld_dir}}
+                if name == "list_directory" and isinstance(result, dict) and not result.get("ok"):
+                    _ld_rel = str(arguments.get("relativePath") or arguments.get("path") or "").strip()
+                    _ld_leaf = Path(_ld_rel).name if _ld_rel else ""
+                    if _ld_leaf:
+                        _ld_err = str(result.get("error") or "Directory not found.")
+                        if "search_code" not in _ld_err:
+                            result["error"] = (
+                                f"{_ld_err} Use search_code(query={json.dumps(_ld_leaf)}) to locate matching "
+                                "directories or files anywhere in the repository (including vendor/ or nested modules)."
+                            )
                 if isinstance(result, dict) and result.get("ok"):
                     consecutive_tool_failures = 0
                 else:
@@ -18301,7 +23489,137 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             raw_data["outputPreview"] = SecretProtector.redact_text(output_preview)[:800]
                         if dedup_urls and not raw_data.get("detectedUrls"):
                             raw_data["detectedUrls"] = dedup_urls[:8]
-                        result = {**result, "data": raw_data}
+                        result = _attach_sandbox_external_path_diagnostic({**result, "data": raw_data}, project_root)
+                        raw_data = dict(result.get("data")) if isinstance(result.get("data"), dict) else raw_data
+                        _bg_sid = str(raw_data.get("sessionId") or raw_data.get("backgroundSessionId") or "").strip()
+                        _is_live_bg = bool(raw_data.get("background") is True or raw_data.get("status") == "running")
+                        if _bg_sid and _is_live_bg and project_root and not BACKGROUND_COMMAND_MANAGER.has_session(_bg_sid):
+                            try:
+                                _bg_pid = raw_data.get("pid") if isinstance(raw_data.get("pid"), int) and not isinstance(raw_data.get("pid"), bool) else None
+                                _bg_job_id = str(raw_data.get("jobId") or raw_data.get("supervisorJobId") or "").strip() or None
+                                _bg_url = str((raw_data.get("detectedUrls") or [None])[0] or "").strip() or None
+                                _bg_port = raw_data.get("port") if isinstance(raw_data.get("port"), int) and not isinstance(raw_data.get("port"), bool) else None
+                                if _bg_port is None and _bg_url:
+                                    _m_port = re.search(r":(\d{2,5})\b", _bg_url)
+                                    if _m_port:
+                                        _bg_port = int(_m_port.group(1))
+
+                                def _bg_status_reader(
+                                    _root: str = project_root,
+                                    _pid: Optional[int] = _bg_pid,
+                                    _job_id: Optional[str] = _bg_job_id,
+                                    _port: Optional[int] = _bg_port,
+                                    _url: Optional[str] = _bg_url,
+                                ) -> Dict[str, Any]:
+                                    from browser_verifier import list_local_preview_servers
+                                    for srv in list_local_preview_servers(_root):
+                                        if (_pid and srv.get("pid") == _pid) or (_port and srv.get("port") == _port):
+                                            alive = srv.get("status") == "running"
+                                            return {
+                                                "running": alive,
+                                                "status": "running" if alive else "exited",
+                                                "pid": srv.get("pid") or _pid,
+                                                "jobId": _job_id,
+                                                "port": srv.get("port") or _port,
+                                                "url": srv.get("url") or _url,
+                                                "exitCode": None if alive else 0,
+                                            }
+                                    if _pid and _pid > 0:
+                                        alive = False
+                                        if os.name == "nt":
+                                            try:
+                                                _tk = subprocess.run(
+                                                    ["tasklist", "/FI", f"PID eq {_pid}", "/NH"],
+                                                    capture_output=True, text=True, timeout=2,
+                                                )
+                                                alive = str(_pid) in (_tk.stdout or "")
+                                            except Exception:
+                                                alive = False
+                                        else:
+                                            try:
+                                                os.kill(_pid, 0)
+                                                alive = True
+                                            except OSError:
+                                                alive = False
+                                        return {
+                                            "running": alive,
+                                            "status": "running" if alive else "exited",
+                                            "pid": _pid,
+                                            "jobId": _job_id,
+                                            "port": _port,
+                                            "url": _url,
+                                            "exitCode": None if alive else 0,
+                                        }
+                                    if _port and _port > 0:
+                                        alive = _probe_loopback_url(_port, timeout=0.15)
+                                        return {
+                                            "running": alive,
+                                            "status": "running" if alive else "exited",
+                                            "port": _port,
+                                            "url": _url or f"http://127.0.0.1:{_port}",
+                                            "jobId": _job_id,
+                                            "exitCode": None if alive else 0,
+                                        }
+                                    return {"running": True, "status": "running", "jobId": _job_id}
+
+                                def _bg_terminator(
+                                    _root: str = project_root,
+                                    _sid: str = _bg_sid,
+                                    _pid: Optional[int] = _bg_pid,
+                                ) -> Dict[str, Any]:
+                                    from browser_verifier import stop_local_preview_servers
+                                    stop_local_preview_servers(_root)
+                                    if _pid and _pid > 0:
+                                        try:
+                                            if os.name == "nt":
+                                                subprocess.run(
+                                                    ["taskkill", "/F", "/T", "/PID", str(_pid)],
+                                                    capture_output=True, timeout=5,
+                                                )
+                                            else:
+                                                os.kill(_pid, 15)
+                                        except Exception:
+                                            pass
+                                    return {"ok": True, "terminated": True, "commandId": _sid, "exitCode": 0}
+
+                                _bg_sup = raw_data.get("supervisor") if isinstance(raw_data.get("supervisor"), dict) else {}
+                                _bg_worker_id = str(_bg_sup.get("workerId") or raw_data.get("workerId") or "").strip() or None
+                                _bg_worker_session = str(raw_data.get("workerSessionId") or arguments.get("sessionId") or session_id or "browser-session").strip()
+
+                                def _bg_stdin_writer(
+                                    text: str,
+                                    _root: str = project_root,
+                                    _wid: Optional[str] = _bg_worker_id,
+                                    _wsid: str = _bg_worker_session,
+                                ) -> Dict[str, Any]:
+                                    if not _wid:
+                                        raise RuntimeError("No supervisor workerId attached to background session.")
+                                    from index import write_isolated_worker_stdin
+                                    return write_isolated_worker_stdin(
+                                        worker_id=_wid,
+                                        session_id=_wsid,
+                                        workspace_root=_root,
+                                        input_text=text,
+                                        append_newline=False,
+                                    )
+
+                                BACKGROUND_COMMAND_MANAGER.register_session(
+                                    session_id=_bg_sid,
+                                    project_root=project_root,
+                                    command=" ".join(_term_cmds) if "_term_cmds" in locals() and _term_cmds else str(arguments.get("command") or ""),
+                                    approved=True,
+                                    status_reader=_bg_status_reader,
+                                    terminator=_bg_terminator,
+                                    stdin_writer=_bg_stdin_writer if _bg_worker_id else None,
+                                    pid=_bg_pid,
+                                    job_id=_bg_job_id,
+                                    port=_bg_port,
+                                    url=_bg_url,
+                                )
+                                if output_preview:
+                                    BACKGROUND_COMMAND_MANAGER.append_output(_bg_sid, output_preview)
+                            except Exception:
+                                pass
                         try:
                             _out_stdout = "\n".join(
                                 str(s.get("stdout") or "")
@@ -18339,6 +23657,12 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             _term_exit = raw_data.get("exitCode")
                             if not isinstance(_term_exit, int) or isinstance(_term_exit, bool):
                                 _term_exit = 0 if _term_status == "PASSED" else 1
+                            _parsed_tests = parse_test_runner_output(
+                                (_out_stdout + "\n" + _out_stderr).strip(),
+                                " ".join(_term_cmds) if "_term_cmds" in locals() else "",
+                            )
+                            if isinstance(_parsed_tests, dict):
+                                raw_data["parsedTests"] = _parsed_tests
                             await _send(send_json, {
                                 "type": "agent_terminal_event",
                                 "phase": "exit",
@@ -18350,6 +23674,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                 "status": _term_status,
                                 "durationMs": int((time.monotonic() - _cmd_started_at) * 1000) if "_cmd_started_at" in locals() else 0,
                                 "detectedUrls": dedup_urls[:8],
+                                **({"parsedTests": _parsed_tests} if isinstance(_parsed_tests, dict) else {}),
+                                **({"blockedExternalPaths": raw_data["blockedExternalPaths"]} if isinstance(raw_data.get("blockedExternalPaths"), list) and raw_data["blockedExternalPaths"] else {}),
                             })
                         except Exception:
                             pass
@@ -18407,12 +23733,47 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     result=activity_result,
                 )
                 if (
+                    name == "fast_diagnostics"
+                    and isinstance(result, dict)
+                    and result.get("ok") is True
+                    and isinstance(result.get("data"), dict)
+                ):
+                    diag_data = result["data"]
+                    diag_path = _strip_leading_dot_slash(str(diag_data.get("filePath") or target_summary).replace("\\", "/"))
+                    structured_diags = StructuredDiagnosticsParser.normalize_from_payload(diag_data, default_file=diag_path)
+                    diag_data["structuredDiagnostics"] = structured_diags
+                    if diag_path:
+                        pre_edit_diagnostics_by_file[diag_path] = structured_diags
+                        WORKSPACE_DIAGNOSTICS_CACHE.update(project_root, diag_path, structured_diags)
+                    diag_data["diagnosticsStatus"] = WORKSPACE_DIAGNOSTICS_CACHE.get_status(project_root)
+                if (
                     name in ("edit_file", "write_file")
                     and isinstance(result, dict)
                     and result.get("ok") is True
                     and isinstance(result.get("data"), dict)
                 ):
                     edit_data = result["data"]
+                    edit_norm_path = _strip_leading_dot_slash(str(edit_data.get("filePath") or target_summary).replace("\\", "/"))
+                    pre_diags = pre_edit_diagnostics_by_file.get(edit_norm_path, [])
+                    post_diags = StructuredDiagnosticsParser.normalize_from_payload(edit_data, default_file=edit_norm_path)
+                    diag_delta = StructuredDiagnosticsParser.compute_delta(pre_diags, post_diags)
+                    edit_data["structuredDiagnostics"] = post_diags
+                    edit_data["diagnosticDelta"] = diag_delta
+                    if edit_norm_path:
+                        pre_edit_diagnostics_by_file[edit_norm_path] = post_diags
+                    introduced_errors = [d for d in diag_delta.get("introduced") or [] if d.get("severity") == "error"]
+                    if introduced_errors:
+                        preview_errs = "; ".join(
+                            f"{d.get('file')}:{d.get('line')}:{d.get('column')} [{d.get('code')}] {d.get('message')}"
+                            for d in introduced_errors[:5]
+                        )
+                        conversation.append({
+                            "role": "system",
+                            "content": (
+                                f"Post-edit diagnostic delta for '{edit_norm_path}': {len(introduced_errors)} newly introduced error(s) "
+                                f"(before={diag_delta['beforeCount']}, after={diag_delta['afterCount']}): {preview_errs}"
+                            ),
+                        })
                     if edit_data.get("applied") is True:
                         applied_path = str(edit_data.get("filePath") or target_summary)
                         add_count = int(edit_data.get("additions") or 0)
@@ -18526,6 +23887,10 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 except Exception:
                     pass
 
+                if name in ("execute_sql", "search_code", "grep_search") and isinstance(result, dict) and result.get("ok"):
+                    _q_str = str(arguments.get("query") or arguments.get("pattern") or "")
+                    if name == "execute_sql" or re.search(r"(?:function\s+action|->login\(|user->login|dev[_-]?login|auto[_-]?login)", _q_str, re.I):
+                        has_deep_auth_search = True
                 if name in ("read_file", "repo_browser.read_file", "repo_browser.open_file") and isinstance(result, dict) and result.get("ok"):
                     data_obj = result.get("data")
                     serialized_source = serialized_data.get("content") if isinstance(serialized_data, dict) else None
@@ -18557,10 +23922,21 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         }
                     source_start = source_range.get("startLine", 1)
                     source_end = source_range.get("endLine", source_start)
+                    source_total_lines = source_range.get("totalLines")
                     source_truncated = bool(
                         isinstance(serialized_data, dict)
                         and serialized_data.get("sourceContextTruncated") is True
                     )
+                    if rel_p and re.search(r"(?:controller|auth|login|security|session)", rel_p, re.I):
+                        has_more_lines = (
+                            (isinstance(source_total_lines, int) and source_total_lines > int(source_end or 0))
+                            or source_truncated
+                        )
+                        if int(source_end or 0) <= 400 and has_more_lines:
+                            partial_auth_reads[rel_p] = max(partial_auth_reads.get(rel_p, 0), int(source_end or 0))
+                        elif int(source_end or 0) > 400 or not has_more_lines:
+                            partial_auth_reads.pop(rel_p, None)
+                            has_deep_auth_search = True
                     CODING_TASK_STORE.record_source_evidence(
                         session_id,
                         path=rel_p,
@@ -18585,6 +23961,40 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         and not isinstance(raw_exit_code, bool)
                     )
                     exit_code_val = raw_exit_code if has_execution_result else None
+                    if name == "execute_workspace_commands" and has_execution_result and v_cmd.strip():
+                        _turn_cmd_key = " && ".join(
+                            str(c).strip() for c in (arguments.get("commands") or [v_cmd]) if str(c).strip()
+                        )
+                        if _turn_cmd_key:
+                            executed_commands_in_turn[_turn_cmd_key] = result
+                    if (
+                        name == "execute_workspace_commands"
+                        and has_execution_result
+                        and (loop_mode == "RUN_COMMAND" or _classify_coding_loop_mode(raw_request, "", False) == "RUN_COMMAND")
+                        and not is_browser_test_turn
+                    ):
+                        _fast_reply = _format_run_command_fast_reply(v_cmd, exit_code_val, v_data)
+                        _llm_ms = int(stage_timings.get("llmWaitMs", 0))
+                        _exec_ms = int(stage_timings.get("execMs", 0))
+                        _approval_ms = int(stage_timings.get("approvalWaitMs", 0))
+                        _total_active_ms = max(1, int((time.monotonic() - turn_t0) * 1000) - _approval_ms)
+                        print(
+                            f"RUN_COMMAND_PHASE_LATENCY {json.dumps({'requestId': request_id, 'llm_ms': _llm_ms, 'exec_ms': _exec_ms, 'approval_wait_ms': _approval_ms, 'total_active_ms': _total_active_ms})}",
+                            flush=True,
+                        )
+                        await _send(send_json, {"type": "token", "requestId": request_id, "content": _fast_reply})
+                        await _send(send_json, {
+                            "type": "done",
+                            "requestId": request_id,
+                            "content": _fast_reply,
+                            "status": "COMPLETED",
+                            "readOnly": not bool(applied_file_changes),
+                            "writeRequired": bool(applied_file_changes),
+                            "proposalRequired": False,
+                            "applyRequired": False,
+                            "turnDurationMs": _total_active_ms,
+                        })
+                        return
                     evidence_ids = []
                     if has_execution_result:
                         CODING_TASK_STORE.record_execution_evidence(
@@ -18636,6 +24046,17 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     except Exception:
                         pass
 
+                if name == "execute_workspace_commands" and isinstance(result, dict) and result.get("ok") is False:
+                    err_blob = json.dumps(result, ensure_ascii=False, default=str)
+                    if re.search(r"is not recognized|not found|ENOENT|Access is denied", err_blob, re.I):
+                        executed_cmds = arguments.get("commands") if isinstance(arguments, dict) and isinstance(arguments.get("commands"), list) else [arguments.get("command") or arguments.get("script") or ""]
+                        disc_tc = discover_allowlisted_toolchains()
+                        for _ec in executed_cmds:
+                            _chk = check_requested_toolchain_availability(str(_ec or ""), disc_tc)
+                            if not _chk.get("available"):
+                                result.setdefault("data", {})["toolchainDiagnostics"] = _chk
+                                result["code"] = "TOOLCHAIN_NOT_FOUND"
+                                break
                 if name == "execute_workspace_commands" and isinstance(result, dict) and result.get("ok") is True:
                     executed_cmds = arguments.get("commands") if isinstance(arguments, dict) and isinstance(arguments.get("commands"), list) else [arguments.get("command") or arguments.get("script") or ""]
                     executed_start = any(_is_start_workspace_command(c) for c in executed_cmds)
@@ -18727,7 +24148,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     elif isinstance(data, list):
                         entries = data
                     sess = CODING_TASK_STORE.get_or_create(session_id, project_root=project_root, scope=scope)
-                    dir_scope = str(arguments.get("relativePath") or arguments.get("path") or scope or "").strip(" ./\\")
+                    _raw_dir_scope = _strip_leading_dot_slash(str(arguments.get("relativePath") or arguments.get("path") or scope or "")).rstrip("/\\").strip()
+                    dir_scope = "" if _raw_dir_scope in ("", ".") else _raw_dir_scope
                     for e in entries:
                         if isinstance(e, dict) and e.get("type") == "file":
                             fn = str(e.get("name") or "")
@@ -18799,7 +24221,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             CODING_TASK_STORE.emit_lifecycle_event(session_id, "EVIDENCE_CAPTURED", {"target": extracted_table or "database", "type": "database"})
 
                 executed_tool_this_round = True
-                _prune_superseded_tool_messages(conversation, name, target_summary)
+                _prune_superseded_tool_messages(conversation, name, target_summary, arguments=arguments)
                 conversation.append({
                     "role": "tool",
                     "tool_call_id": tool_call_id,
@@ -18860,7 +24282,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     and not has_executed_workspace_commands
                     and not proposal_required
                     and has_read_evidence
-                    and (force_workspace_command_tool or selected_intent in ("RUN_PROJECT", "ENVIRONMENT_SETUP", "DEPENDENCY_MANAGEMENT", "BUILD_FAILURE", "TEST_FAILURE"))
+                    and (force_workspace_command_tool or loop_mode == "RUN_COMMAND" or selected_intent in ("RUN_PROJECT", "ENVIRONMENT_SETUP", "DEPENDENCY_MANAGEMENT", "BUILD_FAILURE", "TEST_FAILURE"))
                 ):
                     force_workspace_command_tool = True
                     consecutive_no_progress = 0
@@ -18868,9 +24290,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         "role": "system",
                         "content": (
                             "Project files have already been inspected and verified. "
-                            "Stop repeating read_file or inspection tools. Immediately call "
-                            "execute_workspace_commands now with the exact commands needed "
-                            "(e.g. ['npm install'], ['npm start']) to run or set up the project."
+                            "Stop repeating general directory searches. If a DB/console config file has not been read yet for a migration/DB command, read it first; "
+                            "otherwise immediately call execute_workspace_commands with the exact project-specific command(s) and flags (e.g. --db=..., --migrationPath=...)."
                         ),
                     })
                     continue
@@ -18904,7 +24325,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         "role": "system",
                         "content": (
                             "You have already inspected the project. Now invoke execute_workspace_commands "
-                            "with the required commands (e.g. ['npm install', 'npm start']). "
+                            "with the exact project-specific command(s) required for the user's request "
+                            "(using any inspected config flags such as --db=... or --migrationPath=...). "
                             "Do not repeat read_file or other inspection tools."
                         ),
                     })
@@ -18939,8 +24361,20 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             final_message = None
 
         proposal_evidence_incomplete = False
-        if (
+        _sandbox_blocker_msg = _format_sandbox_blocker_final_message(semantic_task)
+        if _sandbox_blocker_msg:
+            semantic_task["status"] = "BLOCKED"
+            final_message = {"role": "assistant", "content": _sandbox_blocker_msg}
+            _persist_agent_task_state(session, semantic_task, session_id, "BLOCKED_BY_SANDBOX")
+        elif (
             proposal_required
+            and not (
+                loop_mode == "RUN_COMMAND"
+                and any(
+                    isinstance(h, dict) and h.get("name") in ("execute_workspace_commands", "run_verification")
+                    for h in (semantic_task.get("toolHistory") or [])
+                )
+            )
             and not _has_relevant_proposal_source_evidence(semantic_task)
             and not _is_clarification_response(final_message.get("content") if final_message else "")
         ):
@@ -19040,31 +24474,49 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         if isinstance(m, dict) and m.get("role") in ("user", "tool") and str(m.get("content") or "").strip()
                     ]
                     first_fin_user = next((m for m in fin_non_sys if m.get("role") == "user"), None)
+                    key_prior_obs = [
+                        m for m in fin_non_sys[:-1]
+                        if m.get("role") == "tool" and m.get("name") in ("read_file", "execute_sql", "search_code")
+                        and '{"superseded":true}' not in str(m.get("content") or "")
+                    ][-3:]
+                    prior_obs_text = "\n".join(
+                        f"[{m.get('name')}]: {str(m.get('content') or '')[:500]}"
+                        for m in key_prior_obs
+                    )
                     last_tool_obs = next((m for m in reversed(fin_non_sys) if m.get("role") == "tool"), None)
                     fin_msgs = [
                         {
                             "role": "system",
                             "content": (
                                 "Summarize the Browser Tester verification results concisely in plain Markdown using only observed tool results: "
-                                "include the live URL tested, actions performed, any status/toast text (e.g. Saved successfully.), and console/HTTP errors. "
+                                "include the live URL tested, actions performed, any status/toast text (e.g. Saved successfully, created, updated, or HTTP status), and console/HTTP errors. "
                                 "Do NOT output <tool_call> or JSON."
                             ),
                         },
                         *([first_fin_user] if first_fin_user else []),
+                        *([{"role": "user", "content": f"Prior inspection evidence:\n{prior_obs_text}"}] if prior_obs_text else []),
                         *([{"role": "user", "content": f"Observed browser verification result:\n{str(last_tool_obs.get('content') or '')[:1400]}"}] if last_tool_obs else []),
                     ]
-                final_message, selected_provider, final_streamed_live = await _complete_coding_model_streaming(
-                    send_json,
-                    registry,
-                    config_path,
-                    fin_msgs,
-                    None,
-                    selected_provider_id,
-                    False,
-                    request_id,
-                    session_id,
-                )
-                selected_provider_id = getattr(selected_provider, "id", None) or selected_provider_id
+                try:
+                    final_message, selected_provider, final_streamed_live = await _complete_coding_model_streaming(
+                        send_json,
+                        registry,
+                        config_path,
+                        fin_msgs,
+                        None,
+                        selected_provider_id,
+                        False,
+                        request_id,
+                        session_id,
+                    )
+                    selected_provider_id = getattr(selected_provider, "id", None) or selected_provider_id
+                except Exception as fin_err:
+                    if is_browser_test_turn and last_browser_test_result is not None:
+                        grounded_fb = _ground_browser_test_summary("", last_browser_test_result, applied_file_changes)
+                        final_message = {"role": "assistant", "content": grounded_fb}
+                        final_streamed_live = False
+                    else:
+                        raise fin_err
             failover_note = pop_coding_failover_note(request_id)
             if failover_note and failover_note not in emitted_failover_notes:
                 emitted_failover_notes.add(failover_note)
@@ -19347,6 +24799,17 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 content = grounded_content
                 final_streamed_live = False
                 round_streamed_live = False
+        elif is_browser_test_turn and last_browser_test_result is None and re.search(
+            r"(?:Browser Verification Results|Status/Toast Text|Login successful|Live URL\s*:)",
+            content or "",
+            re.I,
+        ):
+            srv_note = f" Preview server is running at {expected_preview_url}." if expected_preview_url else ""
+            content = (
+                f"Browser verification did not complete in this turn (no `browser_test_url` result was received).{srv_note}"
+            )
+            final_streamed_live = False
+            round_streamed_live = False
         content = _strip_stray_leading_zero_prefix(content)
         if content and (_is_unified_diff_response(content) or ("--- " in content and "+++ " in content)):
             content = _reconcile_unified_diff_with_disk(content, files_read_payload, project_root)
@@ -19371,7 +24834,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         "delta": piece,
                         "content": piece,
                     })
-                    await asyncio.sleep(0.015)
+                    if len(words_and_spaces) <= 120:
+                        await asyncio.sleep(0.015)
             if phrase_buf:
                 piece = "".join(phrase_buf)
                 await _send(send_json, {
@@ -19704,9 +25168,26 @@ async def close_coding_connection(state: Dict[str, Any]) -> None:
     teamwork_tasks = list(state.get("teamwork_tasks", {}).values())
     all_tasks = list(state["tasks"]) + teamwork_tasks
     for task in all_tasks:
+        cancel_ev = state.get("cancel_events", {}).get(request_id)
+        if cancel_ev is not None:
+            cancel_ev.set()
         task.cancel()
         try:
+            request_browser_subagent_stop(project_root=state.get("project_root"))
+        except Exception:
+            pass
+        try:
             BACKGROUND_COMMAND_MANAGER.cleanup_project(state.get("project_root"))
+        except Exception:
+            pass
+        try:
+            _main_m = sys.modules.get("__main__")
+            _term_fn = getattr(_main_m, "terminate_active_isolated_workers", None) if _main_m is not None else None
+            if _term_fn is None:
+                import index as _idx_m
+                _term_fn = getattr(_idx_m, "terminate_active_isolated_workers", None)
+            if callable(_term_fn):
+                asyncio.create_task(asyncio.to_thread(_term_fn, state.get("project_root"), "user_cancelled"))
         except Exception:
             pass
     if all_tasks:

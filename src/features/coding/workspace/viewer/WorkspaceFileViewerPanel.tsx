@@ -86,6 +86,7 @@ export function WorkspaceFileViewerPanel({
   const [copied, setCopied] = useState<boolean>(false);
   const [wrapLines, setWrapLines] = useState<boolean>(true);
   const [showInlineDiff, setShowInlineDiff] = useState<boolean>(true);
+  const [splitDiffMode, setSplitDiffMode] = useState<boolean>(false);
   const [editableDraft, setEditableDraft] = useState<boolean>(false);
   const [draftContent, setDraftContent] = useState<string>('');
   const [ghostSuggestion, setGhostSuggestion] = useState<GhostSuggestionState | null>(null);
@@ -99,6 +100,7 @@ export function WorkspaceFileViewerPanel({
   const [renamePreviewSummary, setRenamePreviewSummary] = useState<string | null>(null);
   const [activeFileProblems, setActiveFileProblems] = useState<ActiveFileProblemItem[]>([]);
   const [dismissedHunkKeys, setDismissedHunkKeys] = useState<Record<string, boolean>>({});
+  const [expandedHunkKeys, setExpandedHunkKeys] = useState<Record<string, boolean>>({});
   const [breakpointsByFile, setBreakpointsByFile] = useState<Record<string, number[]>>({});
   const [streamingInlineDiff, setStreamingInlineDiff] = useState<string>('');
   const [inlineBusy, setInlineBusy] = useState<boolean>(false);
@@ -136,23 +138,59 @@ export function WorkspaceFileViewerPanel({
       setActiveFileProblems([]);
       return undefined;
     }
-    if (typeof window === 'undefined' || typeof window.electronAPI?.getWorkspaceProblems !== 'function') {
-      return undefined;
-    }
     let cancelled = false;
-    void window.electronAPI.getWorkspaceProblems({ files: [activeTab.path] })
-      .then((res) => {
-        if (!cancelled && res && Array.isArray(res.problems)) {
-          setActiveFileProblems(res.problems.slice(0, 12));
+    const loadProblems = async () => {
+      try {
+        if (typeof window !== 'undefined' && typeof window.electronAPI?.getWorkspaceProblems === 'function') {
+          const res = await window.electronAPI.getWorkspaceProblems({ files: [activeTab.path] });
+          if (!cancelled && res && Array.isArray(res.problems) && res.problems.length > 0) {
+            setActiveFileProblems(res.problems.slice(0, 12));
+            return;
+          }
         }
-      })
-      .catch(() => {
+        const backendRes = await codingFetch(
+          `${runtimeConfig.services.http.baseUrl}/api/coding/diagnostics?projectRoot=${encodeURIComponent(projectRoot)}&filePath=${encodeURIComponent(activeTab.path)}`,
+        );
+        if (backendRes.ok) {
+          const json = (await backendRes.json()) as { problems?: ActiveFileProblemItem[] };
+          if (!cancelled && Array.isArray(json.problems) && json.problems.length > 0) {
+            setActiveFileProblems(json.problems.slice(0, 12));
+            return;
+          }
+        }
+        const liveRes = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/file-diagnostics`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            projectRoot,
+            path: activeTab.path,
+            content: activeTab.content,
+          }),
+        });
+        if (!liveRes.ok) return;
+        const liveJson = (await liveRes.json()) as {
+          diagnostics?: Array<{ line?: number; column?: number; severity?: 'error' | 'warning'; message?: string }>;
+        };
+        if (!cancelled && Array.isArray(liveJson.diagnostics)) {
+          setActiveFileProblems(
+            liveJson.diagnostics.slice(0, 12).map((d) => ({
+              filePath: activeTab.path,
+              line: Number(d.line || 1),
+              column: Number(d.column || 1),
+              severity: d.severity === 'warning' ? 'warning' : 'error',
+              message: String(d.message || 'Diagnostic issue'),
+            })),
+          );
+        }
+      } catch {
         if (!cancelled) setActiveFileProblems([]);
-      });
+      }
+    };
+    void loadProblems();
     return () => {
       cancelled = true;
     };
-  }, [projectRoot, activeTab?.path, activeTab?.loading, activeTab?.error, activeTab?.isBinary]);
+  }, [projectRoot, activeTab?.path, activeTab?.content, activeTab?.loading, activeTab?.error, activeTab?.isBinary]);
 
   useEffect(() => {
     return () => {
@@ -899,62 +937,136 @@ export function WorkspaceFileViewerPanel({
         </div>
       )}
       {showInlineDiff && activeFileHunks.length > 0 && (onAcceptHunk || onSubmitInlineDiffProposal) && (
-        <div className="flex flex-wrap items-center gap-1.5 border-b border-emerald-500/20 bg-emerald-950/20 px-3 py-1.5 text-[11px] shrink-0" data-testid="viewer-inline-hunks">
-          <span className="text-[10px] font-semibold text-emerald-300 mr-1">
-            Inline Hunks:
-          </span>
-          {activeFileHunks.map((hunk, hIdx) => {
-            const hunkKey = `${activeTab.path}:${hunk.header}:${hIdx}`;
-            if (dismissedHunkKeys[hunkKey]) return null;
-            const usePerHunkReview = proposalState === 'awaiting_approval' && onAcceptHunk && onRejectHunk;
-            return (
-              <div
-                key={hunkKey}
-                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900/90 px-1.5 py-0.5 text-[10px]"
-              >
-                <span className="font-mono text-slate-300">{hunk.header}</span>
-                <button
-                  type="button"
-                  disabled={proposalBusy || inlineBusy}
-                  onClick={() => {
-                    if (usePerHunkReview) {
-                      void onAcceptHunk(activeTab.path, hunk.hunkIndex);
-                      return;
-                    }
-                    if (!onSubmitInlineDiffProposal) return;
-                    const rawHunkDiff = [
-                      `--- a/${activeTab.path}`,
-                      `+++ b/${activeTab.path}`,
-                      hunk.header,
-                      ...hunk.lines,
-                    ].join('\n');
-                    void onSubmitInlineDiffProposal(
-                      activeTab.path,
-                      rawHunkDiff,
-                      `Accept inline hunk ${hunk.header} in ${activeTab.path}`,
-                    );
-                  }}
-                  className="rounded bg-emerald-600/80 px-1.5 py-0.2 text-white hover:bg-emerald-500 disabled:opacity-40"
+        <div className="border-b border-emerald-500/20 bg-emerald-950/20 px-3 py-1.5 text-[11px] shrink-0 space-y-1.5" data-testid="viewer-inline-hunks">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[10px] font-semibold text-emerald-300 mr-1">
+              Inline Hunks:
+            </span>
+            <button
+              type="button"
+              data-testid="viewer-split-diff-toggle"
+              onClick={() => setSplitDiffMode((prev) => !prev)}
+              className={`hidden lg:inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-medium cursor-pointer ${
+                splitDiffMode
+                  ? 'border-sky-500/50 bg-sky-500/20 text-sky-200'
+                  : 'border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
+              }`}
+            >
+              {splitDiffMode ? 'Unified Diff' : 'Split Diff'}
+            </button>
+            {activeFileHunks.map((hunk, hIdx) => {
+              const hunkKey = `${activeTab.path}:${hunk.header}:${hIdx}`;
+              if (dismissedHunkKeys[hunkKey]) return null;
+              const isExpanded = Boolean(expandedHunkKeys[hunkKey]);
+              const usePerHunkReview = proposalState === 'awaiting_approval' && onAcceptHunk && onRejectHunk;
+              return (
+                <div
+                  key={hunkKey}
+                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900/90 px-1.5 py-0.5 text-[10px]"
                 >
-                  ✓ Accept Hunk
-                </button>
-                <button
-                  type="button"
-                  disabled={proposalBusy || inlineBusy}
-                  onClick={() => {
-                    if (usePerHunkReview) {
-                      onRejectHunk(activeTab.path, hunk.hunkIndex);
-                    } else {
-                      setDismissedHunkKeys((prev) => ({ ...prev, [hunkKey]: true }));
-                    }
-                  }}
-                  className="rounded border border-rose-500/40 px-1.5 py-0.2 text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
-                >
-                  ✕ Reject Hunk
-                </button>
-              </div>
-            );
-          })}
+                  <button
+                    type="button"
+                    onClick={() => setExpandedHunkKeys((prev) => ({ ...prev, [hunkKey]: !prev[hunkKey] }))}
+                    title={isExpanded ? 'Collapse hunk diff' : 'Expand hunk diff'}
+                    className="inline-flex items-center gap-1 font-mono text-slate-300 hover:text-white cursor-pointer"
+                  >
+                    <span>{isExpanded ? '▾' : '▸'}</span>
+                    <span>{hunk.header}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={proposalBusy || inlineBusy}
+                    onClick={() => {
+                      if (usePerHunkReview) {
+                        void onAcceptHunk(activeTab.path, hunk.hunkIndex);
+                        return;
+                      }
+                      if (!onSubmitInlineDiffProposal) return;
+                      const rawHunkDiff = [
+                        `--- a/${activeTab.path}`,
+                        `+++ b/${activeTab.path}`,
+                        hunk.header,
+                        ...hunk.lines,
+                      ].join('\n');
+                      void onSubmitInlineDiffProposal(
+                        activeTab.path,
+                        rawHunkDiff,
+                        `Accept inline hunk ${hunk.header} in ${activeTab.path}`,
+                      );
+                    }}
+                    className="rounded bg-emerald-600/80 px-1.5 py-0.2 text-white hover:bg-emerald-500 disabled:opacity-40"
+                  >
+                    ✓ Accept Hunk
+                  </button>
+                  <button
+                    type="button"
+                    disabled={proposalBusy || inlineBusy}
+                    onClick={() => {
+                      if (usePerHunkReview) {
+                        onRejectHunk(activeTab.path, hunk.hunkIndex);
+                      } else {
+                        setDismissedHunkKeys((prev) => ({ ...prev, [hunkKey]: true }));
+                      }
+                    }}
+                    className="rounded border border-rose-500/40 px-1.5 py-0.2 text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
+                  >
+                    ✕ Reject Hunk
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          {activeFileHunks.some((hunk, hIdx) => !dismissedHunkKeys[`${activeTab.path}:${hunk.header}:${hIdx}`] && expandedHunkKeys[`${activeTab.path}:${hunk.header}:${hIdx}`]) && (
+            <div className="max-h-36 overflow-y-auto rounded border border-slate-800 bg-slate-950/90 p-1.5 font-mono text-[10px] space-y-1">
+              {activeFileHunks.map((hunk, hIdx) => {
+                const hunkKey = `${activeTab.path}:${hunk.header}:${hIdx}`;
+                if (dismissedHunkKeys[hunkKey] || !expandedHunkKeys[hunkKey]) return null;
+                return (
+                  <div key={`${hunkKey}:body`} className="space-y-0.5">
+                    <div className="text-sky-300">{hunk.header}</div>
+                    {splitDiffMode ? (
+                      <div className="hidden lg:grid lg:grid-cols-2 lg:gap-1.5">
+                        <div className="space-y-0.5 border-r border-slate-800 pr-1">
+                          {hunk.lines.filter((l) => !l.startsWith('+')).map((line, lIdx) => (
+                            <div
+                              key={`${hunkKey}:orig:${lIdx}`}
+                              className={`whitespace-pre-wrap break-all px-1 ${line.startsWith('-') ? 'bg-rose-500/10 text-rose-300' : 'text-slate-400'}`}
+                            >
+                              {line}
+                            </div>
+                          ))}
+                        </div>
+                        <div className="space-y-0.5 pl-1">
+                          {hunk.lines.filter((l) => !l.startsWith('-')).map((line, lIdx) => (
+                            <div
+                              key={`${hunkKey}:mod:${lIdx}`}
+                              className={`whitespace-pre-wrap break-all px-1 ${line.startsWith('+') ? 'bg-emerald-500/10 text-emerald-300' : 'text-slate-400'}`}
+                            >
+                              {line}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+                    <div className={splitDiffMode ? 'lg:hidden space-y-0.5' : 'space-y-0.5'}>
+                    {hunk.lines.map((line, lIdx) => {
+                      const cls = line.startsWith('+')
+                        ? 'bg-emerald-500/10 text-emerald-300'
+                        : line.startsWith('-')
+                          ? 'bg-rose-500/10 text-rose-300'
+                          : 'text-slate-400';
+                      return (
+                        <div key={`${hunkKey}:ln:${lIdx}`} className={`whitespace-pre-wrap break-all px-1 ${cls}`}>
+                          {line}
+                        </div>
+                      );
+                    })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
       {streamingInlineDiff && (
@@ -1042,15 +1154,27 @@ export function WorkspaceFileViewerPanel({
               onAcceptGhostSuggestion={() => setGhostSuggestion(null)}
               onDismissGhostSuggestion={() => setGhostSuggestion(null)}
               onRequestHover={
-                projectRoot && typeof window !== 'undefined' && window.electronAPI?.getDeveloperHover
+                projectRoot
                   ? async ({ line, column }) => {
-                      const res = await window.electronAPI?.getDeveloperHover?.({
-                        filePath: activeTab.path,
-                        line,
-                        column,
-                        content: editableDraft ? draftContent : activeTab.content,
-                      });
-                      return res && res.found ? res : null;
+                      if (typeof window !== 'undefined' && window.electronAPI?.getDeveloperHover) {
+                        const res = await window.electronAPI.getDeveloperHover({
+                          filePath: activeTab.path,
+                          line,
+                          column,
+                          content: editableDraft ? draftContent : activeTab.content,
+                        });
+                        if (res && res.found) return res;
+                      }
+                      try {
+                        const res = await codingFetch(
+                          `${runtimeConfig.services.http.baseUrl}/api/coding/symbol-hover?projectRoot=${encodeURIComponent(projectRoot)}&filePath=${encodeURIComponent(activeTab.path)}&line=${line}&column=${column}`,
+                        );
+                        if (!res.ok) return null;
+                        const data = (await res.json()) as { found?: boolean; signature?: string; documentation?: string; kind?: string };
+                        return data?.found ? data : null;
+                      } catch {
+                        return null;
+                      }
                     }
                   : undefined
               }
@@ -1086,6 +1210,35 @@ export function WorkspaceFileViewerPanel({
                 setRenameOpen(true);
               }}
             />
+          </div>
+        )}
+        {activeFileProblems.length > 0 && !activeTab.loading && !activeTab.error && !activeTab.isBinary && (
+          <div
+            data-testid="file-diagnostics-strip"
+            className="shrink-0 border-t border-slate-800 bg-[#0d111a] px-3 py-1.5 text-[11px] flex items-center justify-between gap-2"
+          >
+            <div className="min-w-0 flex items-center gap-2 truncate">
+              <span className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-semibold ${activeFileProblems[0].severity === 'warning' ? 'bg-amber-500/20 text-amber-300' : 'bg-rose-500/20 text-rose-300'}`}>
+                {activeFileProblems.length} {activeFileProblems[0].severity === 'warning' ? 'warn' : 'err'}
+              </span>
+              <span className="font-mono text-slate-400 shrink-0">L{activeFileProblems[0].line}</span>
+              <span className="truncate text-slate-200">{activeFileProblems[0].message}</span>
+            </div>
+            <button
+              type="button"
+              data-testid="fix-with-ai-btn"
+              onClick={() => {
+                const prob = activeFileProblems[0];
+                if (onRequestFileEdit) {
+                  onRequestFileEdit(`${activeTab.path}:${prob.line} (${prob.message})`);
+                } else {
+                  void handleQuickFixProblem(prob);
+                }
+              }}
+              className="shrink-0 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-200 hover:bg-sky-500/25 cursor-pointer"
+            >
+              Fix with AI
+            </button>
           </div>
         )}
       </div>

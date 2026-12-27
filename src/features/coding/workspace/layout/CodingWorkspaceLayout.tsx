@@ -38,7 +38,7 @@ export function CodingWorkspaceLayout({
         <div
           aria-hidden="true"
           onClick={onCloseLeftSidebar}
-          className="hidden max-lg:block fixed inset-0 z-30 bg-black/50 backdrop-blur-[1px]"
+          className="hidden max-lg:block lg:hidden fixed inset-0 z-30 bg-black/50 backdrop-blur-[1px]"
         />
       )}
       {/* Left Sidebar (Project & Readiness Panel) */}

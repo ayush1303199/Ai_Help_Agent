@@ -133,10 +133,11 @@ interface CodingAgentPageProps {
   onProviderStorageError: (message: string) => void;
   restoreRequest: CodingHistoryRestoreRequest | null;
   onBusyChange: (busy: boolean) => void;
+  onWaitingForApprovalChange?: (waiting: boolean) => void;
   onOpenMcpSettings?: () => void;
 }
 
-export function CodingAgentPage({ active, restoreRequest, onBusyChange, onOpenMcpSettings }: CodingAgentPageProps) {
+export function CodingAgentPage({ active, restoreRequest, onBusyChange, onWaitingForApprovalChange, onOpenMcpSettings }: CodingAgentPageProps) {
   const controller = useCodingAgentController({
     maxContextChars: runtimeConfig.limits.maxContextChars,
     maxHistoryMessages: runtimeConfig.limits.maxChatHistoryMessages,
@@ -236,6 +237,15 @@ export function CodingAgentPage({ active, restoreRequest, onBusyChange, onOpenMc
   useEffect(() => {
     onBusyChange(workspace.streaming);
   }, [onBusyChange, workspace.streaming]);
+
+  const waitingForApproval = Boolean(
+    workspace.pendingPermissionPrompt
+    || workspace.pendingBrowserApproval
+    || (workspace.proposal && ['proposed', 'proposal_ready', 'awaiting_approval', 'needs_approval'].includes(String(workspace.proposal.state || ''))),
+  );
+  useEffect(() => {
+    onWaitingForApprovalChange?.(waitingForApproval);
+  }, [onWaitingForApprovalChange, waitingForApproval]);
 
   useEffect(() => {
     if (!restoreRequest || lastRestoreKey.current === restoreRequest.key) return;

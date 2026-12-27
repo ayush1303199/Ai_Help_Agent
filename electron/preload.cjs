@@ -226,4 +226,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   classifyDeveloperRealityLevel: (executionTrace) => ipcRenderer.invoke('developer:task-reality-level-classify', { executionTrace }),
   revalidateDeveloperBusinessTask: (taskDef) => ipcRenderer.invoke('developer:business-task-revalidate', { taskDef }),
   redlineDeveloperBusinessClaim: (claim) => ipcRenderer.invoke('developer:business-claim-redline', { claim }),
+  notifyDesktopTaskComplete: (payload) => ipcRenderer.invoke('desktop:notify-task-complete', payload),
+  checkForAppUpdates: () => ipcRenderer.invoke('desktop:check-updates'),
 });

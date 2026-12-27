@@ -13,7 +13,9 @@ const {
 const { runWindowsSandboxCommand } = require('./coding-pipeline/windowsSandboxRunner.cjs');
 
 const MAX_FILE_BYTES = developerSettings.maxFileBytes;
-const MAX_TARGETED_READ_LINES = 200;
+const MAX_TARGETED_READ_LINES = 500;
+const ON_DEMAND_LARGE_FILE_THRESHOLD = 250;
+const ON_DEMAND_PREVIEW_LINES = 120;
 const MAX_SEARCH_FILE_BYTES = developerSettings.maxSearchFileBytes;
 const MAX_SEARCH_RESULTS = developerSettings.maxSearchResults;
 const MAX_SEARCH_FILES = developerSettings.maxSearchFiles;
@@ -504,6 +506,40 @@ async function resolveWithinRoot(root, requestedPath = '.') {
   return { root: canonicalRoot, target: realTarget };
 }
 
+async function resolveReadOnlyWithinRoot(root, requestedPath = '.') {
+  const canonicalRoot = await fs.realpath(root);
+  if (typeof requestedPath !== 'string' || path.isAbsolute(requestedPath)) {
+    throw new Error('Access denied: project paths must be relative.');
+  }
+  const cleanLexical = String(requestedPath || '.').replace(/\\/g, '/').trim().replace(/^(?:\.\/)+/, '') || '.';
+  if (cleanLexical.split('/').includes('..')) {
+    throw new Error('Access denied: path traversal is not allowed.');
+  }
+  const requested = path.resolve(canonicalRoot, cleanLexical);
+  if (!isInsideRoot(canonicalRoot, requested)) {
+    throw new Error('Access denied: the requested path is outside the selected project.');
+  }
+  const lexicalRel = path.relative(canonicalRoot, requested);
+  if (isSensitivePath(lexicalRel) || /(?:^|[\\/])\.git(?:[\\/]|$)/i.test(lexicalRel)) {
+    throw new Error('Access denied: sensitive project files are not available to the Coding Agent.');
+  }
+  const realTarget = await realPathOrParent(requested);
+  const insideWorkspace = isInsideRoot(canonicalRoot, realTarget);
+  const isVendorPackageLink = /^vendor[\\/][^\\/]+(?:[\\/]|$)/i.test(lexicalRel);
+  if (!insideWorkspace && !isVendorPackageLink) {
+    throw new Error('Access denied: the requested path is outside the selected project.');
+  }
+  if (insideWorkspace) {
+    const relative = path.relative(canonicalRoot, realTarget);
+    if (isSensitivePath(relative) || /(?:^|[\\/])\.git(?:[\\/]|$)/i.test(relative)) {
+      throw new Error('Access denied: sensitive project files are not available to the Coding Agent.');
+    }
+  } else if (isSensitivePath(path.basename(realTarget))) {
+    throw new Error('Access denied: sensitive project files are not available to the Coding Agent.');
+  }
+  return { root: canonicalRoot, target: realTarget, lexicalRelative: lexicalRel.replace(/\\/g, '/') || '.' };
+}
+
 function normalizeScopedProjectPath(root, scope, requestedPath) {
   if (typeof requestedPath !== 'string' || requestedPath.length > 512 || path.isAbsolute(requestedPath)) {
     throw new TypeError('Coding Agent tool path must be a bounded relative path.');
@@ -637,6 +673,11 @@ async function resolveProjectPath(relativePath = '.', ownerWebContentsId) {
   return resolveWithinRoot(root, relativePath);
 }
 
+async function resolveReadOnlyProjectPath(relativePath = '.', ownerWebContentsId) {
+  const root = await validateProjectRoot(ownerWebContentsId);
+  return resolveReadOnlyWithinRoot(root, relativePath);
+}
+
 async function resolveProjectScope(ownerWebContentsId, relativePath = '.') {
   const requested = String(relativePath || '.').trim() || '.';
   const resolved = await resolveProjectPath(requested, ownerWebContentsId);
@@ -714,22 +755,26 @@ async function chooseProjectFolder(dialog, ownerWebContentsId, parentWindow = nu
 }
 
 async function listDirectory(relativePath = '.', ownerWebContentsId) {
-  const { root, target } = await resolveProjectPath(relativePath, ownerWebContentsId);
+  const { root, target } = await resolveReadOnlyProjectPath(relativePath, ownerWebContentsId);
   const stat = await fs.stat(target);
   if (!stat.isDirectory()) throw new Error('The requested path is not a directory.');
   const entries = await fs.readdir(target, { withFileTypes: true });
   const result = await Promise.all(entries
     .filter((entry) => !isIgnoredName(entry.name) && !isSensitivePath(entry.name))
     .map(async (entry) => {
-      const isDirectory = entry.isDirectory();
-      const item = { name: entry.name, type: isDirectory ? 'directory' : 'file' };
+      let isDirectory = entry.isDirectory();
+      let itemStat = null;
       try {
-        const itemStat = await fs.stat(path.join(target, entry.name));
+        itemStat = await fs.stat(path.join(target, entry.name));
+        if (entry.isSymbolicLink()) isDirectory = itemStat.isDirectory();
+      } catch {}
+      const item = { name: entry.name, type: isDirectory ? 'directory' : 'file' };
+      if (itemStat) {
         item.lastModified = itemStat.mtime.toISOString();
-        if (!isDirectory && entry.isFile()) {
+        if (!isDirectory && itemStat.isFile()) {
           item.size = itemStat.size;
         }
-      } catch {}
+      }
       return item;
     }));
   result.sort((a, b) => a.type.localeCompare(b.type) || a.name.localeCompare(b.name));
@@ -738,7 +783,7 @@ async function listDirectory(relativePath = '.', ownerWebContentsId) {
 }
 
 async function readFile(relativePath, ownerWebContentsId, options = {}) {
-  const { root, target } = await resolveProjectPath(relativePath, ownerWebContentsId);
+  const { root, target } = await resolveReadOnlyProjectPath(relativePath, ownerWebContentsId);
   const stat = await fs.stat(target);
   if (!stat.isFile()) throw new Error('The requested path is not a file.');
   if (stat.size > MAX_FILE_BYTES) throw new Error(`File is too large to read (${Math.floor(MAX_FILE_BYTES / 1024)}KB limit).`);
@@ -764,6 +809,25 @@ async function readFile(relativePath, ownerWebContentsId, options = {}) {
       totalLines: lines.length,
       complete: startLine === 1 && boundedEnd === lines.length,
     };
+  } else if (lines.length > ON_DEMAND_LARGE_FILE_THRESHOLD) {
+    const previewLines = lines.slice(0, ON_DEMAND_PREVIEW_LINES);
+    resultContent = previewLines.map((line, idx) => `${idx + 1}: ${line}`).join('\n');
+    lineRange = {
+      startLine: 1,
+      endLine: previewLines.length,
+      totalLines: lines.length,
+      complete: false,
+    };
+    const result = {
+      path: relativePath,
+      content: resultContent,
+      lineRange,
+      totalLines: lines.length,
+      truncatedForOnDemand: true,
+      hint: `File has ${lines.length} lines. Use view_code_item(path, symbol) or read_file(path, startLine, endLine) to fetch only the exact code section you need.`,
+    };
+    await appendAudit(root, 'read_file', relativePath, 'success');
+    return result;
   }
   const result = { path: relativePath, content: resultContent, lineRange };
   await appendAudit(root, 'read_file', relativePath, 'success');
@@ -771,16 +835,20 @@ async function readFile(relativePath, ownerWebContentsId, options = {}) {
 }
 
 async function searchCode(query, ownerWebContentsId, relativeScope = '.') {
-  const rawQuery = typeof query === 'string' ? query.trim() : '';
+  let rawQuery = typeof query === 'string' ? query.trim() : '';
+  if (rawQuery.includes('*') && !/[[\]()+?{}^$\\|]/.test(rawQuery)) {
+    const stripped = rawQuery.replace(/^\*+|\*+$/g, '').trim();
+    if (stripped) rawQuery = stripped;
+  }
   const queryLower = rawQuery.toLowerCase();
   if (!queryLower) throw new Error('Search query is required.');
   const root = await validateProjectRoot(ownerWebContentsId);
   let scope = String(relativeScope || '.').trim() || '.';
-  let scopeTarget = await resolveProjectPath(scope, ownerWebContentsId);
+  let scopeTarget = await resolveReadOnlyProjectPath(scope, ownerWebContentsId);
   const scopeStat = await fs.stat(scopeTarget.target);
   if (!scopeStat.isDirectory()) {
     scope = path.dirname(scope);
-    scopeTarget = await resolveProjectPath(scope, ownerWebContentsId);
+    scopeTarget = await resolveReadOnlyProjectPath(scope, ownerWebContentsId);
     if (!(await fs.stat(scopeTarget.target)).isDirectory()) throw new Error('Search scope must be a directory.');
   }
   const results = [];
@@ -803,23 +871,58 @@ async function searchCode(query, ownerWebContentsId, relativeScope = '.') {
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').replace(/[_\-/.\\]+/g, ' ').replace(/\s+/g, ' ').trim();
   const foldedQueryText = normalizedQueryText.toLowerCase();
 
-  async function walk(relativeDirectory) {
+  const visitedDirs = new Set();
+  async function walk(relativeDirectory, allowVendor = false) {
     if (searchStopped()) return;
-    const directory = await resolveProjectPath(relativeDirectory, ownerWebContentsId);
-    const entries = await fs.readdir(directory.target, { withFileTypes: true });
+    let directory;
+    try {
+      directory = await resolveReadOnlyProjectPath(relativeDirectory, ownerWebContentsId);
+    } catch {
+      return;
+    }
+    if (visitedDirs.has(directory.target)) return;
+    visitedDirs.add(directory.target);
+    let entries = [];
+    try {
+      entries = await fs.readdir(directory.target, { withFileTypes: true });
+    } catch {
+      return;
+    }
     for (const entry of entries) {
       if (searchStopped()) return;
       const childRelative = relativeDirectory === '.' ? entry.name : path.join(relativeDirectory, entry.name);
       if (isIgnoredName(entry.name) || isSensitivePath(childRelative)) continue;
-      if (LOW_VALUE_PATH_PATTERN.test(childRelative)) continue;
-      if (entry.isDirectory()) {
-        await walk(childRelative);
+      if (!allowVendor && LOW_VALUE_PATH_PATTERN.test(childRelative)) continue;
+      if (allowVendor && /(?:^|[\\/])(?:\.idea|assets?|fonts?|node_modules|dist|build|coverage|tmp|cache)(?:[\\/]|$)|\.(?:ttf|woff2?|eot|map|min\.(?:js|css))$/i.test(childRelative)) continue;
+      let isDir = entry.isDirectory();
+      let isFile = entry.isFile();
+      if (entry.isSymbolicLink()) {
+        try {
+          const linkRes = await resolveReadOnlyProjectPath(childRelative, ownerWebContentsId);
+          const linkStat = await fs.stat(linkRes.target);
+          isDir = linkStat.isDirectory();
+          isFile = linkStat.isFile();
+        } catch {
+          continue;
+        }
+      }
+      if (isDir) {
+        if (entry.name.toLowerCase().includes(queryLower)) {
+          results.push({
+            path: childRelative.replace(/\\/g, '/'),
+            line: 0,
+            text: entry.name,
+            matchType: 'directory',
+            score: 120,
+          });
+        }
+        await walk(childRelative, allowVendor);
         continue;
       }
 
-      if (!entry.isFile()) continue;
+      if (!isFile) continue;
       filesVisited += 1;
-      const target = await resolveProjectPath(childRelative, ownerWebContentsId);
+      const target = await resolveReadOnlyProjectPath(childRelative, ownerWebContentsId);
       const stat = await fs.stat(target.target);
       const normalizedPath = childRelative.replace(/\\/g, '/').toLowerCase();
       const normalizedEntryName = entry.name.toLowerCase();
@@ -905,11 +1008,21 @@ async function searchCode(query, ownerWebContentsId, relativeScope = '.') {
     }
   }
 
-  await walk(scope);
+  const explicitVendorScope = /(?:^|[\\/])vendor(?:[\\/]|$)/i.test(scope);
+  await walk(scope, explicitVendorScope);
+  if (results.length === 0 && !explicitVendorScope) {
+    try {
+      const vendorScope = scope === '.' ? 'vendor' : path.join(scope, 'vendor');
+      const vendorTarget = await resolveReadOnlyProjectPath(vendorScope, ownerWebContentsId);
+      if ((await fs.stat(vendorTarget.target)).isDirectory()) {
+        await walk(vendorScope, true);
+      }
+    } catch {}
+  }
   if (results.length === 0 && queryTokens.length > 0) {
     async function addScopeFallback(relativeDirectory, depth = 0) {
       if (depth > 6 || results.length >= 40 || searchStopped()) return;
-      const directory = await resolveProjectPath(relativeDirectory, ownerWebContentsId);
+      const directory = await resolveReadOnlyProjectPath(relativeDirectory, ownerWebContentsId);
       const entries = await fs.readdir(directory.target, { withFileTypes: true });
       for (const entry of entries) {
         if (results.length >= 40 || searchStopped() || isIgnoredName(entry.name) || isSensitivePath(entry.name)) continue;
@@ -2232,12 +2345,97 @@ async function restoreWorkspaceCheckpoint(ownerWebContentsId, checkpointId) {
   };
 }
 
+async function findFiles(pattern = '*', ownerWebContentsId, relativeScope = '.', options = {}) {
+  const root = await validateProjectRoot(ownerWebContentsId);
+  const rawPattern = String(pattern || '*').trim() || '*';
+  const maxResults = Math.max(1, Math.min(500, Number(options.maxResults) || 200));
+  const extensions = Array.isArray(options.extensions)
+    ? options.extensions.map((e) => String(e).trim().toLowerCase().replace(/^\./, '')).filter(Boolean)
+    : [];
+  const scope = String(relativeScope || '.').trim() || '.';
+  const globRegex = new RegExp(
+    '^' + rawPattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$',
+    'i',
+  );
+  const needle = rawPattern.replace(/[*?]/g, '').toLowerCase();
+  const matches = [];
+  const visited = new Set();
+  const deadline = Date.now() + 8000;
+
+  async function walkFind(relDir, allowVendor) {
+    if (matches.length >= maxResults || Date.now() >= deadline) return;
+    let resolved;
+    try {
+      resolved = await resolveReadOnlyProjectPath(relDir, ownerWebContentsId);
+    } catch {
+      return;
+    }
+    if (visited.has(resolved.target)) return;
+    visited.add(resolved.target);
+    let entries = [];
+    try {
+      entries = await fs.readdir(resolved.target, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (matches.length >= maxResults || Date.now() >= deadline) return;
+      const childRel = relDir === '.' ? entry.name : path.join(relDir, entry.name);
+      const childNorm = childRel.replace(/\\/g, '/');
+      if (isIgnoredName(entry.name) || isSensitivePath(childRel)) continue;
+      if (!allowVendor && LOW_VALUE_PATH_PATTERN.test(childRel)) continue;
+      if (allowVendor && /(?:^|[\\/])(?:\.idea|assets?|fonts?|node_modules|dist|build|coverage|tmp|cache)(?:[\\/]|$)/i.test(childRel)) continue;
+      let isDir = entry.isDirectory();
+      let isFile = entry.isFile();
+      if (entry.isSymbolicLink()) {
+        try {
+          const linkRes = await resolveReadOnlyProjectPath(childRel, ownerWebContentsId);
+          const linkStat = await fs.stat(linkRes.target);
+          isDir = linkStat.isDirectory();
+          isFile = linkStat.isFile();
+        } catch {
+          continue;
+        }
+      }
+      if (isDir) {
+        if (globRegex.test(entry.name) || (needle && childNorm.toLowerCase().includes(needle))) {
+          matches.push(childNorm);
+        }
+        await walkFind(childRel, allowVendor);
+      } else if (isFile) {
+        const ext = path.extname(entry.name).toLowerCase().replace(/^\./, '');
+        if (extensions.length > 0 && !extensions.includes(ext)) continue;
+        if (globRegex.test(entry.name) || globRegex.test(childNorm) || (needle && childNorm.toLowerCase().includes(needle))) {
+          matches.push(childNorm);
+        }
+      }
+    }
+  }
+
+  const explicitVendorScope = /(?:^|[\\/])vendor(?:[\\/]|$)/i.test(scope);
+  await walkFind(scope, explicitVendorScope);
+  if (matches.length === 0 && !explicitVendorScope) {
+    try {
+      const vendorScope = scope === '.' ? 'vendor' : path.join(scope, 'vendor');
+      await walkFind(vendorScope, true);
+    } catch {}
+  }
+  await appendAudit(root, 'find_files', `${scope}:${rawPattern}`, 'success');
+  return {
+    ok: true,
+    pattern: rawPattern,
+    scope,
+    files: matches.slice(0, maxResults),
+    truncated: matches.length >= maxResults,
+  };
+}
+
 module.exports = {
-  chooseProjectFolder, listDirectory, readFile, searchCode, runVerification, runVerificationInWorktree, runGit, commitGitChanges,
+  chooseProjectFolder, listDirectory, readFile, searchCode, findFiles, runVerification, runVerificationInWorktree, runGit, commitGitChanges,
   createWorkspaceCheckpoint, listWorkspaceCheckpoints, restoreWorkspaceCheckpoint,
   applyWindowsCleanupOutcome,
   auditAndPropagateWindowsSandboxFailure,
-  getVerificationScripts, resolveWithinRoot, resolveProjectScope, normalizeScopedProjectPath, clearProject, releaseProject,
+  getVerificationScripts, resolveWithinRoot, resolveReadOnlyWithinRoot, resolveProjectScope, normalizeScopedProjectPath, clearProject, releaseProject,
   assertProjectOwner, getProjectRoot, safeEnvironment, NETWORK_POLICY, isSensitivePath,
   discoverProjectByName, getProjectDiscoveryRoots, configureAuditDirectory, findEnclosingProjectRoot,
   rankProjectCandidates,

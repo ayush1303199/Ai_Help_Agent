@@ -57,6 +57,7 @@ class ProjectScheduler:
         self._store_path = store_path
         self._running_ids: set[str] = set()
         self._tasks: Dict[str, asyncio.Task[Any]] = {}
+        self._ticker_task: Optional[asyncio.Task[Any]] = None
         self._executor: Optional[Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None
 
     def set_executor(self, fn: Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]) -> None:
@@ -173,6 +174,89 @@ class ProjectScheduler:
                 return {"ok": True, "jobId": job_id, "history": list(j.get("history") or [])}
         return {"ok": False, "error": f"Schedule '{job_id}' not found."}
 
+    def get_run_inbox(self, project_root: Optional[str] = None, mark_read: bool = False) -> Dict[str, Any]:
+        norm = self._norm_root(project_root)
+        items: List[Dict[str, Any]] = []
+        unread_count = 0
+        with self._lock:
+            jobs = self._load_locked()
+            changed = False
+            for j in jobs:
+                if norm and self._norm_root(j.get("projectRoot")) != norm:
+                    continue
+                for h in (j.get("history") or []):
+                    if not isinstance(h, dict):
+                        continue
+                    is_unread = bool(h.get("unread", False))
+                    if is_unread:
+                        unread_count += 1
+                    items.append({
+                        "jobId": str(j.get("id") or ""),
+                        "jobName": SecretProtector.redact_text(str(j.get("name") or "Schedule"))[:80],
+                        "runId": str(h.get("runId") or ""),
+                        "startedAt": str(h.get("startedAt") or ""),
+                        "status": str(h.get("status") or "UNKNOWN"),
+                        "elapsedMs": int(h.get("elapsedMs") or 0),
+                        "summary": SecretProtector.redact_text(str(h.get("summary") or ""))[:300],
+                        "unread": is_unread,
+                    })
+                    if mark_read and is_unread:
+                        h["unread"] = False
+                        changed = True
+            if mark_read and changed:
+                self._save_locked(jobs)
+                unread_count = 0
+        items.sort(key=lambda x: str(x.get("startedAt") or ""), reverse=True)
+        return {"ok": True, "unreadCount": unread_count, "items": items[:30]}
+
+    def register_os_task(self, job_id: str, *, confirm: bool = False, execute: bool = True) -> Dict[str, Any]:
+        if not confirm:
+            return {"ok": False, "code": "CONFIRMATION_REQUIRED", "error": "Explicit confirmation (confirm: true) is required."}
+        safe_id = "".join(ch for ch in str(job_id or "") if ch.isalnum() or ch in ("_", "-"))[:40]
+        if not safe_id:
+            return {"ok": False, "code": "INVALID_JOB_ID", "error": "Invalid job ID."}
+        task_name = f"AiHelpAgent_Sched_{safe_id}"
+        with self._lock:
+            jobs = self._load_locked()
+            job = next((j for j in jobs if j.get("id") == job_id), None)
+            if not job:
+                return {"ok": False, "code": "NOT_FOUND", "error": f"Schedule '{job_id}' not found."}
+            sched = job.get("schedule") if isinstance(job.get("schedule"), dict) else {}
+            interval_s = max(60, int(sched.get("intervalSeconds") or 1800))
+            interval_m = max(1, min(1439, interval_s // 60))
+            runner_url = f"http://127.0.0.1:3001/api/coding/schedules/{safe_id}/run-now"
+            tr_cmd = f'powershell.exe -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -Command "Invoke-RestMethod -Method Post -Uri \'{runner_url}\' | Out-Null"'
+            schtasks_args = [
+                "schtasks", "/Create", "/F",
+                "/SC", "MINUTE", "/MO", str(interval_m),
+                "/TN", task_name,
+                "/TR", tr_cmd,
+            ]
+            registered = False
+            detail = "Prepared Windows Task Scheduler definition."
+            if execute and os.name == "nt":
+                try:
+                    import subprocess
+                    proc = subprocess.run(schtasks_args, capture_output=True, text=True, timeout=8, check=False)
+                    registered = proc.returncode == 0
+                    detail = SecretProtector.redact_text((proc.stdout or proc.stderr or "").strip())[:300] or ("Registered" if registered else "schtasks failed")
+                except Exception as exc:
+                    detail = SecretProtector.redact_text(str(exc))[:300]
+            job["osTaskRegistered"] = registered
+            job["osTaskName"] = task_name
+            job["osTaskCommand"] = " ".join(schtasks_args[:6]) + f" /TN {task_name}"
+            job["updatedAt"] = time.time()
+            self._save_locked(jobs)
+            return {
+                "ok": True,
+                "jobId": job_id,
+                "osTaskRegistered": registered,
+                "osTaskName": task_name,
+                "intervalMinutes": interval_m,
+                "commandPreview": job["osTaskCommand"],
+                "detail": detail,
+            }
+
     async def run_now(self, job_id: str) -> Dict[str, Any]:
         with self._lock:
             if job_id in self._running_ids:
@@ -191,6 +275,7 @@ class ProjectScheduler:
             "startedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "status": "PASSED",
             "summary": "",
+            "unread": True,
         }
         try:
             if self._executor is not None:
@@ -220,7 +305,138 @@ class ProjectScheduler:
                 self._save_locked(jobs)
         return {"ok": run_entry["status"] == "PASSED", "run": run_entry}
 
+    @staticmethod
+    def _cron_field_matches(field: str, value: int, *, is_dow: bool = False) -> bool:
+        for part in str(field or "").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            step = 1
+            if "/" in part:
+                base, step_s = part.split("/", 1)
+                try:
+                    step = max(1, int(step_s))
+                except ValueError:
+                    continue
+            else:
+                base = part
+            if base == "*":
+                if value % step == 0:
+                    return True
+                continue
+            if "-" in base:
+                lo_s, hi_s = base.split("-", 1)
+                try:
+                    lo, hi = int(lo_s), int(hi_s)
+                except ValueError:
+                    continue
+                if is_dow and hi == 7 and value == 0:
+                    return True
+                if lo <= value <= hi and (value - lo) % step == 0:
+                    return True
+                continue
+            try:
+                num = int(base)
+            except ValueError:
+                continue
+            if is_dow and num == 7:
+                num = 0
+            if value == num:
+                return True
+        return False
+
+    @classmethod
+    def is_job_due(
+        cls,
+        job: Dict[str, Any],
+        now_ts: Optional[float] = None,
+        now_dt: Optional[datetime] = None,
+    ) -> bool:
+        if not isinstance(job, dict) or job.get("status") != "active":
+            return False
+        sched = job.get("schedule") if isinstance(job.get("schedule"), dict) else {}
+        kind = str(sched.get("kind") or "")
+        ts_now = time.time() if now_ts is None else float(now_ts)
+        dt_now = datetime.now() if now_dt is None else now_dt
+        last_run = job.get("lastRunAt")
+        if kind == "interval":
+            interval_s = max(60, int(sched.get("intervalSeconds") or 60))
+            anchor = float(last_run if last_run is not None else (job.get("createdAt") or 0.0))
+            return (ts_now - anchor) >= interval_s
+        if last_run is not None:
+            try:
+                last_dt = datetime.fromtimestamp(float(last_run), tz=dt_now.tzinfo)
+                if (last_dt.year, last_dt.month, last_dt.day, last_dt.hour, last_dt.minute) == (
+                    dt_now.year, dt_now.month, dt_now.day, dt_now.hour, dt_now.minute
+                ):
+                    return False
+            except Exception:
+                pass
+        if kind == "daily":
+            return dt_now.hour == int(sched.get("hour", -1)) and dt_now.minute == int(sched.get("minute", -1))
+        if kind == "cron":
+            parts = str(sched.get("cron") or "").split()
+            if len(parts) != 5:
+                return False
+            dow_val = (dt_now.weekday() + 1) % 7
+            return (
+                cls._cron_field_matches(parts[0], dt_now.minute)
+                and cls._cron_field_matches(parts[1], dt_now.hour)
+                and cls._cron_field_matches(parts[2], dt_now.day)
+                and cls._cron_field_matches(parts[3], dt_now.month)
+                and cls._cron_field_matches(parts[4], dow_val, is_dow=True)
+            )
+        return False
+
+    async def tick_due_jobs(
+        self,
+        now_ts: Optional[float] = None,
+        now_dt: Optional[datetime] = None,
+    ) -> List[Dict[str, Any]]:
+        ts_now = time.time() if now_ts is None else float(now_ts)
+        dt_now = datetime.now() if now_dt is None else now_dt
+        with self._lock:
+            jobs = self._load_locked()
+            available_slots = max(0, self.MAX_CONCURRENT_JOBS - len(self._running_ids))
+            due_ids = [
+                str(j.get("id"))
+                for j in jobs
+                if j.get("id")
+                and str(j.get("id")) not in self._running_ids
+                and self.is_job_due(j, now_ts=ts_now, now_dt=dt_now)
+            ][:available_slots]
+        results: List[Dict[str, Any]] = []
+        for jid in due_ids:
+            results.append(await self.run_now(jid))
+        return results
+
+    def start_ticker(
+        self,
+        loop: Optional[asyncio.AbstractEventLoop] = None,
+        interval_seconds: float = 15.0,
+    ) -> Optional[asyncio.Task[Any]]:
+        if self._ticker_task is not None and not self._ticker_task.done():
+            return self._ticker_task
+        target_loop = loop or asyncio.get_running_loop()
+
+        async def _ticker_loop() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(max(1.0, float(interval_seconds)))
+                    try:
+                        await self.tick_due_jobs()
+                    except Exception:
+                        pass
+            except asyncio.CancelledError:
+                return
+
+        self._ticker_task = target_loop.create_task(_ticker_loop())
+        return self._ticker_task
+
     def shutdown(self) -> None:
+        if self._ticker_task is not None and not self._ticker_task.done():
+            self._ticker_task.cancel()
+        self._ticker_task = None
         for task in list(self._tasks.values()):
             if not task.done():
                 task.cancel()

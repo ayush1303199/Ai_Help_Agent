@@ -267,6 +267,69 @@ class SecretTransformer:
 # =====================================================================
 # 2. INCREMENTAL REPOSITORY INDEX
 # =====================================================================
+def load_aihelpignore_patterns(project_root: Any) -> List[str]:
+    """Load gitignore-style patterns from <projectRoot>/.aihelpignore (bounded, safe)."""
+    if not project_root:
+        return []
+    try:
+        ignore_path = Path(str(project_root)) / ".aihelpignore"
+        if not ignore_path.is_file():
+            return []
+        raw = ignore_path.read_text(encoding="utf-8", errors="replace")
+        patterns: List[str] = []
+        for ln in raw.splitlines():
+            s = ln.strip()
+            if not s or s.startswith("#"):
+                continue
+            patterns.append(s.replace("\\", "/"))
+            if len(patterns) >= 200:
+                break
+        return patterns
+    except Exception:
+        return []
+
+
+def is_aihelpignored(rel_posix: str, patterns: List[str], is_dir: bool = False) -> bool:
+    """Evaluate gitignore-style .aihelpignore patterns + mandatory .env/.git exclusion."""
+    import fnmatch
+    norm = str(rel_posix or "").strip().replace("\\", "/").rstrip("/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm:
+        return False
+    parts = [p.lower() for p in norm.split("/") if p]
+    if ".git" in parts or any(p == ".env" or p.startswith(".env.") for p in parts):
+        return True
+    if not patterns:
+        return False
+    norm_low = norm.lower()
+    base_low = parts[-1] if parts else norm_low
+    for raw_pat in patterns:
+        pat = raw_pat.strip().lower()
+        if not pat:
+            continue
+        dir_only = pat.endswith("/")
+        if dir_only:
+            pat = pat.rstrip("/")
+        anchored = pat.startswith("/")
+        if anchored:
+            pat = pat.lstrip("/")
+        if not pat:
+            continue
+        pat_alt = re.sub(r"\*\*/+", "*", pat) if "**/" in pat else pat
+        if anchored or "/" in pat:
+            if fnmatch.fnmatch(norm_low, pat) or fnmatch.fnmatch(norm_low, pat_alt):
+                return True
+            if dir_only and (norm_low == pat or norm_low.startswith(pat + "/")):
+                return True
+        else:
+            if fnmatch.fnmatch(base_low, pat):
+                return True
+            if any(fnmatch.fnmatch(seg, pat) for seg in parts):
+                return True
+    return False
+
+
 class SemanticVectorIndex:
     """
     Dense vector semantic search index over repository code chunks.
@@ -804,11 +867,16 @@ class IncrementalRepositoryIndex:
         unchanged = 0
         seen_paths: Set[str] = set()
         scan_complete = True
+        aihelp_patterns = load_aihelpignore_patterns(self.project_root)
 
         for root, dirs, files in os.walk(self.project_root):
+            rel_cur = (_safe_relpath(root, self.project_root) or "").replace("\\", "/").strip(".")
             dirs[:] = [
                 d for d in dirs
-                if d not in self.IGNORED_DIRS and not d.startswith(".") and not _is_windows_reserved_device_name(d)
+                if d not in self.IGNORED_DIRS
+                and not d.startswith(".")
+                and not _is_windows_reserved_device_name(d)
+                and not is_aihelpignored(f"{rel_cur}/{d}".lstrip("/"), aihelp_patterns, is_dir=True)
             ]
             for f in files:
                 if _is_windows_reserved_device_name(f):
@@ -821,6 +889,8 @@ class IncrementalRepositoryIndex:
                 if rel_raw is None:
                     continue
                 rel_path = os.path.normpath(rel_raw).replace("\\", "/")
+                if is_aihelpignored(rel_path, aihelp_patterns, is_dir=False):
+                    continue
                 seen_paths.add(rel_path)
 
                 try:
@@ -7967,6 +8037,276 @@ class DatabaseIntelligenceEngine:
         }
 
     @classmethod
+    def execute_approved_write_query(
+        cls,
+        project_root: str,
+        sql: str,
+        db_info: Optional[Dict[str, Any]] = None,
+        *,
+        approved: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Execute a single-statement, policy-validated DML write (INSERT, UPDATE ... WHERE, DELETE ... WHERE)
+        inside an explicit transaction ONLY after explicit user approval (approved=True).
+        """
+        if not approved:
+            return {
+                "ok": False,
+                "executed": False,
+                "error": {
+                    "code": "APPROVAL_REQUIRED",
+                    "message": "Explicit user approval is required before executing any SQL write operation.",
+                },
+            }
+        raw_sql = str(sql or "").strip()
+        if not raw_sql:
+            return {
+                "ok": False,
+                "executed": False,
+                "error": {
+                    "code": "SQL_REQUIRED",
+                    "message": "A SQL write statement is required; no database operation was run.",
+                },
+            }
+        cmd_eval, reason = PolicyGate.check_sql_write(raw_sql)
+        if cmd_eval != "ALLOW":
+            return {
+                "ok": False,
+                "executed": False,
+                "error": {
+                    "code": f"SQL_POLICY_{cmd_eval}",
+                    "message": reason,
+                },
+            }
+
+        stmt_match = re.match(r"^\s*(INSERT|UPDATE|DELETE)\b", raw_sql, re.I)
+        statement_type = stmt_match.group(1).upper() if stmt_match else "UNKNOWN"
+        root = Path(project_root) if project_root and os.path.isdir(project_root) else None
+        config = db_info or {}
+        engine = (config.get("engine") or "unknown").lower()
+        db_name = config.get("database")
+
+        if root and engine == "sqlite":
+            sqlite_path, sqlite_resolution = cls._resolve_sqlite_path(project_root, config)
+            if sqlite_path is not None:
+                import sqlite3
+                conn = None
+                try:
+                    start_t = time.perf_counter()
+                    conn = sqlite3.connect(str(sqlite_path))
+                    conn.isolation_level = None
+                    cursor = conn.cursor()
+                    cursor.execute("BEGIN")
+                    cursor.execute(raw_sql)
+                    affected_rows = int(cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0)
+                    cursor.execute("COMMIT")
+                    duration_ms = round((time.perf_counter() - start_t) * 1000.0, 2)
+                    return {
+                        "ok": True,
+                        "executed": True,
+                        "status": "SUCCESS",
+                        "statementType": statement_type,
+                        "affectedRows": affected_rows,
+                        "timingMs": duration_ms,
+                        "mode": "APPROVED_WRITE",
+                        "database": SecretProtector.redact_text(str(db_name)) if db_name else None,
+                        "engine": engine,
+                    }
+                except Exception as error:
+                    if conn is not None:
+                        try:
+                            conn.execute("ROLLBACK")
+                        except Exception:
+                            pass
+                    return {
+                        "ok": False,
+                        "executed": False,
+                        "error": {
+                            "code": "DATABASE_WRITE_FAILED",
+                            "message": f"SQLite write failed: {SecretProtector.redact_text(str(error))}",
+                        },
+                    }
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+            return {
+                "ok": False,
+                "executed": False,
+                "error": {
+                    "code": (
+                        "DATABASE_TARGET_AMBIGUOUS"
+                        if sqlite_resolution == "AMBIGUOUS"
+                        else "DATABASE_NOT_CONNECTED"
+                    ),
+                    "message": (
+                        "Multiple SQLite database files match the project; configure an explicit target."
+                        if sqlite_resolution == "AMBIGUOUS"
+                        else "No uniquely resolved SQLite database file is available for a live write."
+                    ),
+                },
+            }
+
+        if engine in ("mysql", "mariadb"):
+            host = config.get("host")
+            port = config.get("port")
+            username = config.get("username")
+            password = config.get("password")
+            if not all((host, db_name, username)):
+                return {
+                    "ok": False,
+                    "executed": False,
+                    "error": {
+                        "code": "DATABASE_NOT_CONNECTED",
+                        "message": "The live database connection is missing a configured host, database, or username.",
+                    },
+                }
+            try:
+                import pymysql
+
+                started_at = time.perf_counter()
+                connection = pymysql.connect(
+                    host=str(host),
+                    port=int(port or 3306),
+                    user=str(username),
+                    password=str(password or ""),
+                    database=str(db_name),
+                    connect_timeout=3,
+                    read_timeout=10,
+                    write_timeout=5,
+                    autocommit=False,
+                )
+                try:
+                    connection.begin()
+                    cursor = connection.cursor()
+                    cursor.execute(raw_sql)
+                    affected_rows = int(cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0)
+                    connection.commit()
+                    duration_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
+                    return {
+                        "ok": True,
+                        "executed": True,
+                        "status": "SUCCESS",
+                        "statementType": statement_type,
+                        "affectedRows": affected_rows,
+                        "timingMs": duration_ms,
+                        "mode": "APPROVED_WRITE",
+                        "database": SecretProtector.redact_text(str(db_name)) if db_name else None,
+                        "engine": engine,
+                    }
+                except Exception as error:
+                    try:
+                        connection.rollback()
+                    except Exception:
+                        pass
+                    classification = DatabaseIntelligenceEngine.classify_db_error(str(error))
+                    return {
+                        "ok": False,
+                        "executed": False,
+                        "error": {
+                            "code": "DATABASE_WRITE_FAILED",
+                            "message": f"Live {engine} write failed ({classification}).",
+                        },
+                    }
+                finally:
+                    connection.close()
+            except Exception as error:
+                classification = DatabaseIntelligenceEngine.classify_db_error(str(error))
+                return {
+                    "ok": False,
+                    "executed": False,
+                    "error": {
+                        "code": "DATABASE_WRITE_FAILED",
+                        "message": f"Live {engine} write failed ({classification}).",
+                    },
+                }
+
+        if engine in ("postgres", "postgresql", "supabase"):
+            host = config.get("host")
+            port = config.get("port") or 5432
+            username = config.get("username")
+            password = config.get("password")
+            connection_uri = config.get("connection_uri")
+            if not connection_uri and not all((host, db_name, username)):
+                return {
+                    "ok": False,
+                    "executed": False,
+                    "error": {
+                        "code": "DATABASE_NOT_CONNECTED",
+                        "message": "The live PostgreSQL connection is missing a configured host, database, or username.",
+                    },
+                }
+            try:
+                import psycopg
+
+                started_at = time.perf_counter()
+                connection = psycopg.connect(
+                    connection_uri,
+                    connect_timeout=3,
+                ) if connection_uri else psycopg.connect(
+                    host=str(host),
+                    port=int(port),
+                    dbname=str(db_name),
+                    user=str(username),
+                    password=str(password or ""),
+                    connect_timeout=3,
+                )
+                try:
+                    cursor = connection.cursor()
+                    cursor.execute(raw_sql)
+                    affected_rows = int(cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0)
+                    connection.commit()
+                    duration_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
+                    return {
+                        "ok": True,
+                        "executed": True,
+                        "status": "SUCCESS",
+                        "statementType": statement_type,
+                        "affectedRows": affected_rows,
+                        "timingMs": duration_ms,
+                        "mode": "APPROVED_WRITE",
+                        "database": SecretProtector.redact_text(str(db_name)) if db_name else None,
+                        "engine": "postgresql",
+                    }
+                except Exception as error:
+                    try:
+                        connection.rollback()
+                    except Exception:
+                        pass
+                    classification = DatabaseIntelligenceEngine.classify_db_error(str(error))
+                    return {
+                        "ok": False,
+                        "executed": False,
+                        "error": {
+                            "code": "DATABASE_WRITE_FAILED",
+                            "message": f"Live PostgreSQL write failed ({classification}).",
+                        },
+                    }
+                finally:
+                    connection.close()
+            except Exception as error:
+                classification = DatabaseIntelligenceEngine.classify_db_error(str(error))
+                return {
+                    "ok": False,
+                    "executed": False,
+                    "error": {
+                        "code": "DATABASE_WRITE_FAILED",
+                        "message": f"Live PostgreSQL write failed ({classification}).",
+                    },
+                }
+
+        return {
+            "ok": False,
+            "executed": False,
+            "error": {
+                "code": "DATABASE_EXECUTION_UNAVAILABLE",
+                "message": f"No live write query adapter is available for database engine '{engine}'.",
+            },
+        }
+
+    @classmethod
     def format_performance_contract_report(
         cls,
         query: str,
@@ -12586,6 +12926,51 @@ class PolicyGate:
         return "ALLOW", "Safe read-only or diagnostic SQL operation"
 
     @classmethod
+    def check_sql_write(cls, sql: str) -> Tuple[str, str]:
+        """
+        Validate a single-statement DML write (INSERT INTO, UPDATE ... WHERE, DELETE FROM ... WHERE).
+        Permanently blocks multi-statement chaining (;), DDL/admin commands (DROP, TRUNCATE, ALTER,
+        GRANT, REVOKE, SHUTDOWN), and unguarded UPDATE/DELETE statements missing a WHERE clause.
+        """
+        cmd = str(sql or "").strip()
+        if not cmd:
+            return "BLOCK", "A SQL write statement is required."
+
+        # Strip SQL comments and single-quoted string literals before structural inspection.
+        without_strings = re.sub(r"'(?:''|[^'])*'", "''", cmd)
+        without_comments = re.sub(r"--[^\n]*|/\*[\s\S]*?\*/", " ", without_strings).strip()
+        if re.search(r"--|/\*", without_strings):
+            return "BLOCK", "SQL comments are not permitted in approved write statements."
+
+        body = re.sub(r";\s*$", "", without_comments).strip()
+        if not body:
+            return "BLOCK", "A SQL write statement is required."
+        if ";" in body:
+            return "BLOCK", "Multi-statement SQL chaining (;) is permanently blocked."
+
+        catastrophic_pat = re.compile(
+            r"\b(?:DROP|TRUNCATE|ALTER|GRANT|REVOKE|SHUTDOWN|ATTACH|DETACH|INTO\s+OUTFILE|INTO\s+DUMPFILE|LOAD_FILE)\b",
+            re.I,
+        )
+        if catastrophic_pat.search(body):
+            return "BLOCK", f"Catastrophic DDL/admin SQL operation permanently forbidden: {cmd[:60]}"
+
+        if re.match(r"^\s*INSERT\s+INTO\s+\S+", body, re.I):
+            return "ALLOW", "Validated single-statement INSERT write operation"
+
+        if re.match(r"^\s*UPDATE\s+\S+\s+SET\s+.+", body, re.I | re.S):
+            if not re.search(r"\bWHERE\s+\S+", body, re.I):
+                return "BLOCK", "UPDATE without a WHERE clause is permanently blocked."
+            return "ALLOW", "Validated single-statement UPDATE ... WHERE write operation"
+
+        if re.match(r"^\s*DELETE\s+FROM\s+\S+", body, re.I):
+            if not re.search(r"\bWHERE\s+\S+", body, re.I):
+                return "BLOCK", "DELETE without a WHERE clause is permanently blocked."
+            return "ALLOW", "Validated single-statement DELETE ... WHERE write operation"
+
+        return "BLOCK", "Only single-statement INSERT INTO, UPDATE ... WHERE, and DELETE FROM ... WHERE are permitted."
+
+    @classmethod
     def evaluate_file_write(
         cls,
         target_path: str,
@@ -12889,6 +13274,7 @@ class SubagentCoordinator:
             "search_symbols",
             "find_references",
             "get_file_outline",
+            "view_code_item",
             "find_callers",
             "find_callees",
             "get_call_graph",
@@ -12896,6 +13282,9 @@ class SubagentCoordinator:
             "get_type_info",
             "research_docs",
             "web_search",
+            "fetch_url",
+            "git_log",
+            "git_blame",
             "read_memory",
             "list_mcp_tools",
             "call_mcp_tool",
@@ -12903,6 +13292,7 @@ class SubagentCoordinator:
         "coder": (
             "read_file",
             "get_file_outline",
+            "view_code_item",
             "goto_definition",
             "get_type_info",
             "fast_diagnostics",
@@ -12917,6 +13307,7 @@ class SubagentCoordinator:
             "run_verification",
             "debug_inspect",
             "read_file",
+            "view_code_item",
             "search_code",
             "get_call_graph",
             "read_memory",
@@ -13419,3 +13810,887 @@ def compact_coding_messages(
     }
 
 
+def fast_search_project_code(
+    project_root: str,
+    query: str,
+    *,
+    path_filter: str = "",
+    is_regex: bool = False,
+    case_sensitive: bool = False,
+    includes: Optional[List[str]] = None,
+    additional_roots: Optional[List[str]] = None,
+    max_matches: int = 80,
+    max_file_bytes: int = 512 * 1024,
+    time_budget_s: float = 8.0,
+) -> Dict[str, Any]:
+    """Fast, bounded path + content search across project files (including vendor/ & additionalRoots, skipping generated caches)."""
+    import fnmatch
+    import time
+
+    roots_to_scan: List[tuple[Path, str]] = []
+    if project_root and Path(project_root).is_dir():
+        roots_to_scan.append((Path(project_root).resolve(), ""))
+    for extra in (additional_roots or []):
+        if _is_safe_additional_root(extra):
+            ep = Path(extra).resolve()
+            if all(ep != r for r, _ in roots_to_scan):
+                roots_to_scan.append((ep, ep.name))
+    if not roots_to_scan:
+        return {"ok": False, "error": "Project root directory not found.", "fileMatches": [], "matches": []}
+    q_raw = str(query or "").strip()
+    if not is_regex and "*" in q_raw and not re.search(r"[\[\]()+?{}^$\\|]", q_raw):
+        q_stripped = q_raw.strip("*").strip()
+        if q_stripped:
+            q_raw = q_stripped
+    if not q_raw:
+        return {"ok": False, "error": "Search query is required.", "fileMatches": [], "matches": []}
+
+    ignored_dirs = {
+        ".git", ".svn", ".hg", "node_modules", "runtime", "storage", "cache", "logs",
+        "uploads", "assets", "dist", "build", "target", ".venv", "venv",
+        "__pycache__", ".next", ".nuxt", ".idea", ".vscode",
+        "bower-asset", "npm-asset", ".pytest_cache", ".mypy_cache", "coverage",
+    }
+    ignored_exts = {
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
+        ".woff", ".woff2", ".ttf", ".eot", ".otf",
+        ".pdf", ".zip", ".gz", ".tar", ".exe", ".dll", ".map", ".lock",
+    }
+
+    q_lower = q_raw.lower()
+    if not is_regex and re.fullmatch(r"[^|\s]+(?:\|[^|\s]+)+", q_raw):
+        try:
+            re.compile(q_raw)
+            is_regex = True
+        except re.error:
+            pass
+    regex_pat: Optional[re.Pattern[str]] = None
+    if is_regex:
+        try:
+            regex_pat = re.compile(q_raw, 0 if case_sensitive else re.IGNORECASE)
+        except re.error as regex_err:
+            return {
+                "ok": False,
+                "code": "INVALID_REGEX",
+                "error": f"Invalid regex pattern: {regex_err}",
+                "fileMatches": [],
+                "dirMatches": [],
+                "matches": [],
+            }
+    include_patterns: List[str] = []
+    for raw_inc in (includes or []):
+        inc_s = str(raw_inc).strip().lower().replace("\\", "/")
+        if not inc_s:
+            continue
+        if inc_s.startswith(".") and not any(ch in inc_s for ch in ("*", "?", "/")):
+            inc_s = f"*{inc_s}"
+        elif not any(ch in inc_s for ch in ("*", "?", "/", ".")):
+            inc_s = f"*.{inc_s}"
+        include_patterns.append(inc_s)
+        if len(include_patterns) >= 8:
+            break
+    has_glob = (not is_regex) and any(ch in q_raw for ch in ("*", "?", "["))
+    q_norm = q_raw.replace("\\", "/").lower()
+    q_glob_alt = re.sub(r"\*\*/+", "*", q_norm) if "**/" in q_norm else q_norm
+    deadline = time.monotonic() + max(0.5, float(time_budget_s))
+
+    file_matches: List[str] = []
+    dir_matches: List[str] = []
+    content_matches: List[Dict[str, Any]] = []
+    candidate_paths: List[tuple[Path, str]] = []
+    scanned_files = 0
+    timed_out = False
+    max_file_hits = max(max_matches, 300)
+
+    # Phase 1: Ultra-fast string-only path/filename walk (zero Path.relative_to overhead).
+    for root, root_label in roots_to_scan:
+        search_root = root
+        path_filter_norm = ""
+        file_only_filter = ""
+        if path_filter:
+            try:
+                raw_sub = str(path_filter).strip().lstrip("/\\")
+                if raw_sub and ".." not in Path(raw_sub).parts:
+                    cand = Path(os.path.normpath(os.path.join(str(root), raw_sub)))
+                    if cand.is_dir():
+                        search_root = cand
+                    elif cand.is_file():
+                        search_root = cand.parent
+                        file_only_filter = cand.name.lower()
+                    elif root_label and raw_sub.lower().startswith(root_label.lower() + "/"):
+                        sub_tail = raw_sub[len(root_label) + 1:]
+                        cand2 = Path(os.path.normpath(os.path.join(str(root), sub_tail)))
+                        if cand2.is_dir():
+                            search_root = cand2
+                        elif cand2.is_file():
+                            search_root = cand2.parent
+                            file_only_filter = cand2.name.lower()
+                        else:
+                            path_filter_norm = sub_tail.replace("\\", "/").strip("/").lower()
+                    else:
+                        path_filter_norm = raw_sub.replace("\\", "/").strip("/").lower()
+            except Exception:
+                pass
+        root_str = str(search_root)
+        base_prefix = ""
+        if search_root != root:
+            try:
+                base_prefix = search_root.relative_to(root).as_posix().rstrip("/") + "/"
+            except ValueError:
+                base_prefix = ""
+        root_len = len(root_str)
+        aihelp_patterns = load_aihelpignore_patterns(root)
+        seen_real_dirs: Set[str] = set()
+        for current, directories, filenames in os.walk(root_str, followlinks=True):
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
+            try:
+                if os.path.islink(current):
+                    real_cur = os.path.realpath(current)
+                    if real_cur in seen_real_dirs:
+                        directories[:] = []
+                        continue
+                    seen_real_dirs.add(real_cur)
+            except OSError:
+                pass
+            rel_dir = current[root_len:].lstrip("\\/").replace("\\", "/")
+            if base_prefix:
+                rel_dir = f"{base_prefix}{rel_dir}".rstrip("/")
+            rel_dir_lower = rel_dir.lower()
+            if rel_dir and (not path_filter_norm or path_filter_norm in rel_dir_lower) and q_lower in rel_dir_lower and len(dir_matches) < max_matches:
+                dir_matches.append(f"{root_label}/{rel_dir}" if root_label else rel_dir)
+            directories[:] = sorted(
+                (
+                    d for d in directories
+                    if d.casefold() not in ignored_dirs
+                    and not _is_windows_reserved_device_name(d)
+                    and not is_aihelpignored(f"{rel_dir}/{d}".lstrip("/"), aihelp_patterns, is_dir=True)
+                ),
+                key=lambda d: (0 if (path_filter_norm and path_filter_norm in d.lower()) or q_lower in d.lower() else 1, d.lower()),
+            )
+            if path_filter_norm and path_filter_norm not in rel_dir_lower:
+                continue
+            for filename in filenames:
+                if _is_windows_reserved_device_name(filename):
+                    continue
+                fn_lower = filename.lower()
+                if file_only_filter and fn_lower != file_only_filter:
+                    continue
+                dot_idx = filename.rfind(".")
+                ext = filename[dot_idx:].casefold() if dot_idx >= 0 else ""
+                if ext and ext in ignored_exts:
+                    continue
+                rel = f"{rel_dir}/{filename}" if rel_dir else filename
+                if is_aihelpignored(rel, aihelp_patterns, is_dir=False):
+                    continue
+                display_rel = f"{root_label}/{rel}" if root_label else rel
+                rel_lower = rel.lower()
+                if path_filter_norm and path_filter_norm not in rel_lower and path_filter_norm not in display_rel.lower():
+                    continue
+                if include_patterns and not any(
+                    fnmatch.fnmatch(fn_lower, pat) or fnmatch.fnmatch(rel_lower, pat) or fnmatch.fnmatch(display_rel.lower(), pat)
+                    for pat in include_patterns
+                ):
+                    continue
+                path_hit = (
+                    fnmatch.fnmatch(rel_lower, q_norm) or fnmatch.fnmatch(rel_lower, q_glob_alt) or fnmatch.fnmatch(fn_lower, q_norm)
+                    if has_glob
+                    else (
+                        bool(regex_pat.search(display_rel))
+                        if regex_pat is not None
+                        else ((q_raw in display_rel) if case_sensitive else (q_lower in display_rel.lower()))
+                    )
+                )
+                if path_hit and len(file_matches) < max_file_hits:
+                    file_matches.append(display_rel)
+                if not has_glob:
+                    candidate_paths.append((Path(current) / filename, display_rel))
+        if timed_out:
+            break
+
+    # Phase 2: Bounded content scan within remaining time budget (prioritize non-vendor first, then vendor).
+    if not has_glob and not timed_out:
+        ordered_candidates = [c for c in candidate_paths if "vendor/" not in c[1].lower()] + [
+            c for c in candidate_paths if "vendor/" in c[1].lower()
+        ]
+        for fp, rel in ordered_candidates:
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
+            if len(content_matches) >= max_matches:
+                break
+            try:
+                if fp.stat().st_size > max_file_bytes:
+                    continue
+                with fp.open("rb") as fh:
+                    head_chunk = fh.read(4096)
+                    if b"\0" in head_chunk:
+                        continue
+                    rest = fh.read(max_file_bytes - len(head_chunk))
+                text = (head_chunk + rest).decode("utf-8", errors="replace")
+                text_hit = (
+                    bool(regex_pat.search(text))
+                    if regex_pat is not None
+                    else ((q_raw in text) if case_sensitive else (q_lower in text.lower()))
+                )
+                if text_hit:
+                    for line_no, line_txt in enumerate(text.splitlines(), start=1):
+                        line_hit = (
+                            bool(regex_pat.search(line_txt))
+                            if regex_pat is not None
+                            else ((q_raw in line_txt) if case_sensitive else (q_lower in line_txt.lower()))
+                        )
+                        if line_hit:
+                            snip = line_txt.strip()[:220]
+                            content_matches.append({
+                                "path": rel,
+                                "line": line_no,
+                                "preview": snip,
+                                "text": snip,
+                                "snippet": snip,
+                            })
+                            if len(content_matches) >= max_matches:
+                                break
+            except OSError:
+                continue
+            scanned_files += 1
+
+    return {
+        "ok": True,
+        "query": q_raw,
+        "dirMatches": dir_matches,
+        "fileMatches": file_matches,
+        "matches": content_matches,
+        "scannedFiles": scanned_files,
+        "truncated": timed_out or len(file_matches) >= max_file_hits or len(content_matches) >= max_matches,
+    }
+
+
+def _is_safe_additional_root(candidate: str) -> bool:
+    try:
+        p = Path(str(candidate or "").strip()).resolve()
+        return p.is_dir() and not _is_windows_reserved_device_name(p.name)
+    except Exception:
+        return False
+
+
+def resolve_read_only_target_across_roots(
+    raw_path: str,
+    project_root: Optional[str],
+    additional_roots: Optional[List[str]] = None,
+) -> Optional[Path]:
+    """Resolve an explicit relative or attached-root path safely (no .. traversal, no .git, no sensitive files)."""
+    rel = str(raw_path or "").strip()
+    if not rel:
+        return None
+    p_raw = Path(rel)
+    if ".." in p_raw.parts:
+        return None
+    norm_parts = [pt.lower() for pt in p_raw.parts if pt not in (".", "")]
+    if ".git" in norm_parts:
+        return None
+    if PolicyGate.SENSITIVE_FILES_PATTERN.search(rel) or any(
+        pt.startswith(".env") or pt.endswith((".pem", ".key", ".p12", ".pfx"))
+        for pt in norm_parts
+    ):
+        return None
+    roots: List[Path] = []
+    if project_root and Path(project_root).is_dir():
+        roots.append(Path(project_root).resolve())
+    for extra in (additional_roots or []):
+        if _is_safe_additional_root(extra):
+            ep = Path(extra).resolve()
+            if ep not in roots:
+                roots.append(ep)
+    if p_raw.is_absolute():
+        abs_cand = Path(os.path.abspath(str(p_raw)))
+        for r in roots:
+            if abs_cand == r or r in abs_cand.parents:
+                return abs_cand
+        return None
+    for r in roots:
+        lex = Path(os.path.abspath(str(r / rel)))
+        if lex == r or r in lex.parents:
+            if lex.exists():
+                return lex
+    return None
+
+
+def find_project_files(
+    project_root: str,
+    *,
+    pattern: str = "*",
+    path_filter: str = "",
+    extensions: Optional[List[str]] = None,
+    max_results: int = 200,
+    additional_roots: Optional[List[str]] = None,
+    time_budget_s: float = 8.0,
+) -> Dict[str, Any]:
+    """Fast filename/glob finder without reading file contents (supports symlinks & additionalRoots)."""
+    import fnmatch
+    import time
+
+    roots_to_scan: List[tuple[Path, str]] = []
+    if project_root and Path(project_root).is_dir():
+        roots_to_scan.append((Path(project_root).resolve(), ""))
+    for extra in (additional_roots or []):
+        if _is_safe_additional_root(extra):
+            ep = Path(extra).resolve()
+            if all(ep != r for r, _ in roots_to_scan):
+                roots_to_scan.append((ep, ep.name))
+    if not roots_to_scan:
+        return {"ok": False, "error": "Project root directory not found.", "files": []}
+
+    pat_raw = str(pattern or "*").strip() or "*"
+    pat_norm = pat_raw.replace("\\", "/").lower()
+    if "/" not in pat_norm and not any(ch in pat_norm for ch in ("*", "?", "[")):
+        pat_norm = f"*{pat_norm}*"
+    pat_glob_alt = re.sub(r"\*\*/+", "*", pat_norm) if "**/" in pat_norm else pat_norm
+    pat_tokens = [seg for seg in re.split(r"[*/?]+", pat_norm) if seg and "." not in seg and len(seg) >= 3]
+    ext_set: Set[str] = set()
+    for raw_ext in (extensions or []):
+        es = str(raw_ext).strip().lower()
+        if not es:
+            continue
+        if es.startswith("*."):
+            es = es[1:]
+        elif not es.startswith("."):
+            es = f".{es}"
+        ext_set.add(es)
+    cap = max(1, min(int(max_results or 200), 200))
+    ignored_dirs = {
+        ".git", ".svn", ".hg", "node_modules", "runtime", "storage", "cache", "logs",
+        "uploads", "assets", "dist", "build", "target", ".venv", "venv",
+        "__pycache__", ".next", ".nuxt", ".idea", ".vscode",
+        "bower-asset", "npm-asset", ".pytest_cache", ".mypy_cache", "coverage",
+    }
+    ignored_exts = {
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
+        ".woff", ".woff2", ".ttf", ".eot", ".otf",
+        ".pdf", ".zip", ".gz", ".tar", ".exe", ".dll", ".map", ".lock",
+    }
+    deadline = time.monotonic() + max(0.5, float(time_budget_s))
+    found: List[str] = []
+    timed_out = False
+
+    for root_path, root_label in roots_to_scan:
+        scan_root = root_path
+        base_prefix = ""
+        path_filter_norm = ""
+        if path_filter:
+            raw_sub = str(path_filter).strip().lstrip("/\\")
+            if raw_sub and ".." not in Path(raw_sub).parts:
+                p_sub = Path(raw_sub)
+                if p_sub.is_absolute():
+                    abs_sub = Path(os.path.abspath(str(p_sub)))
+                    if abs_sub == root_path or root_path in abs_sub.parents:
+                        if abs_sub.is_dir():
+                            scan_root = abs_sub
+                        else:
+                            continue
+                    else:
+                        continue
+                else:
+                    cand = Path(os.path.abspath(os.path.join(str(root_path), raw_sub)))
+                    if cand.is_dir():
+                        scan_root = cand
+                    elif root_label and raw_sub.lower().startswith(root_label.lower() + "/"):
+                        sub_tail = raw_sub[len(root_label) + 1:]
+                        cand2 = Path(os.path.abspath(os.path.join(str(root_path), sub_tail)))
+                        if cand2.is_dir():
+                            scan_root = cand2
+                        else:
+                            path_filter_norm = sub_tail.replace("\\", "/").strip("/").lower()
+                    else:
+                        path_filter_norm = raw_sub.replace("\\", "/").strip("/").lower()
+        if scan_root != root_path:
+            try:
+                base_prefix = scan_root.relative_to(root_path).as_posix().rstrip("/") + "/"
+            except ValueError:
+                base_prefix = ""
+        scan_str = str(scan_root)
+        scan_len = len(scan_str)
+        aihelp_patterns = load_aihelpignore_patterns(root_path)
+        seen_real_dirs: Set[str] = set()
+        for current, directories, filenames in os.walk(scan_str, followlinks=True):
+            if time.monotonic() >= deadline or len(found) >= cap:
+                timed_out = time.monotonic() >= deadline
+                break
+            try:
+                if os.path.islink(current):
+                    real_cur = os.path.realpath(current)
+                    if real_cur in seen_real_dirs:
+                        directories[:] = []
+                        continue
+                    seen_real_dirs.add(real_cur)
+            except OSError:
+                pass
+            rel_dir = current[scan_len:].lstrip("\\/").replace("\\", "/")
+            if base_prefix:
+                rel_dir = f"{base_prefix}{rel_dir}".rstrip("/")
+            rel_dir_lower = rel_dir.lower()
+            directories[:] = sorted(
+                (
+                    d for d in directories
+                    if d.casefold() not in ignored_dirs
+                    and not _is_windows_reserved_device_name(d)
+                    and not (rel_dir_lower == "web" and d.casefold() == "assets")
+                    and not is_aihelpignored(f"{rel_dir}/{d}".lstrip("/"), aihelp_patterns, is_dir=True)
+                ),
+                key=lambda d: (0 if (path_filter_norm and path_filter_norm in d.lower()) or any(t in d.lower() for t in pat_tokens) else 1, d.lower()),
+            )
+            if path_filter_norm and path_filter_norm not in rel_dir_lower:
+                continue
+            for filename in sorted(filenames, key=str.casefold):
+                if _is_windows_reserved_device_name(filename):
+                    continue
+                dot_idx = filename.rfind(".")
+                ext = filename[dot_idx:].casefold() if dot_idx >= 0 else ""
+                if ext and ext in ignored_exts:
+                    continue
+                if ext_set and ext not in ext_set:
+                    continue
+                rel = f"{rel_dir}/{filename}" if rel_dir else filename
+                if is_aihelpignored(rel, aihelp_patterns, is_dir=False):
+                    continue
+                display_rel = f"{root_label}/{rel}" if root_label else rel
+                rel_lower = rel.lower()
+                if path_filter_norm and path_filter_norm not in rel_lower and path_filter_norm not in display_rel.lower():
+                    continue
+                fn_lower = filename.lower()
+                if (
+                    fnmatch.fnmatch(fn_lower, pat_norm)
+                    or fnmatch.fnmatch(rel_lower, pat_norm)
+                    or fnmatch.fnmatch(rel_lower, pat_glob_alt)
+                    or fnmatch.fnmatch(display_rel.lower(), pat_norm)
+                    or fnmatch.fnmatch(display_rel.lower(), pat_glob_alt)
+                ):
+                    found.append(display_rel)
+                    if len(found) >= cap:
+                        break
+        if timed_out or len(found) >= cap:
+            break
+
+    return {
+        "ok": True,
+        "pattern": pat_raw,
+        "files": sorted(dict.fromkeys(found)),
+        "count": len(found),
+        "truncated": timed_out or len(found) >= cap,
+    }
+
+
+class StructuredDiagnosticsParser:
+    """Parse structured LSP-style `{file, line, column, severity, code, message}` diagnostics."""
+
+    _TSC_PAREN_RE = re.compile(r"^(.+?)\((\d+),(\d+)\):\s*(error|warning|info)\s+(TS\d+):\s*(.+)$", re.I)
+    _TSC_COLON_RE = re.compile(r"^(.+?):(\d+):(\d+)\s*-\s*(error|warning|info)\s+(TS\d+):\s*(.+)$", re.I)
+    _RUFF_LINE_RE = re.compile(r"^(.+?):(\d+):(\d+):\s*([A-Z]+\d+)\s+(.+)$")
+    _PY_FILE_RE = re.compile(r'^\s*File\s+"([^"]+)",\s+line\s+(\d+)', re.I)
+    _PY_ERR_RE = re.compile(r"^\s*(?:Sorry:\s*)?([A-Za-z_]*Error|SyntaxError|IndentationError|TabError):\s*(.+)$")
+    _PHP_LINT_RE = re.compile(
+        r"^(?:PHP\s+)?(Parse error|Fatal error|Warning|Notice):\s*(.+?)\s+in\s+(.+?)\s+on\s+line\s+(\d+)\s*$",
+        re.I,
+    )
+
+    @staticmethod
+    def _clean_item(
+        file_path: str,
+        line: Any,
+        column: Any,
+        severity: str,
+        code: str,
+        message: str,
+    ) -> Dict[str, Any]:
+        try:
+            ln = max(1, int(line or 1))
+        except (TypeError, ValueError):
+            ln = 1
+        try:
+            col = max(1, int(column or 1))
+        except (TypeError, ValueError):
+            col = 1
+        sev = str(severity or "error").lower()
+        if sev not in ("error", "warning", "info", "hint"):
+            sev = "error"
+        return {
+            "file": SecretProtector.redact_text(str(file_path or "").replace("\\", "/"))[:260],
+            "line": ln,
+            "column": col,
+            "severity": sev,
+            "code": str(code or "DIAGNOSTIC")[:40],
+            "message": SecretProtector.redact_text(str(message or "").strip())[:400],
+        }
+
+    @classmethod
+    def parse_tsc(cls, text: str) -> List[Dict[str, Any]]:
+        items: List[Dict[str, Any]] = []
+        for raw in str(text or "").splitlines():
+            ln = raw.strip()
+            m = cls._TSC_PAREN_RE.match(ln) or cls._TSC_COLON_RE.match(ln)
+            if m:
+                items.append(cls._clean_item(m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6)))
+        return items
+
+    @classmethod
+    def parse_python(cls, text: str) -> List[Dict[str, Any]]:
+        items: List[Dict[str, Any]] = []
+        lines = str(text or "").splitlines()
+        pending_file: Optional[str] = None
+        pending_line: Optional[int] = None
+        for raw in lines:
+            m_ruff = cls._RUFF_LINE_RE.match(raw.strip())
+            if m_ruff:
+                items.append(cls._clean_item(m_ruff.group(1), m_ruff.group(2), m_ruff.group(3), "error", m_ruff.group(4), m_ruff.group(5)))
+                continue
+            m_file = cls._PY_FILE_RE.match(raw)
+            if m_file:
+                pending_file = m_file.group(1)
+                pending_line = int(m_file.group(2))
+                continue
+            m_err = cls._PY_ERR_RE.match(raw)
+            if m_err and pending_file is not None:
+                items.append(cls._clean_item(pending_file, pending_line or 1, 1, "error", m_err.group(1), m_err.group(2)))
+                pending_file = None
+                pending_line = None
+        return items
+
+    @classmethod
+    def parse_eslint_json(cls, raw_json: str) -> List[Dict[str, Any]]:
+        items: List[Dict[str, Any]] = []
+        try:
+            parsed = json.loads(raw_json)
+        except Exception:
+            return items
+        if not isinstance(parsed, list):
+            return items
+        for file_entry in parsed:
+            if not isinstance(file_entry, dict):
+                continue
+            fp = str(file_entry.get("filePath") or "")
+            for msg in (file_entry.get("messages") or []):
+                if not isinstance(msg, dict):
+                    continue
+                sev_num = msg.get("severity")
+                sev = "warning" if sev_num == 1 else "error"
+                items.append(cls._clean_item(
+                    fp,
+                    msg.get("line") or 1,
+                    msg.get("column") or 1,
+                    sev,
+                    str(msg.get("ruleId") or "eslint"),
+                    str(msg.get("message") or ""),
+                ))
+        return items
+
+    @classmethod
+    def parse_php(cls, text: str) -> List[Dict[str, Any]]:
+        items: List[Dict[str, Any]] = []
+        for raw in str(text or "").splitlines():
+            m = cls._PHP_LINT_RE.match(raw.strip())
+            if m:
+                kind = m.group(1).strip()
+                sev = "warning" if kind.lower() in ("warning", "notice") else "error"
+                code = kind.upper().replace(" ", "_")
+                items.append(cls._clean_item(m.group(3), m.group(4), 1, sev, code, m.group(2)))
+        return items
+
+    @classmethod
+    def parse_output(cls, text: str, *, tool_hint: str = "") -> List[Dict[str, Any]]:
+        raw = str(text or "").strip()
+        if not raw:
+            return []
+        hint = str(tool_hint or "").lower()
+        if hint == "eslint" or raw.startswith("["):
+            eslint_items = cls.parse_eslint_json(raw)
+            if eslint_items:
+                return eslint_items
+        if hint == "tsc":
+            return cls.parse_tsc(raw)
+        if hint in ("python", "py_compile", "ruff"):
+            return cls.parse_python(raw)
+        if hint in ("php", "php_lint"):
+            return cls.parse_php(raw)
+        combined = cls.parse_tsc(raw) + cls.parse_python(raw) + cls.parse_php(raw)
+        return combined
+
+    @classmethod
+    def normalize_from_payload(cls, data: Dict[str, Any], default_file: str = "") -> List[Dict[str, Any]]:
+        if not isinstance(data, dict):
+            return []
+        out: List[Dict[str, Any]] = []
+        raw_diags = data.get("diagnostics")
+        if isinstance(raw_diags, list):
+            for d in raw_diags:
+                if not isinstance(d, dict):
+                    continue
+                out.append(cls._clean_item(
+                    str(d.get("file") or d.get("filePath") or default_file),
+                    d.get("line") or d.get("startLine") or 1,
+                    d.get("column") or d.get("startColumn") or 1,
+                    str(d.get("severity") or "error"),
+                    str(d.get("code") or d.get("ruleId") or "LSP"),
+                    str(d.get("message") or ""),
+                ))
+        verif = data.get("verification")
+        if isinstance(verif, dict) and isinstance(verif.get("output"), str) and verif["output"].strip():
+            out.extend(cls.parse_output(verif["output"], tool_hint=str(verif.get("check") or "")))
+        for field in ("output", "stdout", "stderr"):
+            if isinstance(data.get(field), str) and data[field].strip():
+                out.extend(cls.parse_output(data[field]))
+        deduped: List[Dict[str, Any]] = []
+        seen: set[tuple[Any, ...]] = set()
+        for item in out:
+            key = (item["file"], item["line"], item["column"], item["severity"], item["code"], item["message"])
+            if key not in seen:
+                seen.add(key)
+                deduped.append(item)
+        return deduped
+
+    @staticmethod
+    def compute_delta(
+        before: Optional[List[Dict[str, Any]]],
+        after: Optional[List[Dict[str, Any]]],
+    ) -> Dict[str, Any]:
+        b_list = list(before or [])
+        a_list = list(after or [])
+
+        def _sig(d: Dict[str, Any]) -> tuple[Any, ...]:
+            return (
+                str(d.get("file") or ""),
+                int(d.get("line") or 1),
+                str(d.get("severity") or "error"),
+                str(d.get("code") or ""),
+                str(d.get("message") or ""),
+            )
+
+        b_sigs = {_sig(d) for d in b_list}
+        a_sigs = {_sig(d) for d in a_list}
+        introduced = [d for d in a_list if _sig(d) not in b_sigs]
+        resolved = [d for d in b_list if _sig(d) not in a_sigs]
+        return {
+            "beforeCount": len(b_list),
+            "afterCount": len(a_list),
+            "introducedCount": len(introduced),
+            "resolvedCount": len(resolved),
+            "netDelta": len(a_list) - len(b_list),
+            "introduced": introduced[:20],
+            "resolved": resolved[:20],
+        }
+
+
+class WorkspaceDiagnosticsCache:
+    """Per-project mtime-validated cache for fast_diagnostics results."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cache: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+    @staticmethod
+    def _norm_root(project_root: Optional[str]) -> str:
+        return os.path.normcase(os.path.abspath(str(project_root))) if project_root else ""
+
+    @staticmethod
+    def _norm_rel(rel_path: str) -> str:
+        return str(rel_path or "").strip().replace("\\", "/").lstrip("./")
+
+    @staticmethod
+    def _file_stat(project_root: Optional[str], rel_path: str) -> Optional[Tuple[int, int]]:
+        if not project_root or not rel_path:
+            return None
+        try:
+            root_p = Path(project_root).resolve()
+            target = (root_p / rel_path).resolve()
+            if os.path.commonpath([str(root_p), str(target)]) != str(root_p) or not target.is_file():
+                return None
+            st = target.stat()
+            return (int(st.st_mtime_ns), int(st.st_size))
+        except Exception:
+            return None
+
+    def get_cached(self, project_root: Optional[str], rel_path: str) -> Optional[Dict[str, Any]]:
+        n_root = self._norm_root(project_root)
+        n_rel = self._norm_rel(rel_path)
+        if not n_root or not n_rel:
+            return None
+        stat_pair = self._file_stat(project_root, n_rel)
+        with self._lock:
+            entry = (self._cache.get(n_root) or {}).get(n_rel)
+            if not entry:
+                return None
+            if stat_pair is not None and (entry.get("mtimeNs"), entry.get("size")) != stat_pair:
+                return None
+            return {
+                "filePath": n_rel,
+                "diagnostics": [dict(d) for d in (entry.get("diagnostics") or [])],
+                "checkedAt": entry.get("checkedAt"),
+                "tool": entry.get("tool", "fast_diagnostics"),
+            }
+
+    def update(
+        self,
+        project_root: Optional[str],
+        rel_path: str,
+        diagnostics: List[Dict[str, Any]],
+        *,
+        tool: str = "fast_diagnostics",
+    ) -> None:
+        n_root = self._norm_root(project_root)
+        n_rel = self._norm_rel(rel_path)
+        if not n_root or not n_rel:
+            return
+        stat_pair = self._file_stat(project_root, n_rel)
+        mtime_ns, size = stat_pair if stat_pair is not None else (0, 0)
+        with self._lock:
+            proj_map = self._cache.setdefault(n_root, {})
+            proj_map[n_rel] = {
+                "mtimeNs": mtime_ns,
+                "size": size,
+                "diagnostics": [dict(d) for d in (diagnostics or [])[:50]],
+                "checkedAt": time.time(),
+                "tool": tool,
+            }
+
+    def invalidate(self, project_root: Optional[str], rel_path: Optional[str] = None) -> None:
+        n_root = self._norm_root(project_root)
+        if not n_root:
+            return
+        with self._lock:
+            if not rel_path:
+                self._cache.pop(n_root, None)
+                return
+            n_rel = self._norm_rel(rel_path)
+            proj_map = self._cache.get(n_root)
+            if proj_map:
+                proj_map.pop(n_rel, None)
+
+    def get_status(self, project_root: Optional[str]) -> Dict[str, Any]:
+        n_root = self._norm_root(project_root)
+        with self._lock:
+            proj_map = dict(self._cache.get(n_root) or {}) if n_root else {}
+        error_count = 0
+        warning_count = 0
+        last_checked: Optional[float] = None
+        for entry in proj_map.values():
+            ts = entry.get("checkedAt")
+            if isinstance(ts, (int, float)) and (last_checked is None or ts > last_checked):
+                last_checked = float(ts)
+            for d in entry.get("diagnostics") or []:
+                sev = str(d.get("severity") or "error").lower()
+                if sev == "warning":
+                    warning_count += 1
+                elif sev == "error":
+                    error_count += 1
+        return {
+            "cachedFiles": len(proj_map),
+            "lastCheckedAt": last_checked,
+            "errorCount": error_count,
+            "warningCount": warning_count,
+        }
+
+
+WORKSPACE_DIAGNOSTICS_CACHE = WorkspaceDiagnosticsCache()
+
+
+_CURATED_LOCAL_CATALOG: List[Dict[str, str]] = [
+    {
+        "id": "fastembed-local-semantic",
+        "kind": "plugin",
+        "name": "Local Neural Semantic Search (fastembed)",
+        "description": "Optional local ONNX dense embeddings stored in %LOCALAPPDATA%\\Ai_Help_Agent\\embedding_cache.",
+        "installHint": "pip install fastembed (optional; falls back cleanly to hashed lexical index if omitted).",
+    },
+    {
+        "id": "mcp-filesystem-git",
+        "kind": "mcp",
+        "name": "MCP Server Integration (.ai/mcp.json)",
+        "description": "Connect local stdio or loopback HTTP MCP servers in workspace .ai/mcp.json.",
+        "installHint": "Add server entry in .ai/mcp.json with enabled: true and restart/refresh.",
+    },
+    {
+        "id": "workspace-skills",
+        "kind": "skill",
+        "name": "Project & User Skills (.agents/skills)",
+        "description": "Progressive-disclosure SKILL.md workflows loaded from .agents/skills or ~/.gemini/config/skills.",
+        "installHint": "Create .agents/skills/<name>/SKILL.md and call load_skill(name).",
+    },
+]
+
+
+def discover_local_extensions(
+    project_root: str = "",
+    *,
+    query: str = "",
+    kind: str = "all",
+) -> Dict[str, Any]:
+    """Read-only discovery of local skills, installed plugins, configured MCP servers, and curated catalog."""
+    q = str(query or "").strip().lower()
+    k_filter = str(kind or "all").strip().lower()
+    skills = AgentSkillsManager.discover_skills(project_root)
+
+    plugins: List[Dict[str, str]] = []
+    plugins_root = os.path.realpath(os.path.join(os.path.expanduser("~"), ".gemini", "config", "plugins"))
+    if os.path.isdir(plugins_root):
+        try:
+            for entry in sorted(os.listdir(plugins_root))[:30]:
+                p_dir = os.path.join(plugins_root, entry)
+                if os.path.isdir(p_dir):
+                    plugins.append({
+                        "name": entry,
+                        "kind": "plugin",
+                        "description": f"Installed local plugin '{entry}'.",
+                        "status": "installed",
+                        "source": f"~/.gemini/config/plugins/{entry}",
+                    })
+        except Exception:
+            pass
+
+    mcp_servers: List[Dict[str, Any]] = []
+    try:
+        from mcp_runtime import load_mcp_config
+        cfg = load_mcp_config(project_root or None)
+        servers_map = cfg.get("mcpServers") if isinstance(cfg, dict) and isinstance(cfg.get("mcpServers"), dict) else {}
+        for s_name, s_entry in sorted(servers_map.items())[:30]:
+            if not isinstance(s_entry, dict):
+                continue
+            mcp_servers.append({
+                "name": str(s_name),
+                "kind": "mcp",
+                "enabled": bool(s_entry.get("enabled", True)),
+                "transport": "http" if s_entry.get("url") else "stdio",
+                "description": f"Configured MCP server '{s_name}'.",
+            })
+    except Exception:
+        pass
+
+    def _matches(item: Dict[str, Any], item_kind: str) -> bool:
+        if k_filter not in ("", "all") and item_kind != k_filter:
+            return False
+        if not q:
+            return True
+        hay = " ".join(str(item.get(f) or "") for f in ("id", "name", "description", "source")).lower()
+        return q in hay
+
+    filtered_skills = [
+        {"name": s["name"], "kind": "skill", "description": s["description"], "source": s["source"]}
+        for s in skills
+        if _matches(s, "skill")
+    ]
+    filtered_plugins = [p for p in plugins if _matches(p, "plugin")]
+    filtered_mcp = [m for m in mcp_servers if _matches(m, "mcp")]
+    filtered_catalog = [c for c in _CURATED_LOCAL_CATALOG if _matches(c, c.get("kind", "plugin"))]
+
+    return {
+        "ok": True,
+        "skills": filtered_skills,
+        "plugins": filtered_plugins,
+        "mcpServers": filtered_mcp,
+        "catalog": filtered_catalog,
+        "counts": {
+            "skills": len(filtered_skills),
+            "plugins": len(filtered_plugins),
+            "mcpServers": len(filtered_mcp),
+            "catalog": len(filtered_catalog),
+        },
+    }

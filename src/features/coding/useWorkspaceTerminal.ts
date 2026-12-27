@@ -206,12 +206,7 @@ export function useWorkspaceTerminal({
   const activeProjectKeyRef = useRef<string>(activeProjectKey);
   activeProjectKeyRef.current = activeProjectKey;
 
-  const [tabsByProject, setTabsByProject] = useState<Record<string, TerminalTab[]>>(() => {
-    const initConn: SandboxPrewarmState = !projectRoot ? 'IDLE' : isElectronTransport ? 'READY' : 'WARMING';
-    return {
-      [activeProjectKey]: [createTerminalTab(1, initConn, 'host', projectRoot)],
-    };
-  });
+  const [tabsByProject, setTabsByProject] = useState<Record<string, TerminalTab[]>>(() => ({}));
   const tabsByProjectRef = useRef<Record<string, TerminalTab[]>>(tabsByProject);
   tabsByProjectRef.current = tabsByProject;
   const [activeTabIdByProject, setActiveTabIdByProject] = useState<Record<string, string>>({});
@@ -240,13 +235,15 @@ export function useWorkspaceTerminal({
   );
   const sandboxState: SandboxPrewarmState = !projectRoot
     ? 'IDLE'
-    : isElectronTransport
+    : tabs.length === 0
       ? 'READY'
-      : (activeTab?.connectionState || 'WARMING');
+      : isElectronTransport
+        ? 'READY'
+        : (activeTab?.connectionState || 'WARMING');
   const activeTabIdRef = useRef<string>(effectiveActiveTabId);
   activeTabIdRef.current = effectiveActiveTabId;
-  const activeSessionIdRef = useRef<string>(activeTab?.sessionId || 'host-shell-1');
-  activeSessionIdRef.current = activeTab?.sessionId || 'host-shell-1';
+  const activeSessionIdRef = useRef<string>(activeTab?.sessionId || '');
+  activeSessionIdRef.current = activeTab?.sessionId || '';
 
   const manualEntries = useMemo(() => activeTab?.entries || [], [activeTab?.entries]);
   const command = activeTab?.command || '';
@@ -825,23 +822,12 @@ export function useWorkspaceTerminal({
   }, [findTabBySessionId, projectRoot, sendResizeIfChanged, setTabConnectionState, writeToSessionTerminal]);
 
   // Preserve background projects' terminals & sockets across project focus switches;
-  // lazily create the first tab for each newly focused project and refit existing ones.
+  // Refit existing manual tabs when projectRoot changes (do NOT auto-spawn Host PS on mount).
   useEffect(() => {
     currentProjectRef.current = projectRoot;
     const key = projectRunKey(projectRoot);
     const existing = tabsByProjectRef.current[key];
     if (!existing || existing.length === 0) {
-      const nextConnState: SandboxPrewarmState = !projectRoot ? 'IDLE' : isElectronTransport ? 'READY' : 'WARMING';
-      const freshTab = createTerminalTab(1, nextConnState, 'host', projectRoot);
-      tabCountersByProjectRef.current[key] = 1;
-      tabCounterRef.current = 1;
-      setTabsByProject((prev) => {
-        if (prev[key] && prev[key].length > 0) return prev;
-        const next = { ...prev, [key]: [freshTab] };
-        tabsByProjectRef.current = next;
-        return next;
-      });
-      setActiveTabId(freshTab.id, key);
       return;
     }
     tabCounterRef.current = tabCountersByProjectRef.current[key] || existing.length;
@@ -864,12 +850,12 @@ export function useWorkspaceTerminal({
     }
   }, [activeTabIdByProject, isElectronTransport, projectRoot, sendResizeIfChanged, setActiveTabId]);
 
-  // Open persistent WebSocket once per tab session when projectRoot is attached (no polling loop)
+  // Open persistent WebSocket once per user-opened tab session when projectRoot is attached (no polling loop)
   const activeTabBoundProjectRoot = activeTab?.boundProjectRoot ?? null;
-  const activeTabSessionId = activeTab?.sessionId || 'host-shell-1';
+  const activeTabSessionId = activeTab?.sessionId || '';
   const activeTabMode: TerminalMode = activeTab?.mode || 'host';
   useEffect(() => {
-    if (!projectRoot || isElectronTransport || !activeTabBoundProjectRoot || projectRunKey(activeTabBoundProjectRoot) !== activeProjectKey) {
+    if (!activeTab || !activeTabSessionId || !projectRoot || isElectronTransport || !activeTabBoundProjectRoot || projectRunKey(activeTabBoundProjectRoot) !== activeProjectKey) {
       return undefined;
     }
     let cancelled = false;
@@ -900,7 +886,7 @@ export function useWorkspaceTerminal({
       cancelled = true;
       if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [activeProjectKey, activeTabBoundProjectRoot, activeTabMode, activeTabSessionId, getOrOpenTerminalSocket, isElectronTransport, projectRoot, setTabConnectionState]);
+  }, [activeProjectKey, activeTab, activeTabBoundProjectRoot, activeTabMode, activeTabSessionId, getOrOpenTerminalSocket, isElectronTransport, projectRoot, setTabConnectionState]);
 
   useEffect(() => {
     return () => {
@@ -909,9 +895,9 @@ export function useWorkspaceTerminal({
     };
   }, [closeAllSockets, disposeAllTerminals]);
 
-  const createTab = (mode: TerminalMode = 'host') => {
+  const createTab = (mode: TerminalMode = 'sandbox') => {
     const key = activeProjectKeyRef.current;
-    const nextNum = (tabCountersByProjectRef.current[key] || (tabsByProjectRef.current[key]?.length || 1)) + 1;
+    const nextNum = (tabCountersByProjectRef.current[key] || (tabsByProjectRef.current[key]?.length || 0)) + 1;
     tabCountersByProjectRef.current[key] = nextNum;
     tabCounterRef.current = nextNum;
     const nextConnState: SandboxPrewarmState = !projectRoot ? 'IDLE' : isElectronTransport ? 'READY' : 'WARMING';
@@ -949,15 +935,6 @@ export function useWorkspaceTerminal({
     const projectTabs = tabsByProjectRef.current[key] || tabs;
     const target = projectTabs.find((t) => t.id === tabId);
     if (!target) return;
-    if (projectTabs.length <= 1) {
-      const rt = xtermMapRef.current.get(target.sessionId);
-      if (rt) {
-        rt.term.clear();
-        rt.term.focus();
-      }
-      updateTabById(tabId, (tab) => ({ ...tab, entries: [], command: '', busy: false, virtualCwd: '.' }));
-      return;
-    }
     activeExecutionByTabRef.current.delete(tabId);
     const remaining = projectTabs.filter((t) => t.id !== tabId);
     setTabsByProject((prev) => {

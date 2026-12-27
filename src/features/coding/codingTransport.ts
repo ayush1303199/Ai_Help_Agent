@@ -198,6 +198,47 @@ export interface TeamworkPromptArtifact {
   approved: boolean;
 }
 
+export interface SwarmBoardWorker {
+  id: string;
+  role: string;
+  task: string;
+  status: 'pending' | 'running' | 'done' | 'failed' | 'skipped' | string;
+  elapsedMs?: number;
+  targetPaths?: string[];
+}
+
+export interface SwarmBoardEntry {
+  seq: number;
+  fromWorker: string;
+  topic: string;
+  content: string;
+  createdAt?: number;
+}
+
+export interface SwarmBoardEventPayload {
+  type: 'swarm_board';
+  requestId?: string;
+  goal: string;
+  status: 'running' | 'completed' | 'failed' | string;
+  workers: SwarmBoardWorker[];
+  ownership: Record<string, string>;
+  entries: SwarmBoardEntry[];
+}
+
+export interface ClarificationCardQuestion {
+  question: string;
+  options: string[];
+  isMultiSelect?: boolean;
+}
+
+export interface ClarificationCardsEventPayload {
+  type: 'clarification_cards';
+  requestId?: string;
+  sessionId?: string;
+  toolCallId?: string;
+  questions: ClarificationCardQuestion[];
+}
+
 export interface TeamworkEventPayload {
   type: 'teamwork_event';
   requestId?: string;
@@ -229,6 +270,21 @@ export interface CodingDiffPreviewEvent {
   isFinal: boolean;
 }
 
+export interface ParsedTestFailure {
+  name: string;
+  file?: string;
+  line?: number;
+  message?: string;
+}
+
+export interface ParsedTestSummary {
+  suite: string;
+  passed: number;
+  failed: number;
+  skipped: number;
+  failures: ParsedTestFailure[];
+}
+
 export interface AgentTerminalEvent {
   type: 'agent_terminal_event';
   phase: 'start' | 'output' | 'exit';
@@ -246,6 +302,7 @@ export interface AgentTerminalEvent {
   status?: string;
   durationMs?: number;
   detectedUrls?: string[];
+  parsedTests?: ParsedTestSummary;
 }
 
 export interface AgentTerminalEntry {
@@ -260,6 +317,7 @@ export interface AgentTerminalEntry {
   exitCode?: number | null;
   durationMs?: number;
   detectedUrls?: string[];
+  parsedTests?: ParsedTestSummary;
   startedAt: number;
 }
 
@@ -325,7 +383,7 @@ export interface BrowserApprovalRequestEvent {
   url: string;
   origin: string;
   goal: string;
-  kind: 'url_access' | 'preview_server';
+  kind: 'url_access' | 'preview_server' | 'sql_write';
   command?: string;
 }
 
@@ -1407,6 +1465,8 @@ export class CodingAgentTransport {
   private readonly requests = new Map<string, CodingRequestState>();
   private readonly requestReservations = new Set<string>();
   private readonly teamworkListeners = new Set<(event: TeamworkEventPayload) => void>();
+  private readonly swarmBoardListeners = new Set<(event: SwarmBoardEventPayload) => void>();
+  private readonly clarificationCardsListeners = new Set<(event: ClarificationCardsEventPayload) => void>();
 
   async send(
     requestId: string,
@@ -1422,6 +1482,7 @@ export class CodingAgentTransport {
       processIsolationGate?: 'ALLOWED' | 'BLOCKED';
       worktreePath?: string;
       terminalContext?: string;
+      pinnedContext?: Array<{ kind: 'file' | 'symbol' | 'terminal' | 'document'; label: string; path?: string; line?: number; content?: string }>;
       attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
     },
   ): Promise<string> {
@@ -1519,6 +1580,7 @@ export class CodingAgentTransport {
         processIsolationAllowed: sandboxVerified,
         worktreePath: isolationOptions?.worktreePath || undefined,
         terminalContext: isolationOptions?.terminalContext || undefined,
+        pinnedContext: isolationOptions?.pinnedContext?.length ? isolationOptions.pinnedContext : undefined,
         attachments: isolationOptions?.attachments?.length ? isolationOptions.attachments : undefined,
         verificationAttempt: verificationAttempt
           ? {
@@ -1561,6 +1623,20 @@ export class CodingAgentTransport {
     this.teamworkListeners.add(listener);
     return () => {
       this.teamworkListeners.delete(listener);
+    };
+  }
+
+  onSwarmBoardEvent(listener: (event: SwarmBoardEventPayload) => void): () => void {
+    this.swarmBoardListeners.add(listener);
+    return () => {
+      this.swarmBoardListeners.delete(listener);
+    };
+  }
+
+  onClarificationCardsEvent(listener: (event: ClarificationCardsEventPayload) => void): () => void {
+    this.clarificationCardsListeners.add(listener);
+    return () => {
+      this.clarificationCardsListeners.delete(listener);
     };
   }
 
@@ -1713,6 +1789,28 @@ export class CodingAgentTransport {
       }
       return;
     }
+    if (message.type === 'swarm_board') {
+      const swarmEvent = message as unknown as SwarmBoardEventPayload;
+      for (const listener of this.swarmBoardListeners) {
+        try {
+          listener(swarmEvent);
+        } catch {
+          // Ignore listener errors so transport stays resilient.
+        }
+      }
+      return;
+    }
+    if (message.type === 'clarification_cards') {
+      const cardsEvent = message as unknown as ClarificationCardsEventPayload;
+      for (const listener of this.clarificationCardsListeners) {
+        try {
+          listener(cardsEvent);
+        } catch {
+          // Ignore listener errors so transport stays resilient.
+        }
+      }
+      return;
+    }
     const requestId = String(
       message.type === 'activity_event' || message.type === 'thought'
         ? message.executionId || message.requestId || ''
@@ -1828,7 +1926,7 @@ export class CodingAgentTransport {
         url: String(message.url || ''),
         origin: String(message.origin || ''),
         goal: String(message.goal || ''),
-        kind: message.kind === 'preview_server' ? 'preview_server' : 'url_access',
+        kind: message.kind === 'preview_server' ? 'preview_server' : message.kind === 'sql_write' ? 'sql_write' : 'url_access',
         command: typeof message.command === 'string' ? message.command : undefined,
       });
       return;
@@ -1853,6 +1951,7 @@ export class CodingAgentTransport {
           status: typeof message.status === 'string' ? message.status : undefined,
           durationMs: typeof message.durationMs === 'number' ? message.durationMs : undefined,
           detectedUrls: Array.isArray(message.detectedUrls) ? message.detectedUrls.map((u) => String(u)) : undefined,
+          parsedTests: message.parsedTests && typeof message.parsedTests === 'object' ? (message.parsedTests as ParsedTestSummary) : undefined,
         });
       }
       return;

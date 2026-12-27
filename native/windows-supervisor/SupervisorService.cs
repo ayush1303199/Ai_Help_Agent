@@ -592,6 +592,7 @@ namespace AiHelpAgent.NativeSupervisor
         private readonly HashSet<string> _consumedGrants = new HashSet<string>();
         private readonly Dictionary<string, ExecutionGrantRecord> _issuedGrants = new Dictionary<string, ExecutionGrantRecord>();
         private readonly Dictionary<string, WorkerRecord> _activeWorkers = new Dictionary<string, WorkerRecord>();
+        private readonly Dictionary<string, WorkerRecord> _sessionSandboxes = new Dictionary<string, WorkerRecord>(StringComparer.OrdinalIgnoreCase);
         private Stopwatch _shutdownRetryBudget;
         private readonly Dictionary<string, QuarantineRecord> _quarantinedResources = new Dictionary<string, QuarantineRecord>();
         private readonly Dictionary<string, HcsComputeSystemRecord> _activeHcsSystems = new Dictionary<string, HcsComputeSystemRecord>();
@@ -993,6 +994,16 @@ namespace AiHelpAgent.NativeSupervisor
                 case "RESOLVE_QUARANTINE":
                     return HandleResolveQuarantine(request);
 
+                case "GRANT_EXTERNAL_READONLY_PATH":
+                case "grant_external_readonly_path":
+                    return HandleGrantExternalReadonlyPath(request);
+
+                case "REVOKE_SESSION_SANDBOX":
+                    return HandleRevokeSessionSandbox(request);
+
+                case "WARM_SESSION_SANDBOX":
+                    return HandleWarmSessionSandbox(request);
+
                 case "SHUTDOWN":
                 case "STOP":
                 case "RESTART_FOR_UPDATE":
@@ -1005,6 +1016,12 @@ namespace AiHelpAgent.NativeSupervisor
                         denyStop["reason"] = "Caller SID is not authorized to shut down the supervisor.";
                         return denyStop;
                     }
+                    try
+                    {
+                        Dictionary<string, object> revokeAllReq = new Dictionary<string, object>();
+                        HandleRevokeSessionSandbox(revokeAllReq);
+                    }
+                    catch (Exception) { }
                     SupervisorService.StopService();
                     Dictionary<string, object> stopResp = new Dictionary<string, object>();
                     stopResp["ok"] = true;
@@ -1948,6 +1965,11 @@ namespace AiHelpAgent.NativeSupervisor
             {
                 bool.TryParse(req["launchContainedProcess"].ToString(), out launchContainedProcess);
             }
+            bool createStdinPipe = false;
+            if (req.ContainsKey("createStdinPipe") && req["createStdinPipe"] != null)
+            {
+                bool.TryParse(req["createStdinPipe"].ToString(), out createStdinPipe);
+            }
             bool explicitNonSynthetic = false;
             if (req.ContainsKey("isSyntheticTest") && req["isSyntheticTest"] != null)
             {
@@ -2166,11 +2188,55 @@ namespace AiHelpAgent.NativeSupervisor
                 IntPtr appContainerSid = IntPtr.Zero;
                 IntPtr lpAttributeList = IntPtr.Zero;
                 IntPtr pSecCap = IntPtr.Zero;
+                IntPtr pCapArray = IntPtr.Zero;
+                IntPtr pCapSid = IntPtr.Zero;
+                bool allowLoopbackDb = false;
+                if (req.ContainsKey("allowLoopbackDb") && req["allowLoopbackDb"] != null)
+                {
+                    bool.TryParse(req["allowLoopbackDb"].ToString(), out allowLoopbackDb);
+                }
+                bool reuseSessionSandbox = false;
+                if (req.ContainsKey("reuseSessionSandbox") && req["reuseSessionSandbox"] != null)
+                {
+                    bool.TryParse(req["reuseSessionSandbox"].ToString(), out reuseSessionSandbox);
+                }
+                worker.ReuseSessionSandbox = reuseSessionSandbox;
+                if (req.ContainsKey("toolchainPathDirs") && req["toolchainPathDirs"] is System.Collections.IEnumerable)
+                {
+                    List<string> validTcDirs = new List<string>();
+                    foreach (object item in (System.Collections.IEnumerable)req["toolchainPathDirs"])
+                    {
+                        string rawDir = item != null ? item.ToString().Trim() : null;
+                        if (string.IsNullOrEmpty(rawDir)) continue;
+                        if (rawDir.StartsWith(@"\\", StringComparison.Ordinal)) continue;
+                        try
+                        {
+                            string fullDir = Path.GetFullPath(rawDir);
+                            if (Directory.Exists(fullDir) && !HasReparsePointOrJunction(fullDir))
+                            {
+                                validTcDirs.Add(fullDir);
+                            }
+                        }
+                        catch (Exception) { }
+                    }
+                    if (validTcDirs.Count > 0)
+                    {
+                        worker.ToolchainPathPrefix = string.Join(";", validTcDirs.ToArray());
+                    }
+                }
                 IntPtr lpEnvironment = IntPtr.Zero;
                 GCHandle pinnedHandles = default(GCHandle);
                 bool pinnedHandlesAllocated = false;
                 bool attrInitOk = false;
                 string acName = "AiHelpAgent.Sandbox." + worker.WorkerId;
+                if (reuseSessionSandbox && !string.IsNullOrWhiteSpace(worker.WorkspaceRoot))
+                {
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        byte[] hBytes = sha.ComputeHash(Encoding.UTF8.GetBytes((worker.SessionId ?? "default") + "|" + worker.WorkspaceRoot.Trim().ToLowerInvariant()));
+                        acName = "AiHelpAgent.Session." + BitConverter.ToString(hBytes).Replace("-", "").ToLowerInvariant().Substring(0, 24);
+                    }
+                }
                 NativeMethods.PROCESS_INFORMATION pi = new NativeMethods.PROCESS_INFORMATION();
                 bool started = false;
                 bool processHandleStored = false;
@@ -2243,8 +2309,26 @@ namespace AiHelpAgent.NativeSupervisor
                         {
                             NativeMethods.SECURITY_CAPABILITIES secCap = new NativeMethods.SECURITY_CAPABILITIES();
                             secCap.AppContainerSid = appContainerSid;
-                            secCap.Capabilities = IntPtr.Zero;
-                            secCap.CapabilityCount = 0;
+                            if (allowLoopbackDb)
+                            {
+                                SecurityIdentifier capSid = new SecurityIdentifier("S-1-15-3-3");
+                                byte[] capBytes = new byte[capSid.BinaryLength];
+                                capSid.GetBinaryForm(capBytes, 0);
+                                pCapSid = Marshal.AllocHGlobal(capBytes.Length);
+                                Marshal.Copy(capBytes, 0, pCapSid, capBytes.Length);
+                                NativeMethods.SID_AND_ATTRIBUTES capEntry = new NativeMethods.SID_AND_ATTRIBUTES();
+                                capEntry.Sid = pCapSid;
+                                capEntry.Attributes = 0x00000004;
+                                pCapArray = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(NativeMethods.SID_AND_ATTRIBUTES)));
+                                Marshal.StructureToPtr(capEntry, pCapArray, false);
+                                secCap.Capabilities = pCapArray;
+                                secCap.CapabilityCount = 1;
+                            }
+                            else
+                            {
+                                secCap.Capabilities = IntPtr.Zero;
+                                secCap.CapabilityCount = 0;
+                            }
                             secCap.Reserved = 0;
                             configuredCapabilityCount = secCap.CapabilityCount;
                             pSecCap = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(NativeMethods.SECURITY_CAPABILITIES)));
@@ -2275,7 +2359,8 @@ namespace AiHelpAgent.NativeSupervisor
                     }
 
                     siEx.lpAttributeList = lpAttributeList;
-                    if (string.Equals(worker.ExecutionKind, "PERSISTENT_SERVICE", StringComparison.Ordinal) &&
+                    worker.AllowLoopbackDb = allowLoopbackDb;
+                    if ((allowLoopbackDb || string.Equals(worker.ExecutionKind, "PERSISTENT_SERVICE", StringComparison.Ordinal)) &&
                         appContainerSid != IntPtr.Zero)
                     {
                         TryApplyLoopbackExemption(worker, appContainerSid);
@@ -2320,6 +2405,7 @@ namespace AiHelpAgent.NativeSupervisor
                     if (!TryGrantWorkerToolchainReadExecute(
                         worker,
                         appContainerSid,
+                        commandLine,
                         out toolchainSetupReason))
                     {
                         string toolchainCleanupReason;
@@ -2747,6 +2833,16 @@ namespace AiHelpAgent.NativeSupervisor
                         Marshal.FreeHGlobal(pSecCap);
                         pSecCap = IntPtr.Zero;
                     }
+                    if (pCapArray != IntPtr.Zero)
+                    {
+                        Marshal.FreeHGlobal(pCapArray);
+                        pCapArray = IntPtr.Zero;
+                    }
+                    if (pCapSid != IntPtr.Zero)
+                    {
+                        Marshal.FreeHGlobal(pCapSid);
+                        pCapSid = IntPtr.Zero;
+                    }
                 }
 
                 // Parent closes child side of stdin (hStdinRead) and child copies of stdout/stderr writes
@@ -2843,6 +2939,18 @@ namespace AiHelpAgent.NativeSupervisor
                             }
                         }
                     }
+                    else if (createStdinPipe && hStdinWrite != IntPtr.Zero)
+                    {
+                        lock (_lock)
+                        {
+                            if (!worker.StdinWriteHandleCloseFailed &&
+                                worker.StdinWriteHandle == IntPtr.Zero)
+                            {
+                                worker.StdinWriteHandle = hStdinWrite;
+                                hStdinWrite = IntPtr.Zero;
+                            }
+                        }
+                    }
 
                     bool assignedToJob = false;
                     int assignWin32Error = worker.JobHandleCloseWin32Error;
@@ -2868,6 +2976,9 @@ namespace AiHelpAgent.NativeSupervisor
                     bool jobKillOnCloseVerified = false;
                     bool workspaceAceApplied = false;
                     bool capabilityCountZero = configuredCapabilityCount == 0;
+                    bool capabilityPolicySatisfied = allowLoopbackDb
+                        ? configuredCapabilityCount == 1
+                        : configuredCapabilityCount == 0;
                     string tokenProofReason = "AppContainer token proof was not performed.";
                     string jobProofReason = "Job membership proof was not performed.";
                     string workspaceAceProofReason = "Workspace ACE proof was not performed.";
@@ -2909,6 +3020,7 @@ namespace AiHelpAgent.NativeSupervisor
                             worker.JobKillOnCloseVerified = jobKillOnCloseVerified;
                             worker.WorkspaceAceVerified = workspaceAceApplied;
                             worker.CapabilityCountZero = capabilityCountZero;
+                            worker.AllowLoopbackDb = allowLoopbackDb;
                         }
                     }
 
@@ -2916,7 +3028,7 @@ namespace AiHelpAgent.NativeSupervisor
                         appContainerTokenVerified &&
                         jobMembershipVerified &&
                         workspaceAceApplied &&
-                        capabilityCountZero;
+                        capabilityPolicySatisfied;
                     if (!assignedToJob || !runtimeProofsVerified)
                     {
                         if (pi.hThread != IntPtr.Zero)
@@ -3255,6 +3367,7 @@ namespace AiHelpAgent.NativeSupervisor
                         svcJobRes["childProcessSpawned"] = true;
                         svcJobRes["isSynthetic"] = false;
                         svcJobRes["usePty"] = worker.UsePty;
+                        svcJobRes["stdinPipeCreated"] = worker.StdinWriteHandle != IntPtr.Zero;
                         svcJobRes["appContainerIdentityVerified"] = worker.AppContainerIdentityVerified;
                         svcJobRes["processSecurityEnvironmentVerified"] = worker.ProcessSecurityEnvironmentVerified;
                         svcJobRes["appContainerIdentityReason"] = worker.AppContainerIdentityReason ?? "";
@@ -3265,7 +3378,7 @@ namespace AiHelpAgent.NativeSupervisor
                         return svcJobRes;
                     }
 
-                    if (!isPersistentWorker && hStdinWrite != IntPtr.Zero)
+                    if (!(isPersistentWorker || createStdinPipe) && hStdinWrite != IntPtr.Zero)
                     {
                         NativeMethods.CloseHandle(hStdinWrite);
                         hStdinWrite = IntPtr.Zero;
@@ -4029,6 +4142,15 @@ namespace AiHelpAgent.NativeSupervisor
             if (appendNewline && !input.EndsWith("\n")) input += "\n";
 
             byte[] bytes = Encoding.UTF8.GetBytes(input);
+            if (bytes.Length > 32768)
+            {
+                Dictionary<string, object> sizeErr = new Dictionary<string, object>();
+                sizeErr["ok"] = false;
+                sizeErr["error"] = "STDIN_PAYLOAD_TOO_LARGE";
+                sizeErr["reasonCode"] = "STDIN_PAYLOAD_TOO_LARGE";
+                sizeErr["reason"] = "Worker stdin payload exceeds 32768 UTF-8 bytes.";
+                return sizeErr;
+            }
             uint written = 0;
             bool success;
             int writeWin32Error = 0;
@@ -5630,6 +5752,12 @@ namespace AiHelpAgent.NativeSupervisor
                     Environment.SetEnvironmentVariable("TEMP", worker.WorkerTempRoot);
                     Environment.SetEnvironmentVariable("TMP", worker.WorkerTempRoot);
                     string childPath = savedValues["PATH"];
+                    if (!string.IsNullOrWhiteSpace(worker.ToolchainPathPrefix))
+                    {
+                        childPath = string.IsNullOrWhiteSpace(childPath)
+                            ? worker.ToolchainPathPrefix
+                            : worker.ToolchainPathPrefix + ";" + childPath;
+                    }
                     if (!string.IsNullOrWhiteSpace(worker.ToolchainDirectoryRoot))
                     {
                         childPath = string.IsNullOrWhiteSpace(childPath)
@@ -5824,9 +5952,33 @@ namespace AiHelpAgent.NativeSupervisor
             return null;
         }
 
+        private static bool HasAllApplicationPackagesReadExecute(string directoryPath)
+        {
+            try
+            {
+                DirectorySecurity security = Directory.GetAccessControl(directoryPath);
+                SecurityIdentifier allAppsSid = new SecurityIdentifier("S-1-15-2-1");
+                AuthorizationRuleCollection rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier));
+                foreach (FileSystemAccessRule rule in rules)
+                {
+                    if (rule.AccessControlType == AccessControlType.Allow &&
+                        allAppsSid.Equals(rule.IdentityReference) &&
+                        (rule.FileSystemRights & FileSystemRights.ReadAndExecute) == FileSystemRights.ReadAndExecute &&
+                        (rule.InheritanceFlags & (InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit)) ==
+                            (InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit))
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private bool TryGrantWorkerToolchainReadExecute(
             WorkerRecord worker,
             IntPtr appContainerSid,
+            string commandLine,
             out string reason)
         {
             reason = null;
@@ -5838,6 +5990,17 @@ namespace AiHelpAgent.NativeSupervisor
 
             try
             {
+                if (worker.ReuseSessionSandbox && !string.IsNullOrWhiteSpace(commandLine))
+                {
+                    bool needsNode = commandLine.IndexOf("node", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                     commandLine.IndexOf("npm", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                     commandLine.IndexOf("npx", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!needsNode)
+                    {
+                        worker.ToolchainDirectoryAceRevoked = true;
+                        return true;
+                    }
+                }
                 string toolchainDirectory = FindNodeToolchainDirectory();
                 if (string.IsNullOrWhiteSpace(toolchainDirectory))
                 {
@@ -5883,21 +6046,31 @@ namespace AiHelpAgent.NativeSupervisor
                 targetPaths.Add(toolchainDirectory);
                 targets.Add(new KeyValuePair<string, bool>(toolchainDirectory, true));
 
-                string[] requiredDirectories = new string[] { nodeModules };
-                foreach (string directory in requiredDirectories)
+                bool needsNpmPackage = !string.IsNullOrEmpty(commandLine) &&
+                    (commandLine.IndexOf("npm", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     commandLine.IndexOf("npx", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     commandLine.IndexOf("-EncodedCommand", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     commandLine.IndexOf(" -enc ", StringComparison.OrdinalIgnoreCase) >= 0) &&
+                    !HasAllApplicationPackagesReadExecute(npmPackage);
+
+                if (needsNpmPackage)
                 {
-                    if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
+                    string[] requiredDirectories = new string[] { nodeModules };
+                    foreach (string directory in requiredDirectories)
                     {
-                        reason = "The Node.js npm directory failed reparse-point validation.";
-                        return false;
+                        if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
+                        {
+                            reason = "The Node.js npm directory failed reparse-point validation.";
+                            return false;
+                        }
+                        if (targetPaths.Add(directory))
+                        {
+                            targets.Add(new KeyValuePair<string, bool>(directory, true));
+                        }
                     }
-                    if (targetPaths.Add(directory))
-                    {
-                        targets.Add(new KeyValuePair<string, bool>(directory, true));
-                    }
+                    targetPaths.Add(npmPackage);
+                    targets.Add(new KeyValuePair<string, bool>(npmPackage, true));
                 }
-                targetPaths.Add(npmPackage);
-                targets.Add(new KeyValuePair<string, bool>(npmPackage, true));
 
                 string[] requiredFiles = new string[] { nodeExecutable, npmCommand };
                 foreach (string file in requiredFiles)
@@ -5988,7 +6161,14 @@ namespace AiHelpAgent.NativeSupervisor
                                 }
                                 appliedGrants.Add(grant);
                                 security.AddAccessRule(targetRule);
-                                SetDirectoryAccessControlPreservingDaclControlState(grant.Path, security);
+                                if (targetRule.InheritanceFlags == InheritanceFlags.None)
+                                {
+                                    SetDirectorySingleObjectDacl(grant.Path, security);
+                                }
+                                else
+                                {
+                                    SetDirectoryAccessControlPreservingDaclControlState(grant.Path, security);
+                                }
                                 if (!HasExactWorkspaceAce(Directory.GetAccessControl(grant.Path), targetRule))
                                 {
                                     reason = "The exact per-worker read/execute ACE was not applied to a Node.js toolchain directory.";
@@ -6159,7 +6339,14 @@ namespace AiHelpAgent.NativeSupervisor
                     if (HasExactWorkspaceAce(security, grant.AccessRule))
                     {
                         security.RemoveAccessRuleSpecific(grant.AccessRule);
-                        SetDirectoryAccessControlPreservingDaclControlState(grant.Path, security);
+                        if (grant.AccessRule != null && grant.AccessRule.InheritanceFlags == InheritanceFlags.None)
+                        {
+                            SetDirectorySingleObjectDacl(grant.Path, security);
+                        }
+                        else
+                        {
+                            SetDirectoryAccessControlPreservingDaclControlState(grant.Path, security);
+                        }
                     }
                     if (HasExactWorkspaceAce(Directory.GetAccessControl(grant.Path), grant.AccessRule))
                     {
@@ -6405,6 +6592,11 @@ namespace AiHelpAgent.NativeSupervisor
                 string revokeReason;
                 TryRevokeLoopbackExemption(worker, out revokeReason);
             }
+            if (worker.ReuseSessionSandbox)
+            {
+                worker.AppContainerProfileDeleted = false;
+                return true;
+            }
 
             int hr = NativeMethods.DeleteAppContainerProfile(worker.AppContainerProfileName);
             if (hr == 0)
@@ -6451,8 +6643,47 @@ namespace AiHelpAgent.NativeSupervisor
                     }
 
                     DirectorySecurity security = Directory.GetAccessControl(worker.WorkspaceRoot);
+                    if (worker.ReuseSessionSandbox)
+                    {
+                        string sessKey = (worker.SessionId ?? "default") + "|" + worker.WorkspaceRoot.Trim().ToLowerInvariant();
+                        WorkerRecord existingLease;
+                        if (_sessionSandboxes.TryGetValue(sessKey, out existingLease) &&
+                            existingLease != null &&
+                            existingLease.WorkspaceAceApplied &&
+                            HasWorkspaceSidRule(security, sid))
+                        {
+                            worker.GrantedWorkspaceSid = sid;
+                            worker.GrantedWorkspaceAce = rule;
+                            worker.WorkspaceAceApplied = true;
+                            worker.WorkspaceAceVerified = true;
+                            worker.WorkspaceAceRevoked = false;
+                            return true;
+                        }
+                    }
                     if (HasWorkspaceSidRule(security, sid))
                     {
+                        if (worker.ReuseSessionSandbox)
+                        {
+                            worker.GrantedWorkspaceSid = sid;
+                            worker.GrantedWorkspaceAce = rule;
+                            worker.WorkspaceAceApplied = true;
+                            worker.WorkspaceAceVerified = true;
+                            worker.WorkspaceAceRevoked = false;
+                            string sessKeyRebind = (worker.SessionId ?? "default") + "|" + worker.WorkspaceRoot.Trim().ToLowerInvariant();
+                            if (!_sessionSandboxes.ContainsKey(sessKeyRebind))
+                            {
+                                WorkerRecord rebindLease = new WorkerRecord();
+                                rebindLease.SessionId = worker.SessionId;
+                                rebindLease.WorkspaceRoot = worker.WorkspaceRoot;
+                                rebindLease.AppContainerProfileName = worker.AppContainerProfileName;
+                                rebindLease.GrantedWorkspaceSid = sid;
+                                rebindLease.GrantedWorkspaceAce = rule;
+                                rebindLease.WorkspaceAceApplied = true;
+                                rebindLease.WorkspaceAceVerified = true;
+                                _sessionSandboxes[sessKeyRebind] = rebindLease;
+                            }
+                            return true;
+                        }
                         reason = "An ACE for this worker AppContainer SID already exists; refusing to claim or alter it.";
                         return false;
                     }
@@ -6487,12 +6718,12 @@ namespace AiHelpAgent.NativeSupervisor
                         reason = denyReason;
                         return false;
                     }
-                    // Grant non-inherited FILE_TRAVERSE ("This folder only") on ancestor directories
-                    // (e.g. C:\Users\Admin, C:\Users\Admin\Downloads) because AppContainer tokens lack
-                    // SeChangeNotifyPrivilege; never grants read/list/write on ancestors.
+                    // Grant non-inherited ReadAndExecute ("This folder only", no OI/CI) on safe ancestor
+                    // directories so AppContainer realpath() / PHP / Node can resolve workspaceRoot cleanly
+                    // without inheriting read or write access onto sibling folders.
                     FileSystemAccessRule traverseRule = new FileSystemAccessRule(
                         sid,
-                        FileSystemRights.Traverse | FileSystemRights.ReadAttributes | FileSystemRights.Synchronize,
+                        FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize,
                         InheritanceFlags.None,
                         PropagationFlags.None,
                         AccessControlType.Allow);
@@ -6500,22 +6731,129 @@ namespace AiHelpAgent.NativeSupervisor
                     DirectoryInfo ancestor = Directory.GetParent(worker.WorkspaceRoot);
                     while (ancestor != null && ancestor.Parent != null)
                     {
-                        try
+                        if (!IsProtectedSystemOrRootPath(ancestor.FullName))
                         {
-                            DirectorySecurity ancestorSec = Directory.GetAccessControl(ancestor.FullName);
-                            if (!HasExactWorkspaceAce(ancestorSec, traverseRule))
+                            try
                             {
-                                ancestorSec.AddAccessRule(traverseRule);
-                                SetDirectorySingleObjectDacl(ancestor.FullName, ancestorSec);
-                                traverseDirs.Add(ancestor.FullName);
+                                DirectorySecurity ancestorSec = Directory.GetAccessControl(ancestor.FullName);
+                                if (!HasExactWorkspaceAce(ancestorSec, traverseRule))
+                                {
+                                    ancestorSec.AddAccessRule(traverseRule);
+                                    SetDirectorySingleObjectDacl(ancestor.FullName, ancestorSec);
+                                    traverseDirs.Add(ancestor.FullName);
+                                }
                             }
+                            catch (UnauthorizedAccessException) { }
+                            catch (IOException) { }
                         }
-                        catch (UnauthorizedAccessException) { }
-                        catch (IOException) { }
                         ancestor = ancestor.Parent;
                     }
                     worker.GrantedTraverseDirectories = traverseDirs;
                     worker.GrantedTraverseAce = traverseRule;
+
+                    // Grant read-only (OI)(CI)(RX) access to external targets of Composer/vendor
+                    // directory junctions (e.g. vendor/uims/admissionnov26 -> ../submodule/...)
+                    // so PHP/Node file_exists() and opendir() succeed inside AppContainer without
+                    // granting write access outside workspaceRoot.
+                    List<string> vendorReadDirs = new List<string>();
+                    FileSystemAccessRule vendorReadRule = new FileSystemAccessRule(
+                        sid,
+                        FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize,
+                        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                        PropagationFlags.None,
+                        AccessControlType.Allow);
+                    string vendorRoot = Path.Combine(worker.WorkspaceRoot, "vendor");
+                    if (Directory.Exists(vendorRoot))
+                    {
+                        List<string> vendorCandidates = new List<string>();
+                        try
+                        {
+                            foreach (string level1 in Directory.GetDirectories(vendorRoot))
+                            {
+                                vendorCandidates.Add(level1);
+                                if ((File.GetAttributes(level1) & FileAttributes.ReparsePoint) == 0)
+                                {
+                                    try
+                                    {
+                                        foreach (string level2 in Directory.GetDirectories(level1))
+                                        {
+                                            vendorCandidates.Add(level2);
+                                        }
+                                    }
+                                    catch (UnauthorizedAccessException) { }
+                                    catch (IOException) { }
+                                }
+                            }
+                        }
+                        catch (UnauthorizedAccessException) { }
+                        catch (IOException) { }
+
+                        string normWsPrefix = Path.GetFullPath(worker.WorkspaceRoot).TrimEnd('\\') + "\\";
+                        HashSet<string> seenTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (string cand in vendorCandidates)
+                        {
+                            try
+                            {
+                                if ((File.GetAttributes(cand) & FileAttributes.ReparsePoint) == 0) continue;
+                                string resolvedTarget = ResolveFinalDirectoryPath(cand);
+                                if (string.IsNullOrWhiteSpace(resolvedTarget) || !Directory.Exists(resolvedTarget)) continue;
+                                if (resolvedTarget.StartsWith(normWsPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                                if (IsProtectedSystemOrRootPath(resolvedTarget) || HasReparsePointOrJunction(resolvedTarget)) continue;
+                                if (!seenTargets.Add(resolvedTarget)) continue;
+
+                                DirectorySecurity targetSec = Directory.GetAccessControl(resolvedTarget);
+                                if (!HasExactWorkspaceAce(targetSec, vendorReadRule))
+                                {
+                                    targetSec.AddAccessRule(vendorReadRule);
+                                    SetDirectoryAccessControlPreservingDaclControlState(resolvedTarget, targetSec);
+                                    vendorReadDirs.Add(resolvedTarget);
+                                }
+
+                                DirectoryInfo targetAnc = Directory.GetParent(resolvedTarget);
+                                while (targetAnc != null && targetAnc.Parent != null)
+                                {
+                                    if (!IsProtectedSystemOrRootPath(targetAnc.FullName) && !traverseDirs.Contains(targetAnc.FullName))
+                                    {
+                                        try
+                                        {
+                                            DirectorySecurity ancSec = Directory.GetAccessControl(targetAnc.FullName);
+                                            if (!HasExactWorkspaceAce(ancSec, traverseRule))
+                                            {
+                                                ancSec.AddAccessRule(traverseRule);
+                                                SetDirectorySingleObjectDacl(targetAnc.FullName, ancSec);
+                                                traverseDirs.Add(targetAnc.FullName);
+                                            }
+                                        }
+                                        catch (UnauthorizedAccessException) { }
+                                        catch (IOException) { }
+                                    }
+                                    targetAnc = targetAnc.Parent;
+                                }
+                            }
+                            catch (UnauthorizedAccessException) { }
+                            catch (IOException) { }
+                        }
+                    }
+                    worker.GrantedVendorJunctionReadDirectories = vendorReadDirs;
+                    worker.GrantedVendorJunctionReadAce = vendorReadRule;
+                    if (worker.ReuseSessionSandbox)
+                    {
+                        string sessKeySave = (worker.SessionId ?? "default") + "|" + worker.WorkspaceRoot.Trim().ToLowerInvariant();
+                        WorkerRecord lease = new WorkerRecord();
+                        lease.SessionId = worker.SessionId;
+                        lease.WorkspaceRoot = worker.WorkspaceRoot;
+                        lease.AppContainerProfileName = worker.AppContainerProfileName;
+                        lease.GrantedWorkspaceSid = worker.GrantedWorkspaceSid;
+                        lease.GrantedWorkspaceAce = worker.GrantedWorkspaceAce;
+                        lease.GrantedTraverseDirectories = worker.GrantedTraverseDirectories;
+                        lease.GrantedTraverseAce = worker.GrantedTraverseAce;
+                        lease.GrantedVendorJunctionReadDirectories = worker.GrantedVendorJunctionReadDirectories;
+                        lease.GrantedVendorJunctionReadAce = worker.GrantedVendorJunctionReadAce;
+                        lease.WorkspaceAceApplied = true;
+                        lease.WorkspaceAceVerified = true;
+                        lease.ReuseSessionSandbox = false;
+                        _sessionSandboxes[sessKeySave] = lease;
+                    }
                     return true;
                 }
             }
@@ -6540,6 +6878,169 @@ namespace AiHelpAgent.NativeSupervisor
                 reason = "Workspace ACL update could not be completed: " + ex.Message;
             }
             return false;
+        }
+
+        private static bool IsProtectedSystemOrRootPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return true;
+            string trimmed = path.Trim();
+            if (trimmed.StartsWith("\\\\") || trimmed.StartsWith("//")) return true;
+            string norm;
+            try
+            {
+                norm = Path.GetFullPath(trimmed).TrimEnd('\\');
+            }
+            catch
+            {
+                return true;
+            }
+            if (norm.Length <= 2 || (norm.Length == 3 && norm[1] == ':')) return true;
+            string lower = norm.ToLowerInvariant();
+            string[] blockedPrefixes = new string[]
+            {
+                "c:\\windows",
+                "c:\\program files",
+                "c:\\program files (x86)",
+                "c:\\programdata"
+            };
+            foreach (string prefix in blockedPrefixes)
+            {
+                if (lower == prefix || lower.StartsWith(prefix + "\\", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            if (lower.Contains("\\windows\\") || lower.Contains("\\system32\\") || lower.Contains("\\syswow64\\")
+                || lower.EndsWith("\\windows") || lower.EndsWith("\\system32") || lower.EndsWith("\\syswow64"))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static Dictionary<string, object> MakeAclError(string code, string reason)
+        {
+            Dictionary<string, object> err = new Dictionary<string, object>();
+            err["ok"] = false;
+            err["error"] = reason;
+            err["reasonCode"] = code;
+            err["reason"] = reason;
+            return err;
+        }
+
+        private Dictionary<string, object> HandleGrantExternalReadonlyPath(Dictionary<string, object> req)
+        {
+            string wsRoot = GetStringVal(req, "workspaceRoot") ?? "";
+            string targetRaw = GetStringVal(req, "path") ?? "";
+            if (string.IsNullOrWhiteSpace(wsRoot) || !Directory.Exists(wsRoot))
+            {
+                return MakeAclError("INVALID_WORKSPACE", "A valid workspaceRoot directory is required.");
+            }
+            if (string.IsNullOrWhiteSpace(targetRaw) || targetRaw.StartsWith("\\\\") || targetRaw.StartsWith("//"))
+            {
+                return MakeAclError("UNSAFE_EXTERNAL_PATH", "Target path must be a non-empty local drive path.");
+            }
+            string[] rawParts = targetRaw.Split(new char[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string part in rawParts)
+            {
+                if (part == "..")
+                {
+                    return MakeAclError("UNSAFE_EXTERNAL_PATH", "Path traversal ('..') is not permitted.");
+                }
+            }
+            string normWs;
+            string normTarget;
+            try
+            {
+                normWs = Path.GetFullPath(wsRoot.Trim()).TrimEnd('\\');
+                normTarget = Path.GetFullPath(targetRaw.Trim());
+            }
+            catch (Exception ex)
+            {
+                return MakeAclError("INVALID_EXTERNAL_PATH", "Invalid path: " + ex.Message);
+            }
+            if (IsProtectedSystemOrRootPath(normTarget))
+            {
+                return MakeAclError("PROTECTED_SYSTEM_PATH", "System and drive root paths cannot be granted.");
+            }
+            string targetNoSlash = normTarget.TrimEnd('\\');
+            if (string.Equals(targetNoSlash, normWs, StringComparison.OrdinalIgnoreCase) ||
+                targetNoSlash.StartsWith(normWs + "\\", StringComparison.OrdinalIgnoreCase))
+            {
+                return MakeAclError("PATH_INSIDE_WORKSPACE", "Target path must be outside the attached workspace.");
+            }
+            bool isFile = File.Exists(normTarget);
+            bool isDir = Directory.Exists(normTarget);
+            if (!isFile && !isDir)
+            {
+                return MakeAclError("PATH_NOT_FOUND", "Target external path does not exist.");
+            }
+            if (HasReparsePointOrJunction(normTarget))
+            {
+                return MakeAclError("REPARSE_POINT_BLOCKED", "Reparse points and junctions are not permitted.");
+            }
+            string parentDir = Path.GetDirectoryName(targetNoSlash);
+            if (string.IsNullOrWhiteSpace(parentDir) || IsProtectedSystemOrRootPath(parentDir) || !Directory.Exists(parentDir))
+            {
+                return MakeAclError("UNSAFE_PARENT_DIRECTORY", "Parent directory is a protected system or root directory.");
+            }
+
+            try
+            {
+                SecurityIdentifier allAppsSid = new SecurityIdentifier("S-1-15-2-1");
+                FileSystemAccessRule parentRxRule = new FileSystemAccessRule(
+                    allAppsSid,
+                    FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize,
+                    InheritanceFlags.None,
+                    PropagationFlags.None,
+                    AccessControlType.Allow);
+
+                lock (_aclLock)
+                {
+                    DirectorySecurity parentSec = Directory.GetAccessControl(parentDir);
+                    if (!HasExactWorkspaceAce(parentSec, parentRxRule))
+                    {
+                        parentSec.AddAccessRule(parentRxRule);
+                        SetDirectorySingleObjectDacl(parentDir, parentSec);
+                    }
+                    if (isFile)
+                    {
+                        FileSecurity fileSec = File.GetAccessControl(normTarget);
+                        FileSystemAccessRule fileReadRule = new FileSystemAccessRule(
+                            allAppsSid,
+                            FileSystemRights.Read | FileSystemRights.Synchronize,
+                            InheritanceFlags.None,
+                            PropagationFlags.None,
+                            AccessControlType.Allow);
+                        fileSec.AddAccessRule(fileReadRule);
+                        SetFileAccessControlPreservingDaclControlState(normTarget, fileSec);
+                    }
+                    else
+                    {
+                        DirectorySecurity dirSec = Directory.GetAccessControl(normTarget);
+                        if (!HasExactWorkspaceAce(dirSec, parentRxRule))
+                        {
+                            dirSec.AddAccessRule(parentRxRule);
+                            SetDirectorySingleObjectDacl(normTarget, dirSec);
+                        }
+                    }
+                }
+                Dictionary<string, object> okRes = new Dictionary<string, object>();
+                okRes["ok"] = true;
+                okRes["grantedPath"] = normTarget;
+                okRes["parentDir"] = parentDir;
+                okRes["mode"] = "READ_ONLY";
+                okRes["canRetry"] = true;
+                return okRes;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                return MakeAclError("ACL_GRANT_DENIED", "Supervisor could not grant read-only ACL: " + ex.Message);
+            }
+            catch (IOException ex)
+            {
+                return MakeAclError("ACL_GRANT_FAILED", "Supervisor failed to update ACL: " + ex.Message);
+            }
         }
 
         private static bool IsSensitiveWorkspaceEntryName(string entryName)
@@ -6780,6 +7281,102 @@ namespace AiHelpAgent.NativeSupervisor
             return false;
         }
 
+        private Dictionary<string, object> HandleWarmSessionSandbox(Dictionary<string, object> request)
+        {
+            Dictionary<string, object> res = new Dictionary<string, object>();
+            string sessionId = request.ContainsKey("sessionId") && request["sessionId"] != null ? request["sessionId"].ToString() : "browser-session";
+            string workspaceRoot = request.ContainsKey("workspaceRoot") && request["workspaceRoot"] != null ? request["workspaceRoot"].ToString() : null;
+            if (string.IsNullOrWhiteSpace(workspaceRoot) || !Directory.Exists(workspaceRoot) || HasReparsePointOrJunction(workspaceRoot))
+            {
+                res["ok"] = false;
+                res["error"] = "INVALID_WORKSPACE_ROOT";
+                return res;
+            }
+            Stopwatch sw = Stopwatch.StartNew();
+            WorkerRecord warmWorker = new WorkerRecord();
+            warmWorker.SessionId = sessionId;
+            warmWorker.WorkspaceRoot = Path.GetFullPath(workspaceRoot);
+            warmWorker.ReuseSessionSandbox = true;
+            IntPtr appContainerSid = IntPtr.Zero;
+            try
+            {
+                string acName;
+                using (SHA256 sha = SHA256.Create())
+                {
+                    byte[] hBytes = sha.ComputeHash(Encoding.UTF8.GetBytes((sessionId ?? "default") + "|" + warmWorker.WorkspaceRoot.Trim().ToLowerInvariant()));
+                    acName = "AiHelpAgent.Session." + BitConverter.ToString(hBytes).Replace("-", "").ToLowerInvariant().Substring(0, 24);
+                }
+                warmWorker.AppContainerProfileName = acName;
+                int acHr = NativeMethods.CreateAppContainerProfile(
+                    acName, "AI Help Agent Sandbox", "AppContainer isolation for Coding Agent worker",
+                    IntPtr.Zero, 0, out appContainerSid);
+                if (acHr == unchecked((int)0x800700B7) || appContainerSid == IntPtr.Zero)
+                {
+                    acHr = NativeMethods.DeriveAppContainerSidFromAppContainerName(acName, out appContainerSid);
+                }
+                if (appContainerSid == IntPtr.Zero)
+                {
+                    res["ok"] = false;
+                    res["error"] = "APPCONTAINER_PROFILE_FAILED";
+                    return res;
+                }
+                string aceReason;
+                bool granted = TryGrantWorkspaceAce(warmWorker, appContainerSid, out aceReason);
+                sw.Stop();
+                res["ok"] = granted;
+                res["warmed"] = granted;
+                res["elapsedMs"] = sw.ElapsedMilliseconds;
+                if (!granted) res["reason"] = aceReason;
+                return res;
+            }
+            finally
+            {
+                if (appContainerSid != IntPtr.Zero)
+                {
+                    NativeMethods.FreeSid(appContainerSid);
+                }
+            }
+        }
+
+        private Dictionary<string, object> HandleRevokeSessionSandbox(Dictionary<string, object> request)
+        {
+            Dictionary<string, object> res = new Dictionary<string, object>();
+            string sessionId = request.ContainsKey("sessionId") && request["sessionId"] != null ? request["sessionId"].ToString() : "default";
+            string workspaceRoot = request.ContainsKey("workspaceRoot") && request["workspaceRoot"] != null ? request["workspaceRoot"].ToString() : null;
+            int revokedCount = 0;
+            List<WorkerRecord> toRevoke = new List<WorkerRecord>();
+            lock (_aclLock)
+            {
+                List<string> keysToRemove = new List<string>();
+                foreach (KeyValuePair<string, WorkerRecord> kv in _sessionSandboxes)
+                {
+                    WorkerRecord lease = kv.Value;
+                    if (lease == null) { keysToRemove.Add(kv.Key); continue; }
+                    bool matchRoot = string.IsNullOrWhiteSpace(workspaceRoot) ||
+                        string.Equals(lease.WorkspaceRoot, workspaceRoot, StringComparison.OrdinalIgnoreCase);
+                    bool matchSess = string.IsNullOrWhiteSpace(sessionId) ||
+                        string.Equals(lease.SessionId, sessionId, StringComparison.OrdinalIgnoreCase);
+                    if (matchRoot && matchSess)
+                    {
+                        toRevoke.Add(lease);
+                        keysToRemove.Add(kv.Key);
+                    }
+                }
+                foreach (string k in keysToRemove) _sessionSandboxes.Remove(k);
+            }
+            foreach (WorkerRecord lease in toRevoke)
+            {
+                lease.ReuseSessionSandbox = false;
+                string r1, r2;
+                TryRevokeWorkspaceAce(lease, out r1);
+                TryDeleteAppContainerProfile(lease, out r2);
+                revokedCount++;
+            }
+            res["ok"] = true;
+            res["revokedCount"] = revokedCount;
+            return res;
+        }
+
         private bool TryRevokeWorkspaceAce(WorkerRecord worker, out string reason)
         {
             reason = null;
@@ -6787,6 +7384,11 @@ namespace AiHelpAgent.NativeSupervisor
             {
                 reason = "Worker record is unavailable for workspace ACE revocation.";
                 return false;
+            }
+            if (worker.ReuseSessionSandbox)
+            {
+                worker.WorkspaceAceRevoked = false;
+                return true;
             }
 
             lock (_lock)
@@ -6851,6 +7453,27 @@ namespace AiHelpAgent.NativeSupervisor
                         }
                         worker.GrantedTraverseDirectories = null;
                         worker.GrantedTraverseAce = null;
+                    }
+
+                    if (worker.GrantedVendorJunctionReadDirectories != null && worker.GrantedVendorJunctionReadAce != null)
+                    {
+                        foreach (string vDir in worker.GrantedVendorJunctionReadDirectories)
+                        {
+                            try
+                            {
+                                if (!Directory.Exists(vDir)) continue;
+                                DirectorySecurity vSec = Directory.GetAccessControl(vDir);
+                                if (HasExactWorkspaceAce(vSec, worker.GrantedVendorJunctionReadAce))
+                                {
+                                    vSec.RemoveAccessRuleSpecific(worker.GrantedVendorJunctionReadAce);
+                                    SetDirectoryAccessControlPreservingDaclControlState(vDir, vSec);
+                                }
+                            }
+                            catch (UnauthorizedAccessException) { }
+                            catch (IOException) { }
+                        }
+                        worker.GrantedVendorJunctionReadDirectories = null;
+                        worker.GrantedVendorJunctionReadAce = null;
                     }
 
                     worker.WorkspaceAceApplied = false;
@@ -6999,7 +7622,8 @@ namespace AiHelpAgent.NativeSupervisor
         private bool TryApplyLoopbackExemption(WorkerRecord worker, IntPtr appContainerSid)
         {
             if (worker == null || appContainerSid == IntPtr.Zero) return false;
-            if (!string.Equals(worker.ExecutionKind, "PERSISTENT_SERVICE", StringComparison.OrdinalIgnoreCase))
+            if (!worker.AllowLoopbackDb &&
+                !string.Equals(worker.ExecutionKind, "PERSISTENT_SERVICE", StringComparison.OrdinalIgnoreCase))
             {
                 return false;
             }
@@ -7251,6 +7875,7 @@ namespace AiHelpAgent.NativeSupervisor
                 !worker.WorkspaceAceRevoked;
             result["workspaceAceRevoked"] = worker != null && worker.WorkspaceAceRevoked;
             result["capabilityCountZero"] = worker != null && worker.CapabilityCountZero;
+            result["allowLoopbackDb"] = worker != null && worker.AllowLoopbackDb;
             result["workerTempRoot"] = worker != null ? worker.WorkerTempRoot ?? "" : "";
             result["workerTempAceRevoked"] = worker != null && worker.WorkerTempAceRevoked;
             result["workerTempDirectoryDeleted"] = worker != null && worker.WorkerTempDirectoryDeleted;
@@ -7952,6 +8577,8 @@ namespace AiHelpAgent.NativeSupervisor
         public FileSystemAccessRule GrantedWorkspaceAce;
         public List<string> GrantedTraverseDirectories;
         public FileSystemAccessRule GrantedTraverseAce;
+        public List<string> GrantedVendorJunctionReadDirectories;
+        public FileSystemAccessRule GrantedVendorJunctionReadAce;
         public bool WorkspaceAceApplied;
         public bool WorkspaceAceVerified;
         public bool WorkspaceAceRevoked;
@@ -7973,6 +8600,9 @@ namespace AiHelpAgent.NativeSupervisor
         public bool JobMembershipVerified;
         public bool JobKillOnCloseVerified;
         public bool CapabilityCountZero;
+        public bool AllowLoopbackDb;
+        public bool ReuseSessionSandbox;
+        public string ToolchainPathPrefix;
         public string AppContainerIdentityReason;
         public bool ProcessSecurityEnvironmentVerified;
         public string ProcessSecurityEnvironmentReason;

@@ -31,6 +31,8 @@ import {
   type WaitStatusEvent,
   type TeamworkEventPayload,
   type TeamworkIntegrityMode,
+  type SwarmBoardEventPayload,
+  type ClarificationCardsEventPayload,
   type TrustedBrokerApprovalActions,
   type TrustedBrokerPendingApproval,
   CodingTransportError,
@@ -566,6 +568,58 @@ function readStoredProjectRoot(): string | null {
   }
 }
 
+function extractBlockedExternalPathsFromOutput(text: string, projectRoot?: string | null): string[] {
+  if (!text || !/(?:permission denied|failed to open stream|failed opening required|access is denied|eacces|errno 13)/i.test(text)) {
+    return [];
+  }
+  const normRoot = (projectRoot || '').trim().replace(/[\\/]+$/, '').toLowerCase();
+  const patterns = [
+    /(?:require_once|include_once|require|include)\(\s*['"]?([A-Za-z]:\\[^"'()\r\n]+?)['"]?\s*\)/gi,
+    /EACCES:\s*permission denied,\s*(?:open|stat|access|scandir)\s+['"]([A-Za-z]:\\[^"'\r\n]+?)['"]/gi,
+    /PermissionError:\s*\[Errno\s*13\]\s*Permission denied:\s*['"]([A-Za-z]:\\[^"'\r\n]+?)['"]/gi,
+    /([A-Za-z]:\\[^\s"'<>|*?()\r\n]+)/g,
+  ];
+  const dangerousPrefixes = [
+    'c:\\windows',
+    'c:\\program files',
+    'c:\\program files (x86)',
+    'c:\\programdata',
+  ];
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const lines = text.split(/\r?\n/);
+  const prioritized = lines.filter((ln) => /(?:permission denied|failed to open stream|failed opening required|access is denied|eacces|errno 13)/i.test(ln));
+  for (const ln of [...prioritized, ...lines]) {
+    for (const pat of patterns) {
+      pat.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = pat.exec(ln)) !== null) {
+        const cand = (m[1] || '').trim().replace(/[.,:;)]+$/, '').replace(/:\d+$/, '');
+        if (!cand || cand.startsWith('\\\\') || cand.startsWith('//') || cand.includes('..')) continue;
+        const lower = cand.toLowerCase();
+        if (lower.length <= 3) continue;
+        if (dangerousPrefixes.some((p) => lower === p || lower.startsWith(`${p}\\`))) continue;
+        if (lower.includes('\\windows\\') || lower.includes('\\system32\\') || lower.includes('\\syswow64\\')) continue;
+        if (normRoot && (lower === normRoot || lower.startsWith(`${normRoot}\\`))) continue;
+        if (!seen.has(lower)) {
+          seen.add(lower);
+          found.push(cand);
+          if (found.length >= 10) return found;
+        }
+      }
+    }
+  }
+  return found;
+}
+
+export interface BlockedExternalPathPromptState {
+  path: string;
+  blockedExternalPaths: string[];
+  command: string;
+  loading: boolean;
+  error: string | null;
+}
+
 interface PendingPermissionPromptState {
   requestId: string;
   command: string;
@@ -602,6 +656,7 @@ interface ProjectRunEntry {
     updatedAt: number;
   } | null;
   pendingPermissionPrompt: PendingPermissionPromptState | null;
+  blockedExternalPathPrompt: BlockedExternalPathPromptState | null;
   browserSubagentStatus: BrowserSubagentStatusEvent | null;
   browserSubagentFrame: BrowserSubagentFrameEvent | null;
   pendingBrowserApproval: BrowserApprovalRequestEvent | null;
@@ -612,7 +667,9 @@ interface ProjectRunEntry {
   approvalWaitMs: number;
   approvalWaitStartedAt: number | null;
   clarificationAction: ClarificationActionState | null;
+  clarificationCards: ClarificationCardsEventPayload | null;
   teamworkState: TeamworkRunUiState | null;
+  swarmBoardState: SwarmBoardEventPayload | null;
   providerRecovery: CodingProviderRecovery | null;
   workflowCanResume: boolean;
   workflowContinuation: { token: string; request: string } | null;
@@ -662,6 +719,7 @@ function createEmptyRunEntry(
     proposal: null,
     streamingDiffPreview: null,
     pendingPermissionPrompt: null,
+    blockedExternalPathPrompt: null,
     browserSubagentStatus: null,
     browserSubagentFrame: null,
     pendingBrowserApproval: null,
@@ -672,7 +730,9 @@ function createEmptyRunEntry(
     approvalWaitMs: 0,
     approvalWaitStartedAt: null,
     clarificationAction: null,
+    clarificationCards: null,
     teamworkState: null,
+    swarmBoardState: null,
     providerRecovery: null,
     workflowCanResume: false,
     workflowContinuation: null,
@@ -823,12 +883,30 @@ export function useCodingAgentController({
         }
       } else if (evt.phase === 'exit') {
         const passed = evt.status === 'PASSED' || evt.status === 'COMPLETED' || evt.exitCode === 0;
+        const extPathsRaw = (evt as { blockedExternalPaths?: unknown }).blockedExternalPaths;
+        const extPaths = Array.isArray(extPathsRaw)
+          ? extPathsRaw.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+          : [];
+        if (!passed && extPaths.length > 0) {
+          const failedCmd = (target.commands && target.commands[0]) || (evt.commands && evt.commands[0]) || '';
+          updateRun(entryKey, (curr) => ({
+            ...curr,
+            blockedExternalPathPrompt: {
+              path: extPaths[0],
+              blockedExternalPaths: extPaths,
+              command: failedCmd,
+              loading: false,
+              error: null,
+            },
+          }));
+        }
         updatedItem = {
           ...target,
           status: passed ? 'passed' : 'failed',
           exitCode: evt.exitCode ?? (passed ? 0 : 1),
           durationMs: evt.durationMs ?? (Date.now() - target.startedAt),
           detectedUrls: evt.detectedUrls && evt.detectedUrls.length > 0 ? evt.detectedUrls : target.detectedUrls,
+          parsedTests: evt.parsedTests || target.parsedTests,
         };
       }
       const nextList = existingList.map((item, i) => (i === idx ? updatedItem : item));
@@ -861,7 +939,9 @@ export function useCodingAgentController({
   const proposal = activeRun.proposal;
   const streamingDiffPreview = activeRun.streamingDiffPreview;
   const clarificationAction = activeRun.clarificationAction;
+  const clarificationCards = activeRun.clarificationCards;
   const teamworkState = activeRun.teamworkState;
+  const swarmBoardState = activeRun.swarmBoardState;
   const pendingPermissionPrompt = activeRun.pendingPermissionPrompt;
   const deleteConfirmed = activeRun.deleteConfirmed;
   const autoRepairChoice = activeRun.autoRepairChoice;
@@ -902,7 +982,28 @@ export function useCodingAgentController({
     updateFocusedRun((curr) => ({ ...curr, appliedPatchLog: typeof updater === 'function' ? updater(curr.appliedPatchLog) : updater }));
   }, [updateFocusedRun]);
   const setProposal = useCallback((updater: CodingProposal | null | ((prev: CodingProposal | null) => CodingProposal | null)) => {
-    updateFocusedRun((curr) => ({ ...curr, proposal: typeof updater === 'function' ? updater(curr.proposal) : updater }));
+    updateFocusedRun((curr) => {
+      const nextProposal = typeof updater === 'function' ? updater(curr.proposal) : updater;
+      const wasAwaiting = curr.proposal?.state === 'awaiting_approval';
+      const isAwaiting = nextProposal?.state === 'awaiting_approval';
+      if (!wasAwaiting && isAwaiting) {
+        return {
+          ...curr,
+          proposal: nextProposal,
+          approvalWaitStartedAt: curr.approvalWaitStartedAt ?? Date.now(),
+        };
+      }
+      if (wasAwaiting && !isAwaiting) {
+        const addedWait = curr.approvalWaitStartedAt ? Math.max(0, Date.now() - curr.approvalWaitStartedAt) : 0;
+        return {
+          ...curr,
+          proposal: nextProposal,
+          approvalWaitMs: curr.approvalWaitMs + addedWait,
+          approvalWaitStartedAt: (curr.pendingPermissionPrompt || curr.pendingBrowserApproval) ? Date.now() : null,
+        };
+      }
+      return { ...curr, proposal: nextProposal };
+    });
   }, [updateFocusedRun]);
   const setClarificationAction = useCallback((next: ClarificationActionState | null) => {
     updateFocusedRun((curr) => ({ ...curr, clarificationAction: next }));
@@ -930,6 +1031,19 @@ export function useCodingAgentController({
   const [projectCandidates, setProjectCandidates] = useState<string[]>([]);
   const [preferences, setPreferences] = useState<CodingPreference[]>(readCodingPreferences);
   const [executionSettings, setExecutionSettings] = useState<CodingExecutionSettings>(readCodingExecutionSettings);
+  const [sandboxPermissionPreset, setSandboxPermissionPresetState] = useState<'ask_every_time' | 'request_review' | 'auto_readonly'>(() => {
+    try {
+      const saved = window.localStorage.getItem('coding_sandbox_permission_preset');
+      if (saved === 'request_review' || saved === 'auto_readonly') return saved;
+    } catch { /* ignore */ }
+    return 'ask_every_time';
+  });
+  const setSandboxPermissionPreset = useCallback((next: 'ask_every_time' | 'request_review' | 'auto_readonly') => {
+    setSandboxPermissionPresetState(next);
+    try {
+      window.localStorage.setItem('coding_sandbox_permission_preset', next);
+    } catch { /* ignore */ }
+  }, []);
   const [brokerStatus, setBrokerStatus] = useState<CodingBrokerStatus>('unknown');
   const sessionAllowedCommandsRef = useRef<Set<string>>(new Set());
   const requestPermissionApproval = useCallback((prompt: {
@@ -944,6 +1058,16 @@ export function useCodingAgentController({
     if (sessionAllowedCommandsRef.current.has(prompt.command)) {
       return Promise.resolve('allow_conversation');
     }
+    const trimmedCmd = (prompt.command || '').trim();
+    const isReadOnlySafe = prompt.tier !== 'BLOCKED_DESTRUCTIVE'
+      && (
+        prompt.tier === 'SAFE_AUTO_RUN'
+        || /^(?:php\s+(?:-v|yii\s+migrate\/(?:new|history)\b)|git\s+(?:status|diff|log|branch)\b|node\s+-v\b|npm\s+(?:test|run\s+(?:lint|typecheck))\b)/i.test(trimmedCmd)
+      )
+      && !/\b(?:migrate\/up|migrate\/down|migrate\/redo|rm|del|rmdir|drop|truncate|git\s+push|git\s+commit|npm\s+install|composer\s+install)\b/i.test(trimmedCmd);
+    if (isReadOnlySafe && (sandboxPermissionPreset === 'auto_readonly' || sandboxPermissionPreset === 'request_review')) {
+      return Promise.resolve('allow_once');
+    }
     const key = targetRunKey || focusedRunKeyRef.current;
     return new Promise((resolve) => {
       updateRun(key, (curr) => ({
@@ -952,7 +1076,7 @@ export function useCodingAgentController({
         approvalWaitStartedAt: curr.approvalWaitStartedAt ?? Date.now(),
       }));
     });
-  }, [updateRun]);
+  }, [sandboxPermissionPreset, updateRun]);
   const respondToPermissionPrompt = useCallback((choice: 'allow_once' | 'allow_conversation' | 'allow_workspace' | 'save_rule' | 'deny') => {
     const key = focusedRunKeyRef.current;
     const current = runsByProjectRef.current[key]?.pendingPermissionPrompt;
@@ -970,7 +1094,7 @@ export function useCodingAgentController({
         ...curr,
         pendingPermissionPrompt: null,
         approvalWaitMs: curr.approvalWaitMs + addedWait,
-        approvalWaitStartedAt: curr.pendingBrowserApproval ? Date.now() : null,
+        approvalWaitStartedAt: (curr.pendingBrowserApproval || curr.proposal?.state === 'awaiting_approval') ? Date.now() : null,
       };
     });
     current.resolve(choice);
@@ -1133,8 +1257,28 @@ export function useCodingAgentController({
         };
       }, targetRoot);
     });
+    const unsubscribeSwarmBoard = transport.onSwarmBoardEvent((event: SwarmBoardEventPayload) => {
+      const eventRecord = event as unknown as { workspaceRoot?: string; projectRoot?: string };
+      const targetRoot = eventRecord.workspaceRoot || eventRecord.projectRoot;
+      const targetKey = targetRoot ? projectRunKey(targetRoot) : focusedRunKeyRef.current;
+      updateRun(targetKey, (curr) => ({
+        ...curr,
+        swarmBoardState: event,
+      }), targetRoot);
+    });
+    const unsubscribeClarificationCards = transport.onClarificationCardsEvent((event: ClarificationCardsEventPayload) => {
+      const eventRecord = event as unknown as { workspaceRoot?: string; projectRoot?: string };
+      const targetRoot = eventRecord.workspaceRoot || eventRecord.projectRoot;
+      const targetKey = targetRoot ? projectRunKey(targetRoot) : focusedRunKeyRef.current;
+      updateRun(targetKey, (curr) => ({
+        ...curr,
+        clarificationCards: event,
+      }), targetRoot);
+    });
     return () => {
       unsubscribeTeamwork();
+      unsubscribeSwarmBoard();
+      unsubscribeClarificationCards();
       transport.close();
       transportRef.current = null;
     };
@@ -1384,6 +1528,46 @@ export function useCodingAgentController({
     writeSavedCodingProjects(savedProjects);
   }, [savedProjects]);
 
+  const notifyRunStartRef = useRef<number | null>(null);
+  const wasStreamingForNotifyRef = useRef(false);
+  const wasAwaitingNotifyRef = useRef(false);
+  useEffect(() => {
+    const isStreaming = Boolean(activeRun.streaming);
+    const isAwaiting = Boolean(
+      activeRun.pendingPermissionPrompt
+      || activeRun.pendingBrowserApproval
+      || activeRun.proposal?.state === 'awaiting_approval',
+    );
+    if (isStreaming && !wasStreamingForNotifyRef.current) {
+      notifyRunStartRef.current = Date.now();
+    }
+    const elapsedMs = notifyRunStartRef.current ? Date.now() - notifyRunStartRef.current : 0;
+    const notifyFn = (window.electronAPI as { notifyDesktopTaskComplete?: (p: { title: string; body: string }) => Promise<unknown> } | undefined)?.notifyDesktopTaskComplete;
+    if (elapsedMs > 15000 && notifyFn) {
+      if (isAwaiting && !wasAwaitingNotifyRef.current) {
+        void notifyFn({
+          title: 'AI Help Agent · Approval Required',
+          body: 'Coding Agent paused for approval.',
+        });
+      } else if (!isStreaming && wasStreamingForNotifyRef.current && !isAwaiting) {
+        void notifyFn({
+          title: 'AI Help Agent · Task Completed',
+          body: `Coding Agent finished in ${Math.round(elapsedMs / 1000)}s.`,
+        });
+        notifyRunStartRef.current = null;
+      }
+    } else if (!isStreaming && !isAwaiting) {
+      notifyRunStartRef.current = null;
+    }
+    wasStreamingForNotifyRef.current = isStreaming;
+    wasAwaitingNotifyRef.current = isAwaiting;
+  }, [
+    activeRun.pendingBrowserApproval,
+    activeRun.pendingPermissionPrompt,
+    activeRun.proposal?.state,
+    activeRun.streaming,
+  ]);
+
   useEffect(() => {
     if (!projectRoot) return;
     setSavedProjects((previous) => upsertSavedCodingProject(previous, projectRoot));
@@ -1575,12 +1759,13 @@ export function useCodingAgentController({
     resumeProviderTask = false,
     workspaceResolution?: 'UPDATE_AND_INTEGRATE' | 'REPLACE_TARGETS' | 'KEEP_AND_SCAFFOLD',
     attachments?: CodingImageAttachment[],
+    extraPinned?: Array<{ kind: 'file' | 'symbol' | 'terminal' | 'document'; label: string; path?: string; line?: number; content?: string }>,
   ) => {
     const initialRoot = projectRootRef.current || readStoredProjectRoot();
     const initialRunKey = projectRunKey(initialRoot);
     const initialRun = runsByProjectRef.current[initialRunKey];
     const rawInputText = (overrideQuestion ?? initialRun?.input ?? input).trim();
-    const requestText = rawInputText || (attachments && attachments.length > 0 ? 'Analyze the attached screenshot(s).' : '');
+    const requestText = rawInputText || (attachments && attachments.length > 0 ? 'Analyze the attached screenshot(s).' : (extraPinned && extraPinned.length > 0 ? 'Analyze the attached document(s).' : ''));
     if (!workspaceResolution) {
       updateRun(initialRunKey, (curr) => (curr.clarificationAction === null ? curr : { ...curr, clarificationAction: null }), initialRoot || undefined);
     }
@@ -1867,7 +2052,11 @@ export function useCodingAgentController({
         workflowAbortController,
         streaming: true,
         busy: true,
-        activity: upsertCodingActivity(curr.activity, {
+        workflowChecklist: [],
+        waitStatus: null,
+        turnStartedAt: Date.now(),
+        turnDurationMs: null,
+        activity: upsertCodingActivity(!continuationToken ? [] : curr.activity, {
           id: `start:${requestId}`,
           executionId: requestId,
           phase: 'workflow',
@@ -2531,6 +2720,8 @@ export function useCodingAgentController({
           updateTargetRun((curr) => ({
             ...curr,
             activeRunId: requestId,
+            workflowChecklist: [],
+            swarmBoardState: null,
             waitStatus: null,
             turnStartedAt: Date.now(),
             turnDurationMs: null,
@@ -2543,13 +2734,13 @@ export function useCodingAgentController({
               ? { ...curr.proposal, repairAvailable: false, chainStatus: 'reset' }
               : curr.proposal,
             activity: classification.processingLevel !== 'LEVEL_A_DIRECT_INTERACTION'
-              ? upsertCodingActivity(curr.activity, {
+              ? upsertCodingActivity(!continuationToken ? [] : curr.activity, {
                   id: `start:${requestId}`,
                   executionId: requestId,
                   phase: 'reading',
                   message: 'Starting the Coding Agent task with the attached project context.',
                 })
-              : curr.activity,
+              : (!continuationToken ? [] : curr.activity),
           }));
         },
         onActivity: (entry) => {
@@ -2561,11 +2752,24 @@ export function useCodingAgentController({
         },
         onAgentTerminalEvent: (evt) => applyAgentTerminalEvent(runKey, currentProjectRoot, evt),
         onBrowserSubagentStatus: (evt) => {
-          updateTargetRun((curr) => ({
-            ...curr,
-            browserSubagentStatus: evt,
-            pendingBrowserApproval: evt.phase === 'blocked' ? curr.pendingBrowserApproval : null,
-          }));
+          updateTargetRun((curr) => {
+            const prevSteps = curr.browserSubagentStatus?.runId === evt.runId
+              ? (curr.browserSubagentStatus.subSteps || [])
+              : [];
+            const nextSteps = evt.subSteps && evt.subSteps.length > 0
+              ? evt.subSteps
+              : (evt.stepDetail && prevSteps[prevSteps.length - 1] !== evt.stepDetail
+                  ? [...prevSteps.slice(-19), evt.stepDetail]
+                  : prevSteps);
+            return {
+              ...curr,
+              browserSubagentStatus: {
+                ...evt,
+                ...(nextSteps.length > 0 ? { subSteps: nextSteps } : {}),
+              },
+              pendingBrowserApproval: evt.phase === 'blocked' ? curr.pendingBrowserApproval : null,
+            };
+          });
         },
         onBrowserSubagentFrame: (evt) => {
           updateTargetRun((curr) => ({
@@ -2890,8 +3094,19 @@ export function useCodingAgentController({
               if (!turnId) throw new Error('Coding conversation ownership was lost: active turn not found.');
               if (result.status === 'CANCELLED') {
                 await transport.markTurn(turnId, 'cancelled', 'request_cancelled');
+                setAgentTerminalEntriesByProject((prev) => {
+                  const list = prev[runKey];
+                  if (!list?.some((e) => e.status === 'running')) return prev;
+                  return {
+                    ...prev,
+                    [runKey]: list.map((e) => (e.status === 'running' ? { ...e, status: 'failed', exitCode: 130, durationMs: Date.now() - e.startedAt } : e)),
+                  };
+                });
                 updateTargetRun((curr) => ({
                   ...curr,
+                  pendingPermissionPrompt: null,
+                  clarificationAction: null,
+                  browserBrokerApproval: null,
                   messages: curr.messages.map((message) => message.requestId === requestId
                     ? { ...message, content: 'Request cancelled.', streaming: false }
                     : message),
@@ -2900,8 +3115,19 @@ export function useCodingAgentController({
               }
               if (result.status === 'CANCELLATION_UNVERIFIED') {
                 await transport.markTurn(turnId, 'failed', 'cancellation_unverified');
+                setAgentTerminalEntriesByProject((prev) => {
+                  const list = prev[runKey];
+                  if (!list?.some((e) => e.status === 'running')) return prev;
+                  return {
+                    ...prev,
+                    [runKey]: list.map((e) => (e.status === 'running' ? { ...e, status: 'failed', exitCode: 130, durationMs: Date.now() - e.startedAt } : e)),
+                  };
+                });
                 updateTargetRun((curr) => ({
                   ...curr,
+                  pendingPermissionPrompt: null,
+                  clarificationAction: null,
+                  browserBrokerApproval: null,
                   messages: curr.messages.map((message) => message.requestId === requestId
                     ? {
                         ...message,
@@ -3220,6 +3446,48 @@ export function useCodingAgentController({
         terminalContext: /(?:^|\s)@terminal\b/i.test(String(conversationHistory[conversationHistory.length - 1]?.content || ''))
           ? (getRecentTerminalOutput(activeWorktreePath || currentProjectRoot, 80) || undefined)
           : undefined,
+        pinnedContext: (() => {
+          const latestMsgText = String(conversationHistory[conversationHistory.length - 1]?.content || '');
+          const pinned: Array<{ kind: 'file' | 'symbol' | 'terminal' | 'document'; label: string; path?: string; line?: number; content?: string }> = [];
+          const seenPin = new Set<string>();
+          if (Array.isArray(extraPinned)) {
+            for (const ep of extraPinned.slice(0, 4)) {
+              if (!ep || !ep.label) continue;
+              const ek = `d:${ep.kind}:${ep.label}`;
+              if (!seenPin.has(ek)) {
+                seenPin.add(ek);
+                pinned.push(ep);
+              }
+            }
+          }
+          const symRe = /(?:^|\s)@([A-Za-z0-9_./\\-]+\.[A-Za-z0-9_]+)\s+\(([A-Za-z0-9_.$]+)\)/g;
+          let m: RegExpExecArray | null;
+          while ((m = symRe.exec(latestMsgText)) !== null && pinned.length < 6) {
+            const p = m[1].replace(/\\/g, '/').replace(/^\.\//, '');
+            const sym = m[2];
+            const k = `s:${p}:${sym}`;
+            if (!seenPin.has(k)) {
+              seenPin.add(k);
+              pinned.push({ kind: 'symbol', label: `${p} (${sym})`, path: p });
+            }
+          }
+          const fileRe = /(?:^|\s)@([A-Za-z0-9_./\\-]+\.[A-Za-z0-9_]+)(?!\s+\()/g;
+          while ((m = fileRe.exec(latestMsgText)) !== null && pinned.length < 6) {
+            const p = m[1].replace(/\\/g, '/').replace(/^\.\//, '');
+            const k = `f:${p}`;
+            if (!seenPin.has(k)) {
+              seenPin.add(k);
+              pinned.push({ kind: 'file', label: p, path: p });
+            }
+          }
+          if (/(?:^|\s)@terminal\b/i.test(latestMsgText) && pinned.length < 6) {
+            const termOut = getRecentTerminalOutput(activeWorktreePath || currentProjectRoot, 40);
+            if (termOut) {
+              pinned.push({ kind: 'terminal', label: 'terminal', content: termOut.slice(0, 1200) });
+            }
+          }
+          return pinned.length > 0 ? pinned : undefined;
+        })(),
         attachments: attachments?.length
           ? attachments.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 }))
           : undefined,
@@ -4747,6 +5015,7 @@ export function useCodingAgentController({
       workflowCanResume: false,
       providerRecovery: null,
       clarificationAction: null,
+    clarificationCards: null,
       messages: [],
       input: '',
       activeRunId: null,
@@ -4840,6 +5109,27 @@ export function useCodingAgentController({
 
   const cancelRunByProjectKey = useCallback((targetRunKey: string) => {
     const targetRun = runsByProjectRef.current[targetRunKey];
+    if (targetRun?.pendingPermissionPrompt) {
+      try {
+        targetRun.pendingPermissionPrompt.resolve('deny');
+      } catch {
+        // Ignore already-settled prompt
+      }
+    }
+    updateRun(targetRunKey, (curr) => ({
+      ...curr,
+      pendingPermissionPrompt: null,
+      clarificationAction: null,
+      browserBrokerApproval: null,
+    }));
+    setAgentTerminalEntriesByProject((prev) => {
+      const list = prev[targetRunKey];
+      if (!list?.some((e) => e.status === 'running')) return prev;
+      return {
+        ...prev,
+        [targetRunKey]: list.map((e) => (e.status === 'running' ? { ...e, status: 'failed', exitCode: 130, durationMs: Date.now() - e.startedAt } : e)),
+      };
+    });
     const workflowAbortController = targetRun?.workflowAbortController || null;
     if (workflowAbortController && !window.electronAPI?.executeDeveloperWorkflow) {
       workflowAbortController.abort();
@@ -4861,7 +5151,7 @@ export function useCodingAgentController({
     if (!requestId || !transportRef.current?.cancel(requestId)) {
       onError('The active Coding request could not be cancelled because its transport is unavailable.');
     }
-  }, [onError, onStatus]);
+  }, [onError, onStatus, updateRun]);
 
   const cancelActiveRequest = () => {
     cancelRunByProjectKey(focusedRunKeyRef.current);
@@ -5023,6 +5313,8 @@ export function useCodingAgentController({
       updateRun(targetKey, (curr) => ({
         ...curr,
         workflowContinuation: null,
+        workflowChecklist: [],
+        waitStatus: null,
         workflowCanResume: false,
         providerRecovery: null,
         messages: restored,
@@ -5094,9 +5386,12 @@ export function useCodingAgentController({
       updateRun(targetKey, (curr) => ({
         ...curr,
         workflowContinuation: null,
+        workflowChecklist: [],
+        waitStatus: null,
         workflowCanResume: false,
         providerRecovery: null,
         clarificationAction: null,
+    clarificationCards: null,
         messages: [],
         input: '',
         activeRunId: null,
@@ -5560,9 +5855,168 @@ export function useCodingAgentController({
         ...curr,
         pendingBrowserApproval: null,
         approvalWaitMs: curr.approvalWaitMs + addedWait,
-        approvalWaitStartedAt: curr.pendingPermissionPrompt ? Date.now() : null,
+        approvalWaitStartedAt: (curr.pendingPermissionPrompt || curr.proposal?.state === 'awaiting_approval') ? Date.now() : null,
       };
     });
+  }, [sandboxPermissionPreset, updateRun]);
+
+  const dismissedExternalPathRunIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const entries = agentTerminalEntriesByProject[focusedRunKey] || [];
+    const latestEntry = entries[entries.length - 1];
+    if (latestEntry && latestEntry.status === 'failed' && !dismissedExternalPathRunIdsRef.current.has(latestEntry.runId)) {
+      const combined = `${latestEntry.stderr || ''}\n${latestEntry.stdout || ''}`;
+      const extPaths = extractBlockedExternalPathsFromOutput(combined, activeRun.projectRoot);
+      if (extPaths.length > 0) {
+        dismissedExternalPathRunIdsRef.current.add(latestEntry.runId);
+        const failedCmd = (latestEntry.commands && latestEntry.commands[0]) || '';
+        updateRun(focusedRunKey, (curr) => ({
+          ...curr,
+          blockedExternalPathPrompt: {
+            path: extPaths[0],
+            blockedExternalPaths: extPaths,
+            command: failedCmd,
+            loading: false,
+            error: null,
+          },
+        }));
+        return;
+      }
+    }
+    const acts = activeRun.activity || [];
+    for (let i = acts.length - 1; i >= 0; i -= 1) {
+      const act = acts[i];
+      if (!act || !('result' in act)) continue;
+      const res = (act.result || {}) as Record<string, unknown>;
+      const exitCode = typeof res.exitCode === 'number' ? res.exitCode : null;
+      const isFailed = act.status === 'FAILED' || (exitCode !== null && exitCode !== 0);
+      if (!isFailed) continue;
+      const actKey = `act:${act.executionId || i}:${act.timestamp}`;
+      if (dismissedExternalPathRunIdsRef.current.has(actKey)) break;
+      const resPaths = Array.isArray(res.blockedExternalPaths)
+        ? res.blockedExternalPaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+        : [];
+      const fallbackBlocked = typeof res.blockedPath === 'string' && res.blockedPath.trim() ? [res.blockedPath.trim()] : [];
+      const combinedAct = [
+        typeof res.stderr === 'string' ? res.stderr : '',
+        typeof res.stdout === 'string' ? res.stdout : '',
+        typeof res.outputPreview === 'string' ? res.outputPreview : '',
+      ].join('\n');
+      const extracted = extractBlockedExternalPathsFromOutput(combinedAct, activeRun.projectRoot);
+      const extPaths = resPaths.length > 0 ? resPaths : (extracted.length > 0 ? extracted : fallbackBlocked);
+      if (extPaths.length === 0) continue;
+      dismissedExternalPathRunIdsRef.current.add(actKey);
+      const actObj = (act.action || {}) as { command?: string; commands?: string[]; arguments?: { command?: string; commands?: string[] }; target?: string };
+      const rawTarget = typeof actObj.target === 'string' && !/^workspace commands?$/i.test(actObj.target.trim()) ? actObj.target.trim() : '';
+      const lastUserPrompt = [...(activeRun.messages || [])].reverse().find((m) => m.role === 'user')?.content || '';
+      const failedCmd = (
+        actObj.command
+        || (Array.isArray(actObj.commands) ? actObj.commands[0] : '')
+        || actObj.arguments?.command
+        || (Array.isArray(actObj.arguments?.commands) ? actObj.arguments?.commands[0] : '')
+        || (latestEntry?.commands?.[0] || '')
+        || rawTarget
+      );
+      updateRun(focusedRunKey, (curr) => ({
+        ...curr,
+        blockedExternalPathPrompt: {
+          path: extPaths[0],
+          blockedExternalPaths: extPaths,
+          command: String(failedCmd || '').trim() || lastUserPrompt,
+          loading: false,
+          error: null,
+        },
+      }));
+      break;
+    }
+  }, [agentTerminalEntriesByProject, activeRun.activity, focusedRunKey, activeRun.projectRoot, updateRun]);
+
+  const isRunWaitingForApproval = Boolean(
+    activeRun.pendingPermissionPrompt
+    || activeRun.pendingBrowserApproval
+    || (activeRun.proposal && ['proposed', 'proposal_ready', 'awaiting_approval', 'needs_approval'].includes(String(activeRun.proposal.state || ''))),
+  );
+  useEffect(() => {
+    if (isRunWaitingForApproval) {
+      if (activeRun.turnStartedAt && !activeRun.approvalWaitStartedAt) {
+        updateRun(focusedRunKey, (curr) => ({
+          ...curr,
+          approvalWaitStartedAt: curr.approvalWaitStartedAt ?? Date.now(),
+        }));
+      }
+      return;
+    }
+    if (activeRun.approvalWaitStartedAt) {
+      const startedAt = activeRun.approvalWaitStartedAt;
+      updateRun(focusedRunKey, (curr) => {
+        const added = curr.approvalWaitStartedAt ? Math.max(0, Date.now() - curr.approvalWaitStartedAt) : Math.max(0, Date.now() - startedAt);
+        return {
+          ...curr,
+          approvalWaitMs: curr.approvalWaitMs + added,
+          approvalWaitStartedAt: null,
+        };
+      });
+    }
+  }, [isRunWaitingForApproval, activeRun.turnStartedAt, activeRun.approvalWaitStartedAt, focusedRunKey, updateRun]);
+
+  const dismissBlockedExternalPathPrompt = useCallback(() => {
+    const key = focusedRunKeyRef.current;
+    updateRun(key, (curr) => ({ ...curr, blockedExternalPathPrompt: null }));
+  }, [updateRun]);
+
+  const allowBlockedExternalPathAndRetry = useCallback(async () => {
+    const key = focusedRunKeyRef.current;
+    const promptState = runsByProjectRef.current[key]?.blockedExternalPathPrompt;
+    const root = runsByProjectRef.current[key]?.projectRoot || projectRootRef.current;
+    if (!promptState || !root || promptState.loading) return;
+    updateRun(key, (curr) => ({
+      ...curr,
+      blockedExternalPathPrompt: curr.blockedExternalPathPrompt
+        ? { ...curr.blockedExternalPathPrompt, loading: true, error: null }
+        : null,
+    }));
+    try {
+      const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/policy/allow-external-readonly-path`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workspaceRoot: root,
+          path: promptState.path,
+          retryCommand: promptState.command,
+        }),
+      });
+      const json = await res.json().catch(() => null) as { ok?: boolean; error?: string } | null;
+      if (!res.ok || !json?.ok) {
+        updateRun(key, (curr) => ({
+          ...curr,
+          blockedExternalPathPrompt: curr.blockedExternalPathPrompt
+            ? {
+                ...curr.blockedExternalPathPrompt,
+                loading: false,
+                error: json?.error || `Failed to grant read-only access (HTTP ${res.status}).`,
+              }
+            : null,
+        }));
+        return;
+      }
+      updateRun(key, (curr) => ({ ...curr, blockedExternalPathPrompt: null }));
+      const retryPrompt = promptState.command
+        ? `Run ${promptState.command} (read-only)`
+        : 'Retry the previous command (read-only)';
+      void sendMessage(retryPrompt);
+    } catch (err) {
+      updateRun(key, (curr) => ({
+        ...curr,
+        blockedExternalPathPrompt: curr.blockedExternalPathPrompt
+          ? {
+              ...curr.blockedExternalPathPrompt,
+              loading: false,
+              error: err instanceof Error ? err.message : 'Failed to grant read-only access.',
+            }
+          : null,
+      }));
+    }
   }, [updateRun]);
 
   const stopActiveBrowserSubagent = useCallback(async (runId?: string) => {
@@ -5587,8 +6041,20 @@ export function useCodingAgentController({
       messages, input, projectRoot, projectStatus: projectLifecycleState, projectCandidates,
       attachedProjects, projectRunStates,
       clarificationAction,
+      clarificationCards,
+      onSubmitClarificationCards: (answerText: string) => {
+        const clean = answerText.trim();
+        if (!clean || busy || streaming) return;
+        updateFocusedRun((curr) => ({ ...curr, clarificationCards: null }));
+        void sendMessage(clean);
+      },
+      onDismissClarificationCards: () => {
+        updateFocusedRun((curr) => ({ ...curr, clarificationCards: null }));
+      },
       onChooseWorkspaceResolution: chooseWorkspaceResolution,
       teamworkState,
+      swarmBoardState,
+      onDismissSwarmBoard: () => updateFocusedRun((curr) => ({ ...curr, swarmBoardState: null })),
       onApproveTeamwork: approveTeamworkRun,
       onCancelTeamwork: cancelTeamworkRun,
       onDismissTeamwork: dismissTeamworkRun,
@@ -5604,6 +6070,9 @@ export function useCodingAgentController({
           }
         : null,
       onRespondPermissionPrompt: respondToPermissionPrompt,
+      blockedExternalPathPrompt: activeRun.blockedExternalPathPrompt,
+      onAllowExternalReadonlyPathAndRetry: allowBlockedExternalPathAndRetry,
+      onDismissExternalReadonlyPath: dismissBlockedExternalPathPrompt,
       browserSubagentStatus: activeRun.browserSubagentStatus,
       browserSubagentFrame: activeRun.browserSubagentFrame,
       pendingBrowserApproval: activeRun.pendingBrowserApproval,
@@ -5628,6 +6097,8 @@ export function useCodingAgentController({
       onPauseTask: () => void pauseTask(), onResumeTask: (phase?: string) => void resumeTask(phase),
       onSteerTask: (dir: string) => void steerTask(dir),
       onSetTaskMode: (mode: string, complexity?: string) => void setTaskMode(mode, complexity),
+      sandboxPermissionPreset,
+      onSetSandboxPermissionPreset: setSandboxPermissionPreset,
       onAssignTaskSkill: (skillId: string) => void assignTaskSkill(skillId),
       onInputChange: setInput, onProjectPathChange: setPath,
       onSearchQueryChange: setSearchQuery, onSelectProject: () => void selectProject(),
@@ -5646,7 +6117,7 @@ export function useCodingAgentController({
       onRequestRepair: requestVerificationRepair,
       onCancelRepair: cancelVerificationRepairChain,
       onCancelRequest: cancelActiveRequest,
-      onSendMessage: (attachments?: CodingImageAttachment[]) => void sendMessage(undefined, 0, undefined, undefined, false, undefined, attachments), onClearMessages: clearMessages,
+      onSendMessage: (attachments?: CodingImageAttachment[], extraPinned?: Array<{ kind: 'file' | 'symbol' | 'terminal' | 'document'; label: string; path?: string; line?: number; content?: string }>) => void sendMessage(undefined, 0, undefined, undefined, false, undefined, attachments, extraPinned), onClearMessages: clearMessages,
       onCompactConversation: () => void compactConversation(),
       onRestoreCheckpointTurn: restoreCheckpointTurn,
       onUndoToMessage: (messageIndex: number, promptContent: string) => { void undoToMessage(messageIndex, promptContent); },

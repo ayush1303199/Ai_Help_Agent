@@ -1,4 +1,4 @@
-const { app, BrowserWindow, desktopCapturer, session, ipcMain, dialog, globalShortcut, screen, safeStorage, shell } = require('electron');
+const { app, BrowserWindow, desktopCapturer, session, ipcMain, dialog, globalShortcut, screen, safeStorage, shell, Tray, Menu, Notification, nativeImage } = require('electron');
 const { spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const http = require('node:http');
@@ -1345,20 +1345,112 @@ async function executeWorkspaceCommandsPipeline({
     } catch (_) {}
   }
 
+  const {
+    discoverAllowlistedToolchains,
+    checkRequestedToolchainAvailability,
+  } = require('./coding-pipeline/toolchainDiscovery.cjs');
+  const discoveredToolchains = discoverAllowlistedToolchains();
+
   let anyServerCmd = false;
   const executedResults = [];
   for (const cmd of commandsList) {
+    const toolchainCheck = checkRequestedToolchainAvailability(cmd, discoveredToolchains);
+    if (!toolchainCheck.available) {
+      return {
+        ok: false,
+        tool: 'execute_workspace_commands',
+        error: {
+          code: 'TOOLCHAIN_NOT_FOUND',
+          message: toolchainCheck.message,
+        },
+        data: {
+          executed: false,
+          code: 'TOOLCHAIN_NOT_FOUND',
+          binary: toolchainCheck.binary,
+          expectedExecutables: toolchainCheck.expectedExecutables,
+          resolvedToolchains: toolchainCheck.resolvedToolchains,
+          searchedDirsCount: toolchainCheck.searchedDirsCount,
+          hostFallback: 'ZERO',
+        },
+      };
+    }
     let shellCommand = cmd;
     if (process.platform === 'win32' && !/^(?:powershell(?:\.exe)?|cmd(?:\.exe)?)\s/i.test(cmd)) {
       const isPsSyntax = /^(?:Get-|Set-|New-|Remove-|Test-|Select-|Where-|ForEach-|Write-|\$)/i.test(cmd);
+      const safeToolchainPath = discoveredToolchains.pathString
+        ? discoveredToolchains.pathString.replace(/["&|<>^%]/g, '')
+        : '';
       if (isPsSyntax) {
+        const normalizePowerShell51Chain = (input) => {
+          if (typeof input !== 'string' || !input.includes('&&')) return input;
+          const segments = [];
+          let buf = '';
+          let inSingle = false;
+          let inDouble = false;
+          for (let i = 0; i < input.length; i++) {
+            const ch = input[i];
+            if (inSingle) {
+              buf += ch;
+              if (ch === "'") {
+                if (i + 1 < input.length && input[i + 1] === "'") {
+                  buf += input[i + 1];
+                  i++;
+                } else {
+                  inSingle = false;
+                }
+              }
+              continue;
+            }
+            if (inDouble) {
+              buf += ch;
+              if ((ch === '`' || ch === '\\') && i + 1 < input.length) {
+                buf += input[i + 1];
+                i++;
+                continue;
+              }
+              if (ch === '"') inDouble = false;
+              continue;
+            }
+            if (ch === "'") {
+              inSingle = true;
+              buf += ch;
+              continue;
+            }
+            if (ch === '"') {
+              inDouble = true;
+              buf += ch;
+              continue;
+            }
+            if (ch === '&' && i + 1 < input.length && input[i + 1] === '&') {
+              const seg = buf.trim();
+              if (!seg) return input;
+              segments.push(seg);
+              buf = '';
+              i++;
+              continue;
+            }
+            buf += ch;
+          }
+          if (inSingle || inDouble || segments.length === 0) return input;
+          const tail = buf.trim();
+          if (!tail) return input;
+          segments.push(tail);
+          let out = segments[segments.length - 1];
+          for (let j = segments.length - 2; j >= 0; j--) {
+            out = `${segments[j]}; if ($?) { ${out} }`;
+          }
+          return out;
+        };
         const escapedDir = String(effectiveDir || root || '').replace(/'/g, "''");
         const cdPrefix = escapedDir ? `Set-Location -LiteralPath '${escapedDir}'; ` : '';
-        shellCommand = `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "${cdPrefix}${cmd.replace(/"/g, '`"')}"`;
+        const pathPrefix = safeToolchainPath ? `$env:Path = '${safeToolchainPath.replace(/'/g, "''")};' + $env:Path; ` : '';
+        const normalizedCmd = normalizePowerShell51Chain(cmd);
+        shellCommand = `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "${pathPrefix}${cdPrefix}${normalizedCmd.replace(/"/g, '`"')}"`;
       } else {
         const mappedCmd = /^ls(?:\s+-la|\s+-l|\s+-a)?$/i.test(cmd) ? 'dir' : cmd;
         const cdPrefix = effectiveDir ? `cd /d "${effectiveDir}" && ` : '';
-        shellCommand = `cmd.exe /d /c ${cdPrefix}${mappedCmd}`;
+        const pathPrefix = safeToolchainPath ? `set "PATH=${safeToolchainPath};%PATH%" && ` : '';
+        shellCommand = `cmd.exe /d /c ${pathPrefix}${cdPrefix}${mappedCmd}`;
       }
     }
     const isPersistentCommand = Boolean(
@@ -2939,7 +3031,111 @@ async function createOverlayWindow() {
   publishOverlayState();
 }
 
+let appTray = null;
+
+function ensureDesktopTray() {
+  if (appTray || !Tray || typeof Tray !== 'function') return appTray;
+  try {
+    const iconCandidate = path.join(__dirname, '..', 'build', 'icon.png');
+    const iconImg = fsSync.existsSync(iconCandidate)
+      ? nativeImage.createFromPath(iconCandidate)
+      : nativeImage.createEmpty();
+    appTray = new Tray(iconImg);
+    appTray.setToolTip('AI Help Agent');
+    if (Menu && typeof Menu.buildFromTemplate === 'function') {
+      const ctxMenu = Menu.buildFromTemplate([
+        {
+          label: 'Show Window',
+          click: () => {
+            const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed());
+            if (win) {
+              if (win.isMinimized()) win.restore();
+              win.show();
+              win.focus();
+            }
+          },
+        },
+        {
+          label: 'Check for Updates',
+          click: () => {
+            void checkForDesktopUpdates();
+          },
+        },
+        { type: 'separator' },
+        {
+          label: 'Quit',
+          click: () => {
+            app.quit();
+          },
+        },
+      ]);
+      appTray.setContextMenu(ctxMenu);
+    }
+  } catch (trayErr) {
+    console.warn('[DESKTOP][TRAY] Tray initialization skipped:', trayErr?.message || trayErr);
+  }
+  return appTray;
+}
+
+async function checkForDesktopUpdates() {
+  if (!app.isPackaged) {
+    return { ok: true, packaged: false, updateAvailable: false, offlineSafe: true, status: 'unpackaged' };
+  }
+  try {
+    const { autoUpdater } = require('electron-updater');
+    autoUpdater.autoDownload = false;
+    const res = await autoUpdater.checkForUpdates();
+    return {
+      ok: true,
+      packaged: true,
+      updateAvailable: Boolean(res?.updateInfo?.version && res.updateInfo.version !== app.getVersion()),
+      latestVersion: res?.updateInfo?.version || app.getVersion(),
+      offlineSafe: true,
+    };
+  } catch (err) {
+    return {
+      ok: true,
+      packaged: true,
+      updateAvailable: false,
+      offlineSafe: true,
+      error: err?.message || String(err),
+    };
+  }
+}
+
+if (ipcMain && typeof ipcMain.handle === 'function') {
+  ipcMain.handle('desktop:notify-task-complete', (_event, payload = {}) => {
+    try {
+      const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed());
+      const unfocused = !win || !win.isFocused() || win.isMinimized();
+      if (!unfocused && !payload.force) {
+        return { ok: true, shown: false, reason: 'window_focused' };
+      }
+      if (Notification && Notification.isSupported && Notification.isSupported()) {
+        const title = String(payload.title || 'AI Help Agent').slice(0, 120);
+        const body = String(payload.body || 'Background task completed.').slice(0, 240);
+        const notif = new Notification({ title, body });
+        notif.on('click', () => {
+          if (win && !win.isDestroyed()) {
+            if (win.isMinimized()) win.restore();
+            win.show();
+            win.focus();
+          }
+        });
+        notif.show();
+        return { ok: true, shown: true };
+      }
+      return { ok: true, shown: false, reason: 'notifications_unsupported' };
+    } catch (err) {
+      return { ok: false, shown: false, error: err?.message || String(err) };
+    }
+  });
+
+  ipcMain.handle('desktop:check-updates', async () => checkForDesktopUpdates());
+}
+
 app.whenReady().then(async () => {
+  ensureDesktopTray();
   if (process.platform === 'win32') {
     void ensureWindowsSupervisorBootstrap();
   }
@@ -3828,6 +4024,18 @@ app.whenReady().then(async () => {
           },
         };
       }
+    }
+    if (name === 'find_files') {
+      const pattern = String(args.pattern || args.query || args.glob || '*').trim() || '*';
+      const files = await developerFiles.findFiles(pattern, event.sender.id, scope, {
+        maxResults: args.maxResults,
+        extensions: Array.isArray(args.extensions) ? args.extensions : undefined,
+      });
+      return {
+        ok: true,
+        tool: name,
+        data: files,
+      };
     }
     if (name === 'search_code' || name === 'grep_search') {
       if (!query || query.length > 200) throw new TypeError('Coding Agent search query is invalid.');
@@ -6359,6 +6567,12 @@ app.on('before-quit', (event) => {
 
 app.on('will-quit', () => {
   isQuitting = true;
+  if (appTray) {
+    try {
+      appTray.destroy();
+    } catch {}
+    appTray = null;
+  }
   try {
     require('./coding-pipeline/externalMcpClient.cjs').closeAllExternalMcpClients();
   } catch {}

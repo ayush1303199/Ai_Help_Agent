@@ -15,7 +15,15 @@ const { createResultEnvelope, evaluateResultEnvelope } = require('./executionEvi
 const { createSandboxResourceLifecycle } = require('./sandboxResourceLifecycle.cjs');
 
 const NATIVE_SUPERVISOR_PIPE = '\\\\.\\pipe\\ai-help-agent-supervisor';
-const NATIVE_SUPERVISOR_EXECUTABLE = path.resolve(__dirname, '../../native/windows-supervisor/AiHelpAgentSupervisor.exe');
+const NATIVE_SUPERVISOR_EXECUTABLE = (() => {
+  const devPath = path.resolve(__dirname, '../../native/windows-supervisor/AiHelpAgentSupervisor.exe');
+  if (require('node:fs').existsSync(devPath)) return devPath;
+  if (process.resourcesPath) {
+    const packagedPath = path.join(process.resourcesPath, 'native', 'windows-supervisor', 'AiHelpAgentSupervisor.exe');
+    if (require('node:fs').existsSync(packagedPath)) return packagedPath;
+  }
+  return devPath;
+})();
 const DEFAULT_MEMORY_MB = 1024;
 const MIN_MEMORY_MB = 512;
 const MAX_MEMORY_MB = 4096;
@@ -1104,7 +1112,7 @@ function connectToNativeSupervisorPipe(options = {}) {
         if (activeSocket === s) {
           activeSocket = null;
         }
-        if ((err.code === 'ENOENT' || err.code === 'ECONNREFUSED') && attempts < retries) {
+        if ((err.code === 'ENOENT' || err.code === 'ECONNREFUSED' || err.code === 'EBUSY' || err.code === 'EPIPE' || err.code === 'EAGAIN') && attempts < retries) {
           retryTimer = setTimeout(attempt, delayMs);
         } else {
           settled = true;
@@ -1167,32 +1175,52 @@ async function sendNativeSupervisorRequest(request, options = {}) {
     }, options.timeoutMs || 10000);
 
     socket.write(JSON.stringify(outbound) + '\n');
+    const parseAndResolve = (line) => {
+      resolved = true;
+      clearTimeout(timeout);
+      socket.end();
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed?.grantId && (parsed?.sessionId || outbound?.sessionId)) {
+          knownGrantSessions.set(parsed.grantId, parsed.sessionId || outbound.sessionId);
+        }
+        if (parsed && typeof parsed === 'object') {
+          if (parsed.vmBoundaryEnforced === false &&
+              parsed.processIsolationGate !== 'SYNTHETIC_ALLOW' &&
+              !hasVerifiedAppContainerJobProofs(parsed, parsed.workerId)) {
+            parsed.processIsolationGate = 'BLOCKED';
+          }
+        }
+        resolve(parsed);
+      } catch (parseErr) {
+        reject(parseErr);
+      }
+    };
     socket.on('data', (chunk) => {
+      if (resolved) return;
       buffer += chunk.toString('utf8');
       const idx = buffer.indexOf('\n');
       if (idx !== -1) {
-        const line = buffer.slice(0, idx).trim();
-        resolved = true;
-        clearTimeout(timeout);
-        socket.end();
-        try {
-          const parsed = JSON.parse(line);
-          if (parsed?.grantId && (parsed?.sessionId || outbound?.sessionId)) {
-            knownGrantSessions.set(parsed.grantId, parsed.sessionId || outbound.sessionId);
-          }
-          if (parsed && typeof parsed === 'object') {
-            if (parsed.vmBoundaryEnforced === false &&
-                parsed.processIsolationGate !== 'SYNTHETIC_ALLOW' &&
-                !hasVerifiedAppContainerJobProofs(parsed, parsed.workerId)) {
-              parsed.processIsolationGate = 'BLOCKED';
-            }
-          }
-          resolve(parsed);
-        } catch (parseErr) {
-          reject(parseErr);
-        }
+        parseAndResolve(buffer.slice(0, idx).trim());
       }
     });
+    const onPipeClosed = () => {
+      if (resolved) return;
+      const trimmed = buffer.trim();
+      if (trimmed) {
+        parseAndResolve(trimmed);
+        return;
+      }
+      resolved = true;
+      clearTimeout(timeout);
+      const operation = typeof outbound?.operation === 'string' ? outbound.operation : 'unknown';
+      const err = new Error(`Native supervisor pipe closed before response (${operation}).`);
+      err.code = 'SUPERVISOR_PIPE_CLOSED';
+      err.operation = operation;
+      reject(err);
+    };
+    socket.on('end', onPipeClosed);
+    socket.on('close', onPipeClosed);
     socket.on('error', (err) => {
       if (!resolved) {
         resolved = true;

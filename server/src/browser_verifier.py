@@ -25,7 +25,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
 DEFAULT_OVERALL_TIMEOUT_S = 30.0
-DEFAULT_SUBAGENT_TIMEOUT_S = 60.0
+DEFAULT_SUBAGENT_TIMEOUT_S = 150.0
 DEFAULT_ACTION_TIMEOUT_MS = 8000
 MAX_TEXT_EXCERPT_CHARS = 2000
 MAX_CAPTURED_ERRORS = 50
@@ -46,12 +46,21 @@ SUBAGENT_ACTIONS = (
     "wait",
     "upload_file",
     "drag_and_drop",
+    "resize_viewport",
+    "evaluate",
+    "get_network_requests",
+    "get_console_logs",
+    "new_tab",
+    "switch_tab",
+    "close_tab",
     "extract_dom_summary",
     "finish",
 )
 
 _ACTIVE_BROWSER_SUBAGENTS: Dict[str, asyncio.Event] = {}
 _ACTIVE_BROWSER_SUBAGENT_ROOTS: Dict[str, str] = {}
+import contextvars
+_BROWSER_RUNTIME_CTX: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar("_BROWSER_RUNTIME_CTX", default=None)
 
 
 def extract_url_origin(url: str) -> str:
@@ -67,16 +76,16 @@ async def _goto_with_cold_start_retry(
     target_page: Any,
     target_url: str,
     action_timeout_ms: int,
-) -> None:
+) -> Any:
     """Navigate with a generous initial timeout and one cold-start timeout retry."""
     initial_timeout = max(int(action_timeout_ms or 10000), 20000)
     try:
-        await target_page.goto(target_url, wait_until="domcontentloaded", timeout=initial_timeout)
+        return await target_page.goto(target_url, wait_until="domcontentloaded", timeout=initial_timeout)
     except Exception as exc:
         if _classify_navigation_error(exc) != "ERR_CONNECTION_TIMED_OUT":
             raise
         await asyncio.sleep(0.6)
-        await target_page.goto(target_url, wait_until="domcontentloaded", timeout=initial_timeout)
+        return await target_page.goto(target_url, wait_until="domcontentloaded", timeout=initial_timeout)
 
 
 def _probe_http_ok(url: str, timeout: float = 0.6) -> bool:
@@ -92,6 +101,7 @@ def _probe_http_ok(url: str, timeout: float = 0.6) -> bool:
         return int(getattr(err, "code", 500) or 500) < 400
     except Exception:
         return False
+
 
 
 def _detect_already_live_webroot_url(
@@ -829,7 +839,16 @@ async def _inspect_dom_layout_issues(page: Any) -> List[Dict[str, str]]:
                         description: `Page scrollWidth (${docW}px) exceeds viewport width (${vw}px).`,
                     });
                 }
-                const rawNodes = Array.from(document.querySelectorAll('h1, h2, h3, button, input, select, textarea, a, [role="button"]'));
+                const primaryNodes = Array.from(document.querySelectorAll('h1, h2, h3, button, input, select, textarea, a, [role="button"]'));
+                const footerNodes = Array.from(document.querySelectorAll('footer a, footer span, footer p, .footer a, .footer span, .footer p')).filter((el) => el.children.length === 0 && (el.innerText || '').trim().length > 0);
+                const seenNodes = new Set();
+                const rawNodes = [];
+                for (const el of primaryNodes.concat(footerNodes)) {
+                    if (!seenNodes.has(el)) {
+                        seenNodes.add(el);
+                        rawNodes.push(el);
+                    }
+                }
                 rawNodes.sort((a, b) => {
                     const ra = a.getBoundingClientRect();
                     const rb = b.getBoundingClientRect();
@@ -937,7 +956,10 @@ async def _execute_subagent_step(
     run_id: str,
     project_root: Optional[str] = None,
 ) -> Dict[str, Any]:
-    action_type = str(step.get("type") or step.get("action") or "").strip().lower()
+    runtime_ctx = _BROWSER_RUNTIME_CTX.get()
+    if "type" in step and "action" not in step:
+        step["action"] = step.get("type")
+    action_type = str(step.get("action") or step.get("type") or "").strip().lower()
     if not action_type:
         if step.get("url"):
             action_type = "navigate"
@@ -948,7 +970,7 @@ async def _execute_subagent_step(
         elif step.get("report") or step.get("summary"):
             action_type = "finish"
         else:
-            return {"skipped": "empty action"}
+            return {"skipped": "empty action", "ok": False}
     if action_type not in SUBAGENT_ACTIONS:
         raise ValueError(f"Unsupported browser subagent action '{action_type}'.")
 
@@ -970,17 +992,26 @@ async def _execute_subagent_step(
         return {"navigated": nav_url}
 
     if action_type == "reload":
+        hard_reload = bool(step.get("hard") or step.get("hardReload"))
         if on_event:
             await on_event({
                 "type": "browser_subagent_status",
                 "runId": run_id,
                 "phase": "using_browser",
-                "label": "Reloading page...",
+                "label": "Hard reloading page..." if hard_reload else "Reloading page...",
             })
-        await page.reload(wait_until="domcontentloaded", timeout=action_timeout_ms)
+        if hard_reload:
+            try:
+                cdp = await page.context.new_cdp_session(page)
+                await cdp.send("Page.reload", {"ignoreCache": True})
+                await page.wait_for_load_state("domcontentloaded", timeout=action_timeout_ms)
+            except Exception:
+                await page.reload(wait_until="domcontentloaded", timeout=action_timeout_ms)
+        else:
+            await page.reload(wait_until="domcontentloaded", timeout=action_timeout_ms)
         _ensure_localhost_after_nav(page)
         await _emit_subagent_frame(page, on_event, run_id)
-        return {"reloaded": True}
+        return {"reloaded": True, "hard": hard_reload}
 
     if action_type == "back":
         await page.go_back(wait_until="domcontentloaded", timeout=action_timeout_ms)
@@ -1003,9 +1034,99 @@ async def _execute_subagent_step(
         return {"scrolled": {"dx": dx, "dy": dy}}
 
     if action_type == "wait":
+        wait_sel = str(step.get("selector") or "").strip()
+        load_state = str(step.get("loadState") or "").strip().lower()
+        if wait_sel:
+            await page.wait_for_selector(wait_sel, timeout=action_timeout_ms)
+            return {"waitedSelector": wait_sel}
+        if load_state in ("networkidle", "domcontentloaded", "load"):
+            await page.wait_for_load_state(load_state, timeout=action_timeout_ms)
+            return {"waitedLoadState": load_state}
         ms = max(50, min(5000, int(step.get("ms") or 500)))
         await asyncio.sleep(ms / 1000.0)
         return {"waitedMs": ms}
+
+    if action_type == "resize_viewport":
+        vw_new = max(320, min(3840, int(step.get("width") or 1280)))
+        vh_new = max(240, min(2160, int(step.get("height") or 800)))
+        await page.set_viewport_size({"width": vw_new, "height": vh_new})
+        await asyncio.sleep(0.1)
+        await _emit_subagent_frame(page, on_event, run_id)
+        return {"resized": {"width": vw_new, "height": vh_new}}
+
+    if action_type == "evaluate":
+        expr = str(step.get("script") or step.get("expression") or step.get("js") or "").strip()
+        if not expr:
+            raise ValueError("evaluate requires 'script' or 'expression'.")
+        if len(expr) > 4000:
+            raise ValueError("evaluate script exceeds 4000-char limit.")
+        eval_res = await page.evaluate(expr)
+        try:
+            eval_json = json.dumps(eval_res, ensure_ascii=False, default=str)
+        except Exception:
+            eval_json = str(eval_res)
+        if len(eval_json) > 4000:
+            eval_json = eval_json[:3997] + "..."
+        return {"evaluated": True, "result": eval_json}
+
+    if action_type == "get_network_requests":
+        reqs = list((runtime_ctx or {}).get("network_requests") or [])
+        flt = str(step.get("filter") or "").strip().lower()
+        if flt:
+            reqs = [r for r in reqs if flt in str(r.get("url") or "").lower() or flt in str(r.get("method") or "").lower()]
+        return {"networkRequests": reqs[-40:], "count": len(reqs)}
+
+    if action_type == "get_console_logs":
+        logs = list((runtime_ctx or {}).get("console_logs") or [])
+        return {"consoleLogs": logs[-40:], "count": len(logs)}
+
+    if action_type == "new_tab":
+        tab_url = validate_localhost_url(str(step.get("url") or ""))
+        new_pg = await page.context.new_page()
+        new_pg.set_default_timeout(action_timeout_ms)
+        attach_fn = (runtime_ctx or {}).get("attach_page_hooks")
+        if callable(attach_fn):
+            attach_fn(new_pg)
+        await _goto_with_cold_start_retry(new_pg, tab_url, action_timeout_ms)
+        _ensure_localhost_after_nav(new_pg)
+        if isinstance(runtime_ctx, dict):
+            runtime_ctx["active_page"] = new_pg
+        await _emit_subagent_frame(new_pg, on_event, run_id)
+        return {"openedTab": tab_url, "tabCount": len(page.context.pages)}
+
+    if action_type == "switch_tab":
+        pages = list(page.context.pages)
+        url_sub = str(step.get("urlContains") or step.get("url") or "").strip().lower()
+        idx_raw = step.get("index")
+        chosen = None
+        if url_sub:
+            chosen = next((p for p in pages if url_sub in str(getattr(p, "url", "") or "").lower()), None)
+        elif isinstance(idx_raw, int) and 0 <= idx_raw < len(pages):
+            chosen = pages[idx_raw]
+        elif len(pages) > 1:
+            chosen = pages[-1]
+        if chosen is None:
+            return {"skipped": "No matching tab found.", "ok": False}
+        try:
+            await chosen.bring_to_front()
+        except Exception:
+            pass
+        if isinstance(runtime_ctx, dict):
+            runtime_ctx["active_page"] = chosen
+        await _emit_subagent_frame(chosen, on_event, run_id)
+        return {"switchedTab": str(getattr(chosen, "url", "") or "")}
+
+    if action_type == "close_tab":
+        pages = list(page.context.pages)
+        if len(pages) <= 1:
+            return {"skipped": "Cannot close the only open tab.", "ok": False}
+        await page.close()
+        remaining = list(page.context.pages)
+        fallback_pg = remaining[-1]
+        if isinstance(runtime_ctx, dict):
+            runtime_ctx["active_page"] = fallback_pg
+        await _emit_subagent_frame(fallback_pg, on_event, run_id)
+        return {"closedTab": True, "activeUrl": str(getattr(fallback_pg, "url", "") or "")}
 
     if action_type == "extract_dom_summary":
         return {"domSummary": await _extract_dom_summary(page)}
@@ -1347,10 +1468,12 @@ async def run_browser_tester_subagent(
             _ACTIVE_BROWSER_SUBAGENT_ROOTS[active_run_id] = _norm_root_key(project_root)
 
     console_errors: List[str] = []
+    console_logs: List[Dict[str, str]] = []
     page_errors: List[Dict[str, Any]] = []
     http_errors: List[Dict[str, Any]] = []
     ignored_http_errors: List[Dict[str, Any]] = []
     failed_requests: List[Dict[str, Any]] = []
+    network_requests: List[Dict[str, Any]] = []
     pending_resp_tasks: List[asyncio.Task[Any]] = []
     executed_steps: List[Dict[str, Any]] = []
     browser = None
@@ -1385,8 +1508,11 @@ async def run_browser_tester_subagent(
 
         def _on_console(msg: Any) -> None:
             try:
-                if getattr(msg, "type", "") == "error" and len(console_errors) < MAX_CAPTURED_ERRORS:
-                    txt = str(getattr(msg, "text", "") or "console.error")
+                m_type = str(getattr(msg, "type", "") or "log")
+                txt = str(getattr(msg, "text", "") or "console")
+                if len(console_logs) < 80:
+                    console_logs.append({"level": m_type, "text": txt[:300]})
+                if m_type == "error" and len(console_errors) < MAX_CAPTURED_ERRORS:
                     loc = getattr(msg, "location", None)
                     if isinstance(loc, dict) and loc.get("url"):
                         txt = f"{txt} ({loc.get('url')}:{loc.get('lineNumber', '')})"
@@ -1413,10 +1539,21 @@ async def run_browser_tester_subagent(
         def _on_response(resp: Any) -> None:
             try:
                 status = int(getattr(resp, "status", 0) or 0)
+                req = getattr(resp, "request", None)
+                method = str(getattr(req, "method", "") or "GET") if req else "GET"
+                resp_url = str(getattr(resp, "url", ""))
+                res_type = str(getattr(req, "resource_type", "") or "") if req else ""
+                if resp_url.startswith(("http://localhost", "http://127.0.0.1", "https://localhost", "https://127.0.0.1")):
+                    if len(network_requests) >= 120:
+                        del network_requests[0]
+                    network_requests.append({
+                        "method": method,
+                        "url": resp_url[:240],
+                        "status": status,
+                        "resourceType": res_type,
+                        "isAjax": res_type in ("xhr", "fetch"),
+                    })
                 if status >= 400:
-                    req = getattr(resp, "request", None)
-                    method = str(getattr(req, "method", "") or "GET") if req else "GET"
-                    resp_url = str(getattr(resp, "url", ""))
                     entry: Dict[str, Any] = {
                         "method": method,
                         "url": resp_url,
@@ -1438,12 +1575,39 @@ async def run_browser_tester_subagent(
             except Exception:
                 pass
 
-        target_page.on("console", _on_console)
-        target_page.on("pageerror", _on_pageerror)
-        target_page.on("response", _on_response)
+        def _attach_page_hooks(pg: Any) -> None:
+            pg.on("console", _on_console)
+            pg.on("pageerror", _on_pageerror)
+            pg.on("response", _on_response)
+
+        _attach_page_hooks(target_page)
+        runtime_ctx: Dict[str, Any] = {
+            "active_page": target_page,
+            "network_requests": network_requests,
+            "console_logs": console_logs,
+            "attach_page_hooks": _attach_page_hooks,
+        }
+        _rt_token = _BROWSER_RUNTIME_CTX.set(runtime_ctx)
         try:
             try:
-                await _goto_with_cold_start_retry(target_page, validated_url, action_timeout_ms)
+                nav_resp = await _goto_with_cold_start_retry(target_page, validated_url, action_timeout_ms)
+                if nav_resp is not None:
+                    nav_status = int(getattr(nav_resp, "status", 0) or 0)
+                    if nav_status >= 400:
+                        nav_url = str(getattr(nav_resp, "url", "") or validated_url)
+                        if not any(
+                            isinstance(e, dict) and e.get("url") == nav_url and int(e.get("status") or 0) == nav_status
+                            for e in http_errors
+                        ):
+                            nav_entry = {
+                                "method": "GET",
+                                "url": nav_url,
+                                "status": nav_status,
+                                "statusText": str(getattr(nav_resp, "status_text", "") or ""),
+                            }
+                            if len(http_errors) < MAX_CAPTURED_ERRORS:
+                                http_errors.append(nav_entry)
+                                failed_requests.append(nav_entry)
                 if emb_state is not None and emb_tab is not None:
                     emb_tab.intended_url = validated_url
                     emb_tab.url = str(getattr(target_page, "url", "") or validated_url)
@@ -1517,12 +1681,17 @@ async def run_browser_tester_subagent(
                 if act_name in ("navigate", "reload", "press", "back", "forward"):
                     detail = st.get("url") or st.get("key") or ""
                     return f"{act_name.capitalize()} {detail}".strip()
-                if act_name in ("hover", "select_option", "check", "uncheck", "scroll", "wait", "upload_file", "drag_and_drop"):
+                if act_name in ("hover", "select_option", "check", "uncheck", "scroll", "wait", "upload_file", "drag_and_drop", "resize_viewport", "evaluate", "get_network_requests", "get_console_logs", "new_tab", "switch_tab", "close_tab"):
                     detail = (
                         res.get("uploaded")
                         or res.get("dragged")
                         or res.get("selected")
                         or res.get("hovered")
+                        or res.get("openedTab")
+                        or res.get("switchedTab")
+                        or res.get("waitedSelector")
+                        or res.get("waitedLoadState")
+                        or (f"{res['resized']['width']}x{res['resized']['height']}" if isinstance(res.get("resized"), dict) else "")
                         or st.get("selector")
                         or st.get("label")
                         or ""
@@ -1532,6 +1701,9 @@ async def run_browser_tester_subagent(
 
             deadline = time.monotonic() + max(5.0, float(overall_timeout_s or DEFAULT_SUBAGENT_TIMEOUT_S))
             timed_out = False
+            explicit_creds_provided = has_explicit_auth_credentials(actions_hint, goal)
+            auth_required = False
+            auth_blocked_fields: List[Dict[str, str]] = []
             for hint_step in (actions_hint or []):
                 if ev.is_set():
                     break
@@ -1540,7 +1712,31 @@ async def run_browser_tester_subagent(
                     break
                 if not isinstance(hint_step, dict):
                     continue
-                res = await _execute_subagent_step(target_page, hint_step, action_timeout_ms, eff_on_event, active_run_id, project_root=project_root)
+                if not (
+                    str(hint_step.get("action") or hint_step.get("type") or "").strip()
+                    or hint_step.get("url")
+                    or "value" in hint_step
+                    or hint_step.get("selector")
+                    or hint_step.get("text")
+                    or ("x" in hint_step and "y" in hint_step)
+                    or hint_step.get("report")
+                    or hint_step.get("summary")
+                ):
+                    continue
+                if should_block_auth_fill(hint_step, None, has_explicit_credentials=explicit_creds_provided, from_actions_hint=True):
+                    auth_required = True
+                    tgt_lbl = str(hint_step.get("selector") or hint_step.get("label") or "auth field")
+                    sub_step_logs.append(f"Blocked placeholder auth fill on {tgt_lbl} (valid credentials required)")
+                    break
+                res = await _execute_subagent_step(
+                    runtime_ctx["active_page"],
+                    hint_step,
+                    action_timeout_ms,
+                    eff_on_event,
+                    active_run_id,
+                    project_root=project_root,
+                )
+                target_page = runtime_ctx["active_page"]
                 executed_steps.append({"step": hint_step, "result": res})
                 log_line = _format_sub_step_log(hint_step, res)
                 if log_line:
@@ -1548,23 +1744,25 @@ async def run_browser_tester_subagent(
                 if res.get("finished"):
                     break
 
-            if eff_step_cb is not None and not ev.is_set() and not timed_out:
+            if eff_step_cb is not None and not ev.is_set() and not timed_out and not auth_required:
                 add_item_clicks = 0
                 need_vision_refresh = True
                 goal_lower = str(goal or "").lower()
                 is_complex_goal = any(
                     k in goal_lower
-                    for k in ("multi", "page", "paginat", "modal", "drawer", "tab", "login", "auth", "filter", "search", "wizard", "flow")
+                    for k in ("multi", "page", "paginat", "modal", "drawer", "tab", "login", "auth", "filter", "search", "wizard", "flow", "audit", "debug", "css", "layout", "network", "ajax", "redirect", "datepicker", "select2", "step")
                 )
                 effective_max_rounds = max(
                     1,
-                    min(10, int(max_rounds) if isinstance(max_rounds, int) and max_rounds > 0 else (8 if is_complex_goal else 6)),
+                    min(24, int(max_rounds) if isinstance(max_rounds, int) and max_rounds > 0 else (18 if is_complex_goal else 8)),
                 )
                 for round_idx in range(effective_max_rounds):
                     if ev.is_set():
                         break
-                    if time.monotonic() >= deadline:
-                        timed_out = True
+                    wrapup_margin = 6.0 if round_idx > 0 else 0.0
+                    if time.monotonic() >= (deadline - wrapup_margin):
+                        if round_idx == 0:
+                            timed_out = True
                         break
                     await _emit_eff({
                         "type": "browser_subagent_status",
@@ -1640,12 +1838,35 @@ async def run_browser_tester_subagent(
                         if time.monotonic() >= deadline:
                             timed_out = True
                             break
+                        if should_block_auth_fill(batch_step, dom_summary, has_explicit_credentials=explicit_creds_provided, from_actions_hint=False):
+                            auth_required = True
+                            auth_blocked_fields = is_login_form_dom(dom_summary)
+                            tgt_lbl = str(batch_step.get("selector") or batch_step.get("label") or "auth field")
+                            sub_step_logs.append(f"Blocked unprovided auth fill on {tgt_lbl} (valid credentials required)")
+                            finished_batch = True
+                            break
                         try:
-                            res = await _execute_subagent_step(target_page, batch_step, action_timeout_ms, eff_on_event, active_run_id, project_root=project_root)
+                            res = await _execute_subagent_step(
+                                runtime_ctx["active_page"],
+                                batch_step,
+                                action_timeout_ms,
+                                eff_on_event,
+                                active_run_id,
+                                project_root=project_root,
+                            )
+                            target_page = runtime_ctx["active_page"]
                             executed_steps.append({"step": batch_step, "result": res})
                             log_line = _format_sub_step_log(batch_step, res)
                             if log_line:
                                 sub_step_logs.append(log_line)
+                                await _emit_eff({
+                                    "type": "browser_subagent_status",
+                                    "runId": active_run_id,
+                                    "phase": "using_browser",
+                                    "label": log_line,
+                                    "stepDetail": log_line,
+                                    "subSteps": list(sub_step_logs[-20:]),
+                                })
                             act_l = str(batch_step.get("action") or batch_step.get("type") or "").strip().lower()
                             if act_l in ("click", "navigate", "reload", "back", "forward"):
                                 need_vision_refresh = True
@@ -1720,12 +1941,17 @@ async def run_browser_tester_subagent(
             })
             await _emit_subagent_frame(target_page, eff_on_event, active_run_id)
             validation_errors = _extract_validation_errors(final_dom)
+            captcha_detected = _detect_captcha_gate(final_dom, str(target_page.url or validated_url))
+            final_login_fields = is_login_form_dom(final_dom)
+            if has_auth_rejection_text(final_dom) or (final_login_fields and not explicit_creds_provided):
+                auth_required = True
             blank_page = (
                 not str(final_dom.get("textExcerpt") or "").strip()
                 and not (final_dom.get("interactiveElements") or [])
             )
             ok = (
                 not timed_out
+                and not auth_required
                 and len(console_errors) == 0
                 and len(page_errors) == 0
                 and len(http_errors) == 0
@@ -1766,14 +1992,17 @@ async def run_browser_tester_subagent(
                 "consoleErrors": console_errors,
                 "pageErrors": page_errors,
                 "httpErrors": http_errors,
+                "networkRequests": network_requests[-30:],
                 "assetWarnings": ignored_http_errors,
                 "failedRequests": failed_requests,
                 "validationErrors": validation_errors,
+                "captchaDetected": captcha_detected,
                 "visualIssues": visual_issues,
+                **({"authRequired": True, "loginUrl": str(target_page.url or validated_url), "fields": auth_blocked_fields or final_login_fields, "hasCaptcha": captcha_detected} if auth_required else {}),
                 **({"screenshotDataUrl": final_screenshot} if final_screenshot else {}),
                 "blankPage": blank_page,
                 "timedOut": timed_out,
-                **({"error": f"Browser verification exceeded {overall_timeout_s:.0f}s deadline before finishing."} if timed_out else {}),
+                **({"error": "Valid credentials required to complete login."} if auth_required else ({"error": f"Browser verification exceeded {overall_timeout_s:.0f}s deadline before finishing."} if timed_out else {})),
                 "consoleErrorCount": len(console_errors),
                 "httpErrorCount": len(http_errors),
                 "goal": goal,
@@ -2018,6 +2247,146 @@ def detect_project_preview_config(project_root: str) -> Dict[str, Any]:
             return _with_live({"stack": "static", "command": f"python -m http.server 8080 --bind 127.0.0.1{dir_flag}", "port": 8080, "docroot": subdir})
 
     return _with_live({"stack": "static", "command": "python -m http.server 8080 --bind 127.0.0.1", "port": 8080, "docroot": "."})
+
+
+def _detect_captcha_gate(dom_summary: Optional[Dict[str, Any]], url: str = "") -> bool:
+    """Return True when the page presents a CAPTCHA or anti-bot verification gate."""
+    if re.search(r"[?&](?:captcha|recaptcha|turnstile|hcaptcha)=", str(url or ""), re.I):
+        return True
+    if not isinstance(dom_summary, dict):
+        return False
+    for el in (dom_summary.get("interactiveElements") or []):
+        if not isinstance(el, dict):
+            continue
+        blob = " ".join(
+            str(el.get(k) or "")
+            for k in ("id", "name", "placeholder", "ariaLabel", "label", "selector")
+        ).lower()
+        if any(tok in blob for tok in ("captcha", "recaptcha", "hcaptcha", "turnstile")):
+            return True
+    return False
+
+
+_AUTH_CREDENTIAL_FIELD_RE = re.compile(
+    r"\b(?:user|username|userid|login|email|password|passwd|pwd|otp|captcha|pin|token)\b",
+    re.I,
+)
+_DUMMY_AUTH_PLACEHOLDER_RE = re.compile(
+    r"^(?:test\s*item|john\s*doe|jane\s*doe|sample|testuser|dummy|placeholder|changeme|password123|123456)$",
+    re.I,
+)
+_AUTH_REJECTION_TEXT_RE = re.compile(
+    r"\b(?:incorrect\s+username\s+or\s+password|invalid\s+(?:credentials|username|password|login)|authentication\s+failed|login\s+failed|wrong\s+password)\b",
+    re.I,
+)
+
+
+def is_auth_credential_field(item: Any) -> bool:
+    """Return True when a DOM element or action step targets an auth/credential input."""
+    if not isinstance(item, dict):
+        return False
+    if str(item.get("type") or "").strip().lower() == "password":
+        return True
+    blob = " ".join(
+        str(item.get(k) or "")
+        for k in ("selector", "name", "id", "label", "placeholder", "ariaLabel", "dataField")
+    )
+    normalized_blob = re.sub(r"([a-z])([A-Z])", r"\1 \2", re.sub(r"[_\-]+", " ", blob))
+    return bool(_AUTH_CREDENTIAL_FIELD_RE.search(normalized_blob))
+
+
+def is_login_form_dom(dom_summary: Optional[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """Extract auth/credential inputs when the DOM represents a login/authentication form."""
+    if not isinstance(dom_summary, dict):
+        return []
+    elems = dom_summary.get("interactiveElements") or []
+    auth_fields: List[Dict[str, str]] = []
+    has_password = False
+    for el in elems:
+        if not isinstance(el, dict):
+            continue
+        if el.get("tag") not in ("input", "textarea", None):
+            continue
+        el_type = str(el.get("type") or "text").strip().lower()
+        if el_type in ("hidden", "submit", "button", "checkbox", "radio"):
+            continue
+        if is_auth_credential_field(el):
+            if el_type == "password":
+                has_password = True
+            auth_fields.append({
+                "selector": re.sub(r"\s*\(row\s+\d+\)\s*$", "", str(el.get("selector") or "")).strip(),
+                "type": el_type,
+                "label": str(el.get("label") or el.get("placeholder") or el.get("name") or el.get("id") or "")[:80],
+            })
+    if has_password or len(auth_fields) >= 2:
+        return auth_fields
+    return []
+
+
+def has_auth_rejection_text(dom_summary: Optional[Dict[str, Any]]) -> bool:
+    """Return True when the page displays an authentication failure message."""
+    if not isinstance(dom_summary, dict):
+        return False
+    blob = "\n".join(
+        str(dom_summary.get(k) or "")
+        for k in ("textExcerpt", "digest", "fullTextForValidation")
+    )
+    return bool(_AUTH_REJECTION_TEXT_RE.search(blob))
+
+
+def has_explicit_auth_credentials(actions_hint: Optional[List[Dict[str, Any]]] = None, goal: str = "") -> bool:
+    """Return True only when explicit non-placeholder auth values were provided by caller or user."""
+    for st in (actions_hint or []):
+        if not isinstance(st, dict):
+            continue
+        act = str(st.get("action") or st.get("type") or "").strip().lower()
+        if act != "fill" or not is_auth_credential_field(st):
+            continue
+        val = str(st.get("value") or "").strip()
+        if val and not _DUMMY_AUTH_PLACEHOLDER_RE.match(val):
+            return True
+    goal_str = str(goal or "")
+    if re.search(r"(?:username|user|email|password|passwd|pwd)\s*[:=]\s*['\"]?[^\s'\"]+", goal_str, re.I):
+        return True
+    return False
+
+
+def should_block_auth_fill(
+    step: Dict[str, Any],
+    dom_summary: Optional[Dict[str, Any]] = None,
+    *,
+    has_explicit_credentials: bool = False,
+    from_actions_hint: bool = False,
+) -> bool:
+    """Block unprovided or placeholder fills on auth/credential inputs."""
+    if not isinstance(step, dict):
+        return False
+    act = str(step.get("action") or step.get("type") or "").strip().lower()
+    if act != "fill":
+        return False
+    targets_auth = is_auth_credential_field(step)
+    if not targets_auth and isinstance(dom_summary, dict):
+        step_sel = re.sub(r"\s*\(row\s+\d+\)\s*$", "", str(step.get("selector") or "")).strip()
+        step_lbl = str(step.get("label") or "").strip().lower()
+        for el in (dom_summary.get("interactiveElements") or []):
+            if not isinstance(el, dict):
+                continue
+            el_sel = re.sub(r"\s*\(row\s+\d+\)\s*$", "", str(el.get("selector") or "")).strip()
+            el_lbl = str(el.get("label") or "").strip().lower()
+            if (step_sel and el_sel and step_sel == el_sel) or (step_lbl and el_lbl and step_lbl == el_lbl):
+                if is_auth_credential_field(el):
+                    targets_auth = True
+                    break
+    if not targets_auth:
+        return False
+    val = str(step.get("value") or "").strip()
+    if _DUMMY_AUTH_PLACEHOLDER_RE.match(val):
+        return True
+    if not has_explicit_credentials and not from_actions_hint:
+        return True
+    if not has_explicit_credentials:
+        return True
+    return False
 
 
 def _probe_loopback_url(port: int, timeout: float = 0.25) -> Optional[str]:

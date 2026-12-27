@@ -41,10 +41,55 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
     props.projectRoot && typeof window !== 'undefined' && window.electronAPI?.spawnDeveloperPty,
   );
   const useXtermWebSocket = !terminal.isElectronTransport && Boolean(props.projectRoot);
-  const [agentTabSelected, setAgentTabSelected] = useState(false);
-  const agentEntries = props.agentTerminalEntries || [];
+  const [agentTabSelected, setAgentTabSelected] = useState(true);
+  const activityFallbackEntries: AgentTerminalEntry[] = (props.activity || [])
+    .filter((item): item is Extract<CodingActivity, { event: 'activity_event' }> => (
+      'event' in item
+      && ['execute_workspace_commands', 'run_verification', 'terminal.run_command'].includes(item.action.tool)
+      && item.status !== 'SKIPPED'
+    ))
+    .map((item) => {
+      const rawFormatted = (item.result as Record<string, unknown> | undefined)?.formattedStdout;
+      const formattedMatch = typeof rawFormatted === 'string'
+        ? rawFormatted.match(/^\[([^\]]+)\]/m)?.[1] || ''
+        : '';
+      const resolvedCmd = item.result?.command
+        || item.action.command
+        || formattedMatch
+        || (item.action.target && item.action.target !== 'workspace commands' ? item.action.target : '')
+        || 'workspace command';
+      return {
+        runId: item.activityId || `${item.executionId}:${item.action.tool}`,
+        projectRoot: props.projectRoot || '',
+        commands: [resolvedCmd],
+        cwd: props.projectRoot || '',
+        isolation: 'APPCONTAINER_JOB_CONTAINED',
+        stdout: String(item.result?.stdout || item.result?.outputPreview || ''),
+        stderr: String(item.result?.stderr || ''),
+        status: item.status === 'STARTED' || item.status === 'PROGRESS'
+          ? 'running'
+          : item.status === 'FAILED'
+            ? 'failed'
+            : 'passed',
+        exitCode: typeof item.result?.exitCode === 'number' ? item.result.exitCode : (item.status === 'FAILED' ? 1 : 0),
+        startedAt: Date.parse(item.timestamp || '') || Date.now(),
+      };
+    });
+  const rawAgentEntries = props.agentTerminalEntries && props.agentTerminalEntries.length > 0
+    ? props.agentTerminalEntries
+    : activityFallbackEntries;
+  const seenAgentKeys = new Set<string>();
+  const agentEntries = [...rawAgentEntries]
+    .reverse()
+    .filter((entry) => {
+      const cmdKey = `${entry.projectRoot || ''}:${entry.commands.join(' && ').trim()}:${entry.exitCode ?? ''}`;
+      if (seenAgentKeys.has(cmdKey)) return false;
+      seenAgentKeys.add(cmdKey);
+      return true;
+    })
+    .reverse();
   const hasRunningAgentCmd = agentEntries.some((entry) => entry.status === 'running');
-  const agentProjectName = (props.projectRoot || '').split(/[\\/]/).filter(Boolean).pop() || 'workspace';
+  const effectiveAgentSelected = agentTabSelected || terminal.tabs.length === 0;
 
   useEffect(() => {
     if ((props.agentTerminalRunSeq || 0) > 0) {
@@ -472,17 +517,41 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
       onClick={handleContainerClick}
       onPaste={handlePaste}
     >
-      {/* Terminal Toolbar */}
-      <div className="flex flex-wrap items-center justify-between px-2.5 py-1.5 border-b border-slate-800/80 bg-[#10131c] text-xs select-none shrink-0 gap-x-2 gap-y-1.5">
-        <div className="flex items-center gap-1.5 min-w-[220px] max-w-full flex-1 overflow-x-auto">
+      {/* Single-line Terminal Toolbar */}
+      <div className="flex flex-nowrap items-center justify-between px-2.5 py-1.5 border-b border-slate-800/80 bg-[#10131c] text-xs select-none shrink-0 gap-2 overflow-x-auto">
+        <div className="flex flex-nowrap items-center gap-1 min-w-0 flex-1 overflow-x-auto">
           {ptyMode ? (
             <span className="text-[11px] font-semibold text-slate-400 tracking-wide uppercase shrink-0">
               ConPTY TTY
             </span>
           ) : (
-            <div className="flex items-center gap-1.5 min-w-max" role="tablist" aria-label="Terminal tabs">
+            <div className="flex flex-nowrap items-center gap-1 min-w-0" role="tablist" aria-label="Terminal tabs">
+              <button
+                type="button"
+                role="tab"
+                data-testid="terminal-tab-agent"
+                aria-selected={effectiveAgentSelected}
+                onClick={() => setAgentTabSelected(true)}
+                className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors shrink-0 cursor-pointer whitespace-nowrap ${
+                  effectiveAgentSelected
+                    ? 'border-sky-500/50 bg-slate-800/90 text-slate-100'
+                    : 'border-slate-800/80 bg-slate-900/60 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                }`}
+                title="Agent Terminal (APPCONTAINER_JOB_CONTAINED · hostFallback: ZERO)"
+              >
+                {hasRunningAgentCmd && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
+                )}
+                <span>Agent</span>
+                <span
+                  title="APPCONTAINER_JOB_CONTAINED · hostFallback: ZERO"
+                  className="rounded px-1 py-0.5 leading-none text-[8px] font-semibold tracking-wider uppercase bg-sky-500/15 text-sky-300 border border-sky-500/30 hidden xl:inline"
+                >
+                  APPCONTAINER_JOB_CONTAINED
+                </span>
+              </button>
               {terminal.tabs.map((tab) => {
-                const isActive = !agentTabSelected && tab.id === terminal.activeTabId;
+                const isActive = !effectiveAgentSelected && tab.id === terminal.activeTabId;
                 const isHostTab = tab.mode === 'host';
                 return (
                   <div
@@ -503,87 +572,39 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
                         setAgentTabSelected(false);
                         terminal.switchTab(tab.id);
                       }}
-                      className="cursor-pointer focus:outline-none whitespace-nowrap inline-flex items-center gap-1.5"
+                      className="cursor-pointer focus:outline-none whitespace-nowrap inline-flex items-center gap-1"
                     >
                       <span>{tab.title}</span>
-                      <span
-                        title={isHostTab ? 'Unsandboxed local shell — manual use only' : 'AppContainer isolated shell'}
-                        className={`rounded px-1 py-0.5 leading-none text-[9px] font-semibold tracking-wider uppercase ${
-                          isHostTab
-                            ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                            : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                        }`}
-                      >
-                        {isHostTab ? 'HOST' : 'SANDBOX'}
-                      </span>
                     </button>
-                    {terminal.tabs.length > 1 && (
-                      <button
-                        type="button"
-                        aria-label={`Close ${tab.title}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          terminal.closeTab(tab.id);
-                        }}
-                        className="text-slate-500 hover:text-rose-300 cursor-pointer leading-none ml-0.5"
-                      >
-                        ×
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      aria-label={`Close ${tab.title}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        terminal.closeTab(tab.id);
+                        if (terminal.tabs.length <= 1) {
+                          setAgentTabSelected(true);
+                        }
+                      }}
+                      className="text-slate-500 hover:text-rose-300 cursor-pointer leading-none ml-0.5"
+                    >
+                      ×
+                    </button>
                   </div>
                 );
               })}
-              <button
-                type="button"
-                role="tab"
-                data-testid="terminal-tab-agent"
-                aria-selected={agentTabSelected}
-                onClick={() => setAgentTabSelected(true)}
-                className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors shrink-0 cursor-pointer whitespace-nowrap ${
-                  agentTabSelected
-                    ? 'border-sky-500/50 bg-slate-800/90 text-slate-100'
-                    : 'border-slate-800/80 bg-slate-900/60 text-slate-400 hover:text-slate-200 hover:border-slate-700'
-                }`}
-                title="Mirrored Coding Agent commands & output (AppContainer isolated)"
-              >
-                {hasRunningAgentCmd && (
-                  <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />
-                )}
-                <span>Agent</span>
-                <span className="rounded px-1 py-0.5 leading-none text-[8px] font-semibold tracking-wider uppercase bg-sky-500/15 text-sky-300 border border-sky-500/30">
-                  APPCONTAINER_JOB_CONTAINED
-                </span>
-              </button>
-              <button
-                type="button"
-                aria-label="New terminal tab"
-                title="New Sandbox Tab (AppContainer isolated)"
-                onClick={() => {
-                  setAgentTabSelected(false);
-                  terminal.createTab('sandbox');
-                }}
-                className="inline-flex items-center gap-1 rounded border border-emerald-600/50 bg-emerald-950/40 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-300 hover:text-white hover:bg-emerald-800/50 cursor-pointer shrink-0 whitespace-nowrap"
-              >
-                <span>+</span>
-                <span className="rounded px-1 py-0.5 leading-none text-[8px] font-semibold tracking-wider uppercase bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                  SANDBOX
-                </span>
-              </button>
-              {!terminal.isElectronTransport && props.projectRoot && (
+              {props.projectRoot && (
                 <button
                   type="button"
-                  aria-label="New host terminal tab"
-                  title="Unsandboxed local shell — manual use only"
+                  aria-label="New terminal tab"
+                  title="New interactive shell"
                   onClick={() => {
                     setAgentTabSelected(false);
-                    terminal.createTab('host');
+                    terminal.createTab(terminal.isElectronTransport ? 'sandbox' : 'host');
                   }}
-                  className="inline-flex items-center gap-1 rounded border border-amber-500/50 bg-amber-950/40 px-1.5 py-0.5 text-[11px] font-semibold text-amber-300 hover:text-amber-100 hover:bg-amber-800/40 cursor-pointer shrink-0 whitespace-nowrap"
+                  className="inline-flex items-center justify-center rounded border border-slate-700/70 bg-slate-900/60 px-1.5 py-0.5 text-[11px] font-semibold text-slate-300 hover:text-white hover:border-slate-600 cursor-pointer shrink-0"
                 >
-                  <span>+</span>
-                  <span className="rounded px-1 py-0.5 leading-none text-[8px] font-semibold tracking-wider uppercase bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                    HOST
-                  </span>
+                  +
                 </button>
               )}
             </div>
@@ -647,36 +668,36 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
           {!ptyMode && props.projectRoot && (
             <span
               className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium shrink-0 whitespace-nowrap ${
-                terminal.busy
+                (effectiveAgentSelected ? hasRunningAgentCmd : terminal.busy)
                   ? 'border-amber-500/40 bg-amber-950/40 text-amber-300'
-                  : terminal.sandboxState === 'WARMING'
+                  : !effectiveAgentSelected && terminal.sandboxState === 'WARMING'
                     ? 'border-sky-500/40 bg-sky-950/40 text-sky-300'
-                    : terminal.sandboxState === 'FAILED'
+                    : !effectiveAgentSelected && terminal.sandboxState === 'FAILED'
                       ? 'border-rose-500/40 bg-rose-950/40 text-rose-300'
                       : 'border-emerald-500/30 bg-emerald-950/30 text-emerald-300'
               }`}
             >
               <span
                 className={`h-1.5 w-1.5 rounded-full ${
-                  terminal.busy
+                  (effectiveAgentSelected ? hasRunningAgentCmd : terminal.busy)
                     ? 'bg-amber-400 animate-pulse'
-                    : terminal.sandboxState === 'WARMING'
+                    : !effectiveAgentSelected && terminal.sandboxState === 'WARMING'
                       ? 'bg-sky-400 animate-pulse'
-                      : terminal.sandboxState === 'FAILED'
+                      : !effectiveAgentSelected && terminal.sandboxState === 'FAILED'
                         ? 'bg-rose-400'
                         : 'bg-emerald-400'
                 }`}
               />
-              {terminal.busy
-                ? 'Running...'
-                : terminal.sandboxState === 'WARMING'
+              {(effectiveAgentSelected ? hasRunningAgentCmd : terminal.busy)
+                ? 'Running'
+                : !effectiveAgentSelected && terminal.sandboxState === 'WARMING'
                   ? 'Connecting...'
-                  : terminal.sandboxState === 'FAILED'
+                  : !effectiveAgentSelected && terminal.sandboxState === 'FAILED'
                     ? 'Disconnected'
-                    : 'Connected'}
+                    : 'Ready'}
             </span>
           )}
-          {!ptyMode && (terminal.busy || (useXtermWebSocket && terminal.sandboxState === 'READY')) && (
+          {!ptyMode && !effectiveAgentSelected && terminal.busy && (
             <button
               type="button"
               onClick={() => void terminal.interruptRunningCommand()}
@@ -719,28 +740,11 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
         </div>
       </div>
 
-      {agentTabSelected && (
+      {effectiveAgentSelected && (
         <div
           data-testid="agent-terminal-view"
           className="flex-1 min-h-0 min-w-0 bg-[#080a0f] flex flex-col overflow-hidden font-mono text-[12px]"
         >
-          <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 bg-[#0d1017] px-3 py-1.5 text-[10px] shrink-0">
-            <div className="flex items-center gap-2">
-              <span className="font-semibold text-slate-200">Coding Agent Command Mirror</span>
-              <span className="rounded border border-sky-500/30 bg-sky-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-sky-300">
-                APPCONTAINER_JOB_CONTAINED
-              </span>
-            </div>
-            {agentEntries.length > 0 && props.onClearAgentTerminalEntries && (
-              <button
-                type="button"
-                onClick={props.onClearAgentTerminalEntries}
-                className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-              >
-                Clear
-              </button>
-            )}
-          </div>
           <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 terminal-scrollbar select-text">
             {agentEntries.length === 0 ? (
               <div className="rounded border border-dashed border-slate-800 p-4 text-center text-xs text-slate-500">
@@ -754,7 +758,7 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
                 return (
                   <div key={entry.runId} className="space-y-1 border-b border-slate-800/60 pb-2.5 last:border-b-0">
                     <div className="flex items-center gap-1.5 text-slate-100 font-semibold break-all">
-                      <span className="text-sky-300 shrink-0">PS {agentProjectName}&gt;</span>
+                      <span className="text-sky-300 shrink-0">$</span>
                       <span>{entry.commands.join(' && ') || 'workspace command'}</span>
                     </div>
                     {cleanOut && (
@@ -803,7 +807,7 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
         </div>
       )}
       {ptyMode ? (
-        <div className={agentTabSelected ? 'hidden' : 'flex-1 min-h-0 min-w-0 bg-[#080a0f] flex flex-col relative'}>
+        <div className={effectiveAgentSelected ? 'hidden' : 'flex-1 min-h-0 min-w-0 bg-[#080a0f] flex flex-col relative'}>
           <div
             ref={xtermContainerRef}
             data-testid="conpty-xterm-host"
@@ -842,7 +846,7 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
           )}
         </div>
       ) : useXtermWebSocket ? (
-        <div className={agentTabSelected ? 'hidden' : 'flex-1 min-h-0 min-w-0 bg-[#0c0e14] flex flex-col relative overflow-hidden'}>
+        <div className={effectiveAgentSelected ? 'hidden' : 'flex-1 min-h-0 min-w-0 bg-[#0c0e14] flex flex-col relative overflow-hidden'}>
           {(terminal.allTabs || terminal.tabs).map((tab) => {
             const isActive = tab.id === terminal.activeTabId;
             return (

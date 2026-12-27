@@ -218,6 +218,7 @@ function App() {
   const [meetingController, setMeetingController] = useState<MeetingControllerSnapshot | null>(null);
   const [meetingScreenReading, setMeetingScreenReading] = useState<ScreenReadingPreference | null>(null);
   const [codingBusy, setCodingBusy] = useState(false);
+  const [codingWaitingApproval, setCodingWaitingApproval] = useState(false);
   const [codingRestoreRequest, setCodingRestoreRequest] = useState<CodingHistoryRestoreRequest | null>(null);
   const codingRestoreKeyRef = useRef(0);
   const [sessionDocuments, setSessionDocuments] = useState<SessionDocument[]>([]);
@@ -1303,9 +1304,9 @@ function App() {
   const activeScreenReading = appMode === 'meeting' ? meetingScreenReading : null;
 
   const sessionActive = isRecording || isTranscribing || meetingChatBusy || meetingAnsweredSegments.length > 0 || ['question', 'thinking', 'answer'].includes(pipelineStatus);
-  const statusPipeline = appMode === 'meeting' ? pipelineStatus : codingBusy ? 'thinking' : 'ready';
-  const statusLabel = statusPipeline === 'listening' ? 'Listening...' : statusPipeline === 'transcribing' ? 'Transcribing...' : statusPipeline === 'question' ? 'Question detected' : statusPipeline === 'thinking' ? 'Thinking...' : statusPipeline === 'answer' ? 'Answer ready' : statusPipeline === 'stopped' ? 'Stopped' : statusPipeline === 'error' ? 'Unable to connect' : 'Ready';
-  const statusTone = statusPipeline === 'error' ? 'text-rose-300' : statusPipeline === 'answer' ? 'text-emerald-300' : 'text-sky-300';
+  const statusPipeline = appMode === 'meeting' ? pipelineStatus : codingWaitingApproval ? 'waiting_approval' : codingBusy ? 'thinking' : 'ready';
+  const statusLabel = statusPipeline === 'listening' ? 'Listening...' : statusPipeline === 'transcribing' ? 'Transcribing...' : statusPipeline === 'question' ? 'Question detected' : statusPipeline === 'waiting_approval' ? 'Waiting for approval' : statusPipeline === 'thinking' ? 'Thinking...' : statusPipeline === 'answer' ? 'Answer ready' : statusPipeline === 'stopped' ? 'Stopped' : statusPipeline === 'error' ? 'Unable to connect' : 'Ready';
+  const statusTone = statusPipeline === 'error' ? 'text-rose-300' : statusPipeline === 'answer' ? 'text-emerald-300' : statusPipeline === 'waiting_approval' ? 'text-amber-400' : 'text-sky-300';
   const pageTitle = appMode === 'meeting' ? 'Meeting AI Assistant' : 'Coding Agent';
 
   const [fontScale, setFontScale] = useState(() => {
@@ -1803,6 +1804,7 @@ function App() {
           onProviderStorageError={setError}
           restoreRequest={codingRestoreRequest}
           onBusyChange={setCodingBusy}
+          onWaitingForApprovalChange={setCodingWaitingApproval}
           onOpenMcpSettings={() => {
             setSettingsTab('mcp');
             setSettingsOpen(true);

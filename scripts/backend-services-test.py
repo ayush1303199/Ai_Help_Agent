@@ -3039,7 +3039,7 @@ class CodingConversationBudgetTests(unittest.TestCase):
         self.assertEqual(retrieved_body, expected_range)
         for invalid_range in (
             {"startLine": matching_line},
-            {"startLine": matching_line, "endLine": matching_line + 200},
+            {"startLine": matching_line, "endLine": matching_line + 500},
             {"startLine": matching_line + 1, "endLine": matching_line},
         ):
             with self.subTest(invalid_range=invalid_range):
@@ -13331,7 +13331,7 @@ class BrowserVerifierTests(unittest.IsolatedAsyncioTestCase):
         slim_tools = coding_websocket._browser_compact_tool_names(False, can_execute_commands=True)
         self.assertEqual(
             slim_tools,
-            {"list_directory", "read_file", "search_code", "search_symbols", "browser_test_url", "start_local_preview_server"},
+            {"list_directory", "find_files", "read_file", "search_code", "search_symbols", "browser_test_url", "start_local_preview_server"},
         )
         self.assertFalse(
             coding_websocket._should_unlock_browser_code_repair(
@@ -13640,6 +13640,7 @@ class GitCommitAndWorktreeMergeTests(unittest.TestCase):
 
             auth_headers = {"X-Coding-Auth": index.CODING_AUTH_TOKEN}
             with patch.object(index, "_resolve_coding_project_root", return_value=root), \
+                 patch.dict(index.app.dependency_overrides, {index.require_loopback: lambda: None}), \
                  TestClient(index.app) as client:
                 gen_res = client.post("/api/coding/git/generate-commit-message", headers=auth_headers, json={"projectRoot": str(root)})
                 self.assertEqual(gen_res.status_code, 200, gen_res.text)
@@ -13728,7 +13729,7 @@ class ProjectMemoryTests(unittest.TestCase):
         import project_memory
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
 
             # Secret rejection on append_project_memory_fact and write_project_memory
             with self.assertRaises(ValueError):
@@ -13766,7 +13767,7 @@ class ProjectMemoryTests(unittest.TestCase):
         from fastapi.testclient import TestClient
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             client = TestClient(index.app)
             auth_headers = {"X-Coding-Auth": index.CODING_AUTH_TOKEN}
 
@@ -13950,7 +13951,7 @@ class ToolLoopChunkStreamingTests(unittest.TestCase):
             }, runtime_provider)
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             (root / "package.json").write_text('{"name":"demo","version":"1.0.0"}', encoding="utf-8")
             with patch("coding_websocket.complete_coding_model", new=fake_complete), patch(
                 "coding_websocket._wait_for_tool",
@@ -14043,6 +14044,91 @@ class GroqPerModelQuotaFallbackTests(unittest.TestCase):
         finally:
             coding_provider.clear_coding_provider_quota_block("groq-primary")
 
+    def test_groq_404_missing_model_skipped_in_ordered_and_tpm_retry_candidates(self):
+        import coding_provider
+
+        coding_provider.clear_coding_provider_quota_block("groq-404-test")
+        provider = SimpleNamespace(
+            id="groq-404-test",
+            type="groq",
+            model="llama-3.3-70b-versatile",
+            base_url="https://api.groq.com/openai/v1",
+            enabled=True,
+            priority=1,
+            configuration_error=None,
+            capabilities=None,
+        )
+        registry = SimpleNamespace(
+            active_provider_id="groq-404-test",
+            fallback_enabled=True,
+            get_active_provider=lambda: provider,
+            get_provider=lambda pid: provider if pid == "groq-404-test" else None,
+            get_all_providers=lambda: [provider],
+            get_providers=lambda: [provider],
+        )
+
+        attempted = []
+        call_counts = {}
+
+        def fake_request(cand, api_key, compiled_messages, compiled_tools, require_tool_call, metrics, on_token=None, on_thought=None):
+            attempted.append(cand.model)
+            call_counts[cand.model] = call_counts.get(cand.model, 0) + 1
+            if cand.model == "llama-3.3-70b-versatile":
+                raise RuntimeError("Error code: 404 - {'error': {'message': 'The model `llama-3.3-70b-versatile` does not exist', 'code': 'model_not_found'}}")
+            if cand.model in ("openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b", "llama-3.1-8b-instant"):
+                raise RuntimeError("Error code: 429 - Rate limit reached on tokens per minute (TPM): Limit 8000. Please try again in 1.2s. Upgrade at https://console.groq.com/settings/billing")
+            if cand.model == "qwen/qwen3-32b" and call_counts[cand.model] == 1:
+                raise RuntimeError("Error code: 429 - Rate limit reached on tokens per minute (TPM): Limit 6000. Please try again in 1.2s. Upgrade at https://console.groq.com/settings/billing")
+            return {"role": "assistant", "content": f"Recovered via {cand.model}"}
+
+        try:
+            with patch.object(coding_provider, "resolve_api_key", return_value="gsk_test_key"), patch.object(
+                coding_provider, "_request_provider_completion", side_effect=fake_request
+            ), patch.object(coding_provider.time, "sleep", return_value=None):
+                message, chosen = coding_provider.complete_coding_model(
+                    registry,
+                    Path("provider-config.json"),
+                    [{"role": "user", "content": "hello"}],
+                    request_id="req-groq-404-skip-1",
+                )
+            self.assertEqual(chosen.model, "qwen/qwen3-32b")
+            self.assertEqual(message["content"], "Recovered via qwen/qwen3-32b")
+            # llama-3.3-70b-versatile hit 404 once and must NOT be retried in best_tpm_retry
+            self.assertEqual(attempted.count("llama-3.3-70b-versatile"), 1)
+
+            attempted.clear()
+            with patch.object(coding_provider, "resolve_api_key", return_value="gsk_test_key"), patch.object(
+                coding_provider, "_request_provider_completion", side_effect=fake_request
+            ), patch.object(coding_provider.time, "sleep", return_value=None):
+                message2, chosen2 = coding_provider.complete_coding_model(
+                    registry,
+                    Path("provider-config.json"),
+                    [{"role": "user", "content": "second call"}],
+                    request_id="req-groq-404-skip-2",
+                )
+            self.assertNotIn("llama-3.3-70b-versatile", attempted)
+            self.assertEqual(chosen2.model, "qwen/qwen3-32b")
+            self.assertEqual(message2["content"], "Recovered via qwen/qwen3-32b")
+        finally:
+            coding_provider.clear_coding_provider_quota_block("groq-404-test")
+            with coding_provider._missing_model_blocks_lock:
+                for k in list(coding_provider._missing_model_blocks):
+                    if k.startswith("groq-404-test"):
+                        coding_provider._missing_model_blocks.pop(k, None)
+            with coding_provider._provider_cooldowns_lock:
+                for k in list(coding_provider._provider_cooldowns):
+                    if k.startswith("groq-404-test"):
+                        coding_provider._provider_cooldowns.pop(k, None)
+
+    def test_groq_request_context_budget_stays_under_tpm_ceiling(self):
+        import coding_provider
+
+        groq_provider = SimpleNamespace(type="groq", model="qwen/qwen3.8-27b")
+        normal_tokens, _ = coding_provider._request_context_budget(groq_provider, strict=False)
+        strict_tokens, _ = coding_provider._request_context_budget(groq_provider, strict=True)
+        self.assertEqual(normal_tokens, 6776)
+        self.assertLessEqual(strict_tokens, 3400)
+
 
 class Transient429Tests(unittest.TestCase):
     def test_transient_rpm_429_does_not_permanently_latch_quota_block(self):
@@ -14079,13 +14165,38 @@ class Transient429Tests(unittest.TestCase):
             with patch.object(coding_provider, "resolve_api_key", return_value="AIzaTestKey1234567890"), patch.object(
                 coding_provider, "_request_provider_completion", side_effect=fake_request
             ), patch.object(coding_provider.time, "sleep", return_value=None):
+                statuses = []
                 msg, chosen = coding_provider.complete_coding_model(
                     registry,
                     Path("provider-config.json"),
                     [{"role": "user", "content": "hello"}],
                     request_id="req-transient-rpm-1",
+                    on_status=statuses.append,
                 )
             self.assertEqual(msg["content"], "Recovered after RPM backoff")
+
+            # Verify 1/8..8/8 10s timer continues without early exit and resumes on success
+            multi_calls = {"n": 0}
+            def fake_multi_429(cand, api_key, compiled_messages, compiled_tools, require_tool_call, metrics, on_token=None, on_thought=None):
+                multi_calls["n"] += 1
+                if multi_calls["n"] <= 4:
+                    raise RuntimeError("Error code: 429 - Rate limit reached.")
+                return {"role": "assistant", "content": "Recovered on 429 retry"}
+
+            multi_statuses = []
+            with patch.object(coding_provider, "resolve_api_key", return_value="AIzaTestKey1234567890"), patch.object(
+                coding_provider, "_request_provider_completion", side_effect=fake_multi_429
+            ), patch.object(coding_provider.time, "sleep", return_value=None) as mock_sleep:
+                msg2, _ = coding_provider.complete_coding_model(
+                    registry,
+                    Path("provider-config.json"),
+                    [{"role": "user", "content": "hello"}],
+                    request_id="req-transient-rpm-2",
+                    on_status=multi_statuses.append,
+                )
+            self.assertEqual(msg2["content"], "Recovered on 429 retry")
+            self.assertGreaterEqual(mock_sleep.call_count, 10)
+            self.assertTrue(any("(1/8)" in s for s in multi_statuses))
             key = coding_provider._quota_block_key("gemini-test", "gemini-2.5-flash")
             self.assertNotIn(key, coding_provider._provider_quota_blocks)
         finally:
@@ -14337,6 +14448,30 @@ class AntigravityFivePillarsTests(unittest.TestCase):
                 round_number=2,
             )
         )
+        self.assertFalse(
+            coding_websocket._should_force_browser_test_on_round(
+                is_browser_test_turn=True,
+                has_called_browser_test_url=False,
+                proposal_required=False,
+                repair_awaiting_edit=False,
+                last_browser_conn_refused=False,
+                has_started_preview_server=False,
+                round_number=3,
+                has_read_evidence=True,
+            )
+        )
+        self.assertTrue(
+            coding_websocket._should_force_browser_test_on_round(
+                is_browser_test_turn=True,
+                has_called_browser_test_url=False,
+                proposal_required=False,
+                repair_awaiting_edit=False,
+                last_browser_conn_refused=False,
+                has_started_preview_server=False,
+                round_number=6,
+                has_read_evidence=True,
+            )
+        )
         self.assertTrue(
             coding_websocket._should_force_browser_test_on_round(
                 is_browser_test_turn=True,
@@ -14346,8 +14481,104 @@ class AntigravityFivePillarsTests(unittest.TestCase):
                 last_browser_conn_refused=False,
                 has_started_preview_server=False,
                 round_number=3,
+                has_read_evidence=False,
             )
         )
+        import browser_verifier
+        self.assertGreaterEqual(browser_verifier.DEFAULT_SUBAGENT_TIMEOUT_S, 90.0)
+        self.assertTrue(
+            browser_verifier._detect_captcha_gate(
+                {"interactiveElements": [{"id": "loginform-username"}]},
+                "http://127.0.0.1:8080/index.php/site/login?captcha=abc",
+            )
+        )
+        self.assertTrue(
+            browser_verifier._detect_captcha_gate(
+                {"interactiveElements": [{"id": "captcha-input", "name": "verifyCode"}]},
+                "http://127.0.0.1:8080/login",
+            )
+        )
+        self.assertFalse(
+            browser_verifier._detect_captcha_gate(
+                {"interactiveElements": [{"id": "username", "name": "user"}]},
+                "http://127.0.0.1:5000/",
+            )
+        )
+
+        # execute_sql runs on backend with secret column redaction (no renderer timeout in Web mode)
+        import sqlite3
+        import tempfile
+        with tempfile.TemporaryDirectory() as sql_tmp:
+            (Path(sql_tmp) / ".env").write_text("DATABASE_URL=sqlite:///app.sqlite3\n", encoding="utf-8")
+            db_path = Path(sql_tmp) / "app.sqlite3"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, password_hash TEXT)")
+            conn.execute("INSERT INTO users (username, password_hash) VALUES ('demo_user', 'super_secret_hash')")
+            conn.commit()
+            conn.close()
+            sql_res = asyncio.run(
+                coding_websocket._execute_backend_sql_tool(
+                    sql_tmp,
+                    "test-sql-sess",
+                    {"sql": "SELECT id, username, password_hash FROM users LIMIT 1"},
+                )
+            )
+            self.assertTrue(sql_res.get("ok"), f"Expected ok=True from SQLite query, got {sql_res}")
+            rows = (sql_res.get("data") or {}).get("rows") or []
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].get("username"), "demo_user")
+            self.assertEqual(rows[0].get("password_hash"), "[REDACTED]")
+
+            # search_code runs fast on backend and skips runtime/assets
+            (Path(sql_tmp) / "controllers").mkdir(parents=True, exist_ok=True)
+            (Path(sql_tmp) / "controllers" / "AuthController.php").write_text(
+                "<?php\nclass AuthController { public function actionLogin() { return 'ok'; } }\n",
+                encoding="utf-8",
+            )
+            (Path(sql_tmp) / "runtime").mkdir(parents=True, exist_ok=True)
+            (Path(sql_tmp) / "runtime" / "debug.log").write_text("public function actionLogin\n", encoding="utf-8")
+            sc_res = asyncio.run(
+                coding_websocket._execute_backend_search_code(
+                    sql_tmp,
+                    {"query": "public function actionLogin"},
+                )
+            )
+            self.assertTrue(sc_res.get("ok"))
+            sc_matches = (sc_res.get("data") or {}).get("matches") or []
+            self.assertTrue(any(m.get("path") == "controllers/AuthController.php" for m in sc_matches))
+            self.assertFalse(any("runtime/" in str(m.get("path")) for m in sc_matches))
+
+        # Once preview server is started, browser_test_url is immediately required
+        self.assertTrue(
+            coding_websocket._should_force_browser_test_on_round(
+                is_browser_test_turn=True,
+                has_called_browser_test_url=False,
+                proposal_required=False,
+                repair_awaiting_edit=False,
+                last_browser_conn_refused=False,
+                has_started_preview_server=True,
+                round_number=1,
+                has_read_evidence=True,
+            )
+        )
+
+        # Grounded summary fallback builds clean report even when finalization prose LLM hits 429
+        fb_report = coding_websocket._ground_browser_test_summary(
+            "",
+            {
+                "ok": False,
+                "data": {
+                    "url": "http://127.0.0.1:8080/index.php/site/login",
+                    "finalUrl": "http://127.0.0.1:8080/index.php/site/login",
+                    "consoleErrorCount": 0,
+                    "httpErrorCount": 0,
+                    "visualIssues": [],
+                },
+            },
+            [],
+        )
+        self.assertIn("http://127.0.0.1:8080/index.php/site/login", fb_report)
+        self.assertIn("Browser Verification Report", fb_report)
         prompt = coding_websocket._build_think_first_browser_system_prompt()
         self.assertIn("UNDERSTAND FIRST", prompt)
         self.assertIn("execute_sql", prompt)
@@ -14797,6 +15028,50 @@ class SwarmAndTeamworkParityTests(unittest.TestCase):
         self.assertEqual(seen_providers, ["p1", "p2"])
         self.assertIn("shared=True", res["data"]["summary"])
 
+    def test_parallel_swarm_streams_swarm_board_events(self):
+        import coding_websocket
+
+        sent_events = []
+
+        async def _send_json(payload):
+            sent_events.append(payload)
+
+        def _fake_complete(*args, **kwargs):
+            return ({"role": "assistant", "content": "Checked module cleanly."}, "p1")
+
+        reg = SimpleNamespace(providers=[SimpleNamespace(id="p1", status="ready")])
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(coding_websocket, "complete_coding_model", side_effect=_fake_complete):
+                res = asyncio.run(coding_websocket._execute_parallel_swarm(
+                    state={"cancelled_request_ids": []},
+                    send_json=_send_json,
+                    semantic_task={"taskId": "tsb", "turnId": "tsb", "actions": []},
+                    registry=reg,
+                    config_path="provider-config.json",
+                    selected_provider_id="p1",
+                    request_id="req-swarm-board",
+                    turn_id="tsb",
+                    session_id="ssb",
+                    project_root=tmp,
+                    scope="",
+                    parent_tool_call_id="call-sb",
+                    arguments={
+                        "goal": "Inspect two modules",
+                        "tasks": [
+                            {"role": "researcher", "task": "Inspect module A"},
+                            {"role": "researcher", "task": "Inspect module B"},
+                        ],
+                    },
+                    subagent_read_files={},
+                ))
+        self.assertTrue(res["ok"])
+        board_events = [e for e in sent_events if isinstance(e, dict) and e.get("type") == "swarm_board"]
+        self.assertGreaterEqual(len(board_events), 2)
+        final_board = board_events[-1]
+        self.assertEqual(final_board.get("status"), "completed")
+        self.assertEqual(len(final_board.get("workers") or []), 2)
+        self.assertTrue(any(e.get("fromWorker") == "coordinator" and e.get("topic") == "brief" for e in (final_board.get("entries") or [])))
+
     def test_teamwork_phase2_runs_real_specialist_stages(self):
         import teamwork_orchestrator
 
@@ -15234,7 +15509,7 @@ class FinalSixParityGapsTests(unittest.TestCase):
         from teamwork_orchestrator import FileOwnershipRegistry, FileOwnershipConflictError
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             (root / ".git").mkdir()
             (root / ".git" / "config").write_text("secret", encoding="utf-8")
             (root / "nonempty").mkdir()
@@ -15339,6 +15614,66 @@ class FinalSixParityGapsTests(unittest.TestCase):
             st_after = asyncio.run(mgr.get_status("bg-2", tmp))
             self.assertFalse(st_after["ok"])
             self.assertEqual(st_after.get("code"), "SESSION_NOT_FOUND")
+
+    def test_background_command_manager_live_status_reader_and_idempotent_terminate(self):
+        import coding_websocket
+
+        mgr = coding_websocket.BackgroundCommandManager()
+        reader_calls = []
+        term_calls = []
+        live_state = {"running": True, "stdout": "Listening on http://127.0.0.1:5173", "pid": 4321, "port": 5173}
+
+        def _reader():
+            reader_calls.append(1)
+            return dict(live_state)
+
+        def _terminator():
+            term_calls.append(1)
+            return {"ok": True, "terminated": True, "commandId": "bg-live-1", "exitCode": 0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr.register_session(
+                session_id="bg-live-1",
+                project_root=tmp,
+                command="npm run dev",
+                approved=True,
+                status_reader=_reader,
+                terminator=_terminator,
+                pid=4321,
+                port=5173,
+            )
+            st1 = asyncio.run(mgr.get_status("bg-live-1", tmp))
+            self.assertTrue(st1["ok"])
+            self.assertTrue(st1["running"])
+            self.assertEqual(st1["status"], "running")
+            self.assertEqual(st1["pid"], 4321)
+            self.assertEqual(st1["port"], 5173)
+            self.assertIn("5173", st1["outputTail"])
+
+            live_state["running"] = False
+            live_state["exitCode"] = 0
+            live_state["stdout"] = "Server stopped cleanly"
+            st2 = asyncio.run(mgr.get_status("bg-live-1", tmp))
+            self.assertFalse(st2["running"])
+            self.assertEqual(st2["status"], "exited")
+            self.assertEqual(st2["exitCode"], 0)
+            self.assertIn("Server stopped cleanly", st2["outputTail"])
+            self.assertEqual(len(reader_calls), 2)
+
+            t1 = mgr.terminate("bg-live-1", tmp)
+            self.assertTrue(t1["ok"])
+            self.assertTrue(t1["terminated"])
+            self.assertEqual(t1["commandId"], "bg-live-1")
+            self.assertEqual(t1["exitCode"], 0)
+            self.assertEqual(len(term_calls), 1)
+
+            # Repeat terminate_command on already-stopped session is idempotent
+            t2 = mgr.terminate("bg-live-1", tmp)
+            self.assertTrue(t2["ok"])
+            self.assertFalse(t2["terminated"])
+            self.assertTrue(t2.get("alreadyStopped"))
+            self.assertEqual(t2["commandId"], "bg-live-1")
+            self.assertEqual(len(term_calls), 1)
 
     def test_project_checkpoint_manager_restore_and_cap(self):
         import coding_websocket
@@ -15934,6 +16269,4972 @@ class FinalSixParityGapsTests(unittest.TestCase):
                 self.assertEqual(items[0]["command"], "npm run dev")
             finally:
                 browser_verifier._PREVIEW_SERVERS.pop(key, None)
+
+    def test_auth_field_guard_blocks_unprovided_and_placeholder_fills_preserves_orderform(self):
+        import browser_verifier
+
+        dom = {
+            "interactiveElements": [
+                {"tag": "input", "type": "text", "selector": "#loginform-username", "name": "LoginForm[username]", "label": "Username"},
+                {"tag": "input", "type": "password", "selector": "#passwordField", "name": "LoginForm[password]", "label": "Password"},
+                {"tag": "input", "type": "text", "selector": "#itemName", "name": "itemName", "label": "Item Name"},
+            ]
+        }
+        self.assertTrue(browser_verifier.is_login_form_dom(dom))
+        for guess in ("Test Item", "testuser", "admin123"):
+            self.assertTrue(
+                browser_verifier.should_block_auth_fill(
+                    {"action": "fill", "selector": "#loginform-username", "value": guess},
+                    dom,
+                    has_explicit_credentials=False,
+                )
+            )
+            self.assertTrue(
+                browser_verifier.should_block_auth_fill(
+                    {"action": "fill", "selector": "#passwordField", "value": guess},
+                    dom,
+                    has_explicit_credentials=False,
+                )
+            )
+        # Non-auth OrderForm inputs must NOT be blocked
+        self.assertFalse(
+            browser_verifier.should_block_auth_fill(
+                {"action": "fill", "selector": "#itemName", "value": "Test Item"},
+                dom,
+                has_explicit_credentials=False,
+            )
+        )
+
+    def test_auth_field_word_boundary_no_false_positives(self):
+        import browser_verifier
+
+        self.assertTrue(browser_verifier.is_auth_credential_field({"selector": "#passwordField", "type": "text"}))
+        self.assertTrue(browser_verifier.is_auth_credential_field({"selector": "#loginform-username", "type": "text"}))
+        self.assertFalse(browser_verifier.is_auth_credential_field({"selector": "#author", "name": "author", "type": "text"}))
+        self.assertFalse(browser_verifier.is_auth_credential_field({"selector": "#itemName", "name": "itemName", "type": "text"}))
+
+    def test_login_preflight_guard_requires_inspection_past_400(self):
+        import re
+        import coding_websocket
+
+        blocked = coding_websocket._check_login_preflight_read_guard(
+            has_login_intent=True,
+            partial_auth_reads={"controllers/SiteController.php": 400},
+            has_deep_auth_search=False,
+            preflight_nudged=0,
+        )
+        self.assertIsNotNone(blocked)
+        self.assertTrue(blocked["preflightRequired"])
+        self.assertIn("line 400", blocked["error"])
+
+        # Narrow search like 'actionLogin' must NOT bypass L400+ preflight guard
+        self.assertFalse(bool(re.search(r"(?:function\s+action|->login\(|user->login|dev[_-]?login|auto[_-]?login)", "actionLogin", re.I)))
+        self.assertTrue(bool(re.search(r"(?:function\s+action|->login\(|user->login|dev[_-]?login|auto[_-]?login)", "function action", re.I)))
+
+        cleared = coding_websocket._check_login_preflight_read_guard(
+            has_login_intent=True,
+            partial_auth_reads={},
+            has_deep_auth_search=True,
+            preflight_nudged=0,
+        )
+        self.assertIsNone(cleared)
+
+    def test_grounded_browser_summary_auth_required_and_secret_redaction(self):
+        import coding_websocket
+
+        bt_res = {
+            "ok": False,
+            "verified": False,
+            "data": {
+                "ok": False,
+                "authRequired": True,
+                "loginUrl": "http://127.0.0.1:8080/index.php/site/login",
+                "hasCaptcha": True,
+                "fields": [{"selector": "#loginform-username", "type": "text"}],
+                "visualIssues": [{"type": "overlap", "severity": "low", "description": "Footer overlap sk-secret1234567890abcdef"}],
+                "consoleErrors": [],
+                "httpErrors": [],
+            },
+        }
+        summary = coding_websocket._ground_browser_test_summary("Done", bt_res)
+        self.assertIn("Auth Required", summary)
+        self.assertIn("CAPTCHA Detected:** Yes", summary)
+        self.assertIn("Visual Issues:", summary)
+        self.assertNotIn("sk-secret1234567890abcdef", summary)
+
+    def test_deterministic_auth_scan_past_400_feeds_context_without_auto_invoke(self):
+        import os
+        import tempfile
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "controllers"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "models"), exist_ok=True)
+            body = ["<?php", "class SiteController {"] + ["    // filler"] * 410 + [
+                "    public function actionLogin() {}",
+                "    public function actionHello($username = 'demo') {}",
+                "}",
+            ]
+            with open(os.path.join(tmp, "controllers", "SiteController.php"), "w", encoding="utf-8") as f:
+                f.write("\n".join(body))
+            with open(os.path.join(tmp, "models", "LoginForm.php"), "w", encoding="utf-8") as f:
+                f.write("<?php class LoginForm { public $username; public $password; public $verifyCode; }")
+
+            block = coding_websocket._check_login_preflight_read_guard(
+                has_login_intent=True,
+                partial_auth_reads={"controllers/SiteController.php": 400},
+                has_deep_auth_search=False,
+                preflight_nudged=0,
+                project_root=tmp,
+            )
+            self.assertIsNotNone(block)
+            scan = block.get("authControllerScan") or {}
+            self.assertTrue(any("actionHello" in a for a in scan.get("actions", [])))
+            self.assertIn("username", scan.get("loginFields", []))
+            self.assertIn("explicit user approval", block["error"])
+
+    def test_inspect_dom_layout_issues_catches_below_fold_footer_overlap(self):
+        import asyncio
+        import browser_verifier
+        from playwright.async_api import async_playwright
+
+        html = (
+            "<html><body style='margin:0;width:480px;'>"
+            "<div style='height:900px;'>Main Content</div>"
+            "<footer style='position:relative;height:60px;'>"
+            "<span style='position:absolute;left:20px;top:10px;width:220px;'>Powered By Samarth eGov</span>"
+            "<a href='#' style='position:absolute;left:20px;top:10px;width:260px;'>Banaras Hindu University</a>"
+            "</footer></body></html>"
+        )
+
+        async def _run():
+            async with async_playwright() as p:
+                b = await p.chromium.launch(headless=True)
+                try:
+                    ctx = await b.new_context(viewport={"width": 480, "height": 700})
+                    pg = await ctx.new_page()
+                    await pg.set_content(html, wait_until="domcontentloaded")
+                    return await browser_verifier._inspect_dom_layout_issues(pg)
+                finally:
+                    await b.close()
+
+        issues = asyncio.run(_run())
+        self.assertTrue(any(i.get("type") == "overlap" and "Powered By Samarth eGov" in str(i.get("description") or "") for i in issues))
+
+    def test_404_goto_response_populates_http_error_count_in_grounded_summary(self):
+        import asyncio
+        import http.server
+        import threading
+        import browser_verifier
+        import coding_websocket
+
+        class _404Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(404)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<h1>404 Not Found</h1>")
+
+            def log_message(self, format, *args):
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _404Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            bt_data = asyncio.run(
+                browser_verifier.run_browser_tester_subagent(
+                    url=f"http://127.0.0.1:{port}/missing-route",
+                    goal="Check route",
+                    overall_timeout_s=15.0,
+                )
+            )
+            self.assertFalse(bt_data["ok"])
+            self.assertGreaterEqual(int(bt_data.get("httpErrorCount") or 0), 1)
+            self.assertTrue(any(int(e.get("status") or 0) == 404 for e in (bt_data.get("httpErrors") or [])))
+            summary = coding_websocket._ground_browser_test_summary("", {"ok": False, "verified": False, "data": bt_data})
+            self.assertIn("HTTP Errors:** 1", summary)
+            self.assertIn("404", summary)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_yii2_404_retry_hint_suggests_index_php_and_yii_serve(self):
+        import os
+        import tempfile
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "composer.json"), "w", encoding="utf-8") as f:
+                f.write('{"require": {"yiisoft/yii2": "^2.0"}}')
+            hint = coding_websocket._build_yii2_404_retry_hint(
+                tmp,
+                "http://localhost/app/web/site/login",
+                {"httpErrorCount": 1, "httpErrors": [{"status": 404, "url": "http://localhost/app/web/site/login"}]},
+            )
+            self.assertIsNotNone(hint)
+            self.assertIn("/index.php/", hint)
+            self.assertIn("php yii serve --port=8080", hint)
+            self.assertIsNone(
+                coding_websocket._build_yii2_404_retry_hint(
+                    tmp,
+                    "http://localhost/app/web/index.php/site/login",
+                    {"httpErrorCount": 1, "httpErrors": [{"status": 404}]},
+                )
+            )
+
+    def test_login_preflight_guard_sets_non_error_preflight_blocked_flag(self):
+        import coding_websocket
+
+        block = coding_websocket._check_login_preflight_read_guard(
+            has_login_intent=True,
+            partial_auth_reads={"controllers/SiteController.php": 400},
+            has_deep_auth_search=False,
+            preflight_nudged=0,
+        )
+        self.assertIsNotNone(block)
+        self.assertTrue(block.get("preflightBlocked"))
+        self.assertEqual(block.get("status"), "skipped_preflight")
+
+        # Real browser 404 failure must remain ok=False without preflightBlocked
+        real_fail_summary = coding_websocket._ground_browser_test_summary(
+            "",
+            {"ok": False, "verified": False, "data": {"ok": False, "httpErrorCount": 1, "httpErrors": [{"status": 404, "url": "http://127.0.0.1:8080/missing"}]}},
+        )
+        self.assertIn("Status:** Failed", real_fail_summary)
+        self.assertIn("HTTP Errors:** 1", real_fail_summary)
+
+    def test_fast_search_project_code_finds_vendor_and_modules_skips_runtime_assets_and_large_files(self):
+        import os
+        import tempfile
+        import coding_intelligence
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "vendor", "uims", "admissionjan26", "views"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "modules", "admissionjan26", "views"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "runtime", "admissionjan26"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "web", "assets", "admissionjan26"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "node_modules", "admissionjan26"), exist_ok=True)
+
+            with open(os.path.join(tmp, "vendor", "uims", "admissionjan26", "views", "index.php"), "w", encoding="utf-8") as f:
+                f.write("<?php echo 'admission_cycle'; ?>")
+            with open(os.path.join(tmp, "modules", "admissionjan26", "views", "index.php"), "w", encoding="utf-8") as f:
+                f.write("<?php echo 'admissionjan26'; ?>")
+            with open(os.path.join(tmp, "runtime", "admissionjan26", "index.php"), "w", encoding="utf-8") as f:
+                f.write("<?php echo 'ignored'; ?>")
+            with open(os.path.join(tmp, "web", "assets", "admissionjan26", "index.php"), "w", encoding="utf-8") as f:
+                f.write("<?php echo 'ignored'; ?>")
+            with open(os.path.join(tmp, "node_modules", "admissionjan26", "index.php"), "w", encoding="utf-8") as f:
+                f.write("<?php echo 'ignored'; ?>")
+            # Oversized file (> 1024 bytes when capped) must not hang content scan
+            with open(os.path.join(tmp, "modules", "admissionjan26", "views", "huge.php"), "w", encoding="utf-8") as f:
+                f.write("admissionjan26 " * 300)
+
+            res = coding_intelligence.fast_search_project_code(tmp, "admissionjan26", max_file_bytes=1024)
+            self.assertTrue(res["ok"])
+            self.assertIn("vendor/uims/admissionjan26/views/index.php", res["fileMatches"])
+            self.assertIn("modules/admissionjan26/views/index.php", res["fileMatches"])
+            self.assertFalse(any(p.startswith(("runtime/", "web/assets/", "node_modules/")) for p in res["fileMatches"]))
+            # Oversized file skipped from content matches
+            self.assertFalse(any(m["path"].endswith("huge.php") for m in res["matches"]))
+
+
+class CodingWebSocketParityAndCriticalFixesTests(unittest.TestCase):
+    def test_coding_websocket_imports_and_signatures_clean(self):
+        import inspect
+        import coding_websocket
+        self.assertTrue(hasattr(coding_websocket, "shutil"))
+        self.assertTrue(hasattr(coding_websocket, "Callable"))
+        sig = inspect.signature(coding_websocket._prebundle_diagnostic_snippets)
+        self.assertIn("cancel_event", sig.parameters)
+
+    def test_prune_superseded_tool_messages_preserves_non_overlapping_ranges(self):
+        import coding_websocket
+        conv = [
+            {
+                "role": "tool",
+                "name": "read_file",
+                "content": json.dumps({
+                    "ok": True,
+                    "data": {
+                        "path": "src/app.py",
+                        "content": "x" * 200,
+                        "lineRange": {"startLine": 1, "endLine": 200},
+                    },
+                }),
+            }
+        ]
+        coding_websocket._prune_superseded_tool_messages(
+            conv, "read_file", "src/app.py", arguments={"startLine": 201, "endLine": 400}
+        )
+        self.assertNotEqual(conv[0]["content"], '{"superseded":true}')
+        coding_websocket._prune_superseded_tool_messages(
+            conv, "read_file", "src/app.py", arguments={"startLine": 100, "endLine": 250}
+        )
+        self.assertEqual(conv[0]["content"], '{"superseded":true}')
+
+    def test_read_file_allows_up_to_500_lines_and_write_file_normalizes_path(self):
+        import coding_websocket
+        name, args = coding_websocket._validate_tool_call({
+            "function": {
+                "name": "read_file",
+                "arguments": json.dumps({"path": "src/a.py", "startLine": 1, "endLine": 500}),
+            }
+        })
+        self.assertEqual(name, "read_file")
+        self.assertEqual(args["endLine"], 500)
+        w_name, w_args = coding_websocket._validate_tool_call({
+            "function": {
+                "name": "write_file",
+                "arguments": json.dumps({"path": "src/b.py", "content": "print(1)"}),
+            }
+        })
+        self.assertEqual(w_name, "write_file")
+        self.assertEqual(w_args["relativePath"], "src/b.py")
+
+    def test_execute_backend_sql_tool_reads_database_session_attributes(self):
+        import asyncio
+        import unittest.mock
+        import coding_websocket
+        class _FakeSession:
+            engine = "sqlite"
+            database = ":memory:"
+            host = "localhost"
+            port = 0
+            username = ""
+            password = ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with unittest.mock.patch.object(coding_websocket.DatabaseSessionManager, "get_session", return_value=_FakeSession()):
+                with unittest.mock.patch.object(coding_websocket.DatabaseIntelligenceEngine, "execute_safe_query", return_value={"ok": True, "rows": []}) as exec_mock:
+                    res = asyncio.run(coding_websocket._execute_backend_sql_tool(tmp, "s1", {"sql": "SELECT 1"}))
+                    self.assertTrue(res["ok"])
+                    self.assertEqual(exec_mock.call_args.kwargs["db_info"]["engine"], "sqlite")
+
+    def test_source_guards_for_phase1_to_phase3_fixes(self):
+        src = Path("server/src/coding_websocket.py").read_text(encoding="utf-8")
+        self.assertNotIn("tool_result=", src)
+        self.assertIn('state.setdefault("cancel_events", {})[request_id] = cancel_event', src)
+        self.assertIn("sched_approved = bool(payload.get(\"scheduleApproved\") or payload.get(\"approved\"))", src)
+        self.assertNotIn('conversation[:] = [m for m in (first_user, preview_note)', src)
+        self.assertIn("Group-safe slicing: never split an assistant tool_calls + role:\"tool\" group", src)
+        self.assertIn('and (loop_mode in ("RUN_COMMAND", "EDIT_AND_VERIFY") or browser_code_repair_unlocked)', src)
+        self.assertIn('if dom_summary.get("screenshotDataUrl"):', src)
+
+    def test_validate_file_write_op_allows_new_write_and_blocks_unsafe_paths(self):
+        import coding_websocket
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = Path(tmp) / "src" / "a.js"
+            existing.parent.mkdir(parents=True, exist_ok=True)
+            existing.write_text("console.log(1);", encoding="utf-8")
+            ok_new, _ = coding_websocket._validate_file_write_op("write_file", "src/new_file.js", tmp)
+            self.assertTrue(ok_new)
+            ok_missing_edit, err_missing = coding_websocket._validate_file_write_op("edit_file", "src/missing.js", tmp)
+            self.assertFalse(ok_missing_edit)
+            self.assertEqual(err_missing["code"], "FILE_NOT_FOUND")
+            ok_env, _ = coding_websocket._validate_file_write_op("write_file", ".env", tmp)
+            self.assertFalse(ok_env)
+            ok_git, _ = coding_websocket._validate_file_write_op("write_file", ".git/config", tmp)
+            self.assertFalse(ok_git)
+            ok_trav, _ = coding_websocket._validate_file_write_op("write_file", "../outside.txt", tmp)
+            self.assertFalse(ok_trav)
+            ok_dir, err_dir = coding_websocket._validate_file_write_op("write_file", "src", tmp)
+            self.assertFalse(ok_dir)
+            self.assertEqual(err_dir["code"], "IS_DIRECTORY")
+
+    def test_preflight_block_publish_activity_event_no_typeerror(self):
+        import asyncio
+        import coding_websocket
+        sent = []
+        async def _send_fn(msg):
+            sent.append(msg)
+        action = {"actionId": "a1", "tool": "browser_test_url", "target": "http://127.0.0.1:8080/"}
+        asyncio.run(coding_websocket._publish_activity_event(
+            _send_fn,
+            action,
+            "req1",
+            "sess1",
+            "SKIPPED",
+            result={"ok": False, "preflightBlocked": True, "status": "skipped_preflight", "data": {}},
+            error={"code": "PREFLIGHT_REQUIRED", "message": "Read controller first."},
+        ))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["status"], "SKIPPED")
+
+    def test_subagent_delegation_calls_wait_for_tool_once_per_read_file(self):
+        import asyncio
+        import unittest.mock
+        from types import SimpleNamespace
+        import coding_websocket
+        sent = []
+        async def _send_fn(msg):
+            sent.append(msg)
+        calls_iter = iter([
+            (
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "tc1", "function": {"name": "read_file", "arguments": json.dumps({"path": "README.md"})}}],
+                },
+                SimpleNamespace(id="g", type="gemini", model="m"),
+            ),
+            (
+                {"role": "assistant", "content": "Done."},
+                SimpleNamespace(id="g", type="gemini", model="m"),
+            ),
+        ])
+        wait_mock = unittest.mock.AsyncMock(return_value={"ok": True, "data": {"path": "README.md", "content": "hello"}})
+        dispatch_mock = unittest.mock.AsyncMock()
+        with tempfile.TemporaryDirectory() as tmp:
+            with unittest.mock.patch.object(coding_websocket, "complete_coding_model", side_effect=lambda *a, **k: next(calls_iter)):
+                with unittest.mock.patch.object(coding_websocket, "_wait_for_tool", wait_mock):
+                    with unittest.mock.patch.object(coding_websocket, "_dispatch_coding_tool", dispatch_mock):
+                        res = asyncio.run(coding_websocket._execute_subagent_delegation(
+                            state={"tasks": set(), "pending": {}, "completed": {}, "cancelled_request_ids": []},
+                            send_json=_send_fn,
+                            semantic_task={"taskId": "t1", "actions": []},
+                            registry=SimpleNamespace(providers=[]),
+                            config_path="provider-config.json",
+                            selected_provider_id="g",
+                            request_id="req1",
+                            turn_id="turn1",
+                            session_id="sess1",
+                            project_root=tmp,
+                            scope=".",
+                            parent_tool_call_id="ptc1",
+                            arguments={"role": "explorer", "task": "Read README"},
+                            subagent_read_files={},
+                        ))
+        self.assertTrue(res["ok"])
+        self.assertEqual(wait_mock.await_count, 1)
+
+    def test_db_prompts_not_hijacked_and_preserved_sys_msgs_markers(self):
+        src = Path("server/src/coding_websocket.py").read_text(encoding="utf-8")
+        self.assertIn("if not database_routed_to_code and _is_login_or_browser_action and not _is_db_only_prompt:", src)
+        self.assertIn('"Correction: You DO have an embedded headless Chromium browser"', src)
+        self.assertIn('"Local preview server is now running at"', src)
+        self.assertIn('"Browser verification on"', src)
+        self.assertIn('"Post-edit verification failed"', src)
+
+    def test_fast_search_regex_and_includes_filter_scoped_directory(self):
+        import coding_intelligence
+        with tempfile.TemporaryDirectory() as tmp:
+            target_dir = Path(tmp) / "src" / "modules" / "admission" / "views"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            other_dir = Path(tmp) / "src" / "other"
+            other_dir.mkdir(parents=True, exist_ok=True)
+            (target_dir / "fee.php").write_text("<?php echo $admission_portal; ?>\n", encoding="utf-8")
+            (target_dir / "list.php").write_text("<?php $portals = []; ?>\n", encoding="utf-8")
+            (target_dir / "fee.js").write_text("const admission_portal = 1;\n", encoding="utf-8")
+            (other_dir / "skip.php").write_text("<?php $portals = 2; ?>\n", encoding="utf-8")
+
+            res = coding_intelligence.fast_search_project_code(
+                tmp,
+                r"admission_portal|portals",
+                path_filter="src/modules/admission",
+                is_regex=True,
+                includes=["*.php"],
+            )
+            self.assertTrue(res["ok"])
+            matched_paths = {m["path"] for m in res["matches"]}
+            self.assertEqual(
+                matched_paths,
+                {
+                    "src/modules/admission/views/fee.php",
+                    "src/modules/admission/views/list.php",
+                },
+            )
+
+            bad = coding_intelligence.fast_search_project_code(tmp, "[unclosed", is_regex=True)
+            self.assertFalse(bad["ok"])
+            self.assertEqual(bad["code"], "INVALID_REGEX")
+
+    def test_validate_tool_call_accepts_search_code_is_regex_and_includes(self):
+        import coding_websocket
+        name, args = coding_websocket._validate_tool_call({
+            "function": {
+                "name": "search_code",
+                "arguments": json.dumps({
+                    "query": r"admission_portal|portals",
+                    "path": "src/modules/admission",
+                    "isRegex": True,
+                    "include": "*.php, *.phtml",
+                }),
+            }
+        })
+        self.assertEqual(name, "search_code")
+        self.assertTrue(args["isRegex"])
+        self.assertEqual(args["includes"], ["*.php", "*.phtml"])
+        self.assertEqual(args["path"], "src/modules/admission")
+
+    def test_find_project_files_finds_nested_index_php_fast_without_reading(self):
+        import time
+        import coding_intelligence
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "vendor" / "pkg" / "sub" / "views"
+            mod_dir.mkdir(parents=True, exist_ok=True)
+            (mod_dir / "index.php").write_text("<?php echo 1;", encoding="utf-8")
+            (Path(tmp) / "runtime").mkdir(exist_ok=True)
+            (Path(tmp) / "runtime" / "index.php").write_text("ignored", encoding="utf-8")
+            t0 = time.monotonic()
+            res = coding_intelligence.find_project_files(tmp, pattern="*index.php", extensions=[".php"])
+            elapsed = time.monotonic() - t0
+            self.assertTrue(res["ok"])
+            self.assertLess(elapsed, 1.0)
+            self.assertIn("vendor/pkg/sub/views/index.php", res["files"])
+            self.assertNotIn("runtime/index.php", res["files"])
+
+    def test_additional_roots_read_only_confinement(self):
+        import coding_intelligence
+        with tempfile.TemporaryDirectory() as main_root, tempfile.TemporaryDirectory() as sibling_root, tempfile.TemporaryDirectory() as unattached_root:
+            sib_file = Path(sibling_root) / "src" / "helper.php"
+            sib_file.parent.mkdir(parents=True, exist_ok=True)
+            sib_file.write_text("<?php return true;", encoding="utf-8")
+            sib_env = Path(sibling_root) / ".env"
+            sib_env.write_text("SECRET=1", encoding="utf-8")
+            un_file = Path(unattached_root) / "secret.php"
+            un_file.write_text("nope", encoding="utf-8")
+
+            ok_path = coding_intelligence.resolve_read_only_target_across_roots(
+                str(sib_file), main_root, additional_roots=[sibling_root]
+            )
+            self.assertIsNotNone(ok_path)
+            self.assertIsNone(coding_intelligence.resolve_read_only_target_across_roots(str(sib_env), main_root, additional_roots=[sibling_root]))
+            self.assertIsNone(coding_intelligence.resolve_read_only_target_across_roots(str(un_file), main_root, additional_roots=[sibling_root]))
+            self.assertIsNone(coding_intelligence.resolve_read_only_target_across_roots("../outside.php", main_root, additional_roots=[sibling_root]))
+
+    def test_429_cooldown_expiry_restores_primary_strong_model(self):
+        import time
+        import coding_provider
+        pid = "gemini-cooldown-test"
+        primary = "gemini-3-flash-preview"
+        key = coding_provider._quota_block_key(pid, primary)
+        with coding_provider._provider_cooldowns_lock:
+            coding_provider._provider_cooldowns[key] = time.monotonic() + 30.0
+        st_active = coding_provider.get_coding_provider_cooldown_status(pid, primary)
+        self.assertTrue(st_active["inCooldown"])
+        self.assertGreater(st_active["remainingSeconds"], 0.0)
+        with coding_provider._provider_cooldowns_lock:
+            coding_provider._provider_cooldowns[key] = time.monotonic() - 1.0
+        st_expired = coding_provider.get_coding_provider_cooldown_status(pid, primary)
+        self.assertFalse(st_expired["inCooldown"])
+        self.assertEqual(st_expired["remainingSeconds"], 0.0)
+
+    def test_sanitize_browser_planner_output_discards_empty_and_normalizes_type(self):
+        import asyncio
+        import unittest.mock
+        import coding_websocket
+        import browser_verifier
+
+        dom = {
+            "interactiveElements": [
+                {"tag": "input", "type": "text", "name": "customerName", "selector": "input[name='customerName']", "value": ""}
+            ]
+        }
+        cleaned = coding_websocket._sanitize_browser_planner_output(
+            {"actions": [{}, {"action": ""}, {"type": "click", "text": "Submit"}]},
+            dom,
+            has_explicit_credentials=False,
+        )
+        self.assertEqual(len(cleaned["actions"]), 1)
+        self.assertEqual(cleaned["actions"][0]["action"], "click")
+
+        cleaned_empty = coding_websocket._sanitize_browser_planner_output(
+            {"actions": [{}, {"action": "finish"}]},
+            dom,
+            has_explicit_credentials=False,
+        )
+        self.assertEqual(cleaned_empty, {"actions": []})
+
+        page = unittest.mock.MagicMock()
+        page.url = "http://127.0.0.1:5000/"
+        loc = page.get_by_text.return_value.first
+        loc.bounding_box = unittest.mock.AsyncMock(return_value=None)
+        loc.click = unittest.mock.AsyncMock()
+        page.locator.return_value.first = loc
+        step = {"type": "click", "text": "Submit"}
+        res = asyncio.run(browser_verifier._execute_subagent_step(
+            page,
+            step,
+            action_timeout_ms=2000,
+            on_event=None,
+            run_id="r1",
+        ))
+        self.assertEqual(step["action"], "click")
+        self.assertEqual(res.get("clicked"), "Submit")
+
+        empty_res = asyncio.run(browser_verifier._execute_subagent_step(
+            page,
+            {},
+            action_timeout_ms=2000,
+            on_event=None,
+            run_id="r1",
+        ))
+        self.assertEqual(empty_res.get("skipped"), "empty action")
+        self.assertIs(empty_res.get("ok"), False)
+
+        hint_empty = coding_websocket._sanitize_browser_planner_output(
+            {"actions": [{}, {"action": ""}]},
+            None,
+            check_auth=False,
+        )
+        self.assertEqual(hint_empty.get("actions") or None, None)
+
+        hint_auth = coding_websocket._sanitize_browser_planner_output(
+            {"actions": [{"action": "fill", "selector": "#password", "value": "Test Item"}]},
+            None,
+            check_auth=False,
+        )
+        self.assertEqual(len(hint_auth.get("actions") or []), 1)
+
+    def test_find_files_and_regex_glob_search_with_nested_path_filter(self) -> None:
+        import coding_intelligence
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            target_dir = root / "vendor" / "uims" / "admissionnov26" / "src" / "views"
+            target_dir.mkdir(parents=True)
+            other_dir = root / "modules" / "other"
+            other_dir.mkdir(parents=True)
+            (target_dir / "index.php").write_text("<?php echo 'admission_portal';\n", encoding="utf-8")
+            (target_dir / "helper.js").write_text("const x = 'portals';\n", encoding="utf-8")
+            (other_dir / "index.php").write_text("<?php echo 'admission_portal';\n", encoding="utf-8")
+
+            ff = coding_intelligence.find_project_files(
+                str(root),
+                pattern="index.php",
+                path_filter="admissionnov26",
+                extensions=["*.php"],
+            )
+            self.assertTrue(ff["ok"])
+            self.assertEqual(ff["files"], ["vendor/uims/admissionnov26/src/views/index.php"])
+
+            sc = coding_intelligence.fast_search_project_code(
+                str(root),
+                r"admission_portal|portals",
+                path_filter="admissionnov26",
+                is_regex=True,
+                includes=["*.php"],
+            )
+            self.assertTrue(sc["ok"])
+            self.assertEqual([m["path"] for m in sc["matches"]], ["vendor/uims/admissionnov26/src/views/index.php"])
+
+            act_target = coding_websocket._activity_target_for_tool(
+                "find_files",
+                {"pattern": "*index.php", "path": "admissionnov26"},
+            )
+            self.assertEqual(act_target, "*index.php")
+            payload = coding_websocket._activity_event_payload(
+                {"actionId": "a1", "tool": "find_files", "target": act_target},
+                "req1",
+                "sess1",
+                "PASSED",
+                result={"ok": True, "data": ff},
+            )
+            self.assertEqual(payload["result"]["paths"], ["vendor/uims/admissionnov26/src/views/index.php"])
+            self.assertEqual(payload["result"]["fileCount"], 1)
+            self.assertEqual(payload["result"]["matchCount"], 1)
+
+            with tempfile.TemporaryDirectory() as sibling_dir:
+                sib = Path(sibling_dir) / "admissionnov-2026"
+                sib_src = sib / "src" / "models" / "search"
+                sib_src.mkdir(parents=True)
+                (sib_src / "ProgrammeSelectionSearch.php").write_text(
+                    "<?php\n$this->formNo = 1;\n$this->formno = 2;\n",
+                    encoding="utf-8",
+                )
+                cs_res = coding_intelligence.fast_search_project_code(
+                    str(root),
+                    r"\bformNo\b",
+                    is_regex=True,
+                    case_sensitive=True,
+                    includes=["*Search*.php"],
+                    additional_roots=[str(sib)],
+                )
+                self.assertTrue(cs_res["ok"])
+                self.assertEqual(len(cs_res["matches"]), 1)
+                self.assertEqual(cs_res["matches"][0]["line"], 2)
+                self.assertIn("ProgrammeSelectionSearch.php", cs_res["matches"][0]["path"])
+
+                cs_payload = coding_websocket._activity_event_payload(
+                    {
+                        "actionId": "a2",
+                        "tool": "search_code",
+                        "target": r"\bformNo\b",
+                        "arguments": {
+                            "query": r"\bformNo\b",
+                            "isRegex": True,
+                            "caseSensitive": True,
+                            "includes": ["*Search*.php"],
+                        },
+                    },
+                    "req2",
+                    "sess2",
+                    "PASSED",
+                    result={"ok": True, "data": {"results": cs_res["matches"]}},
+                )
+                self.assertIs(cs_payload["result"]["isRegex"], True)
+                self.assertIs(cs_payload["result"]["caseSensitive"], True)
+                self.assertEqual(cs_payload["result"]["includes"], ["*Search*.php"])
+
+        self.assertTrue(
+            coding_websocket._has_explicit_code_resource_cue(
+                r"Getting unknown property: uims\admissionnov26\modules\frontend\models\search\ProgrammeSelectionSearch::formNo — ye error kyun aa raha hai? Search models aur views me check karke exact file aur line batao"
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir2:
+            fp_dir = Path(tmpdir2) / "vendor" / "uims" / "admissionnov26"
+            fp_dir.mkdir(parents=True)
+            (fp_dir / "ProgrammeSelectionSearch.php").write_text("<?php\n$this->formNo = 1;\n", encoding="utf-8")
+            (fp_dir / "Other.php").write_text("<?php\n$this->formNo = 2;\n", encoding="utf-8")
+            single_res = coding_intelligence.fast_search_project_code(
+                str(tmpdir2),
+                "formNo",
+                path_filter="vendor/uims/admissionnov26/ProgrammeSelectionSearch.php",
+                case_sensitive=True,
+            )
+            self.assertTrue(single_res["ok"])
+            self.assertEqual([m["path"] for m in single_res["matches"]], ["vendor/uims/admissionnov26/ProgrammeSelectionSearch.php"])
+
+            redir_msg = coding_websocket._build_shell_search_redirect_message(
+                ['grep -r "propA" src/modules/views']
+            )
+            self.assertIn("search_code", redir_msg)
+            self.assertIn("propA", redir_msg)
+            self.assertIn("src/modules/views", redir_msg)
+
+            skip_payload = coding_websocket._activity_event_payload(
+                {"actionId": "a3", "tool": "execute_workspace_commands", "command": "grep -r propA src"},
+                "req3",
+                "sess3",
+                "SKIPPED",
+                result={"ok": False, "code": "USE_SEARCH_TOOL", "error": redir_msg},
+            )
+            self.assertEqual(skip_payload["result"]["executionStatus"], "SKIPPED")
+            self.assertIs(skip_payload["result"]["redirectedToSearchTool"], True)
+
+            dir_hint = coding_websocket._directory_query_hint_if_applicable(
+                "vendor/uims",
+                "",
+                str(tmpdir2),
+                {"matches": []},
+            )
+            self.assertIsNotNone(dir_hint)
+            self.assertIn("query", dir_hint or "")
+
+            big_matches = [
+                {"path": f"src/file_{i}.php", "line": i + 1, "preview": "x" * 240}
+                for i in range(45)
+            ]
+            ser = coding_websocket._serialize_coding_tool_result({"ok": True, "data": {"matches": big_matches}})
+            ser_obj = json.loads(ser)
+            self.assertLessEqual(len(ser_obj["data"]["matches"]), 30)
+            self.assertGreaterEqual(len(ser_obj["data"]["matches"]), 1)
+            self.assertTrue(ser_obj["data"]["truncated"])
+            self.assertEqual(ser_obj["data"]["totalMatches"], 45)
+            self.assertLessEqual(len(ser_obj["data"]["matches"][0]["preview"]), 160)
+
+            old_read_json = json.dumps({
+                "ok": True,
+                "data": {"path": "src/Big.php", "content": "line\n" * 220, "lineRange": {"startLine": 1, "endLine": 220}},
+            })
+            new_read_json = json.dumps({
+                "ok": True,
+                "data": {"path": "src/Big.php", "content": "line\n" * 220, "lineRange": {"startLine": 1, "endLine": 220}},
+            })
+            compacted_conv = coding_websocket._compact_coding_conversation([
+                {"role": "user", "content": "Check Big.php"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "name": "read_file", "content": old_read_json},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c2", "name": "read_file", "content": new_read_json},
+            ])
+            tool_msgs = [m for m in compacted_conv if m.get("role") == "tool"]
+            self.assertEqual(len(tool_msgs), 2)
+            self.assertIn("[Earlier read compacted: src/Big.php #L1-220", tool_msgs[0]["content"])
+            self.assertIn("startLine", tool_msgs[1]["content"])
+
+            sub_ser = coding_websocket._serialize_coding_tool_result({
+                "ok": True,
+                "tool": "delegate_subagent",
+                "data": {
+                    "role": "searcher",
+                    "summary": "finding " * 400,
+                    "filesInspected": [f"src/mod_{i}/File.php" for i in range(40)],
+                },
+            })
+            sub_obj = json.loads(sub_ser)
+            self.assertLessEqual(len(sub_obj["data"]["summary"]), 1600)
+            self.assertTrue(sub_obj["data"]["summaryTruncated"])
+            self.assertEqual(len(sub_obj["data"]["filesInspected"]), 25)
+            self.assertEqual(sub_obj["data"]["totalFilesInspected"], 40)
+
+            auto_rx = coding_intelligence.fast_search_project_code(
+                str(tmpdir2),
+                "formNo|form_no",
+            )
+            self.assertTrue(auto_rx["ok"])
+            self.assertGreaterEqual(len(auto_rx["matches"]), 1)
+
+            # Verify new deep browser audit subagent actions
+            import browser_verifier
+            b_page = unittest.mock.MagicMock()
+            b_page.url = "http://127.0.0.1:5000/"
+            b_page.set_viewport_size = unittest.mock.AsyncMock()
+            b_page.evaluate = unittest.mock.AsyncMock(return_value={"width": 1280, "tag": "SELECT"})
+            b_page.wait_for_selector = unittest.mock.AsyncMock()
+            b_page.screenshot = unittest.mock.AsyncMock(return_value=b"")
+            new_pg = unittest.mock.MagicMock()
+            new_pg.url = "http://127.0.0.1:5000/debug"
+            new_pg.goto = unittest.mock.AsyncMock(return_value=unittest.mock.MagicMock(status=200))
+            new_pg.screenshot = unittest.mock.AsyncMock(return_value=b"")
+            new_pg.bring_to_front = unittest.mock.AsyncMock()
+            b_page.context.new_page = unittest.mock.AsyncMock(return_value=new_pg)
+            b_page.context.pages = [b_page, new_pg]
+            rt_ctx = {
+                "active_page": b_page,
+                "network_requests": [{"method": "POST", "url": "http://127.0.0.1:5000/save", "status": 302, "resourceType": "document", "isAjax": False}],
+                "console_logs": [{"level": "log", "text": "ok"}],
+            }
+            _tok = browser_verifier._BROWSER_RUNTIME_CTX.set(rt_ctx)
+            try:
+                r_vp = asyncio.run(browser_verifier._execute_subagent_step(
+                    b_page, {"action": "resize_viewport", "width": 1280, "height": 800}, 2000, None, "r1",
+                ))
+                self.assertEqual(r_vp.get("resized"), {"width": 1280, "height": 800})
+                r_ev = asyncio.run(browser_verifier._execute_subagent_step(
+                    b_page, {"action": "evaluate", "script": "(() => ({tag: 'SELECT'}))()"}, 2000, None, "r1",
+                ))
+                self.assertTrue(r_ev.get("evaluated"))
+                r_net = asyncio.run(browser_verifier._execute_subagent_step(
+                    b_page, {"action": "get_network_requests", "filter": "post"}, 2000, None, "r1",
+                ))
+                self.assertEqual(r_net.get("count"), 1)
+                r_tab = asyncio.run(browser_verifier._execute_subagent_step(
+                    b_page, {"action": "new_tab", "url": "http://127.0.0.1:5000/debug"}, 2000, None, "r1",
+                ))
+                self.assertEqual(r_tab.get("openedTab"), "http://127.0.0.1:5000/debug")
+                self.assertIs(rt_ctx["active_page"], new_pg)
+                r_sw = asyncio.run(browser_verifier._execute_subagent_step(
+                    b_page, {"action": "switch_tab", "index": 0}, 2000, None, "r1",
+                ))
+                self.assertEqual(r_sw.get("switchedTab"), "http://127.0.0.1:5000/")
+            finally:
+                browser_verifier._BROWSER_RUNTIME_CTX.reset(_tok)
+
+            # Verify search_code cache keys differentiate path/regex/case/includes and shallow-miss fallback hint works
+            k1 = coding_websocket._normalized_tool_cache_key("search_code", {"query": "formNo", "path": "modules/admission"})
+            k2 = coding_websocket._normalized_tool_cache_key("search_code", {"query": "formNo", "path": "vendor/uims"})
+            k3 = coding_websocket._normalized_tool_cache_key("search_code", {"query": "formNo", "isRegex": True, "includes": ["*.php"]})
+            k4 = coding_websocket._normalized_tool_cache_key("search_code", {"query": "formno", "caseSensitive": True})
+            k5 = coding_websocket._normalized_tool_cache_key("search_code", {"query": "formNo", "caseSensitive": True})
+            self.assertEqual(len({k1, k2, k3, k4, k5}), 5)
+
+            ld_hint = coding_websocket._attach_shallow_discovery_fallback_hint(
+                "list_directory",
+                {"relativePath": "modules/admissionnov26"},
+                {"ok": False, "error": "Directory not found"},
+                "module admissionnov26 ke files dikhao",
+            )
+            self.assertIn("find_files", ld_hint.get("hint") or "")
+            self.assertIn("admissionnov26", ld_hint.get("hint") or "")
+
+            sc_hint = coding_websocket._attach_shallow_discovery_fallback_hint(
+                "search_code",
+                {"query": "formNo", "path": "modules/admission"},
+                {"ok": True, "data": {"matches": []}},
+                "module admissionnov26 me formNo search karo",
+            )
+            self.assertIn("find_files", (sc_hint.get("data") or {}).get("hint") or "")
+
+            # Verify non-overlapping read_file slices of the same file are preserved while exact duplicates compact
+            slice1 = json.dumps({"ok": True, "data": {"path": "src/Big.php", "content": "a\n" * 500, "lineRange": {"startLine": 1, "endLine": 200}}})
+            slice2 = json.dumps({"ok": True, "data": {"path": "src/Big.php", "content": "b\n" * 500, "lineRange": {"startLine": 2100, "endLine": 2164}}})
+            compacted_slices = coding_websocket._compact_coding_conversation([
+                {"role": "user", "content": "Inspect Big.php"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "s1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "s1", "name": "read_file", "content": slice1},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "s2", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "s2", "name": "read_file", "content": slice1},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "s3", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "s3", "name": "read_file", "content": slice2},
+            ])
+            t_msgs = [m for m in compacted_slices if m.get("role") == "tool"]
+            self.assertIn("[Earlier read compacted: src/Big.php #L1-200", t_msgs[0]["content"])
+            self.assertIn("a\n", json.loads(t_msgs[1]["content"])["data"]["content"])
+            self.assertIn("b\n", json.loads(t_msgs[2]["content"])["data"]["content"])
+
+            # Verify PHP namespace / backslash query does NOT silently enable isRegex
+            _, norm_ns = coding_websocket._validate_tool_call(
+                {"function": {"name": "search_code", "arguments": {"query": r"app\services\Auth"}}}
+            )
+            self.assertFalse(bool(norm_ns.get("isRegex")))
+
+            # Verify _validate_file_write_op allows new write_file while blocking .env and nested .git/config
+            ok_new, _ = coding_websocket._validate_file_write_op("write_file", "src/new_helper.py", str(tmpdir2))
+            self.assertTrue(ok_new)
+            ok_env, _ = coding_websocket._validate_file_write_op("write_file", ".env.local", str(tmpdir2))
+            self.assertFalse(ok_env)
+            ok_git, _ = coding_websocket._validate_file_write_op("edit_file", "sub/.git/config", str(tmpdir2))
+            self.assertFalse(ok_git)
+
+            # Verify SQL "show all database views" is NOT misrouted by _has_explicit_code_resource_cue
+            self.assertFalse(coding_websocket._has_explicit_code_resource_cue("show all database views"))
+
+            # Verify every browser action advertised in _browser_step_callback exists in browser_verifier.SUBAGENT_ACTIONS
+            for act_name in (
+                "resize_viewport", "evaluate", "get_network_requests", "get_console_logs",
+                "new_tab", "switch_tab", "close_tab", "reload", "wait",
+            ):
+                self.assertIn(act_name, browser_verifier.SUBAGENT_ACTIONS)
+
+            # Verify untrusted additionalRoots are filtered out against attached projects
+            import os
+            with tempfile.TemporaryDirectory() as untrusted_dir:
+                attached_norm = {
+                    os.path.normcase(os.path.abspath(p))
+                    for p in coding_websocket.get_attached_backend_projects()
+                    if isinstance(p, str) and p.strip()
+                }
+                self.assertNotIn(os.path.normcase(os.path.abspath(untrusted_dir)), attached_norm)
+
+    def test_write_file_full_content_subagent_edit_guard_and_symlink_protection(self) -> None:
+        import asyncio
+        import inspect
+        import json
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import browser_verifier
+        import coding_intelligence
+        import coding_websocket
+
+        # 1. _validate_tool_call for write_file preserves 5,000-char content without CODING_MAX_PATH_CHARS truncation
+        long_content = "x = 1\n" * 834  # 5,004 chars (> CODING_MAX_PATH_CHARS)
+        self.assertGreater(len(long_content), coding_websocket.CODING_MAX_PATH_CHARS)
+        canon, norm = coding_websocket._validate_tool_call(
+            {"function": {"name": "write_file", "arguments": {"relativePath": "src/generated.py", "content": long_content}}}
+        )
+        self.assertEqual(canon, "write_file")
+        self.assertEqual(norm["relativePath"], "src/generated.py")
+        self.assertEqual(len(norm["content"]), len(long_content))
+
+        # 2. _execute_subagent_delegation with ownership_registry=None must NOT dispatch edit_file on .env or .git/config
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            (root / ".git").mkdir()
+            (root / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+
+            dispatched: list[str] = []
+            async def fake_dispatch(*args, **kwargs):
+                dispatched.append(str(kwargs.get("tool_name") or (args[2] if len(args) > 2 else "")))
+
+            async def fake_send(_payload):
+                return None
+
+            call_seq = [
+                (
+                    {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc-env",
+                                "type": "function",
+                                "function": {
+                                    "name": "edit_file",
+                                    "arguments": json.dumps({"relativePath": ".env", "target": "SECRET=1", "replacement": "SECRET=2"}),
+                                },
+                            },
+                            {
+                                "id": "tc-git",
+                                "type": "function",
+                                "function": {
+                                    "name": "edit_file",
+                                    "arguments": json.dumps({"relativePath": ".git/config", "target": "[core]", "replacement": "[x]"}),
+                                },
+                            },
+                        ],
+                    },
+                    {"id": "p1"},
+                ),
+                ({"content": "Blocked by guard.", "tool_calls": []}, {"id": "p1"}),
+            ]
+
+            def fake_complete(*_args, **_kwargs):
+                return call_seq.pop(0) if call_seq else ({"content": "Done", "tool_calls": []}, {"id": "p1"})
+
+            with patch.object(coding_websocket, "complete_coding_model", side_effect=fake_complete), \
+                 patch.object(coding_websocket, "_dispatch_coding_tool", side_effect=fake_dispatch):
+                res = asyncio.run(
+                    coding_websocket._execute_subagent_delegation(
+                        state={"pending_tools": {}},
+                        send_json=fake_send,
+                        semantic_task={"actions": []},
+                        registry=object(),
+                        config_path=Path("dummy.json"),
+                        selected_provider_id="p1",
+                        request_id="req-sub-guard",
+                        turn_id="turn-1",
+                        session_id="sess-sub-guard",
+                        project_root=str(root),
+                        scope="write",
+                        parent_tool_call_id="ptc-1",
+                        arguments={"role": "editor", "task": "Edit protected files", "mode": "write"},
+                        subagent_read_files={},
+                        ownership_registry=None,
+                        emit_checklist=False,
+                    )
+                )
+            self.assertTrue(res.get("ok"))
+            self.assertEqual(dispatched, [])
+
+            # 3. Symlink inside workspace pointing to .env or .git/config is blocked by both validators
+            symlink_env = root / "link_to_env.txt"
+            symlink_git = root / "link_to_git.txt"
+            try:
+                os.symlink(root / ".env", symlink_env)
+                os.symlink(root / ".git" / "config", symlink_git)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                ok_w_env, _ = coding_websocket._validate_file_write_op("edit_file", "link_to_env.txt", str(root))
+                self.assertFalse(ok_w_env)
+                ok_w_git, _ = coding_websocket._validate_file_write_op("edit_file", "link_to_git.txt", str(root))
+                self.assertFalse(ok_w_git)
+                ok_d_env, _ = coding_websocket._validate_destructive_file_op("delete_file", {"path": "link_to_env.txt"}, str(root))
+                self.assertFalse(ok_d_env)
+                ok_d_git, _ = coding_websocket._validate_destructive_file_op("delete_file", {"path": "link_to_git.txt"}, str(root))
+                self.assertFalse(ok_d_git)
+
+        # 4. Cross-file checks: PolicyGate.SENSITIVE_FILES_PATTERN, max_rounds, step_prompt actions
+        self.assertTrue(hasattr(coding_intelligence.PolicyGate, "SENSITIVE_FILES_PATTERN"))
+        sig = inspect.signature(browser_verifier.run_browser_tester_subagent)
+        self.assertIn("max_rounds", sig.parameters)
+        for act_name in (
+            "resize_viewport", "evaluate", "get_network_requests", "get_console_logs",
+            "new_tab", "switch_tab", "close_tab", "reload", "wait", "click", "fill", "finish",
+        ):
+            self.assertIn(act_name, browser_verifier.SUBAGENT_ACTIONS)
+
+        # 5. Oversized write_file content (> 200,000 chars) raises ValueError instead of silent truncation
+        oversized_content = "a" * 200001
+        with self.assertRaises(ValueError):
+            coding_websocket._validate_tool_call(
+                {"function": {"name": "write_file", "arguments": {"relativePath": "src/huge.py", "content": oversized_content}}}
+            )
+
+        # 6. _strip_leading_dot_slash preserves dotfiles while stripping leading ./ and .\
+        self.assertEqual(coding_websocket._strip_leading_dot_slash(".github/workflows/ci.yml"), ".github/workflows/ci.yml")
+        self.assertEqual(coding_websocket._strip_leading_dot_slash("./src/app.py"), "src/app.py")
+        self.assertEqual(coding_websocket._strip_leading_dot_slash(".\\.env"), ".env")
+
+        # 7. _execute_subagent_delegation with ownership_registry=None blocks write_file on .env and .git/config
+        with tempfile.TemporaryDirectory() as tmpdir_wf:
+            root_wf = Path(tmpdir_wf)
+            dispatched_wf: list[str] = []
+
+            async def fake_dispatch_wf(*args, **kwargs):
+                dispatched_wf.append(str(kwargs.get("tool_name") or (args[2] if len(args) > 2 else "")))
+
+            async def fake_send_wf(_payload):
+                return None
+
+            call_seq_wf = [
+                (
+                    {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc-wf-env",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json.dumps({"relativePath": ".env", "content": "SECRET=2\n"}),
+                                },
+                            },
+                            {
+                                "id": "tc-wf-git",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json.dumps({"relativePath": ".git/config", "content": "[x]\n"}),
+                                },
+                            },
+                        ],
+                    },
+                    {"id": "p1"},
+                ),
+                ({"content": "Blocked write_file.", "tool_calls": []}, {"id": "p1"}),
+            ]
+
+            def fake_complete_wf(*_args, **_kwargs):
+                return call_seq_wf.pop(0) if call_seq_wf else ({"content": "Done", "tool_calls": []}, {"id": "p1"})
+
+            with patch.object(coding_websocket, "complete_coding_model", side_effect=fake_complete_wf), \
+                 patch.object(coding_websocket, "_dispatch_coding_tool", side_effect=fake_dispatch_wf), \
+                 patch.object(coding_intelligence.SubagentCoordinator, "is_tool_allowed", return_value=True):
+                res_wf = asyncio.run(
+                    coding_websocket._execute_subagent_delegation(
+                        state={"pending_tools": {}},
+                        send_json=fake_send_wf,
+                        semantic_task={"actions": []},
+                        registry=object(),
+                        config_path=Path("dummy.json"),
+                        selected_provider_id="p1",
+                        request_id="req-sub-wf-guard",
+                        turn_id="turn-1",
+                        session_id="sess-sub-wf-guard",
+                        project_root=str(root_wf),
+                        scope="write",
+                        parent_tool_call_id="ptc-wf-1",
+                        arguments={"role": "editor", "task": "Write protected files", "mode": "write"},
+                        subagent_read_files={},
+                        ownership_registry=None,
+                        emit_checklist=False,
+                    )
+                )
+            self.assertTrue(res_wf.get("ok"))
+            self.assertEqual(dispatched_wf, [])
+
+        # 8. _strip_leading_dot_slash preserves .gitignore as well as .github/workflows/ci.yml
+        self.assertEqual(coding_websocket._strip_leading_dot_slash(".gitignore"), ".gitignore")
+
+        # 9. _execute_parallel_swarm(useWorktrees=True) fails closed with WORKTREE_REQUIRES_GIT_REPO outside a Git repo
+        wt_events: list[dict] = []
+        wt_created: list[str] = []
+
+        async def fake_send_wt(payload):
+            wt_events.append(dict(payload))
+
+        async def fake_create_wt(*_args, **_kwargs):
+            wt_created.append("created")
+            return None
+
+        with tempfile.TemporaryDirectory() as tmpdir_ps:
+            with patch.object(coding_websocket, "_create_temp_swarm_worktree", side_effect=fake_create_wt):
+                ps_res = asyncio.run(
+                    coding_websocket._execute_parallel_swarm(
+                        state={"cancelled_request_ids": []},
+                        send_json=fake_send_wt,
+                        semantic_task={"taskId": "tps", "turnId": "tps", "actions": []},
+                        registry=type("R", (), {"providers": []})(),
+                        config_path="dummy.json",
+                        selected_provider_id="p1",
+                        request_id="req-ps-wt",
+                        turn_id="tps",
+                        session_id="sps",
+                        project_root=tmpdir_ps,
+                        scope=".",
+                        parent_tool_call_id="ptc-ps-wt",
+                        arguments={"goal": "Parallel wt", "useWorktrees": True, "tasks": [{"role": "coder", "task": "Edit"}]},
+                        subagent_read_files={},
+                    )
+                )
+            self.assertFalse(ps_res.get("ok"))
+            self.assertEqual(ps_res.get("code"), "WORKTREE_REQUIRES_GIT_REPO")
+            self.assertEqual(wt_created, [])
+            self.assertEqual([e for e in wt_events if e.get("type") == "checklist_update"], [])
+
+        # 10. _execute_subagent_delegation captures stagedDiff & emits diff_preview for write_file
+        with tempfile.TemporaryDirectory() as tmpdir_sd:
+            root_sd = Path(tmpdir_sd)
+            sd_events: list[dict] = []
+
+            async def fake_send_sd(payload):
+                sd_events.append(dict(payload))
+
+            async def fake_dispatch_sd(*_args, **_kwargs):
+                return None
+
+            async def fake_wait_sd(*_args, **_kwargs):
+                return {
+                    "ok": True,
+                    "data": {
+                        "filePath": "src/new_mod.py",
+                        "stagedDiff": "--- /dev/null\n+++ b/src/new_mod.py\n@@ -0,0 +1 @@\n+print(1)\n",
+                    },
+                }
+
+            seq_sd = [
+                (
+                    {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc-wf-sd",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json.dumps({"relativePath": "src/new_mod.py", "content": "print(1)\n"}),
+                                },
+                            }
+                        ],
+                    },
+                    {"id": "p1"},
+                ),
+                ({"content": "Staged write_file.", "tool_calls": []}, {"id": "p1"}),
+            ]
+
+            def fake_complete_sd(*_args, **_kwargs):
+                return seq_sd.pop(0) if seq_sd else ({"content": "Done", "tool_calls": []}, {"id": "p1"})
+
+            with patch.object(coding_websocket, "complete_coding_model", side_effect=fake_complete_sd), \
+                 patch.object(coding_websocket, "_dispatch_coding_tool", side_effect=fake_dispatch_sd), \
+                 patch.object(coding_websocket, "_wait_for_tool", side_effect=fake_wait_sd), \
+                 patch.object(coding_intelligence.SubagentCoordinator, "is_tool_allowed", return_value=True):
+                res_sd = asyncio.run(
+                    coding_websocket._execute_subagent_delegation(
+                        state={"pending_tools": {}},
+                        send_json=fake_send_sd,
+                        semantic_task={"actions": []},
+                        registry=object(),
+                        config_path=Path("dummy.json"),
+                        selected_provider_id="p1",
+                        request_id="req-sub-wf-sd",
+                        turn_id="turn-1",
+                        session_id="sess-sub-wf-sd",
+                        project_root=str(root_sd),
+                        scope="write",
+                        parent_tool_call_id="ptc-wf-sd",
+                        arguments={"role": "coder", "task": "Create src/new_mod.py", "mode": "write"},
+                        subagent_read_files={},
+                        ownership_registry=None,
+                        emit_checklist=False,
+                    )
+                )
+            self.assertTrue(res_sd.get("ok"))
+            staged_list = (res_sd.get("data") or {}).get("stagedDiffs") or []
+            self.assertEqual(len(staged_list), 1)
+            self.assertEqual(staged_list[0]["filePath"], "src/new_mod.py")
+            diff_previews = [e for e in sd_events if e.get("type") == "diff_preview"]
+            self.assertEqual(len(diff_previews), 1)
+            self.assertEqual(diff_previews[0]["filePath"], "src/new_mod.py")
+
+        # 11. Failed parallel_swarm worker propagates redacted error & populates SWARM_GROUNDING_CONSTRAINTS
+        async def fake_sub_delegation(**kwargs):
+            task_arg = str((kwargs.get("arguments") or {}).get("task") or "")
+            if "config/web.php" in task_arg:
+                return {
+                    "ok": False,
+                    "error": "429 rate limit with secret token=sk-secret-1234567890",
+                    "data": {"role": "researcher", "task": task_arg, "filesInspected": [], "readRanges": []},
+                }
+            return {
+                "ok": True,
+                "data": {
+                    "role": "researcher",
+                    "task": task_arg,
+                    "filesInspected": ["controllers/SiteController.php"],
+                    "readRanges": ["controllers/SiteController.php:63-90"],
+                    "summary": "Checked SiteController",
+                },
+            }
+
+        async def noop_send(_payload):
+            return None
+
+        sem_task = {"taskId": "tsg", "turnId": "tsg", "actions": []}
+        with tempfile.TemporaryDirectory() as tmpdir_sg:
+            with patch.object(coding_websocket, "_execute_subagent_delegation", side_effect=fake_sub_delegation):
+                sg_res = asyncio.run(
+                    coding_websocket._execute_parallel_swarm(
+                        state={"cancelled_request_ids": []},
+                        send_json=noop_send,
+                        semantic_task=sem_task,
+                        registry=type("R", (), {"providers": []})(),
+                        config_path="dummy.json",
+                        selected_provider_id="p1",
+                        request_id="req-sg",
+                        turn_id="tsg",
+                        session_id="ssg",
+                        project_root=tmpdir_sg,
+                        scope=".",
+                        parent_tool_call_id="ptc-sg",
+                        arguments={
+                            "goal": "Inspect two areas",
+                            "tasks": [
+                                {"role": "researcher", "task": "Inspect config/web.php", "targetPaths": ["config/web.php"]},
+                                {"role": "researcher", "task": "Inspect controllers/SiteController.php"},
+                            ],
+                        },
+                        subagent_read_files={},
+                    )
+                )
+        sg_data = sg_res.get("data") or {}
+        self.assertEqual(sg_data.get("failedCount"), 1)
+        self.assertEqual(sg_data.get("readRanges"), ["controllers/SiteController.php:63-90"])
+        self.assertIn("error", sg_data["results"][0])
+        self.assertNotIn("sk-secret-1234567890", sg_data["results"][0]["error"])
+        self.assertEqual(sg_data.get("uninspectedTargets"), ["config/web.php"])
+
+        fin_msgs = coding_websocket._coding_finalization_messages(
+            [{"role": "user", "content": "Inspect both areas"}],
+            proposal_required=False,
+            task_state=sem_task,
+        )
+        fin_sys = str(fin_msgs[0].get("content") or "")
+        self.assertIn("SWARM_GROUNDING_CONSTRAINTS", fin_sys)
+        self.assertIn("controllers/SiteController.php:63-90", fin_sys)
+        self.assertIn("config/web.php", fin_sys)
+        self.assertIn("NEVER cite line numbers for unread files", fin_sys)
+        self.assertIn("CRITICAL: failedCount > 0", fin_sys)
+
+        # 12. _serialize_coding_tool_result prefixes read_file lines starting at startLine without mutating raw input
+        raw_rf_res = {
+            "ok": True,
+            "data": {
+                "path": "controllers/SiteController.php",
+                "content": "public function behaviors()\n{\n    return [];\n}",
+                "lineRange": {"startLine": 63, "endLine": 66},
+            },
+        }
+        ser_rf = json.loads(coding_websocket._serialize_coding_tool_result(raw_rf_res))
+        self.assertIn("63: public function behaviors()", ser_rf["data"]["content"])
+        self.assertIn("64: {", ser_rf["data"]["content"])
+        self.assertTrue(raw_rf_res["data"]["content"].startswith("public function behaviors()"))
+
+        # 13. _execute_subagent_delegation executes in-process search_code & parallel read-only calls in 1 round
+        with tempfile.TemporaryDirectory() as tmpdir_par:
+            root_par = Path(tmpdir_par)
+            (root_par / "a.py").write_text("alpha = 1\n", encoding="utf-8")
+            (root_par / "b.py").write_text("beta = 2\n", encoding="utf-8")
+            par_dispatched: list[str] = []
+
+            async def fake_dispatch_par(_send, _act, _rid, _tid, _sid, _aid, t_name, _t_args):
+                par_dispatched.append(t_name)
+
+            async def fake_wait_par(_state, _rid, aid, **_kw):
+                return {"ok": True, "data": {"path": f"{aid}.py", "content": "x = 1\n", "lineRange": {"startLine": 1, "endLine": 1}}}
+
+            async def noop_send_par(_p):
+                return None
+
+            seq_par = [
+                (
+                    {
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "p-sc", "type": "function", "function": {"name": "search_code", "arguments": json.dumps({"query": "alpha"})}},
+                            {"id": "p-r1", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"relativePath": "a.py"})}},
+                            {"id": "p-r2", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"relativePath": "b.py"})}},
+                        ],
+                    },
+                    {"id": "p1"},
+                ),
+                ({"content": "All 3 read-only calls inspected.", "tool_calls": []}, {"id": "p1"}),
+            ]
+
+            def fake_complete_par(*_a, **_kw):
+                return seq_par.pop(0) if seq_par else ({"content": "Done", "tool_calls": []}, {"id": "p1"})
+
+            with patch.object(coding_websocket, "complete_coding_model", side_effect=fake_complete_par), \
+                 patch.object(coding_websocket, "_dispatch_coding_tool", side_effect=fake_dispatch_par), \
+                 patch.object(coding_websocket, "_wait_for_tool", side_effect=fake_wait_par):
+                res_par = asyncio.run(
+                    coding_websocket._execute_subagent_delegation(
+                        state={"pending_tools": {}},
+                        send_json=noop_send_par,
+                        semantic_task={"actions": []},
+                        registry=object(),
+                        config_path=Path("dummy.json"),
+                        selected_provider_id="p1",
+                        request_id="req-par-ro",
+                        turn_id="turn-1",
+                        session_id="sess-par-ro",
+                        project_root=str(root_par),
+                        scope=".",
+                        parent_tool_call_id="ptc-par",
+                        arguments={"role": "researcher", "task": "Search and read a.py, b.py"},
+                        subagent_read_files={},
+                        swarm_board=coding_websocket.SwarmMessageBoard(),
+                        emit_checklist=False,
+                    )
+                )
+            self.assertTrue(res_par.get("ok"))
+            # search_code and read_file both ran in-process (zero renderer round-trips)
+            self.assertEqual(par_dispatched, [])
+            self.assertEqual(res_par["data"]["filesInspected"], ["a.py", "b.py"])
+            blocked_read = coding_websocket._read_subagent_file_in_process(".env", str(root_par))
+            self.assertFalse(blocked_read.get("ok"))
+            self.assertEqual(blocked_read.get("code"), "SENSITIVE_PATH_BLOCKED")
+            blocked_dir = coding_websocket._list_subagent_dir_in_process("..", str(root_par))
+            self.assertFalse(blocked_dir.get("ok"))
+            self.assertEqual(blocked_dir.get("code"), "INVALID_PATH")
+
+        # 14. Read-only vendor/ symlink support vs strict write confinement
+        with tempfile.TemporaryDirectory() as tmpdir_sym:
+            base_sym = Path(tmpdir_sym)
+            main_proj = base_sym / "main_app"
+            sibling_mod = base_sym / "sibling_mod"
+            (main_proj / "vendor" / "acme").mkdir(parents=True)
+            sibling_mod.mkdir(parents=True)
+            (sibling_mod / "Module.php").write_text("<?php\nclass Module {}\n", encoding="utf-8")
+            (sibling_mod / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            vendor_link = main_proj / "vendor" / "acme" / "mod"
+            try:
+                os.symlink(sibling_mod, vendor_link, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                dir_res = coding_websocket._list_subagent_dir_in_process("vendor/acme/mod", str(main_proj))
+                self.assertTrue(dir_res.get("ok"), dir_res)
+                self.assertTrue(any(e.get("name") == "Module.php" for e in dir_res["data"]["entries"]))
+                read_res = coding_websocket._read_subagent_file_in_process("vendor/acme/mod/Module.php", str(main_proj))
+                self.assertTrue(read_res.get("ok"), read_res)
+                self.assertIn("class Module", read_res["data"]["content"])
+                env_res = coding_websocket._read_subagent_file_in_process("vendor/acme/mod/.env", str(main_proj))
+                self.assertFalse(env_res.get("ok"))
+                self.assertEqual(env_res.get("code"), "SENSITIVE_PATH_BLOCKED")
+                # Write guard MUST still reject symlink outside workspaceRoot
+                w_ok, _ = coding_websocket._validate_file_write_op("edit_file", "vendor/acme/mod/Module.php", str(main_proj))
+                self.assertFalse(w_ok)
+
+        # 15. _execute_parallel_swarm seeds read_cache_out (tool_result_cache) & preserves 4000-char swarm summary
+        with tempfile.TemporaryDirectory() as tmpdir_seed:
+            root_seed = Path(tmpdir_seed)
+            (root_seed / "a.py").write_text("x = 42\ny = 99\n", encoding="utf-8")
+            seeded_cache: dict[str, str] = {}
+
+            async def noop_send_seed(_p):
+                return None
+
+            seq_seed = [
+                (
+                    {
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "seed-r1", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"relativePath": "a.py"})}},
+                        ],
+                    },
+                    {"id": "p1"},
+                ),
+                ({"content": "a.py defines x=42 at line 1.", "tool_calls": []}, {"id": "p1"}),
+            ]
+
+            def fake_complete_seed(*_a, **_kw):
+                return seq_seed.pop(0) if seq_seed else ({"content": "Done", "tool_calls": []}, {"id": "p1"})
+
+            with patch.object(coding_websocket, "complete_coding_model", side_effect=fake_complete_seed):
+                seed_res = asyncio.run(
+                    coding_websocket._execute_parallel_swarm(
+                        state={"cancelled_request_ids": []},
+                        send_json=noop_send_seed,
+                        semantic_task={"taskId": "tseed", "turnId": "tseed", "actions": []},
+                        registry=type("R", (), {"providers": []})(),
+                        config_path="dummy.json",
+                        selected_provider_id="p1",
+                        request_id="req-seed",
+                        turn_id="tseed",
+                        session_id="sseed",
+                        project_root=str(root_seed),
+                        scope=".",
+                        parent_tool_call_id="ptc-seed",
+                        arguments={"goal": "Read a.py", "tasks": [{"role": "researcher", "task": "Read a.py"}]},
+                        subagent_read_files={},
+                        read_cache_out=seeded_cache,
+                    )
+                )
+            self.assertTrue(seed_res.get("ok"))
+            rf_key = coding_websocket._normalized_tool_cache_key("read_file", {"relativePath": "a.py"})
+            self.assertIn(rf_key, seeded_cache)
+            self.assertIn("1: x = 42", seeded_cache[rf_key])
+
+            long_swarm_sum = "s" * 3500
+            ser_swarm = json.loads(coding_websocket._serialize_coding_tool_result({
+                "ok": True,
+                "tool": "parallel_swarm",
+                "data": {"summary": long_swarm_sum, "results": []},
+            }))
+            self.assertEqual(len(ser_swarm["data"]["summary"]), 3500)
+            self.assertIn(
+                "Synthesize your final answer directly from those findings in ONE pass",
+                Path("server/src/coding_websocket.py").read_text(encoding="utf-8"),
+            )
+
+        # 16. Arbitrary non-DB prompts (without DB cues or continuation) are never hijacked to DATABASE_LIST_DATABASES,
+        # and combined code-change + DB prompts route to CODE + DATABASE instead of SEMANTIC_ACTION_CONFLICT.
+        ws_src = Path("server/src/coding_websocket.py").read_text(encoding="utf-8")
+        self.assertIn("DatabaseCapability.DATABASE_LIST_DATABASES", ws_src)
+        self.assertIn('resolved_resources = ["CODE", "REPOSITORY", "DATABASE"] if has_db_signal else ["CODE", "REPOSITORY"]', ws_src)
+        self.assertFalse(coding_websocket.DatabaseSessionManager.resolve_database_intent("hhello").get("is_deterministic"))
+        self.assertFalse(coding_websocket.DatabaseSessionManager.resolve_database_intent("kaise ho bhai").get("is_deterministic"))
+
+    async def test_combined_code_and_db_prompt_routes_to_code_and_sql_crud_requires_approval(self):
+        import sqlite3
+        from coding_intelligence import DatabaseIntelligenceEngine, PolicyGate
+
+        # 1. PolicyGate.check_sql_write allows safe single-statement DML and blocks DDL/unguarded/multi-statement SQL
+        self.assertEqual(PolicyGate.check_sql_write("INSERT INTO items (name) VALUES ('alpha')")[0], "ALLOW")
+        self.assertEqual(PolicyGate.check_sql_write("UPDATE items SET name = 'beta' WHERE id = 1")[0], "ALLOW")
+        self.assertEqual(PolicyGate.check_sql_write("DELETE FROM items WHERE id = 1")[0], "ALLOW")
+        self.assertEqual(PolicyGate.check_sql_write("DROP TABLE items")[0], "BLOCK")
+        self.assertEqual(PolicyGate.check_sql_write("TRUNCATE TABLE items")[0], "BLOCK")
+        self.assertEqual(PolicyGate.check_sql_write("INSERT INTO items (name) VALUES ('x'); DROP TABLE items")[0], "BLOCK")
+        self.assertEqual(PolicyGate.check_sql_write("DELETE FROM items")[0], "BLOCK")
+        self.assertEqual(PolicyGate.check_sql_write("UPDATE items SET name = 'oops'")[0], "BLOCK")
+
+        # 2. execute_approved_write_query fails closed without approval and runs CRUD transactionally when approved=True
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "crud_test.sqlite"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)")
+            conn.commit()
+            conn.close()
+
+            db_info = {"engine": "sqlite", "database": "crud_test.sqlite", "sqlite_path": str(db_path)}
+            unapproved = DatabaseIntelligenceEngine.execute_approved_write_query(
+                tmp, "INSERT INTO items (name) VALUES ('nope')", db_info=db_info, approved=False
+            )
+            self.assertFalse(unapproved["ok"])
+            self.assertEqual(unapproved["error"]["code"], "APPROVAL_REQUIRED")
+
+            ins = DatabaseIntelligenceEngine.execute_approved_write_query(
+                tmp, "INSERT INTO items (name) VALUES ('alpha')", db_info=db_info, approved=True
+            )
+            self.assertTrue(ins["ok"], ins)
+            self.assertEqual(ins["statementType"], "INSERT")
+            self.assertEqual(ins["affectedRows"], 1)
+
+            read_after_ins = DatabaseIntelligenceEngine.execute_safe_query(
+                tmp, "SELECT id, name FROM items", db_info=db_info
+            )
+            self.assertTrue(read_after_ins["ok"], read_after_ins)
+            self.assertEqual(read_after_ins["rows"], [{"id": 1, "name": "alpha"}])
+
+            upd = DatabaseIntelligenceEngine.execute_approved_write_query(
+                tmp, "UPDATE items SET name = 'beta' WHERE id = 1", db_info=db_info, approved=True
+            )
+            self.assertTrue(upd["ok"], upd)
+            self.assertEqual(upd["statementType"], "UPDATE")
+            self.assertEqual(upd["affectedRows"], 1)
+
+            dele = DatabaseIntelligenceEngine.execute_approved_write_query(
+                tmp, "DELETE FROM items WHERE id = 1", db_info=db_info, approved=True
+            )
+            self.assertTrue(dele["ok"], dele)
+            self.assertEqual(dele["statementType"], "DELETE")
+            self.assertEqual(dele["affectedRows"], 1)
+
+            read_after_del = DatabaseIntelligenceEngine.execute_safe_query(
+                tmp, "SELECT id, name FROM items", db_info=db_info
+            )
+            self.assertTrue(read_after_del["ok"])
+            self.assertEqual(read_after_del["rows"], [])
+
+            # 3. Combined code-change + DB prompt with project_root attached routes to CODE + DATABASE (no SEMANTIC_ACTION_CONFLICT)
+            sent = []
+            provider = SimpleNamespace(id="prov-1", type="gemini", model="gemini-2.5-flash")
+            with patch("coding_websocket.ProjectContextLock.resolve_authoritative_root", return_value=tmp), patch(
+                "coding_websocket.ProjectContextLock.lock"
+            ), patch("coding_websocket.set_backend_project_state"), patch(
+                "coding_websocket.detect_project_architecture", return_value={}
+            ), patch(
+                "coding_websocket._resolve_semantic_task_with_model",
+                new=AsyncMock(return_value={
+                    "is_deterministic": True,
+                    "capability": DatabaseCapability.DATABASE_QUERY,
+                    "arguments": {"entity": "items"},
+                    "semanticTask": {
+                        "intent": "DATABASE_QUERY",
+                        "goal": "Inspect items table and update code",
+                        "resourceCandidates": ["DATABASE"],
+                        "resolvedResources": ["DATABASE"],
+                        "selectedAction": "EXECUTE_DATABASE_READ",
+                    },
+                }),
+            ), patch(
+                "coding_websocket.complete_coding_model",
+                return_value=({"role": "assistant", "content": "No code diff needed."}, provider),
+            ):
+                await _run_coding_turn(
+                    {
+                        "requestId": "combined-code-db-crud",
+                        "sessionId": "combined-code-db-crud-session",
+                        "projectRoot": tmp,
+                        "scope": ".",
+                        "messages": [{"role": "user", "content": "Edit src/app.py to add DB CRUD for items table"}],
+                    },
+                    lambda p: sent.append(p) or asyncio.sleep(0),
+                    {"pending": {}, "completed": {}, "tasks": set()},
+                    SimpleNamespace(get_active_provider=lambda: provider),
+                    "",
+                )
+            errors = [m for m in sent if m.get("type") == "error"]
+            self.assertEqual(errors, [])
+            done = next(m for m in sent if m.get("type") == "done")
+            self.assertEqual(done["semanticTask"]["resolvedResources"], ["CODE", "REPOSITORY", "DATABASE"])
+
+        # 4. execute_sql_write is NOT exposed in CODING_TOOLS / _select_compact_toolset; CLI + edit tools ARE exposed
+        self.assertNotIn("execute_sql_write", coding_websocket.TOOL_NAMES)
+        db_sem = {"resolvedResources": ["CODE", "REPOSITORY", "DATABASE"], "intent": {"primary": "SOURCE_CHANGE"}}
+        edit_tools = coding_websocket._select_compact_toolset(
+            loop_mode="EDIT_AND_VERIFY",
+            raw_request="add migration and run php yii migrate",
+            semantic_task=db_sem,
+            can_execute_commands=True,
+        )
+        run_tools = coding_websocket._select_compact_toolset(
+            loop_mode="RUN_COMMAND",
+            raw_request="run php yii migrate",
+            semantic_task=db_sem,
+            can_execute_commands=True,
+        )
+        for toolset in (edit_tools, run_tools):
+            self.assertNotIn("execute_sql_write", toolset)
+            for req_tool in ("execute_workspace_commands", "command_status", "terminate_command", "read_file", "view_code_item", "execute_sql"):
+                self.assertIn(req_tool, toolset)
+        for code_tool in ("edit_file", "write_file"):
+            self.assertIn(code_tool, edit_tools)
+
+        # 5. Daily quota blocks are preserved across turns when keep_daily_quota=True, while transient blocks clear
+        import coding_provider
+        pid = "gemini-daily-test"
+        try:
+            daily_key = coding_provider._quota_block_key(pid, "gemini-3-flash-preview")
+            trans_key = coding_provider._quota_block_key(pid, "gemini-3.1-flash-lite-preview")
+            with coding_provider._provider_quota_blocks_lock:
+                coding_provider._provider_quota_blocks[daily_key] = {"category": "PROVIDER_QUOTA_EXHAUSTED", "dailyQuotaExhausted": True}
+                coding_provider._provider_quota_blocks[trans_key] = {"category": "RATE_LIMITED", "dailyQuotaExhausted": False}
+            coding_provider.clear_coding_provider_quota_block(pid, keep_daily_quota=True)
+            with coding_provider._provider_quota_blocks_lock:
+                self.assertIn(daily_key, coding_provider._provider_quota_blocks)
+                self.assertNotIn(trans_key, coding_provider._provider_quota_blocks)
+        finally:
+            coding_provider.clear_coding_provider_quota_block(pid)
+
+        # 6. _gemini_request never sends a payload whose contents end with a 'model' turn
+        captured_bodies = []
+        class _FakeResp:
+            status_code = 200
+            text = "{}"
+            def raise_for_status(self):
+                return None
+            def json(self):
+                return {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
+        def _fake_post(url, *, headers=None, json_body=None, timeout=None):
+            captured_bodies.append(json_body)
+            return _FakeResp()
+        with patch.object(coding_provider, "_httpx_post_cancellable", side_effect=_fake_post):
+            prov = SimpleNamespace(id="g-1", type="gemini", model="gemini-3-flash-preview", base_url="https://generativelanguage.googleapis.com/v1beta")
+            coding_provider._gemini_request(
+                prov,
+                "AIzaTestKey1234567890",
+                [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "partial"},
+                    {"role": "system", "content": "finalize"},
+                ],
+                tools=None,
+            )
+        self.assertTrue(captured_bodies)
+        self.assertEqual(captured_bodies[0]["contents"][-1]["role"], "user")
+
+
+class OnDemandTargetedCodeRetrievalTests(unittest.TestCase):
+    def test_view_code_item_extracts_exact_python_js_php_symbol(self):
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as ws:
+            ws_path = Path(ws)
+            # Python class + method + unrelated top-level function
+            py_lines = [
+                "def unrelated_before():",
+                "    return 'BEFORE_MARKER'",
+                "",
+                "class OrderService:",
+                "    def calculate_total(self, qty, price):",
+                "        subtotal = qty * price",
+                "        return subtotal",
+                "",
+                "def unrelated_after():",
+                "    return 'AFTER_MARKER'",
+            ]
+            (ws_path / "orders.py").write_text("\n".join(py_lines) + "\n", encoding="utf-8")
+            res_py = coding_websocket._execute_view_code_item(
+                {"path": "orders.py", "symbol": "OrderService.calculate_total", "contextLines": 0},
+                ws,
+            )
+            self.assertTrue(res_py["ok"], res_py)
+            d_py = res_py["data"]
+            self.assertEqual(d_py["symbol"], "OrderService.calculate_total")
+            self.assertEqual(d_py["lineRange"]["startLine"], 5)
+            self.assertEqual(d_py["lineRange"]["endLine"], 7)
+            self.assertIn("subtotal = qty * price", d_py["content"])
+            self.assertNotIn("BEFORE_MARKER", d_py["content"])
+            self.assertNotIn("AFTER_MARKER", d_py["content"])
+
+            # JS function
+            js_lines = [
+                "function firstHelper() { return 'JS_FIRST'; }",
+                "function computeDiscount(amount) {",
+                "  const rate = 0.1;",
+                "  return amount * rate;",
+                "}",
+                "function lastHelper() { return 'JS_LAST'; }",
+            ]
+            (ws_path / "discount.js").write_text("\n".join(js_lines) + "\n", encoding="utf-8")
+            res_js = coding_websocket._execute_view_code_item(
+                {"path": "discount.js", "symbol": "computeDiscount", "contextLines": 0},
+                ws,
+            )
+            self.assertTrue(res_js["ok"], res_js)
+            self.assertIn("const rate = 0.1;", res_js["data"]["content"])
+            self.assertNotIn("JS_FIRST", res_js["data"]["content"])
+            self.assertNotIn("JS_LAST", res_js["data"]["content"])
+
+            # PHP function
+            php_lines = [
+                "<?php",
+                "function php_before() { return 'PHP_BEFORE'; }",
+                "function formatInvoice($id) {",
+                "    return 'INV-' . $id;",
+                "}",
+                "function php_after() { return 'PHP_AFTER'; }",
+            ]
+            (ws_path / "invoice.php").write_text("\n".join(php_lines) + "\n", encoding="utf-8")
+            res_php = coding_websocket._execute_view_code_item(
+                {"path": "invoice.php", "symbol": "formatInvoice", "contextLines": 0},
+                ws,
+            )
+            self.assertTrue(res_php["ok"], res_php)
+            self.assertIn("INV-", res_php["data"]["content"])
+            self.assertNotIn("PHP_BEFORE", res_php["data"]["content"])
+            self.assertNotIn("PHP_AFTER", res_php["data"]["content"])
+
+            # Alias resolution
+            self.assertEqual(coding_websocket.TOOL_ALIASES.get("read_symbol"), "view_code_item")
+            self.assertEqual(coding_websocket.TOOL_ALIASES.get("get_symbol_code"), "view_code_item")
+
+    def test_view_code_item_blocks_sensitive_and_traversal_paths(self):
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as ws:
+            ws_path = Path(ws)
+            (ws_path / ".env").write_text("SECRET_KEY=supersecret\n", encoding="utf-8")
+            (ws_path / ".git").mkdir()
+            (ws_path / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+
+            for bad_path in (".env", ".git/config", "../outside.py"):
+                res = coding_websocket._execute_view_code_item({"path": bad_path, "symbol": "foo"}, ws)
+                self.assertFalse(res["ok"])
+                self.assertIn(res.get("code"), ("SENSITIVE_PATH_BLOCKED", "INVALID_PATH"))
+
+    def test_view_code_item_missing_symbol_returns_outline(self):
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as ws:
+            ws_path = Path(ws)
+            (ws_path / "sample.py").write_text(
+                "def alpha_fn():\n    return 1\n\ndef beta_fn():\n    return 2\n",
+                encoding="utf-8",
+            )
+            res = coding_websocket._execute_view_code_item(
+                {"path": "sample.py", "symbol": "nonexistent_fn"},
+                ws,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res.get("code"), "SYMBOL_NOT_FOUND")
+            outline_names = [item.get("name") for item in (res.get("outline") or [])]
+            self.assertIn("alpha_fn", outline_names)
+            self.assertIn("beta_fn", outline_names)
+
+    def test_read_file_smart_on_demand_slicing_on_large_file(self):
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as ws:
+            ws_path = Path(ws)
+            lines = [f"# line {i}" for i in range(1, 290)]
+            lines.extend([
+                "def late_target_function():",
+                "    return 'LATE_MARKER'",
+            ])
+            (ws_path / "large_mod.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            res_preview = coding_websocket._read_subagent_file_in_process("large_mod.py", ws)
+            self.assertTrue(res_preview["ok"], res_preview)
+            d = res_preview["data"]
+            self.assertTrue(d.get("truncatedForOnDemand"))
+            self.assertEqual(d.get("totalLines"), len(lines))
+            self.assertEqual(d["lineRange"]["startLine"], 1)
+            self.assertEqual(d["lineRange"]["endLine"], 120)
+            self.assertNotIn("LATE_MARKER", d["content"])
+            outline_names = [item.get("name") for item in (d.get("outline") or [])]
+            self.assertIn("late_target_function", outline_names)
+            self.assertIn("view_code_item", d.get("hint", ""))
+
+            res_slice = coding_websocket._read_subagent_file_in_process(
+                "large_mod.py", ws, start_line=288, end_line=len(lines)
+            )
+            self.assertTrue(res_slice["ok"], res_slice)
+            self.assertFalse(res_slice["data"].get("truncatedForOnDemand", False))
+            self.assertIn("LATE_MARKER", res_slice["data"]["content"])
+
+
+class RateLimitMinimalContextAndPacingTests(unittest.TestCase):
+    def test_default_read_only_toolset_is_compact(self):
+        import coding_websocket
+
+        compact = coding_websocket._select_compact_toolset(
+            loop_mode="READ_ONLY",
+            raw_request="Explain how OrderService calculates totals",
+            semantic_task={"intent": {"primary": "CODE_QUESTION"}, "resolvedResources": ["CODE"]},
+            can_execute_commands=False,
+            include_browser_verifier=False,
+            is_browser_test_turn=False,
+        )
+        self.assertLessEqual(len(compact), 12)
+        self.assertIn("view_code_item", compact)
+        self.assertIn("read_file", compact)
+        self.assertNotIn("parallel_swarm", compact)
+        self.assertNotIn("edit_file", compact)
+
+    def test_compact_coding_conversation_collapses_older_tools_keeps_latest_three(self):
+        import coding_websocket
+
+        msgs = [{"role": "user", "content": "Inspect multiple files"}]
+        for i in range(6):
+            cid = f"tc_{i}"
+            msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": cid, "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]})
+            msgs.append({
+                "role": "tool",
+                "tool_call_id": cid,
+                "name": "read_file",
+                "content": json.dumps({"ok": True, "data": {"path": f"src/mod_{i}.py", "content": "x" * 900, "lineRange": {"startLine": 1, "endLine": 50}}}),
+            })
+        # Also test an edit_file error older than 3 is preserved
+        msgs.insert(1, {"role": "assistant", "content": "", "tool_calls": [{"id": "tc_err", "type": "function", "function": {"name": "edit_file", "arguments": "{}"}}]})
+        msgs.insert(2, {"role": "tool", "tool_call_id": "tc_err", "name": "edit_file", "content": json.dumps({"ok": False, "error": "Target not found"})})
+
+        compacted = coding_websocket._compact_coding_conversation(msgs)
+        tool_msgs = [m for m in compacted if m.get("role") == "tool"]
+        self.assertEqual(len(tool_msgs), 7)
+        self.assertIn("Target not found", tool_msgs[0]["content"])
+        for old_msg in tool_msgs[1:4]:
+            self.assertIn("[Earlier read_file on src/mod_", old_msg["content"])
+        for recent_msg in tool_msgs[4:]:
+            self.assertIn("x" * 100, recent_msg["content"])
+
+    def test_compile_agent_task_context_stays_slim_with_many_actions(self):
+        import coding_websocket
+
+        task = {
+            "taskId": "t-slim",
+            "turnId": "turn-1",
+            "status": "INVESTIGATING",
+            "goal": "Fix order total bug",
+            "intent": {"primary": "CODE_BUG", "secondary": "DETAIL"},
+            "resources": [{"kind": "CODE", "status": "AVAILABLE"}],
+            "unknowns": [f"unknown-{i}" for i in range(15)],
+            "actions": [
+                {
+                    "tool": "read_file",
+                    "target": f"src/file_{i}.py",
+                    "status": "SUCCESS",
+                    "lastResult": {"content": "VERBOSE_PAYLOAD_" * 200},
+                }
+                for i in range(25)
+            ],
+            "nextAction": "edit_file",
+            "workingMemory": {
+                "candidateResources": ["CODE"],
+                "completedInvestigations": [f"inv-{i}" for i in range(15)],
+            },
+        }
+        compiled = coding_websocket._compile_agent_task_context(task)
+        serialized = json.dumps(compiled, ensure_ascii=False)
+        self.assertLess(len(serialized), 2500)
+        self.assertNotIn("VERBOSE_PAYLOAD_", serialized)
+        self.assertEqual(len(compiled["recentActions"]), 6)
+        self.assertEqual(len(compiled["unknowns"]), 5)
+
+    def test_429_retry_with_backoff_and_alternate_failover(self):
+        import coding_provider
+
+        coding_provider.clear_coding_provider_quota_block("prov-1")
+        coding_provider.clear_coding_provider_quota_block("prov-2")
+        p1 = SimpleNamespace(
+            id="prov-1", type="openai", model="gpt-4o-mini",
+            base_url="https://api.openai.com/v1", enabled=True, priority=1,
+            configuration_error=None, capabilities=None,
+        )
+        p2 = SimpleNamespace(
+            id="prov-2", type="gemini", model="gemini-2.5-flash",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai", enabled=True, priority=2,
+            configuration_error=None, capabilities=None,
+        )
+        reg = SimpleNamespace(
+            active_provider_id="prov-1", fallback_enabled=True,
+            get_active_provider=lambda: p1,
+            get_provider=lambda pid: p1 if pid == "prov-1" else (p2 if pid == "prov-2" else None),
+            get_eligible_providers=lambda: [p1, p2],
+            get_all_providers=lambda: [p1, p2],
+            get_providers=lambda: [p1, p2],
+        )
+
+        # Case A: Failover to prov-2 when prov-1 hits 429
+        def fake_failover(cand, api_key, compiled_messages, compiled_tools, require_tool_call, metrics, on_token=None, on_thought=None):
+            if cand.id == "prov-1":
+                raise RuntimeError("Error code: 429 - Rate limit reached on RPM. Please retry in 2.0s")
+            return {"role": "assistant", "content": "Failover succeeded"}
+
+        with patch.object(coding_provider, "resolve_api_key", return_value="sk-test-123456"), patch.object(
+            coding_provider, "_request_provider_completion", side_effect=fake_failover
+        ), patch.object(coding_provider.time, "sleep", return_value=None):
+            msg, chosen = coding_provider.complete_coding_model(
+                reg, Path("unused.json"), [{"role": "user", "content": "hi"}],
+            )
+            self.assertEqual(chosen.id, "prov-2")
+            self.assertEqual(msg["content"], "Failover succeeded")
+
+        # Case B: Single provider retries with backoff (2s/5s) and succeeds
+        coding_provider.clear_coding_provider_quota_block("prov-1")
+        single_reg = SimpleNamespace(
+            active_provider_id="prov-1", fallback_enabled=False,
+            get_active_provider=lambda: p1,
+            get_provider=lambda pid: p1 if pid == "prov-1" else None,
+            get_eligible_providers=lambda: [p1],
+            get_all_providers=lambda: [p1],
+            get_providers=lambda: [p1],
+        )
+        attempts = {"n": 0}
+
+        def fake_backoff(cand, api_key, compiled_messages, compiled_tools, require_tool_call, metrics, on_token=None, on_thought=None):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise RuntimeError("Error code: 429 - Rate limit reached on TPM")
+            return {"role": "assistant", "content": "Recovered on backoff"}
+
+        with patch.object(coding_provider, "resolve_api_key", return_value="sk-test-123456"), patch.object(
+            coding_provider, "_request_provider_completion", side_effect=fake_backoff
+        ), patch.object(coding_provider.time, "sleep", return_value=None):
+            msg2, _ = coding_provider.complete_coding_model(
+                single_reg, Path("unused.json"), [{"role": "user", "content": "hi"}],
+            )
+            self.assertEqual(msg2["content"], "Recovered on backoff")
+            self.assertEqual(attempts["n"], 2)
+
+
+class DbAndCodeTogetherTests(unittest.TestCase):
+    def test_combined_code_and_db_routes_to_code_with_database_resource(self):
+        import coding_websocket
+
+        self.assertEqual(
+            coding_websocket._classify_coding_loop_mode(
+                "run prisma migrate and seed the database",
+                "RUN_PROJECT",
+                proposal_required=False,
+            ),
+            "RUN_COMMAND",
+        )
+        self.assertEqual(
+            coding_websocket._classify_coding_loop_mode(
+                "update Order model and run migration",
+                "SOURCE_CHANGE",
+                proposal_required=True,
+            ),
+            "EDIT_AND_VERIFY",
+        )
+        ws_src = Path("server/src/coding_websocket.py").read_text(encoding="utf-8")
+        self.assertIn(
+            'has_db_signal = bool(latest_db_intent.get("is_deterministic") or db_det.get("is_deterministic"))',
+            ws_src,
+        )
+        self.assertIn(
+            'resolved_resources = ["CODE", "REPOSITORY", "DATABASE"] if has_db_signal else ["CODE", "REPOSITORY"]',
+            ws_src,
+        )
+        self.assertIn("[DATABASE + CODE WORKFLOW]", ws_src)
+
+    def test_select_compact_toolset_for_db_and_code_modes(self):
+        import coding_websocket
+
+        sem_db = {"resolvedResources": ["CODE", "REPOSITORY", "DATABASE"], "intent": {"primary": "SOURCE_CHANGE"}}
+        edit_tools = coding_websocket._select_compact_toolset(
+            loop_mode="EDIT_AND_VERIFY",
+            raw_request="update user model and run migration",
+            semantic_task=sem_db,
+            can_execute_commands=True,
+            database_routed_to_code=True,
+        )
+        for expected in (
+            "edit_file",
+            "write_file",
+            "delete_file",
+            "rename_file",
+            "view_code_item",
+            "get_file_outline",
+            "execute_sql",
+            "execute_workspace_commands",
+            "command_status",
+            "terminate_command",
+        ):
+            self.assertIn(expected, edit_tools)
+        self.assertNotIn("execute_sql_write", edit_tools)
+
+        run_tools = coding_websocket._select_compact_toolset(
+            loop_mode="RUN_COMMAND",
+            raw_request="php yii migrate",
+            semantic_task=sem_db,
+            can_execute_commands=True,
+            database_routed_to_code=True,
+        )
+        self.assertIn("execute_workspace_commands", run_tools)
+        self.assertIn("execute_sql", run_tools)
+        self.assertNotIn("execute_sql_write", run_tools)
+
+        ro_tools = coding_websocket._select_compact_toolset(
+            loop_mode="READ_ONLY",
+            raw_request="explain the user model",
+            semantic_task={"resolvedResources": ["CODE", "REPOSITORY"], "intent": {"primary": "SOURCE_LOOKUP"}},
+            can_execute_commands=False,
+            database_routed_to_code=False,
+        )
+        self.assertNotIn("execute_workspace_commands", ro_tools)
+        self.assertNotIn("edit_file", ro_tools)
+
+    def test_exact_db_plus_code_prompt_triggers_code_cli_cue_and_handoff(self):
+        import coding_websocket
+
+        exact_prompt = (
+            "Inspect the database configuration and schema (read-only using execute_sql), "
+            "then add a small health-check or migration/seed script in the project code and run it via "
+            "execute_workspace_commands to verify DB connectivity and a sample read/write check. "
+            "Do not run any destructive DDL (no DROP/TRUNCATE)."
+        )
+        self.assertTrue(coding_websocket._has_code_or_cli_action_cue(exact_prompt))
+        self.assertEqual(
+            coding_websocket._classify_coding_loop_mode(exact_prompt, "CONFIGURATION", proposal_required=True),
+            "EDIT_AND_VERIFY",
+        )
+        ws_src = Path("server/src/coding_websocket.py").read_text(encoding="utf-8")
+        self.assertIn("if _handoff_to_code_loop and project_root:", ws_src)
+        self.assertIn("if db_det.get(\"is_deterministic\") and (proposal_required or _has_code_cli_cue):", ws_src)
+
+
+class AppContainerToolchainDiscoveryTests(unittest.TestCase):
+    def test_discover_allowlisted_toolchains_filters_and_resolves(self):
+        import os
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            php_dir = root / "xampp" / "php"
+            php_dir.mkdir(parents=True)
+            (php_dir / "php.exe").write_text("stub", encoding="utf-8")
+
+            untrusted_dir = root / "random_user_dir"
+            untrusted_dir.mkdir()
+            (untrusted_dir / "evil.exe").write_text("stub", encoding="utf-8")
+
+            missing_dir = root / "does_not_exist"
+
+            fake_env = {
+                "PATH": os.pathsep.join([str(untrusted_dir), str(missing_dir)]),
+                "ProgramFiles": str(root / "ProgramFiles"),
+                "LOCALAPPDATA": str(root / "LocalAppData"),
+                "APPDATA": str(root / "AppData"),
+                "OPENAI_API_KEY": "sk-secret-value-1234",
+                "GITHUB_TOKEN": "ghp_secret_5678",
+                "DB_PASSWORD": "super_secret_password",
+                "SystemRoot": r"C:\Windows",
+            }
+            disc = coding_websocket.discover_allowlisted_toolchains(
+                env=fake_env,
+                extra_dirs=[str(php_dir), str(untrusted_dir), str(missing_dir)],
+            )
+            self.assertIn(str(php_dir), disc["resolvedDirs"])
+            self.assertNotIn(str(untrusted_dir), disc["resolvedDirs"])
+            self.assertNotIn(str(missing_dir), disc["resolvedDirs"])
+            self.assertIn("php.exe", disc["binaries"])
+
+            sanitized = coding_websocket.build_sanitized_sandbox_env(base_env=fake_env, discovered=disc)
+            self.assertIn(str(php_dir), sanitized["PATH"])
+            self.assertNotIn(str(untrusted_dir), sanitized["PATH"])
+            for secret_key in ("OPENAI_API_KEY", "GITHUB_TOKEN", "DB_PASSWORD"):
+                self.assertNotIn(secret_key, sanitized)
+
+            avail_ok = coding_websocket.check_requested_toolchain_availability("php yii migrate/status", disc)
+            self.assertTrue(avail_ok["available"])
+
+            avail_missing = coding_websocket.check_requested_toolchain_availability(
+                "mysql -u root",
+                {"binaries": {"php.exe": str(php_dir / "php.exe")}, "searchedDirs": [str(php_dir)]},
+            )
+            self.assertFalse(avail_missing["available"])
+            self.assertEqual(avail_missing.get("code"), "TOOLCHAIN_NOT_FOUND")
+
+    def test_explicit_cli_invocation_routes_to_run_command_even_with_database_word(self):
+        import coding_websocket
+
+        prompt = "Run php -v and php yii migrate/status --interactive=0 (read-only, do not modify any files or database)."
+        self.assertTrue(coding_websocket._has_code_or_cli_action_cue(prompt))
+        self.assertEqual(
+            coding_websocket._classify_coding_loop_mode(prompt, "RUN_PROJECT", proposal_required=False),
+            "RUN_COMMAND",
+        )
+
+    def test_transient_connection_error_retries_and_succeeds(self):
+        import coding_provider
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        provider = SimpleNamespace(
+            id="groq-test",
+            type="groq",
+            model="qwen/qwen3.8-27b",
+            enabled=True,
+            base_url="https://api.groq.com/openai/v1",
+        )
+        registry = SimpleNamespace(
+            providers=[provider],
+            get_eligible_providers=lambda: [provider],
+        )
+        attempts = {"count": 0}
+
+        def fake_request(*args, **kwargs):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise RuntimeError("Connection error.")
+            return {"role": "assistant", "content": "Recovered after transient connection error."}
+
+        sleep_calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "provider.json"
+            cfg_path.write_text("{}", encoding="utf-8")
+            with patch.object(coding_provider, "_candidates", return_value=[provider]), \
+                 patch.object(coding_provider, "_api_key", return_value="gsk-test-key"), \
+                 patch.object(coding_provider, "_request_provider_completion", side_effect=fake_request), \
+                 patch.object(coding_provider, "_sleep_cancellable", side_effect=lambda s, cancel_event=None: sleep_calls.append(s)):
+                msg, used_provider = coding_provider.complete_coding_model(
+                    registry=registry,
+                    config_path=cfg_path,
+                    messages=[{"role": "user", "content": "hello"}],
+                    provider_id="groq-test",
+                )
+        self.assertEqual(attempts["count"], 2)
+        self.assertEqual(sleep_calls, [1.5])
+        self.assertEqual(used_provider.id, "groq-test")
+        self.assertIn("Recovered", msg.get("content", ""))
+
+    def test_sandbox_external_path_blocked_diagnostic_attached(self):
+        import coding_websocket
+
+        raw_result = {
+            "ok": False,
+            "data": {
+                "executed": True,
+                "exitCode": 1,
+                "stdout": (
+                    "PHP 8.2.12 (cli)\n"
+                    "Warning: require_once(C:\\Users\\Admin\\mydocument\\_name.php): "
+                    "Failed to open stream: Permission denied in C:\\xampp\\htdocs\\samarth\\uims_newtheme\\config\\_name.php on line 2\n"
+                ),
+                "stderr": "",
+            },
+        }
+        annotated = coding_websocket._attach_sandbox_external_path_diagnostic(
+            raw_result,
+            r"C:\xampp\htdocs\samarth\uims_newtheme",
+        )
+        data = annotated["data"]
+        self.assertEqual(data.get("code"), "SANDBOX_EXTERNAL_PATH_BLOCKED")
+        self.assertEqual(data.get("blockedPath"), r"C:\Users\Admin\mydocument\_name.php")
+        self.assertIn("HOST_EXECUTION_FALLBACK: ZERO", data.get("hint", ""))
+
+    def test_supervisor_pipe_lock_retry_and_fail_closed(self):
+        import sys
+        from unittest.mock import patch
+        import index as server_index
+
+        if sys.platform != "win32":
+            return
+
+        class BusyLock:
+            def __init__(self, acquire_results):
+                self._results = list(acquire_results)
+                self.calls = 0
+
+            def acquire(self, timeout=None):
+                idx = min(self.calls, len(self._results) - 1)
+                self.calls += 1
+                return self._results[idx]
+
+            def release(self):
+                pass
+
+        busy_forever = BusyLock([False, False, False])
+        with patch.object(server_index, "_SUPERVISOR_PIPE_LOCK", busy_forever), \
+             patch.object(server_index.time, "sleep", return_value=None):
+            res_timeout = server_index.execute_isolated_command_sync({
+                "command": "php -v",
+                "workspaceRoot": r"C:\xampp\htdocs\samarth\uims_newtheme",
+                "approvedSnapshotDigest": "abc123",
+            })
+        self.assertFalse(res_timeout.get("ok"))
+        self.assertEqual(res_timeout.get("reasonCode"), "SUPERVISOR_LOCK_TIMEOUT")
+        self.assertEqual(res_timeout.get("hostFallback"), "ZERO")
+        self.assertEqual(busy_forever.calls, 3)
+
+        busy_then_ok = BusyLock([False, False, True])
+        with patch.object(server_index, "_SUPERVISOR_PIPE_LOCK", busy_then_ok), \
+             patch.object(server_index.time, "sleep", return_value=None), \
+             patch.object(server_index._k32, "CreateFileW", return_value=-1), \
+             patch.object(server_index._k32, "GetLastError", return_value=5):
+            res_recovered = server_index.execute_isolated_command_sync({
+                "command": "php -v",
+                "workspaceRoot": r"C:\xampp\htdocs\samarth\uims_newtheme",
+                "approvedSnapshotDigest": "abc123",
+                "isSyntheticTest": True,
+            })
+        self.assertEqual(busy_then_ok.calls, 3)
+        self.assertEqual(res_recovered.get("reasonCode"), "PIPE_ACCESS_DENIED")
+        self.assertEqual(res_recovered.get("hostFallback"), "ZERO")
+
+    def test_rapid_back_to_back_isolated_commands_serialize_without_pipe_timeout(self):
+        import sys
+        import threading
+        import time
+        from unittest.mock import patch
+        import index as server_index
+
+        if sys.platform != "win32":
+            return
+
+        queue = server_index._SupervisorPipeQueue(max_pending=16)
+        create_calls = {"count": 0}
+        close_calls = {"count": 0}
+        active_inside = {"count": 0, "max_concurrent": 0}
+
+        class FakePipeClient:
+            def __init__(self, hPipe):
+                self.hPipe = hPipe
+
+            def send_request(self, req, timeout_ms=15000):
+                op = req.get("operation")
+                if op == "ISSUE_EXECUTION_GRANT":
+                    return {"granted": True, "grantId": f"grant-{self.hPipe}"}
+                if op == "CONSUME_EXECUTION_GRANT":
+                    return {"consumed": True}
+                if op == "ALLOCATE_WORKER":
+                    return {"allocated": True, "workerId": f"worker-{self.hPipe}"}
+                if op == "OBSERVE_EFFECTIVE_ISOLATION":
+                    return {"ok": True}
+                if op == "EXECUTE_APPROVED_OPERATION":
+                    time.sleep(0.05)
+                    return {"ok": True, "exitCode": 0, "stdout": f"cmd-{self.hPipe}-ok", "stderr": "", "workerPid": 1234}
+                if op == "TERMINATE_WORKER":
+                    return {"terminated": True}
+                if op == "VERIFY_RESOURCE_RELEASE":
+                    return {"released": True}
+                return {"ok": True}
+
+            def close(self):
+                if self.hPipe is not None:
+                    close_calls["count"] += 1
+                    self.hPipe = None
+
+        def fake_create_file(*args, **kwargs):
+            create_calls["count"] += 1
+            # Simulate transient ERROR_PIPE_BUSY on the second command's first connect attempt
+            if create_calls["count"] == 2:
+                return -1
+            return 100 + create_calls["count"]
+
+        def fake_get_last_error():
+            return 231  # ERROR_PIPE_BUSY
+
+        def fake_verify_ident(handle, is_synthetic_test=False):
+            active_inside["count"] += 1
+            active_inside["max_concurrent"] = max(active_inside["max_concurrent"], active_inside["count"])
+            try:
+                return {"verified": True, "serverPid": 999, "tokenUserSid": "S-1-5-18", "executablePath": "AiHelpAgentSupervisor.exe"}
+            finally:
+                active_inside["count"] -= 1
+
+        results = []
+        with patch.object(server_index, "_SUPERVISOR_PIPE_LOCK", queue), \
+             patch.object(server_index, "SupervisorPipeClient", FakePipeClient), \
+             patch.object(server_index, "verify_pipe_handle_identity_native", side_effect=fake_verify_ident), \
+             patch.object(server_index._k32, "CreateFileW", side_effect=fake_create_file), \
+             patch.object(server_index._k32, "GetLastError", side_effect=fake_get_last_error), \
+             patch.object(server_index._k32, "WaitNamedPipeW", return_value=True), \
+             patch.object(server_index._k32, "CloseHandle", return_value=True):
+            def run_one(cmd):
+                results.append(server_index.execute_isolated_command_sync({
+                    "command": cmd,
+                    "workspaceRoot": r"C:\xampp\htdocs\samarth\uims_newtheme",
+                    "approvedSnapshotDigest": "abc123",
+                    "isSyntheticTest": True,
+                }))
+
+            t1 = threading.Thread(target=run_one, args=("php -v",))
+            t2 = threading.Thread(target=run_one, args=("php -m",))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+
+        self.assertEqual(len(results), 2)
+        for res in results:
+            self.assertTrue(res.get("ok"), f"Expected ok=True, got: {res}")
+            self.assertNotEqual(res.get("reasonCode"), "SUPERVISOR_LOCK_TIMEOUT")
+            self.assertEqual(res.get("hostFallback"), "ZERO")
+        self.assertEqual(active_inside["max_concurrent"], 1)
+        self.assertEqual(close_calls["count"], 2)
+
+    def test_powershell_51_chain_sanitizer_preserves_quotes_and_transforms_top_level(self):
+        import index as server_index
+
+        self.assertEqual(
+            server_index._normalize_powershell_51_chain("php -v && php yii migrate/status --interactive=0"),
+            "php -v; if ($?) { php yii migrate/status --interactive=0 }",
+        )
+        self.assertEqual(
+            server_index._normalize_powershell_51_chain('echo "a && b"'),
+            'echo "a && b"',
+        )
+        self.assertEqual(
+            server_index._normalize_powershell_51_chain("echo 'a && b'"),
+            "echo 'a && b'",
+        )
+        self.assertEqual(
+            server_index._normalize_powershell_51_chain('php -r "echo \'a && b\';" && php -v'),
+            'php -r "echo \'a && b\';"; if ($?) { php -v }',
+        )
+        self.assertEqual(
+            server_index._normalize_powershell_51_chain("php -v"),
+            "php -v",
+        )
+
+    def test_write_isolated_worker_stdin_and_background_manager_wiring(self):
+        import sys
+        from unittest.mock import patch
+        import index as server_index
+        import coding_websocket
+
+        if sys.platform != "win32":
+            return
+
+        sent_payloads = []
+
+        class FakeStdinPipeClient:
+            def __init__(self, hPipe):
+                self.hPipe = hPipe
+
+            def send_request(self, req, timeout_ms=10000):
+                sent_payloads.append(req)
+                return {"ok": True, "workerId": req.get("workerId"), "bytesWritten": len((req.get("input") or "").encode("utf-8"))}
+
+            def close(self):
+                self.hPipe = None
+
+        with patch.object(server_index, "SupervisorPipeClient", FakeStdinPipeClient), \
+             patch.object(server_index, "verify_pipe_handle_identity_native", return_value={"verified": True}), \
+             patch.object(server_index._k32, "CreateFileW", return_value=777), \
+             patch.object(server_index._k32, "CloseHandle", return_value=True):
+            res = server_index.write_isolated_worker_stdin(
+                worker_id="worker-stdin-1",
+                session_id="sess-stdin-1",
+                workspace_root=r"C:\xampp\htdocs\samarth\uims_newtheme",
+                input_text="yes\n",
+                append_newline=False,
+            )
+        self.assertTrue(res.get("ok"))
+        self.assertEqual(sent_payloads[0]["operation"], "WRITE_WORKER_STDIN")
+        self.assertEqual(sent_payloads[0]["workerId"], "worker-stdin-1")
+        self.assertEqual(sent_payloads[0]["input"], "yes\n")
+
+        with self.assertRaises(ValueError):
+            server_index.write_isolated_worker_stdin(
+                worker_id="worker-stdin-1",
+                session_id="sess-stdin-1",
+                workspace_root=r"C:\xampp\htdocs\samarth\uims_newtheme",
+                input_text="x" * 32769,
+            )
+
+        mgr = coding_websocket.BackgroundCommandManager()
+        captured = []
+        mgr.register_session(
+            session_id="bg-stdin-1",
+            project_root=r"C:\xampp\htdocs\samarth\uims_newtheme",
+            command="npm run dev",
+            approved=True,
+            stdin_writer=lambda text: captured.append(text),
+        )
+        send_res = mgr.send_input("bg-stdin-1", r"C:\xampp\htdocs\samarth\uims_newtheme", "hello")
+        self.assertTrue(send_res.get("ok"))
+        self.assertEqual(captured, ["hello\n"])
+
+    def test_parallel_swarm_worktree_edit_harvesting_conflict_and_cancel_cleanup(self):
+        import asyncio
+        import subprocess
+        from unittest.mock import patch
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_dir = Path(tmpdir) / "repo"
+            repo_dir.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "-C", str(repo_dir), "init"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "Test"], check=True, capture_output=True)
+            (repo_dir / "a.txt").write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo_dir), "add", "a.txt"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "init"], check=True, capture_output=True)
+
+            # 1. Diff harvesting + worktree cleanup
+            events: list[dict] = []
+            removed_wts: list[str] = []
+            orig_remove = coding_websocket._remove_temp_swarm_worktree
+
+            async def fake_send(payload):
+                events.append(dict(payload))
+
+            async def tracked_remove(repo_root, wt_dir):
+                if wt_dir is not None:
+                    removed_wts.append(str(wt_dir))
+                await orig_remove(repo_root, wt_dir)
+
+            async def fake_delegation(**kwargs):
+                wt_root = Path(kwargs["project_root"])
+                (wt_root / "a.txt").write_text("hello\nworld\n", encoding="utf-8")
+                return {
+                    "ok": True,
+                    "data": {
+                        "role": "coder",
+                        "task": "Edit a.txt",
+                        "filesInspected": ["a.txt"],
+                        "stagedDiffs": [],
+                        "summary": "Edited a.txt in worktree.",
+                    },
+                }
+
+            with patch.object(coding_websocket, "_execute_subagent_delegation", side_effect=fake_delegation), \
+                 patch.object(coding_websocket, "_remove_temp_swarm_worktree", side_effect=tracked_remove):
+                res = asyncio.run(
+                    coding_websocket._execute_parallel_swarm(
+                        state={"cancelled_request_ids": []},
+                        send_json=fake_send,
+                        semantic_task={"taskId": "t1", "turnId": "t1", "actions": []},
+                        registry=type("R", (), {"providers": []})(),
+                        config_path="dummy.json",
+                        selected_provider_id="p1",
+                        request_id="req-wt-harvest",
+                        turn_id="t1",
+                        session_id="s1",
+                        project_root=str(repo_dir),
+                        scope=".",
+                        parent_tool_call_id="ptc-wt-1",
+                        arguments={
+                            "goal": "Edit a.txt in worktree",
+                            "useWorktrees": True,
+                            "tasks": [{"role": "coder", "task": "Edit a.txt", "targetPaths": ["a.txt"]}],
+                        },
+                        subagent_read_files={},
+                    )
+                )
+            self.assertTrue(res.get("ok"))
+            staged = (res.get("data") or {}).get("stagedDiffs") or []
+            self.assertEqual(len(staged), 1)
+            self.assertEqual(staged[0]["filePath"], "a.txt")
+            self.assertIn("+world", staged[0]["stagedDiff"])
+            self.assertTrue(any(e.get("type") == "diff_preview" and e.get("filePath") == "a.txt" for e in events))
+            self.assertEqual(len(removed_wts), 1)
+            self.assertFalse(Path(removed_wts[0]).exists())
+            # Main workspace file remains untouched
+            self.assertEqual((repo_dir / "a.txt").read_text(encoding="utf-8"), "hello\n")
+
+            # 2. FILE_OWNERSHIP_CONFLICT when two coder workers claim same file
+            with patch.object(coding_websocket, "_execute_subagent_delegation", side_effect=fake_delegation):
+                res_conflict = asyncio.run(
+                    coding_websocket._execute_parallel_swarm(
+                        state={"cancelled_request_ids": []},
+                        send_json=fake_send,
+                        semantic_task={"taskId": "t2", "turnId": "t2", "actions": []},
+                        registry=type("R", (), {"providers": []})(),
+                        config_path="dummy.json",
+                        selected_provider_id="p1",
+                        request_id="req-wt-conf",
+                        turn_id="t2",
+                        session_id="s2",
+                        project_root=str(repo_dir),
+                        scope=".",
+                        parent_tool_call_id="ptc-wt-2",
+                        arguments={
+                            "goal": "Conflicting coders",
+                            "useWorktrees": True,
+                            "tasks": [
+                                {"role": "coder", "task": "Edit 1", "targetPaths": ["a.txt"]},
+                                {"role": "coder", "task": "Edit 2", "targetPaths": ["a.txt"]},
+                            ],
+                        },
+                        subagent_read_files={},
+                    )
+                )
+            self.assertEqual((res_conflict.get("data") or {}).get("failedCount"), 1)
+            failed_workers = (res_conflict.get("data") or {}).get("failedWorkers") or []
+            self.assertTrue(any("a.txt" in fw.get("error", "") for fw in failed_workers))
+
+            # 3. Guaranteed worktree cleanup when cancel_event.set() is triggered mid-worker
+            cancel_ev = asyncio.Event()
+            removed_on_cancel: list[str] = []
+
+            async def tracked_remove_cancel(repo_root, wt_dir):
+                if wt_dir is not None:
+                    removed_on_cancel.append(str(wt_dir))
+                await orig_remove(repo_root, wt_dir)
+
+            async def cancel_mid_delegation(**kwargs):
+                cancel_ev.set()
+                return {"ok": False, "cancelled": True, "data": {"role": "coder", "summary": "Cancelled."}}
+
+            with patch.object(coding_websocket, "_execute_subagent_delegation", side_effect=cancel_mid_delegation), \
+                 patch.object(coding_websocket, "_remove_temp_swarm_worktree", side_effect=tracked_remove_cancel):
+                res_cancel = asyncio.run(
+                    coding_websocket._execute_parallel_swarm(
+                        state={"cancelled_request_ids": []},
+                        send_json=fake_send,
+                        semantic_task={"taskId": "t3", "turnId": "t3", "actions": []},
+                        registry=type("R", (), {"providers": []})(),
+                        config_path="dummy.json",
+                        selected_provider_id="p1",
+                        request_id="req-wt-cancel",
+                        turn_id="t3",
+                        session_id="s3",
+                        project_root=str(repo_dir),
+                        scope=".",
+                        parent_tool_call_id="ptc-wt-3",
+                        arguments={
+                            "goal": "Cancel test",
+                            "useWorktrees": True,
+                            "tasks": [{"role": "coder", "task": "Edit 1", "targetPaths": ["a.txt"]}],
+                        },
+                        subagent_read_files={},
+                        cancel_event=cancel_ev,
+                    )
+                )
+            self.assertFalse(res_cancel.get("ok"))
+            self.assertEqual(len(removed_on_cancel), 1)
+            self.assertFalse(Path(removed_on_cancel[0]).exists())
+
+    def test_scheduler_due_execution_oneshot_overlap_and_shutdown(self):
+        import asyncio
+        from datetime import datetime
+        from scheduler import ProjectScheduler
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj_dir = Path(tmpdir) / "proj"
+            proj_dir.mkdir(parents=True, exist_ok=True)
+            store_path = Path(tmpdir) / "schedules.json"
+            sched = ProjectScheduler(store_path=store_path)
+
+            executed = []
+
+            async def fake_executor(job):
+                executed.append(job["id"])
+                return {"ok": True, "summary": f"Ran {job['name']} sk-secret-1234567890"}
+
+            sched.set_executor(fake_executor)
+
+            # 1. Due interval + oneShot completion
+            job_int = sched.create_job(
+                project_root=str(proj_dir),
+                prompt="Check interval",
+                schedule_expr="every 1m",
+                approved=True,
+                one_shot=True,
+            )
+            now_dt = datetime.now()
+            daily_expr = f"{now_dt.hour:02d}:{now_dt.minute:02d}"
+            cron_expr = f"{now_dt.minute} {now_dt.hour} * * *"
+            # 2. Due daily HH:MM + 5-field cron
+            job_daily = sched.create_job(
+                project_root=str(proj_dir),
+                prompt="Daily check",
+                schedule_expr=daily_expr,
+                approved=True,
+            )
+            job_cron = sched.create_job(
+                project_root=str(proj_dir),
+                prompt="Cron check",
+                schedule_expr=cron_expr,
+                approved=True,
+            )
+
+            now_ts = float(job_int["createdAt"]) + 120.0
+
+            # First tick: interval + daily run (max 2 concurrent per tick)
+            res1 = asyncio.run(sched.tick_due_jobs(now_ts=now_ts, now_dt=now_dt))
+            self.assertEqual(len(res1), 2)
+            # Second tick same minute: oneShot is completed, daily already ran, cron runs
+            res2 = asyncio.run(sched.tick_due_jobs(now_ts=now_ts + 5.0, now_dt=now_dt))
+            self.assertEqual(len(res2), 1)
+
+            jobs_after = {j["id"]: j for j in sched.list_jobs()}
+            self.assertEqual(jobs_after[job_int["id"]]["status"], "completed")
+            self.assertEqual(len(jobs_after[job_int["id"]]["history"]), 1)
+            self.assertEqual(jobs_after[job_daily["id"]]["status"], "active")
+
+            # 3. Overlap guard when job is already in _running_ids
+            sched._running_ids.add(job_daily["id"])
+            try:
+                overlap_res = asyncio.run(sched.run_now(job_daily["id"]))
+                self.assertFalse(overlap_res.get("ok"))
+                self.assertEqual(overlap_res.get("code"), "OVERLAP_GUARD")
+            finally:
+                sched._running_ids.discard(job_daily["id"])
+
+            # 4. Ticker start and clean shutdown cancellation
+            async def verify_ticker_shutdown():
+                t = sched.start_ticker(interval_seconds=60.0)
+                self.assertIsNotNone(t)
+                self.assertFalse(t.done())
+                sched.shutdown()
+                await asyncio.sleep(0)
+                self.assertTrue(t.cancelled() or t.done())
+
+            asyncio.run(verify_ticker_shutdown())
+
+    def test_structured_lsp_style_diagnostics_parsers_and_delta(self):
+        from coding_intelligence import StructuredDiagnosticsParser
+
+        # 1. TypeScript (tsc --noEmit)
+        tsc_out = "src/app.ts(12,5): error TS2304: Cannot find name 'missingVar'.\nsrc/util.ts:4:10 - warning TS6133: 'x' is declared but never read."
+        tsc_diags = StructuredDiagnosticsParser.parse_output(tsc_out, tool_hint="tsc")
+        self.assertEqual(len(tsc_diags), 2)
+        self.assertEqual(tsc_diags[0], {
+            "file": "src/app.ts",
+            "line": 12,
+            "column": 5,
+            "severity": "error",
+            "code": "TS2304",
+            "message": "Cannot find name 'missingVar'.",
+        })
+        self.assertEqual(tsc_diags[1]["severity"], "warning")
+
+        # 2. Python (py_compile + ruff)
+        py_out = '  File "server/main.py", line 42\n    SyntaxError: invalid syntax\nserver/util.py:7:8: F401 \'os\' imported but unused'
+        py_diags = StructuredDiagnosticsParser.parse_output(py_out, tool_hint="python")
+        self.assertEqual(len(py_diags), 2)
+        self.assertEqual(py_diags[0]["file"], "server/main.py")
+        self.assertEqual(py_diags[0]["line"], 42)
+        self.assertEqual(py_diags[0]["code"], "SyntaxError")
+        self.assertEqual(py_diags[1]["code"], "F401")
+        self.assertEqual(py_diags[1]["column"], 8)
+
+        # 3. ESLint (--format json)
+        eslint_json = '[{"filePath":"src/index.tsx","messages":[{"line":9,"column":3,"severity":2,"ruleId":"no-undef","message":"foo is not defined"}]}]'
+        eslint_diags = StructuredDiagnosticsParser.parse_output(eslint_json, tool_hint="eslint")
+        self.assertEqual(len(eslint_diags), 1)
+        self.assertEqual(eslint_diags[0]["code"], "no-undef")
+        self.assertEqual(eslint_diags[0]["severity"], "error")
+        self.assertEqual(eslint_diags[0]["line"], 9)
+
+        # 4. PHP (php -l)
+        php_out = "PHP Parse error:  syntax error, unexpected '}' in controllers/SiteController.php on line 88"
+        php_diags = StructuredDiagnosticsParser.parse_output(php_out, tool_hint="php")
+        self.assertEqual(len(php_diags), 1)
+        self.assertEqual(php_diags[0]["file"], "controllers/SiteController.php")
+        self.assertEqual(php_diags[0]["line"], 88)
+        self.assertEqual(php_diags[0]["code"], "PARSE_ERROR")
+
+        # 5. Pre-edit vs post-edit delta
+        delta = StructuredDiagnosticsParser.compute_delta(tsc_diags[:1], tsc_diags)
+        self.assertEqual(delta["beforeCount"], 1)
+        self.assertEqual(delta["afterCount"], 2)
+        self.assertEqual(delta["introducedCount"], 1)
+        self.assertEqual(delta["netDelta"], 1)
+        self.assertEqual(delta["introduced"][0]["code"], "TS6133")
+
+    def test_ask_question_validation_and_clarification_resumption(self):
+        import coding_websocket
+
+        # 1. Valid payload
+        valid = coding_websocket._validate_ask_question_args({
+            "questions": [
+                {
+                    "question": "Which auth flow should we use?",
+                    "options": ["JWT Bearer", "Session Cookie"],
+                    "isMultiSelect": False,
+                }
+            ]
+        })
+        self.assertEqual(len(valid), 1)
+        self.assertEqual(valid[0]["options"], ["JWT Bearer", "Session Cookie"])
+        self.assertFalse(valid[0]["isMultiSelect"])
+
+        # 2. Invalid payloads fail closed
+        with self.assertRaises(ValueError):
+            coding_websocket._validate_ask_question_args({"questions": []})
+        with self.assertRaises(ValueError):
+            coding_websocket._validate_ask_question_args({
+                "questions": [{"question": "Too few options?", "options": ["Only one"]}]
+            })
+
+        # 3. Answer resumption attaches clarification context and clears pending state
+        state = {
+            "pending_clarification_cards": {
+                "requestId": "req-aq-1",
+                "toolCallId": "tc-aq-1",
+                "questions": valid,
+            }
+        }
+        conv = [{"role": "user", "content": "JWT Bearer"}]
+        resumed = coding_websocket._apply_pending_clarification_answer(state, "JWT Bearer", conv)
+        self.assertTrue(resumed)
+        self.assertNotIn("pending_clarification_cards", state)
+        self.assertTrue(any("JWT Bearer" in m.get("content", "") and m.get("role") == "system" for m in conv))
+
+    def test_run_workflow_stage_handoff_and_stop_cancellation(self):
+        import asyncio
+        from unittest.mock import patch
+        import coding_websocket
+
+        events = []
+        seen_tasks = []
+
+        async def fake_send(payload):
+            events.append(dict(payload))
+
+        async def fake_delegation(**kwargs):
+            args = kwargs["arguments"]
+            seen_tasks.append((args.get("role"), args.get("task")))
+            return {
+                "ok": True,
+                "data": {
+                    "role": args.get("role"),
+                    "task": args.get("task"),
+                    "filesInspected": ["app.py"],
+                    "stagedDiffs": [],
+                    "summary": f"Finding from {args.get('role')}",
+                },
+            }
+
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch.object(coding_websocket, "_execute_subagent_delegation", side_effect=fake_delegation):
+            res = asyncio.run(
+                coding_websocket._execute_run_workflow(
+                    state={"cancelled_request_ids": []},
+                    send_json=fake_send,
+                    semantic_task={"taskId": "twf", "turnId": "twf", "actions": []},
+                    registry=type("R", (), {"providers": []})(),
+                    config_path="dummy.json",
+                    selected_provider_id="p1",
+                    request_id="req-wf-1",
+                    turn_id="twf",
+                    session_id="swf",
+                    project_root=tmpdir,
+                    scope=".",
+                    parent_tool_call_id="ptc-wf-1",
+                    arguments={
+                        "goal": "Explore, edit, verify",
+                        "stages": [
+                            {"name": "Explore", "mode": "parallel", "tasks": [{"role": "researcher", "task": "Inspect auth"}]},
+                            {"name": "Edit", "mode": "sequential", "tasks": [{"role": "coder", "task": "Fix auth", "targetPaths": ["app.py"]}]},
+                            {"name": "Verify", "mode": "sequential", "tasks": [{"role": "verifier", "task": "Run tests"}]},
+                        ],
+                    },
+                    subagent_read_files={},
+                )
+            )
+        self.assertTrue(res.get("ok"))
+        self.assertEqual((res.get("data") or {}).get("completedStages"), 3)
+        # Stage 2 & Stage 3 received prior stage findings
+        self.assertIn("Finding from researcher", seen_tasks[1][1])
+        self.assertIn("Finding from coder", seen_tasks[2][1])
+        self.assertTrue(any(e.get("type") == "checklist_update" for e in events))
+
+        # 2. Stop cancellation halts before Stage 2 and marks remaining steps skipped
+        cancel_ev = asyncio.Event()
+        cancel_events = []
+
+        async def fake_send_cancel(payload):
+            cancel_events.append(dict(payload))
+
+        async def fake_delegation_cancel(**kwargs):
+            cancel_ev.set()
+            return {"ok": True, "data": {"role": "researcher", "summary": "Stage 1 done"}}
+
+        with tempfile.TemporaryDirectory() as tmpdir2, \
+             patch.object(coding_websocket, "_execute_subagent_delegation", side_effect=fake_delegation_cancel):
+            res_cancel = asyncio.run(
+                coding_websocket._execute_run_workflow(
+                    state={"cancelled_request_ids": []},
+                    send_json=fake_send_cancel,
+                    semantic_task={"taskId": "twf2", "turnId": "twf2", "actions": []},
+                    registry=type("R", (), {"providers": []})(),
+                    config_path="dummy.json",
+                    selected_provider_id="p1",
+                    request_id="req-wf-2",
+                    turn_id="twf2",
+                    session_id="swf2",
+                    project_root=tmpdir2,
+                    scope=".",
+                    parent_tool_call_id="ptc-wf-2",
+                    arguments={
+                        "goal": "Cancel mid-workflow",
+                        "stages": [
+                            {"name": "Explore", "mode": "parallel", "tasks": [{"role": "researcher", "task": "Inspect"}]},
+                            {"name": "Edit", "mode": "sequential", "tasks": [{"role": "coder", "task": "Edit"}]},
+                        ],
+                    },
+                    subagent_read_files={},
+                    cancel_event=cancel_ev,
+                )
+            )
+        self.assertTrue(res_cancel.get("cancelled"))
+        self.assertEqual((res_cancel.get("data") or {}).get("stageCount"), 2)
+        last_cl = [e for e in cancel_events if e.get("type") == "checklist_update"][-1]
+        self.assertEqual(last_cl["steps"][1]["status"], "skipped")
+
+    def test_workspace_diagnostics_cache_hit_and_invalidation(self):
+        from coding_intelligence import WorkspaceDiagnosticsCache
+
+        cache = WorkspaceDiagnosticsCache()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir) / "app.ts"
+            target.write_text("const x: number = 1;\n", encoding="utf-8")
+
+            diags = [{"file": "app.ts", "line": 1, "column": 7, "severity": "warning", "code": "TS6133", "message": "unused"}]
+            cache.update(tmpdir, "app.ts", diags)
+            hit = cache.get_cached(tmpdir, "app.ts")
+            self.assertIsNotNone(hit)
+            self.assertEqual(len(hit["diagnostics"]), 1)
+            status = cache.get_status(tmpdir)
+            self.assertEqual(status["cachedFiles"], 1)
+            self.assertEqual(status["warningCount"], 1)
+
+            # Modifying file content changes mtime/size and misses cache
+            target.write_text("const x: number = 'bad';\n", encoding="utf-8")
+            self.assertIsNone(cache.get_cached(tmpdir, "app.ts"))
+
+            # Explicit invalidation clears entry
+            cache.update(tmpdir, "app.ts", diags)
+            cache.invalidate(tmpdir, "app.ts")
+            self.assertIsNone(cache.get_cached(tmpdir, "app.ts"))
+
+    def test_discover_extensions_and_capabilities_status_no_secrets(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from coding_intelligence import discover_local_extensions
+        import index as server_index
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            skill_dir = Path(tmpdir) / ".agents" / "skills" / "demo-skill"
+            skill_dir.mkdir(parents=True, exist_ok=True)
+            (skill_dir / "SKILL.md").write_text("---\nname: demo-skill\ndescription: Demo skill\n---\nBody\n", encoding="utf-8")
+
+            ext = discover_local_extensions(tmpdir, query="demo", kind="skill")
+            self.assertTrue(ext.get("ok"))
+            self.assertEqual(ext["counts"]["skills"], 1)
+            self.assertEqual(ext["skills"][0]["name"], "demo-skill")
+
+            fake_req = SimpleNamespace(
+                client=SimpleNamespace(host="127.0.0.1"),
+                headers={"host": "127.0.0.1:5000"},
+            )
+            fake_prov = SimpleNamespace(id="openrouter-1", type="openrouter", enabled=True, api_key="sk-or-secret-123456")
+            fake_reg = SimpleNamespace(providers=[fake_prov])
+            with patch.object(server_index, "registry", fake_reg):
+                status = asyncio.run(server_index.get_coding_capabilities_status_endpoint(fake_req, projectRoot=tmpdir))
+            self.assertTrue(status.get("ok"))
+            self.assertIn(status.get("embeddingMode"), ("neural", "lexical_fallback"))
+            self.assertTrue(status.get("imageGenReady"))
+            self.assertIn("openrouter", status.get("imageGenProviders") or [])
+            self.assertNotIn("sk-or-secret-123456", str(status))
+
+    def test_generate_coding_image_openrouter_and_unconfigured(self):
+        import base64
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import coding_provider
+
+        # 1. Unconfigured returns imageGenUnavailable=True
+        empty_reg = SimpleNamespace(providers=[], get_eligible_providers=lambda: [])
+        res_empty = coding_provider.generate_coding_image(empty_reg, Path("dummy.json"), "a blue icon")
+        self.assertFalse(res_empty.get("ok"))
+        self.assertTrue(res_empty.get("imageGenUnavailable"))
+
+        # 2. OpenRouter mocked success
+        png_bytes = b"\x89PNG\r\n\x1a\nfake"
+        b64_png = base64.b64encode(png_bytes).decode("ascii")
+        or_prov = SimpleNamespace(id="or-img", type="openrouter", enabled=True, base_url="https://openrouter.ai/api/v1")
+        or_reg = SimpleNamespace(providers=[or_prov], get_eligible_providers=lambda: [or_prov])
+        fake_resp = SimpleNamespace(
+            status_code=200,
+            json=lambda: {
+                "choices": [
+                    {"message": {"images": [{"image_url": {"url": f"data:image/png;base64,{b64_png}"}}]}}
+                ]
+            },
+        )
+        with patch.object(coding_provider, "_api_key", return_value="sk-or-test-key"), \
+             patch.object(coding_provider, "_httpx_post_cancellable", return_value=fake_resp):
+            res_or = coding_provider.generate_coding_image(or_reg, Path("dummy.json"), "a blue icon")
+        self.assertTrue(res_or.get("ok"))
+        self.assertEqual(res_or.get("providerType"), "openrouter")
+        self.assertEqual(res_or.get("imageBytes"), png_bytes)
+
+    def test_select_provider_for_task_quota_and_complexity_routing(self):
+        import time
+        from types import SimpleNamespace
+        import coding_provider
+
+        lite_prov = SimpleNamespace(id="gemini-lite", type="gemini", model="gemini-3.1-flash-lite-preview", enabled=True)
+        strong_prov = SimpleNamespace(id="claude-pro", type="anthropic", model="claude-sonnet-4-5", enabled=True)
+        reg = SimpleNamespace(
+            providers=[strong_prov, lite_prov],
+            get_eligible_providers=lambda: [strong_prov, lite_prov],
+        )
+
+        # 1. Lightweight READ_ONLY / researcher prefers -lite/fast model
+        picked_light = coding_provider.select_provider_for_task(reg, loop_mode="READ_ONLY", role="researcher", complexity="light")
+        self.assertEqual(picked_light.id, "gemini-lite")
+
+        # 2. Complex EDIT_AND_VERIFY / coder prefers stronger model
+        picked_complex = coding_provider.select_provider_for_task(reg, loop_mode="EDIT_AND_VERIFY", role="coder", complexity="high")
+        self.assertEqual(picked_complex.id, "claude-pro")
+
+        # 3. Cooled-down or quota-blocked provider is skipped cleanly
+        ckey = coding_provider._quota_block_key("gemini-lite", "gemini-3.1-flash-lite-preview")
+        with coding_provider._provider_cooldowns_lock:
+            coding_provider._provider_cooldowns[ckey] = time.monotonic() + 60.0
+        try:
+            picked_avoid = coding_provider.select_provider_for_task(reg, loop_mode="READ_ONLY", role="researcher", complexity="light")
+            self.assertEqual(picked_avoid.id, "claude-pro")
+        finally:
+            with coding_provider._provider_cooldowns_lock:
+                coding_provider._provider_cooldowns.pop(ckey, None)
+
+    def test_cli_flags_not_extracted_as_domain_concept_and_diagnostic_synthesizes(self):
+        import coding_websocket
+
+        prompt = "Run php -v and php yii migrate/status --interactive=0 (read-only, do not modify any files or database)."
+        terms = coding_websocket._proposal_topic_terms({"userRequest": prompt})
+        self.assertNotIn("interactive", terms)
+        self.assertNotIn("database", terms)
+
+        session_data = {
+            "targetFiles": [],
+            "targetSymbols": [],
+            "evidence": [],
+            "findings": [],
+            "toolHistory": [
+                {
+                    "name": "execute_workspace_commands",
+                    "arguments": {"commands": ["php -v", "php yii migrate/status --interactive=0"]},
+                    "result": {
+                        "ok": False,
+                        "data": {
+                            "executed": True,
+                            "exitCode": 1,
+                            "code": "SANDBOX_EXTERNAL_PATH_BLOCKED",
+                            "blockedPath": r"C:\Users\Admin\mydocument\_name.php",
+                            "stdout": "PHP 8.2.12 (cli)",
+                            "stderr": "Failed to open stream: Permission denied",
+                        },
+                    },
+                }
+            ],
+        }
+        next_act = coding_websocket.compute_next_best_action(
+            session_data,
+            {"request": prompt, "intent": coding_websocket.TaskIntent.BUG_INVESTIGATION, "proposal_required": False},
+            {},
+        )
+        self.assertEqual(next_act.get("action"), "synthesize_report")
+
+
+class RunCommandPolicyCompactionAndEntrypointTests(unittest.TestCase):
+    def test_start_the_project_routes_to_run_command_and_exposes_execute_tool(self):
+        import coding_websocket
+
+        loop_mode = coding_websocket._classify_coding_loop_mode(
+            "start the project",
+            "RUN_PROJECT",
+            False,
+        )
+        self.assertEqual(loop_mode, "RUN_COMMAND")
+        is_project_attached = True
+        can_execute_commands = is_project_attached and loop_mode in ("RUN_COMMAND", "EDIT_AND_VERIFY")
+        self.assertTrue(can_execute_commands)
+
+        toolset = coding_websocket._select_compact_toolset(
+            loop_mode=loop_mode,
+            raw_request="start the project",
+            semantic_task={"intent": {"primary": "RUN_PROJECT"}, "resolvedResources": []},
+            can_execute_commands=can_execute_commands,
+        )
+        self.assertIn("execute_workspace_commands", toolset)
+        self.assertIn("command_status", toolset)
+        self.assertIn("terminate_command", toolset)
+
+        guidance = coding_websocket._build_run_command_guidance()
+        self.assertIn("list_directory", guidance)
+        self.assertIn("execute_workspace_commands", guidance)
+        self.assertNotIn("cannot run commands", guidance.lower())
+        self.assertNotIn("only read files", guidance.lower())
+
+    def test_compact_coding_conversation_preserves_latest_read_file_content(self):
+        import coding_websocket
+
+        latest_payload = json.dumps({
+            "ok": True,
+            "data": {
+                "path": "app.py",
+                "lineRange": {"startLine": 1, "endLine": 15, "totalLines": 15},
+                "content": "1: from flask import Flask\n2: app = Flask(__name__)\n3: app.run(port=5000)",
+            },
+        })
+        msgs = [
+            {"role": "system", "content": "System policy"},
+            {"role": "user", "content": "start the project"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c_latest", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"app.py"}'}}]},
+            {"role": "tool", "tool_call_id": "c_latest", "name": "read_file", "content": latest_payload},
+        ]
+        compacted = coding_websocket._compact_coding_conversation(msgs)
+        tool_msgs = [m for m in compacted if m.get("role") == "tool"]
+        self.assertEqual(len(tool_msgs), 1)
+        self.assertIn("from flask import Flask", tool_msgs[0]["content"])
+
+    def test_duplicate_missing_read_file_short_circuits_with_hint(self):
+        import coding_websocket
+
+        missing_paths = set()
+        first_res = {"ok": False, "code": "FILE_NOT_FOUND", "error": "File not found: package.json"}
+        coding_websocket._record_missing_read_path("./package.json", first_res, missing_paths)
+        sc = coding_websocket._short_circuit_missing_read_file("package.json", missing_paths)
+        self.assertIsNotNone(sc)
+        self.assertFalse(sc["ok"])
+        self.assertTrue(sc.get("shortCircuitedMissingFile"))
+        self.assertIn("already confirmed missing", sc["error"])
+        self.assertIn("list_directory", sc["error"])
+
+    def test_semantic_router_cannot_bypass_start_the_project_to_answer(self):
+        import coding_websocket
+
+        raw_answer_decision = {
+            "capability": "ANSWER",
+            "answer": "Run npm install and npm run dev.",
+            "intent": "GENERAL_QUESTION",
+            "route_to_code": False,
+        }
+        enforced = coding_websocket._enforce_run_command_semantic_route(
+            raw_answer_decision,
+            [{"role": "user", "content": "start the project"}],
+            {"projectAttached": True},
+        )
+        self.assertNotIn("answer", enforced)
+        self.assertIsNone(enforced.get("answer"))
+        self.assertTrue(enforced.get("route_to_code"))
+        self.assertEqual(enforced.get("capability"), "ROUTE_TO_CODE")
+
+    def test_sandbox_external_path_and_db_network_blocker_diagnostics(self):
+        import coding_websocket
+
+        ext_res = coding_websocket._attach_sandbox_external_path_diagnostic(
+            {
+                "ok": False,
+                "data": {
+                    "executed": True,
+                    "exitCode": 255,
+                    "stderr": r"Warning: require_once(C:\outside_ws\config\_secret.php): Failed to open stream: Permission denied",
+                },
+            },
+            r"C:\workspace\app",
+        )
+        ext_data = ext_res.get("data") or {}
+        self.assertEqual(ext_data.get("code"), "SANDBOX_EXTERNAL_PATH_BLOCKED")
+        self.assertEqual(ext_data.get("sandboxBlockerKind"), "EXTERNAL_PATH_BLOCKED")
+        self.assertEqual(ext_data.get("blockedTarget"), r"C:\outside_ws\config\_secret.php")
+        self.assertEqual(ext_data.get("hostFallback"), "ZERO")
+        self.assertIn("Do not retry", ext_data.get("hint") or "")
+
+        db_res = coding_websocket._attach_sandbox_external_path_diagnostic(
+            {
+                "ok": False,
+                "data": {
+                    "executed": True,
+                    "exitCode": 1,
+                    "stderr": "Exception 'yii\\db\\Exception' with message 'SQLSTATE[HY000] [2002] Connection refused on 127.0.0.1:3306'",
+                },
+            },
+            r"C:\workspace\app",
+        )
+        db_data = db_res.get("data") or {}
+        self.assertEqual(db_data.get("code"), "APPCONTAINER_DB_NETWORK_BLOCKED")
+        self.assertEqual(db_data.get("sandboxBlockerKind"), "APPCONTAINER_DB_NETWORK_BLOCKED")
+        self.assertEqual(db_data.get("blockedTarget"), "127.0.0.1:3306")
+        self.assertEqual(db_data.get("hostFallback"), "ZERO")
+
+        next_act = coding_websocket.compute_next_best_action(
+            {"targetFiles": [], "targetSymbols": [], "evidence": [], "findings": [], "toolHistory": [{"name": "execute_workspace_commands", "result": db_res}]},
+            {"request": "run migration", "intent": coding_websocket.TaskIntent.BUG_INVESTIGATION, "proposal_required": False},
+            {},
+        )
+        self.assertEqual(next_act.get("action"), "synthesize_report")
+
+    def test_database_code_workflow_requires_config_inspection_and_readonly_precheck(self):
+        src_path = Path(__file__).resolve().parent.parent / "server" / "src" / "coding_websocket.py"
+        text = src_path.read_text(encoding="utf-8")
+        self.assertIn("Inspect config before proposing CLI commands", text)
+        self.assertIn("Read-only pre-check before mutating migrations", text)
+        self.assertIn("--db=<component>", text)
+
+        import coding_websocket
+        self.assertTrue(coding_websocket._is_migration_cli_command(["php yii migrate/up --interactive=0"]))
+        self.assertTrue(coding_websocket._is_migration_cli_command(["npx prisma migrate status"]))
+        self.assertFalse(coding_websocket._is_migration_cli_command(["php -v"]))
+        self.assertFalse(coding_websocket._has_inspected_db_config({"evidence": [], "toolHistory": []}, {}))
+        self.assertTrue(coding_websocket._has_inspected_db_config({"evidence": [], "toolHistory": []}, {"config/console.php": "..."}))
+        self.assertTrue(coding_websocket._has_inspected_db_config({"evidence": [{"target": "config/db_module.php"}], "toolHistory": []}, {}))
+
+    def test_fit_messages_to_token_budget_preserves_latest_user_prompt(self):
+        import coding_provider
+
+        user_prompt = "module admissionnov26 ke andr file migration found karo uske bad migration run karo"
+        msgs = [
+            {"role": "system", "content": "System policy " * 60},
+            {"role": "user", "content": user_prompt},
+            {"role": "tool", "tool_call_id": "t1", "name": "search_code", "content": "match " * 200},
+        ]
+        fitted_msgs, _ = coding_provider._hard_floor_fit_payload(msgs, None, target_tokens=600)
+        fitted_user = next(m["content"] for m in fitted_msgs if m.get("role") == "user")
+        self.assertEqual(fitted_user, user_prompt)
+
+    def test_fast_search_project_code_strips_glob_wildcards(self):
+        import tempfile
+        import coding_intelligence
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "modules" / "samplemod26" / "migrations"
+            mod_dir.mkdir(parents=True, exist_ok=True)
+            (mod_dir / "m001_init.php").write_text("<?php // samplemod26\n", encoding="utf-8")
+            res = coding_intelligence.fast_search_project_code(tmp, "samplemod26*")
+            self.assertTrue(res.get("ok"))
+            self.assertTrue(any("samplemod26" in p for p in (res.get("dirMatches") or []) + (res.get("fileMatches") or [])))
+
+    def test_list_directory_entries_preserved_in_compaction_and_vendor_fallback_and_yii2_detection(self):
+        import tempfile
+        import coding_websocket
+
+        # 1. list_directory entries preserved even when > 3 tool turns exist
+        dir_payload = json.dumps({
+            "ok": True,
+            "data": {
+                "directory": "vendor/uims/mod26/migrations",
+                "entries": [{"name": "m001_init.php", "type": "file"}, {"name": "m002_idx.php", "type": "file"}],
+            },
+        })
+        msgs = [
+            {"role": "system", "content": "System policy"},
+            {"role": "user", "content": "find migrations"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "list_directory", "arguments": '{"path":"vendor/uims/mod26/migrations"}'}}]},
+            {"role": "tool", "tool_call_id": "c1", "name": "list_directory", "content": dir_payload},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"a.php"}'}}]},
+            {"role": "tool", "tool_call_id": "c2", "name": "read_file", "content": "ok2"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"b.php"}'}}]},
+            {"role": "tool", "tool_call_id": "c3", "name": "read_file", "content": "ok3"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c4", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"c.php"}'}}]},
+            {"role": "tool", "tool_call_id": "c4", "name": "read_file", "content": "ok4"},
+        ]
+        compacted = coding_websocket._compact_coding_conversation(msgs)
+        list_msgs = [m for m in compacted if m.get("role") == "tool" and m.get("name") == "list_directory"]
+        self.assertEqual(len(list_msgs), 1)
+        self.assertIn("m001_init.php", list_msgs[0]["content"])
+        self.assertIn("vendor/uims/mod26/migrations", list_msgs[0]["content"])
+
+        # 2. 0-match search for explicit module name triggers vendor/composer fallback hint
+        zero_search = coding_websocket._attach_shallow_discovery_fallback_hint(
+            "search_code",
+            {"query": "admissionnov26"},
+            {"ok": True, "data": {"results": [], "matches": [], "fileMatches": [], "dirMatches": []}},
+            "find migration files in admissionnov26",
+        )
+        hint_text = (zero_search.get("data") or {}).get("hint") or ""
+        self.assertIn("composer.json", hint_text)
+        self.assertIn("vendor/*/admissionnov26", hint_text)
+        self.assertIn("find_files", hint_text)
+
+        # 3. Yii2 workspace detection injects php yii and forbids php artisan / manual ls
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "yii").write_text("#!/usr/bin/env php\n", encoding="utf-8")
+            (Path(tmp) / "composer.json").write_text('{"require":{"yiisoft/yii2":"~2.0.0"}}', encoding="utf-8")
+            fw = coding_websocket._detect_workspace_framework(tmp)
+            self.assertIsNotNone(fw)
+            self.assertEqual(fw["framework"], "Yii2")
+            self.assertIn("php yii", fw["note"])
+            self.assertIn("NEVER suggest `php artisan`", fw["note"])
+            self.assertIn("list_directory", fw["note"])
+
+    def test_migration_execution_prompts_route_to_run_command_and_yii2_guidance(self):
+        import coding_websocket
+
+        for prompt in (
+            "run migrations in admissionnov26 module",
+            "apply migrations in admissionnov26",
+            "run yii migrate",
+        ):
+            self.assertEqual(coding_websocket._classify_coding_loop_mode(prompt, "CODE_DISCOVERY", False), "RUN_COMMAND")
+            enforced = coding_websocket._enforce_run_command_semantic_route(
+                {"capability": "ANSWER", "answer": "Run php yii migrate manually.", "intent": "GENERAL_QUESTION"},
+                [{"role": "user", "content": prompt}],
+                {"projectAttached": True},
+            )
+            self.assertEqual(enforced.get("capability"), "ROUTE_TO_CODE")
+            self.assertTrue(enforced.get("route_to_code"))
+            toolset = coding_websocket._select_compact_toolset(
+                loop_mode="RUN_COMMAND",
+                raw_request=prompt,
+                semantic_task={"intent": {"primary": "RUN_PROJECT"}, "resolvedResources": ["DATABASE"]},
+                can_execute_commands=True,
+            )
+            self.assertIn("execute_workspace_commands", toolset)
+
+        yii_guide = coding_websocket._build_safe_migration_guidance({"framework": "Yii2"})
+        self.assertIn("--migrationPath=", yii_guide)
+        self.assertIn("--interactive=0", yii_guide)
+        self.assertLess(yii_guide.index("migrate/new"), yii_guide.index("migrate/up"))
+        self.assertIn("find_files", yii_guide)
+        self.assertIn('find_files(pattern="*<module>*")', yii_guide)
+        self.assertIn("NEVER guess `@app/modules/.../migrations`", yii_guide)
+        self.assertIn("do NOT waste an approval round running `php yii help migrate`", yii_guide)
+        self.assertNotIn("php artisan migrate", yii_guide)
+        self.assertIn("NEVER suggest `php artisan`", yii_guide)
+
+        run_guidance = coding_websocket._build_run_command_guidance()
+        self.assertIn("Windows PowerShell", run_guidance)
+        self.assertIn("NEVER use Unix-only pipes", run_guidance)
+        self.assertIn("Select-Object -First N", run_guidance)
+
+        laravel_guide = coding_websocket._build_safe_migration_guidance({"framework": "Laravel"})
+        self.assertIn("--pretend", laravel_guide)
+        self.assertIn("--force", laravel_guide)
+
+        django_guide = coding_websocket._build_safe_migration_guidance({"framework": "Django"})
+        self.assertIn("showmigrations", django_guide)
+        self.assertIn("python manage.py migrate", django_guide)
+
+    def test_404_model_unavailable_does_not_retry_dead_model_and_fails_over(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import coding_provider
+
+        p_dead = SimpleNamespace(id="groq-1", type="groq", model="llama-3.1-8b-instant", enabled=True, base_url="https://api.groq.com/openai/v1")
+        p_healthy = SimpleNamespace(id="gemini-1", type="gemini", model="gemini-3-flash-preview", enabled=True, base_url="https://generativelanguage.googleapis.com")
+        reg = SimpleNamespace(
+            fallback_enabled=True,
+            get_active_provider=lambda: p_dead,
+            get_eligible_providers=lambda: [p_dead, p_healthy],
+            providers=[p_dead, p_healthy],
+        )
+        attempted = []
+
+        def fake_req(provider, *args, **kwargs):
+            attempted.append(provider.model)
+            if provider.type == "groq":
+                raise RuntimeError("HTTP 404: Model unavailable")
+            return {"role": "assistant", "content": "OK from healthy provider"}
+
+        with coding_provider._missing_model_blocks_lock:
+            coding_provider._missing_model_blocks.clear()
+        with coding_provider._provider_cooldowns_lock:
+            coding_provider._provider_cooldowns.clear()
+        with (
+            patch.object(coding_provider, "_api_key", return_value="test-key"),
+            patch.object(coding_provider, "_request_provider_completion", side_effect=fake_req),
+        ):
+            res, _ = coding_provider.complete_coding_model(
+                reg,
+                config_path=None,
+                messages=[{"role": "user", "content": "hi"}],
+                tools=None,
+                require_tool_call=False,
+            )
+            self.assertEqual(res.get("content"), "OK from healthy provider")
+            self.assertEqual(attempted.count("llama-3.1-8b-instant"), 1)
+            self.assertIn("gemini-3-flash-preview", attempted)
+
+            # Second call in same session skips llama-3.1-8b-instant immediately
+            attempted.clear()
+            res2, _ = coding_provider.complete_coding_model(
+                reg,
+                config_path=None,
+                messages=[{"role": "user", "content": "hi again"}],
+                tools=None,
+                require_tool_call=False,
+            )
+            self.assertEqual(res2.get("content"), "OK from healthy provider")
+            self.assertNotIn("llama-3.1-8b-instant", attempted)
+        with coding_provider._missing_model_blocks_lock:
+            coding_provider._missing_model_blocks.clear()
+        with coding_provider._provider_cooldowns_lock:
+            coding_provider._provider_cooldowns.clear()
+
+    def test_select_compact_toolset_includes_find_files_across_modes(self):
+        import coding_websocket
+        for loop_mode in ("RUN_COMMAND", "READ_ONLY", "EDIT_AND_VERIFY"):
+            toolset = coding_websocket._select_compact_toolset(
+                loop_mode=loop_mode,
+                can_execute_commands=True,
+                semantic_task={},
+                raw_request="run migrations",
+                discovered_skills=[],
+                discovered_mcp_tools=[],
+            )
+            self.assertIn("find_files", toolset, f"find_files missing in {loop_mode}")
+
+    def test_compaction_and_hard_floor_preserve_original_user_prompt(self):
+        import coding_websocket
+        import coding_provider
+        user_prompt = (
+            "Find all migrations in the target module, inspect database config files, "
+            "run a read-only migration status check first, and then propose the exact "
+            "non-interactive migration command for approval without modifying any files."
+            + (" details" * 20)
+        )
+        self.assertLessEqual(len(user_prompt), 800)
+        msgs = [
+            {"role": "system", "content": "System instructions " + ("rule " * 400)},
+            {"role": "user", "content": user_prompt},
+        ]
+        for idx in range(4):
+            cid = f"call_{idx}"
+            msgs.append({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": cid, "type": "function", "function": {"name": "list_directory", "arguments": '{"directory":"."}'}}],
+            })
+            msgs.append({
+                "role": "tool",
+                "tool_call_id": cid,
+                "name": "list_directory",
+                "content": json.dumps({"ok": True, "entries": [f"file_{idx}_{j}.php" for j in range(40)]}),
+            })
+
+        compacted = coding_websocket._compact_coding_conversation(msgs)
+        compacted_users = [m.get("content") for m in compacted if isinstance(m, dict) and m.get("role") == "user"]
+        self.assertIn(user_prompt, compacted_users)
+
+        fitted_msgs, _ = coding_provider._hard_floor_fit_payload(
+            compacted,
+            tools=None,
+            target_tokens=400,
+        )
+        fitted_users = [m.get("content") for m in fitted_msgs if isinstance(m, dict) and m.get("role") == "user"]
+        self.assertIn(user_prompt, fitted_users)
+
+    def test_429_tpm_retry_shrunk_messages_preserves_latest_user_prompt(self):
+        import coding_provider
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        user_prompt = "run migrations in billing_v2 module without modifying files"
+        msgs = [
+            {"role": "system", "content": "System prompt"},
+            {"role": "user", "content": user_prompt},
+        ]
+        for idx in range(4):
+            cid = f"call_tpm_{idx}"
+            msgs.append({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": cid, "type": "function", "function": {"name": "list_directory", "arguments": '{"directory":"."}'}}],
+            })
+            msgs.append({
+                "role": "tool",
+                "tool_call_id": cid,
+                "name": "list_directory",
+                "content": json.dumps({"ok": True, "entries": [f"entry_{idx}.php"]}),
+            })
+
+        p_groq = SimpleNamespace(id="groq-test", type="groq", model="llama-3.3-70b-versatile", enabled=True, base_url="https://api.groq.com/openai/v1")
+        reg = SimpleNamespace(
+            fallback_enabled=False,
+            get_active_provider=lambda: p_groq,
+            get_eligible_providers=lambda: [p_groq],
+            providers=[p_groq],
+        )
+        seen_retry_messages = []
+        call_count = 0
+
+        def fake_req(provider, api_key, compiled_messages, compiled_tools, require_tool_call, metrics, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            seen_retry_messages.append(compiled_messages)
+            if call_count == 1:
+                raise RuntimeError("429 Too Many Requests: Rate limit reached, try again in 1.0s")
+            return {"role": "assistant", "content": "OK"}
+
+        with coding_provider._provider_quota_blocks_lock:
+            coding_provider._provider_quota_blocks.clear()
+        with coding_provider._provider_cooldowns_lock:
+            coding_provider._provider_cooldowns.clear()
+        with (
+            patch.object(coding_provider, "_api_key", return_value="test-key"),
+            patch.object(coding_provider, "_request_provider_completion", side_effect=fake_req),
+            patch.object(coding_provider.time, "sleep", return_value=None),
+        ):
+            res, _ = coding_provider.complete_coding_model(
+                reg,
+                config_path=None,
+                messages=msgs,
+                tools=None,
+                require_tool_call=False,
+            )
+            self.assertEqual(res.get("content"), "OK")
+            self.assertGreaterEqual(len(seen_retry_messages), 2)
+            retry_users = [m.get("content") for m in seen_retry_messages[-1] if isinstance(m, dict) and m.get("role") == "user"]
+            self.assertIn(user_prompt, retry_users)
+        with coding_provider._provider_quota_blocks_lock:
+            coding_provider._provider_quota_blocks.clear()
+        with coding_provider._provider_cooldowns_lock:
+            coding_provider._provider_cooldowns.clear()
+
+    def test_readonly_migration_precheck_not_blocked_by_inspect_db_config_first(self):
+        import coding_websocket
+
+        self.assertTrue(coding_websocket._is_readonly_migration_precheck_command([
+            "php yii migrate/new --migrationPath=vendor/pkg/migrations --interactive=0"
+        ]))
+        self.assertTrue(coding_websocket._is_readonly_migration_precheck_command([
+            "php yii migrate/status --migrationPath=vendor/pkg/migrations --interactive=0"
+        ]))
+        self.assertTrue(coding_websocket._is_readonly_migration_precheck_command([
+            "php artisan migrate:status"
+        ]))
+        self.assertFalse(coding_websocket._is_readonly_migration_precheck_command([
+            "php yii migrate/up --migrationPath=vendor/pkg/migrations --interactive=0"
+        ]))
+
+    def test_daily_rpd_quota_exhaustion_fails_over_to_healthy_provider(self):
+        import coding_provider
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        p_groq = SimpleNamespace(
+            id="groq-rpd",
+            type="groq",
+            model="llama-3.1-8b-instant",
+            enabled=True,
+            base_url="https://api.groq.com/openai/v1",
+        )
+        p_gemini = SimpleNamespace(
+            id="gemini-healthy",
+            type="gemini",
+            model="gemini-3-flash-preview",
+            enabled=True,
+            base_url="https://generativelanguage.googleapis.com",
+        )
+        reg = SimpleNamespace(
+            fallback_enabled=True,
+            get_active_provider=lambda: p_groq,
+            get_eligible_providers=lambda: [p_groq, p_gemini],
+            providers=[p_groq, p_gemini],
+        )
+        attempted = []
+
+        def fake_req(provider, *args, **kwargs):
+            attempted.append((provider.type, provider.model))
+            if provider.type == "groq":
+                raise RuntimeError("Error code: 429 - {'error': {'message': 'Rate limit reached on requests per day (RPD): Limit 100, Used 100, Requested 1'}}")
+            return {"role": "assistant", "content": "OK from Gemini"}
+
+        with coding_provider._provider_quota_blocks_lock:
+            coding_provider._provider_quota_blocks.clear()
+        with coding_provider._provider_cooldowns_lock:
+            coding_provider._provider_cooldowns.clear()
+        with (
+            patch.object(coding_provider, "_api_key", return_value="test-key"),
+            patch.object(coding_provider, "_request_provider_completion", side_effect=fake_req),
+        ):
+            res, _ = coding_provider.complete_coding_model(
+                reg,
+                config_path=None,
+                messages=[{"role": "user", "content": "run migrations"}],
+                tools=None,
+                require_tool_call=False,
+            )
+            self.assertEqual(res.get("content"), "OK from Gemini")
+            self.assertIn(("gemini", "gemini-3-flash-preview"), attempted)
+        with coding_provider._provider_quota_blocks_lock:
+            coding_provider._provider_quota_blocks.clear()
+        with coding_provider._provider_cooldowns_lock:
+            coding_provider._provider_cooldowns.clear()
+
+    def test_sandbox_blocker_produces_direct_blocker_message_instead_of_investigation_incomplete(self):
+        import coding_websocket
+
+        semantic_task = {
+            "toolHistory": [
+                {
+                    "name": "execute_workspace_commands",
+                    "arguments": {
+                        "commands": [
+                            "php yii migrate/history --db=db_admissionnov26 --interactive=0"
+                        ]
+                    },
+                    "result": {
+                        "ok": False,
+                        "data": {
+                            "code": "SANDBOX_EXTERNAL_PATH_BLOCKED",
+                            "blockedTarget": r"C:\outside_ws\config\_secret.php",
+                            "hostFallback": "ZERO",
+                            "hint": "AppContainer sandbox blocked read access outside the attached workspace.",
+                        },
+                    },
+                }
+            ]
+        }
+        msg = coding_websocket._format_sandbox_blocker_final_message(semantic_task)
+        self.assertIsNotNone(msg)
+        self.assertIn("SANDBOX_EXTERNAL_PATH_BLOCKED", msg)
+        self.assertIn(r"C:\outside_ws\config\_secret.php", msg)
+        self.assertIn("hostFallback: ZERO", msg)
+        self.assertNotIn("Investigation incomplete", msg)
+
+    def test_terminate_active_isolated_workers_cancels_matching_workspace_worker(self):
+        import index
+        from unittest.mock import patch
+
+        sent_ops = []
+
+        class FakePipeClient:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def send_request(self, req, timeout_ms=3000):
+                sent_ops.append(req)
+                return {"ok": True}
+
+            def close(self):
+                pass
+
+        with index._ACTIVE_WORKSPACE_SERVER_LOCK:
+            index._ACTIVE_TRANSIENT_WORKERS.clear()
+            index._ACTIVE_TRANSIENT_WORKERS["worker-a"] = r"C:\ws\projA"
+            index._ACTIVE_TRANSIENT_WORKERS["worker-b"] = r"C:\ws\projB"
+
+        with (
+            patch.object(index.sys, "platform", "win32"),
+            patch.object(index, "_connect_verified_supervisor_pipe", return_value=(1234, {"verified": True}, None)),
+            patch.object(index, "SupervisorPipeClient", FakePipeClient),
+        ):
+            count = index.terminate_active_isolated_workers(r"C:\ws\projA", reason="user_cancelled")
+
+        self.assertEqual(count, 1)
+        ops = [(r.get("operation"), r.get("workerId"), r.get("reason")) for r in sent_ops]
+        self.assertIn(("TERMINATE_WORKER", "worker-a", "user_cancelled"), ops)
+        self.assertIn(("VERIFY_RESOURCE_RELEASE", "worker-a", None), ops)
+        with index._ACTIVE_WORKSPACE_SERVER_LOCK:
+            self.assertNotIn("worker-a", index._ACTIVE_TRANSIENT_WORKERS)
+            self.assertIn("worker-b", index._ACTIVE_TRANSIENT_WORKERS)
+            index._ACTIVE_TRANSIENT_WORKERS.clear()
+
+    def test_git_log_blame_blocks_env_and_push_requires_approval_blocks_force(self):
+        import subprocess
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            subprocess.run(["git", "init"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Dev"], cwd=str(root), check=True, capture_output=True)
+            (root / "app.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+            (root / ".env").write_text("SECRET=123\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.txt"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "--no-verify", "-m", "init app"], cwd=str(root), check=True, capture_output=True)
+
+            log_res = coding_websocket._execute_git_log_tool({"limit": 5}, str(root))
+            self.assertTrue(log_res.get("ok"))
+            self.assertEqual(log_res.get("count"), 1)
+            self.assertEqual(log_res["commits"][0]["subject"], "init app")
+
+            blame_ok = coding_websocket._execute_git_blame_tool({"path": "app.txt", "startLine": 1, "endLine": 2}, str(root))
+            self.assertTrue(blame_ok.get("ok"))
+            self.assertEqual(len(blame_ok.get("lines") or []), 2)
+
+            blame_env = coding_websocket._execute_git_blame_tool({"path": ".env"}, str(root))
+            self.assertFalse(blame_env.get("ok"))
+            self.assertEqual(blame_env.get("code"), "GIT_SECRET_PATH_BLOCKED")
+
+            push_unapproved = coding_websocket._execute_git_remote_sync_tool("push", {"remote": "origin", "branch": "main"}, str(root), approved=False)
+            self.assertTrue(push_unapproved.get("requiresApproval"))
+
+            push_force = coding_websocket._execute_git_remote_sync_tool("push", {"remote": "origin", "force": True}, str(root), approved=True)
+            self.assertFalse(push_force.get("ok"))
+            self.assertEqual(push_force.get("code"), "FORCE_PUSH_FORBIDDEN")
+
+            redacted = coding_websocket._redact_git_remote_urls("fatal: https://alice:supersecret@github.com/org/repo.git failed")
+            self.assertNotIn("supersecret", redacted)
+
+    def test_fetch_url_ssrf_guard_and_html_text_extraction(self):
+        import io
+        from unittest.mock import patch
+        import coding_websocket
+
+        ssrf_meta = coding_websocket._execute_fetch_url_tool({"url": "http://169.254.169.254/latest/meta-data/"})
+        self.assertFalse(ssrf_meta.get("ok"))
+        self.assertEqual(ssrf_meta.get("code"), "SSRF_BLOCKED")
+
+        ssrf_file = coding_websocket._execute_fetch_url_tool({"url": "file:///C:/Windows/win.ini"})
+        self.assertFalse(ssrf_file.get("ok"))
+        self.assertEqual(ssrf_file.get("code"), "SSRF_BLOCKED")
+
+        class FakeResp(io.BytesIO):
+            def __init__(self, body_bytes: bytes):
+                super().__init__(body_bytes)
+                self.status = 200
+                self.headers = {"Content-Type": "text/html; charset=utf-8"}
+
+            def geturl(self):
+                return "https://docs.example.com/guide"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        html_doc = (
+            b"<html><head><title>API Guide</title><style>.x{color:red}</style></head>"
+            b"<body><nav>Skip Nav</nav><main><h1>Hello Docs</h1><p>Use fetch_url safely.</p></main>"
+            b"<script>alert(1)</script></body></html>"
+        )
+        with (
+            patch.object(coding_websocket, "_is_safe_fetch_url", return_value=(True, "")),
+            patch("urllib.request.urlopen", return_value=FakeResp(html_doc)),
+        ):
+            res = coding_websocket._execute_fetch_url_tool({"url": "https://docs.example.com/guide", "selector": "main"})
+            self.assertTrue(res.get("ok"))
+            self.assertEqual(res.get("title"), "API Guide")
+            self.assertIn("Hello Docs", res.get("content") or "")
+            self.assertNotIn("alert(1)", res.get("content") or "")
+            self.assertNotIn("Skip Nav", res.get("content") or "")
+
+    def test_document_pinned_context_formatting_and_secret_redaction(self):
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            formatted = coding_websocket._format_pinned_context(
+                [{"kind": "document", "label": "design.pdf", "content": "OPENAI_API_KEY=sk-proj-secret1234567890123456\nArchitecture overview."}],
+                project_root=tmpdir,
+            )
+            self.assertIn("[DOCUMENT: design.pdf]", formatted)
+            self.assertIn("Architecture overview.", formatted)
+            self.assertNotIn("sk-proj-secret1234567890123456", formatted)
+
+
+class Phase4ParityFeaturesTests(unittest.TestCase):
+    def test_git_workflow_guards_reject_secrets_and_require_approval(self):
+        import os
+        import subprocess
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as project_root:
+            subprocess.run(["git", "init"], cwd=project_root, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=project_root, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=project_root, check=True, capture_output=True)
+            with open(os.path.join(project_root, ".env"), "w", encoding="utf-8") as fh:
+                fh.write("API_KEY=supersecret\n")
+            with open(os.path.join(project_root, "app.py"), "w", encoding="utf-8") as fh:
+                fh.write("print('ok')\n")
+
+            unapproved = coding_websocket._execute_git_mutate_tool(
+                {"action": "commit", "message": "test commit", "paths": ["app.py"]},
+                project_root,
+                approved=False,
+            )
+            self.assertTrue(unapproved.get("ok"))
+            self.assertTrue(unapproved.get("requiresApproval"))
+            self.assertTrue(unapproved.get("staged"))
+
+            secret_blocked = coding_websocket._execute_git_mutate_tool(
+                {"action": "commit", "message": "leak env", "paths": [".env"]},
+                project_root,
+                approved=True,
+            )
+            self.assertFalse(secret_blocked.get("ok"))
+            self.assertEqual(secret_blocked.get("code"), "GIT_SECRET_PATH_BLOCKED")
+
+            status_res = coding_websocket._execute_git_inspect_tool({"action": "status"}, project_root)
+            self.assertTrue(status_res.get("ok"))
+            self.assertGreaterEqual(status_res["changedCount"], 1)
+
+    def test_mcp_server_crud_redacts_secrets_and_persists_outside_repo(self):
+        import os
+        import mcp_runtime
+
+        with tempfile.TemporaryDirectory() as fake_local_app_data, tempfile.TemporaryDirectory() as repo_dir:
+            with patch.dict(os.environ, {"LOCALAPPDATA": fake_local_app_data}):
+                store_path = mcp_runtime.resolve_user_mcp_store_path()
+                self.assertTrue(str(store_path).startswith(fake_local_app_data))
+                self.assertFalse(str(store_path).startswith(repo_dir))
+
+                created = mcp_runtime.upsert_user_mcp_server(
+                    "github-mcp",
+                    {
+                        "command": "npx",
+                        "args": ["-y", "@modelcontextprotocol/server-github"],
+                        "env": {"GITHUB_TOKEN": "ghp_superSecretToken123456"},
+                    },
+                )
+                self.assertTrue(created.get("ok"))
+                self.assertEqual(created["server"]["env"]["GITHUB_TOKEN"], "[REDACTED]")
+
+                listed = mcp_runtime.list_all_mcp_servers_redacted(repo_dir)
+                item = next((s for s in listed if s["name"] == "github-mcp"), None)
+                self.assertIsNotNone(item)
+                self.assertEqual(item["env"]["GITHUB_TOKEN"], "[REDACTED]")
+
+                deleted = mcp_runtime.delete_user_mcp_server("github-mcp")
+                self.assertTrue(deleted.get("ok"))
+
+    def test_provider_health_snapshot_redacts_secrets_and_reports_cooldown(self):
+        import time
+        import coding_provider
+
+        p_groq = SimpleNamespace(
+            id="groq-hud",
+            type="groq",
+            model="llama-3.3-70b-versatile",
+            enabled=True,
+            api_key="gsk_secretNeverExpose",
+        )
+        reg = SimpleNamespace(
+            get_active_provider=lambda: p_groq,
+            providers=[p_groq],
+        )
+        with coding_provider._provider_cooldowns_lock:
+            coding_provider._provider_cooldowns["groq-hud"] = time.monotonic() + 25.0
+        try:
+            snap = coding_provider.get_coding_provider_health_snapshot(reg)
+            self.assertEqual(snap.get("activeProviderId"), "groq-hud")
+            self.assertEqual(snap.get("activeModel"), "llama-3.3-70b-versatile")
+            self.assertTrue(any(c["key"] == "groq-hud" and c["remainingSeconds"] >= 1 for c in snap.get("cooldowns", [])))
+            self.assertNotIn("gsk_secretNeverExpose", json.dumps(snap))
+        finally:
+            with coding_provider._provider_cooldowns_lock:
+                coding_provider._provider_cooldowns.pop("groq-hud", None)
+
+    def test_image_gen_svg_fallback_vs_unavailable(self):
+        import os
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as project_root:
+            reg = SimpleNamespace(providers=[], get_active_provider=lambda: None)
+            no_fallback = coding_websocket._execute_image_gen(
+                {"prompt": "Architecture diagram", "outputPath": "assets/arch.png"},
+                project_root,
+                reg,
+                None,
+                approved=True,
+            )
+            self.assertFalse(no_fallback.get("ok"))
+            self.assertTrue(no_fallback.get("imageGenUnavailable"))
+
+            with_fallback = coding_websocket._execute_image_gen(
+                {"prompt": "Architecture diagram", "outputPath": "assets/arch.svg", "allowSvgFallback": True},
+                project_root,
+                reg,
+                None,
+                approved=True,
+            )
+            self.assertTrue(with_fallback.get("ok"))
+            self.assertTrue(with_fallback.get("svgFallback"))
+            self.assertEqual(with_fallback.get("mimeType"), "image/svg+xml")
+            self.assertTrue(os.path.isfile(os.path.join(project_root, "assets", "arch.svg")))
+
+    def test_parse_test_runner_output_pytest_node_and_phpunit(self):
+        import coding_websocket
+
+        pytest_out = (
+            "FAILED tests/test_auth.py::test_login - AssertionError: expected 200\n"
+            "File \"tests/test_auth.py\", line 42\n"
+            "1 failed, 4 passed, 1 skipped in 0.52s\n"
+        )
+        p_res = coding_websocket.parse_test_runner_output(pytest_out, "pytest")
+        self.assertEqual(p_res["suite"], "pytest")
+        self.assertEqual(p_res["passed"], 4)
+        self.assertEqual(p_res["failed"], 1)
+        self.assertEqual(p_res["skipped"], 1)
+        self.assertEqual(p_res["failures"][0]["file"], "tests/test_auth.py")
+        self.assertEqual(p_res["failures"][0]["line"], 42)
+
+        node_out = "ℹ tests 5\nℹ pass 4\nℹ fail 1\n✖ should reject invalid token\n  at tests/auth.test.mjs:19:5\n"
+        n_res = coding_websocket.parse_test_runner_output(node_out, "node --test")
+        self.assertEqual(n_res["suite"], "node-test")
+        self.assertEqual(n_res["passed"], 4)
+        self.assertEqual(n_res["failed"], 1)
+        self.assertEqual(n_res["failures"][0]["file"], "tests/auth.test.mjs")
+        self.assertEqual(n_res["failures"][0]["line"], 19)
+
+        php_out = "Tests: 6, Assertions: 12, Failures: 1, Skipped: 1.\n1) AuthTest::testInvalidLogin\nC:\\app\\tests\\AuthTest.php:33\n"
+        ph_res = coding_websocket.parse_test_runner_output(php_out, "vendor/bin/phpunit")
+        self.assertEqual(ph_res["suite"], "phpunit")
+        self.assertEqual(ph_res["passed"], 4)
+        self.assertEqual(ph_res["failed"], 1)
+        self.assertEqual(ph_res["skipped"], 1)
+        self.assertEqual(ph_res["failures"][0]["line"], 33)
+
+
+class Phase5ParityFeaturesTests(unittest.IsolatedAsyncioTestCase):
+    def test_rename_symbol_stages_multi_file_preview_for_approval(self):
+        import os
+        import index
+
+        with tempfile.TemporaryDirectory() as project_root:
+            with open(os.path.join(project_root, "a.py"), "w", encoding="utf-8") as fh:
+                fh.write("def oldWorkerFn():\n    return 1\n")
+            with open(os.path.join(project_root, "b.py"), "w", encoding="utf-8") as fh:
+                fh.write("from a import oldWorkerFn\nval = oldWorkerFn()\n")
+
+            res = index.coding_rename_symbol_endpoint({
+                "projectRoot": project_root,
+                "filePath": "a.py",
+                "oldName": "oldWorkerFn",
+                "newName": "newWorkerFn",
+            })
+            self.assertTrue(res.get("ok"))
+            self.assertTrue(res.get("staged"))
+            self.assertTrue(res.get("requiresApproval"))
+            self.assertGreaterEqual(res.get("filesChanged", 0), 2)
+            # Disk must NOT be mutated before approval
+            with open(os.path.join(project_root, "a.py"), "r", encoding="utf-8") as fh:
+                self.assertIn("oldWorkerFn", fh.read())
+
+    async def test_parallel_swarm_worktrees_conflict_detection_and_stop_cleanup(self):
+        import os
+        import subprocess
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as project_root:
+            subprocess.run(["git", "init"], cwd=project_root, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=project_root, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=project_root, check=True, capture_output=True)
+            with open(os.path.join(project_root, "shared.py"), "w", encoding="utf-8") as fh:
+                fh.write("x = 1\n")
+            subprocess.run(["git", "add", "."], cwd=project_root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=project_root, check=True, capture_output=True)
+
+            async def fake_delegation(**kwargs):
+                w_idx = kwargs["parent_tool_call_id"].split(":")[-1]
+                return {
+                    "ok": True,
+                    "data": {
+                        "role": "coder",
+                        "task": kwargs["arguments"]["task"],
+                        "summary": f"Edited shared.py in {w_idx}",
+                        "stagedDiffs": [{"filePath": "shared.py", "stagedDiff": f"+# worker {w_idx}"}],
+                    },
+                }
+
+            cancel_ev = asyncio.Event()
+            with patch.object(coding_websocket, "_execute_subagent_delegation", side_effect=fake_delegation):
+                res = await coding_websocket._execute_parallel_swarm(
+                    state={"cancelled_request_ids": []},
+                    send_json=None,
+                    semantic_task={},
+                    registry=SimpleNamespace(providers=[]),
+                    config_path=None,
+                    selected_provider_id="",
+                    request_id="req-wt-merge",
+                    turn_id="turn-1",
+                    session_id="sess-1",
+                    project_root=project_root,
+                    scope="coding",
+                    parent_tool_call_id="tc-1",
+                    arguments={
+                        "goal": "Update shared module",
+                        "useWorktrees": True,
+                        "tasks": [
+                            {"role": "coder", "task": "Edit A"},
+                            {"role": "coder", "task": "Edit B"},
+                        ],
+                    },
+                    subagent_read_files={},
+                    cancel_event=cancel_ev,
+                )
+            self.assertTrue(res["ok"])
+            merge_info = res["data"].get("multiWorktreeMerge") or {}
+            self.assertTrue(merge_info.get("requiresApproval"))
+            self.assertEqual(len(merge_info.get("mergeConflicts") or []), 1)
+            self.assertEqual(merge_info["mergeConflicts"][0]["filePath"], "shared.py")
+
+            # Verify no stray git worktrees remain
+            wt_list = subprocess.run(["git", "-C", project_root, "worktree", "list"], capture_output=True, text=True, check=True)
+            self.assertEqual(len([ln for ln in wt_list.stdout.splitlines() if ln.strip()]), 1)
+
+            # Verify Stop cancellation cleans up and skips cleanly
+            cancel_ev.set()
+            res_stopped = await coding_websocket._execute_parallel_swarm(
+                state={"cancelled_request_ids": []},
+                send_json=None,
+                semantic_task={},
+                registry=SimpleNamespace(providers=[]),
+                config_path=None,
+                selected_provider_id="",
+                request_id="req-wt-stop",
+                turn_id="turn-2",
+                session_id="sess-1",
+                project_root=project_root,
+                scope="coding",
+                parent_tool_call_id="tc-2",
+                arguments={
+                    "goal": "Cancelled run",
+                    "useWorktrees": True,
+                    "tasks": [{"role": "coder", "task": "Edit C"}],
+                },
+                subagent_read_files={},
+                cancel_event=cancel_ev,
+            )
+            self.assertEqual(res_stopped["data"]["completedCount"], 0)
+            wt_list2 = subprocess.run(["git", "-C", project_root, "worktree", "list"], capture_output=True, text=True, check=True)
+            self.assertEqual(len([ln for ln in wt_list2.stdout.splitlines() if ln.strip()]), 1)
+
+    def test_local_provider_discovery_ollama_and_lmstudio(self):
+        import coding_provider
+
+        def fake_get(url, timeout=1.2):
+            resp = Mock()
+            resp.status_code = 200
+            if "11434" in url:
+                resp.content = b'{"models":[{"name":"qwen2.5-coder:7b"}]}'
+                resp.json.return_value = {"models": [{"name": "qwen2.5-coder:7b"}]}
+            else:
+                resp.content = b'{"data":[{"id":"deepseek-coder-v2"}]}'
+                resp.json.return_value = {"data": [{"id": "deepseek-coder-v2"}]}
+            return resp
+
+        with patch("coding_provider.httpx.get", side_effect=fake_get):
+            res = coding_provider.discover_local_providers(timeout_s=0.5)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["count"], 2)
+        self.assertEqual(res["providers"][0]["defaultModel"], "qwen2.5-coder:7b")
+        self.assertEqual(res["providers"][1]["defaultModel"], "deepseek-coder-v2")
+
+    async def test_scheduler_run_inbox_and_os_task_registration(self):
+        import os
+        from scheduler import ProjectScheduler
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            sched = ProjectScheduler(store_path=Path(tmp_dir) / "schedules.json")
+            created = sched.create_job(
+                project_root=tmp_dir,
+                prompt="Run pytest",
+                schedule_expr="every 30m",
+                name="Pytest Job",
+                approved=True,
+            )
+            self.assertIn("id", created)
+            job_id = created["id"]
+
+            run_res = await sched.run_now(job_id)
+            self.assertTrue(run_res["ok"])
+
+            inbox = sched.get_run_inbox(tmp_dir, mark_read=False)
+            self.assertEqual(inbox["unreadCount"], 1)
+            self.assertEqual(len(inbox["items"]), 1)
+
+            inbox_read = sched.get_run_inbox(tmp_dir, mark_read=True)
+            self.assertEqual(inbox_read["unreadCount"], 0)
+
+            unconfirmed = sched.register_os_task(job_id, confirm=False, execute=False)
+            self.assertFalse(unconfirmed["ok"])
+            self.assertEqual(unconfirmed["code"], "CONFIRMATION_REQUIRED")
+
+            confirmed = sched.register_os_task(job_id, confirm=True, execute=False)
+            self.assertTrue(confirmed["ok"])
+            self.assertIn("AiHelpAgent_Sched_", confirmed["osTaskName"])
+
+
+class Phase5ParityTests(unittest.IsolatedAsyncioTestCase):
+    def test_aihelpignore_and_workspace_search_replace_approval_guard(self):
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        import index as server_index
+        from coding_intelligence import find_project_files, fast_search_project_code
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / ".aihelpignore").write_text("ignored_dir/\n*.secret.txt\n", encoding="utf-8")
+            (root / "ignored_dir").mkdir()
+            (root / "ignored_dir" / "skip.py").write_text("NEEDLE_TOKEN = 1\n", encoding="utf-8")
+            (root / "note.secret.txt").write_text("NEEDLE_TOKEN = 2\n", encoding="utf-8")
+            (root / ".env").write_text("NEEDLE_TOKEN = 3\n", encoding="utf-8")
+            (root / "app.py").write_text("NEEDLE_TOKEN = 4\n", encoding="utf-8")
+
+            found_files = find_project_files(str(root), pattern="*.py")
+            files_list = found_files.get("files") or []
+            self.assertTrue(any("app.py" in f for f in files_list))
+            self.assertFalse(any("skip.py" in f for f in files_list))
+
+            search_res = fast_search_project_code(str(root), "NEEDLE_TOKEN")
+            matched_files = [
+                (m.get("relativePath") or m.get("path") or m.get("file") or "")
+                for m in (search_res.get("matches") or [])
+            ]
+            self.assertTrue(len(matched_files) >= 1)
+            self.assertTrue(all("app.py" in f for f in matched_files), matched_files)
+
+            auth_headers = {"X-Coding-Auth": server_index.CODING_AUTH_TOKEN}
+            with patch.object(server_index, "require_loopback", return_value=None), patch.object(server_index, "_resolve_coding_project_root", return_value=root), TestClient(server_index.app) as client:
+                unapproved = client.post(
+                    "/api/coding/workspace/replace",
+                    headers=auth_headers,
+                    json={
+                        "projectRoot": str(root),
+                        "query": "NEEDLE_TOKEN",
+                        "replacement": "UPDATED_TOKEN",
+                    },
+                )
+                self.assertEqual(unapproved.status_code, 200)
+                unapproved_json = unapproved.json()
+                self.assertFalse(unapproved_json.get("ok"))
+                self.assertTrue(unapproved_json.get("approvalRequired"))
+                self.assertIn("NEEDLE_TOKEN", (root / "app.py").read_text(encoding="utf-8"))
+
+                approved = client.post(
+                    "/api/coding/workspace/replace",
+                    headers=auth_headers,
+                    json={
+                        "projectRoot": str(root),
+                        "query": "NEEDLE_TOKEN",
+                        "replacement": "UPDATED_TOKEN",
+                        "approved": True,
+                    },
+                )
+                self.assertEqual(approved.status_code, 200)
+                approved_json = approved.json()
+                self.assertTrue(approved_json.get("ok"))
+                self.assertEqual(approved_json.get("replacedCount"), 1)
+                self.assertIn("UPDATED_TOKEN", (root / "app.py").read_text(encoding="utf-8"))
+
+    def test_file_diagnostics_python_and_json_and_update_status(self):
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        import index as server_index
+
+        auth_headers = {"X-Coding-Auth": server_index.CODING_AUTH_TOKEN}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "bad.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+            (root / "bad.json").write_text('{"a": 1,}', encoding="utf-8")
+
+            with patch.object(server_index, "require_loopback", return_value=None), patch.object(server_index, "_resolve_coding_project_root", return_value=root), TestClient(server_index.app) as client:
+                py_res = client.post(
+                    "/api/coding/file-diagnostics",
+                    headers=auth_headers,
+                    json={"projectRoot": str(root), "path": "bad.py"},
+                )
+                self.assertEqual(py_res.status_code, 200)
+                py_diags = py_res.json().get("diagnostics") or []
+                self.assertEqual(len(py_diags), 1)
+                self.assertEqual(py_diags[0]["line"], 1)
+
+                json_res = client.post(
+                    "/api/coding/file-diagnostics",
+                    headers=auth_headers,
+                    json={"projectRoot": str(root), "path": "bad.json"},
+                )
+                self.assertEqual(json_res.status_code, 200)
+                json_diags = json_res.json().get("diagnostics") or []
+                self.assertEqual(len(json_diags), 1)
+
+                upd_res = client.get("/api/app/update-status", headers=auth_headers)
+        self.assertEqual(upd_res.status_code, 200)
+        upd_json = upd_res.json()
+        self.assertTrue(upd_json.get("ok"))
+        self.assertTrue(upd_json.get("offlineSafe"))
+
+    def test_pinned_context_redaction_and_confinement(self):
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "src").mkdir()
+            (root / "src" / "demo.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+            (root / ".env").write_text("OPENAI_API_KEY=sk-secret-123456\n", encoding="utf-8")
+
+            formatted = coding_websocket._format_pinned_context(
+                [
+                    {"kind": "file", "label": "src/demo.py", "path": "src/demo.py", "line": 1},
+                    {"kind": "file", "label": ".env", "path": ".env"},
+                    {"kind": "file", "label": "../outside.txt", "path": "../outside.txt"},
+                    {"kind": "terminal", "label": "terminal", "content": "OPENAI_API_KEY=sk-1234567890abcdef1234567890abcdef"},
+                ],
+                str(root),
+            )
+            self.assertIn("src/demo.py", formatted)
+            self.assertIn("def greet():", formatted)
+            self.assertNotIn(".env", formatted)
+            self.assertNotIn("outside.txt", formatted)
+            self.assertNotIn("sk-1234567890abcdef", formatted)
+
+    def test_interactive_conpty_stdin_and_terminate_contract(self):
+        import coding_websocket
+
+        writes = []
+        terminated = []
+        mgr = coding_websocket.BackgroundCommandManager()
+        mgr.register_session(
+            session_id="pty-test-1",
+            project_root="C:\\repo",
+            command="node repl.js",
+            approved=True,
+            stdin_writer=lambda txt: writes.append(txt),
+            terminator=lambda: terminated.append(True),
+        )
+        ok_write = mgr.send_input("pty-test-1", "C:\\repo", "console.log(1)")
+        self.assertTrue(ok_write.get("ok"))
+        self.assertEqual(writes, ["console.log(1)\n"])
+
+        bad_write = mgr.send_input("pty-test-1", "C:\\repo", "x" * 2500)
+        self.assertFalse(bad_write.get("ok"))
+        self.assertEqual(bad_write.get("code"), "INPUT_TOO_LARGE")
+
+        term_res = mgr.terminate("pty-test-1", "C:\\repo")
+        self.assertTrue(term_res.get("ok"))
+        self.assertEqual(terminated, [True])
+
+
+class CliReadOnlyAndPowerShellEncodingTests(unittest.IsolatedAsyncioTestCase):
+    def test_readonly_cli_prompt_does_not_extract_read_concept(self):
+        import coding_websocket
+
+        terms = coding_websocket._proposal_topic_terms({
+            "userRequest": "Run php -v (read-only, do not modify any files or database)."
+        })
+        self.assertNotIn("read", terms)
+        self.assertNotIn("modify", terms)
+        self.assertNotIn("database", terms)
+
+    async def test_readonly_cli_run_command_does_not_trigger_investigation_incomplete(self):
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as project_root:
+            sent = []
+            state = {"pending": {}, "completed": {}, "tasks": set()}
+            provider = SimpleNamespace(id="test-provider", type="groq", model="test-model")
+            calls = 0
+
+            def fake_complete(*_args, **_kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return ({
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "id": "tc-php-v",
+                            "function": {
+                                "name": "execute_workspace_commands",
+                                "arguments": json.dumps({"commands": ["php -v"]}),
+                            },
+                        }],
+                    }, provider)
+                return ({
+                    "role": "assistant",
+                    "content": "PHP 8.2.12 (cli)",
+                }, provider)
+
+            async def fake_send(payload):
+                sent.append(payload)
+                if payload.get("type") == "tool_call":
+                    state["completed"][f"{payload['requestId']}:{payload['toolCallId']}"] = {
+                        "ok": True,
+                        "tool": "execute_workspace_commands",
+                        "data": {"executed": True, "exitCode": 0, "stdout": "PHP 8.2.12 (cli)", "stderr": ""},
+                    }
+
+            async def fake_wait(*_args, **_kwargs):
+                return {
+                    "ok": True,
+                    "tool": "execute_workspace_commands",
+                    "data": {"executed": True, "exitCode": 0, "stdout": "PHP 8.2.12 (cli)", "stderr": ""},
+                }
+
+            with (
+                patch("coding_websocket.ProjectContextLock.resolve_authoritative_root", return_value=project_root),
+                patch("coding_websocket.ProjectContextLock.lock"),
+                patch("coding_websocket.set_backend_project_state"),
+                patch("coding_websocket.detect_project_architecture", return_value={}),
+                patch("coding_websocket._resolve_semantic_task_with_model", new=AsyncMock(return_value={
+                    "is_deterministic": False, "route_to_code": True, "resolved_by_model": True,
+                    "semanticTask": {"intent": "RUN_COMMAND", "goal": "Run php -v", "confidence": 0.95},
+                })),
+                patch("coding_websocket.complete_coding_model", side_effect=fake_complete),
+                patch("coding_websocket._wait_for_tool", side_effect=fake_wait),
+            ):
+                await coding_websocket._run_coding_turn_impl(
+                    {
+                        "requestId": "req-php-v-readonly",
+                        "sessionId": "sess-php-v-readonly",
+                        "projectRoot": project_root,
+                        "messages": [{"role": "user", "content": "Run php -v (read-only, do not modify any files or database)."}],
+                    },
+                    fake_send,
+                    state,
+                    SimpleNamespace(get_active_provider=lambda: provider),
+                    "",
+                )
+            done = next(m for m in sent if m.get("type") == "done")
+            self.assertNotEqual(done.get("status"), "INVESTIGATION_INCOMPLETE")
+            self.assertIn("PHP 8.2.12", done.get("content") or "")
+
+    def test_powershell_encoded_command_handles_nested_quotes(self):
+        import base64
+        import index
+
+        captured_cmds = []
+
+        def fake_sync(cmd_payload):
+            captured_cmds.append(cmd_payload["command"])
+            return {
+                "ok": True,
+                "executed": True,
+                "isolated": True,
+                "isolationMode": "APPCONTAINER_JOB_CONTAINED",
+                "hostFallback": "ZERO",
+                "exitCode": 0,
+                "actualExitCode": 0,
+                "stdout": "DONE",
+                "stderr": "",
+            }
+
+        with tempfile.TemporaryDirectory() as project_root:
+            with (
+                patch.object(index.sys, "platform", "win32"),
+                patch("coding_websocket.discover_allowlisted_toolchains", return_value={"pathString": r"C:\xampp\php"}),
+                patch("coding_websocket.check_requested_toolchain_availability", return_value={"available": True}),
+                patch.object(index, "execute_isolated_command_sync", side_effect=fake_sync),
+                patch.object(index, "_resolve_coding_project_root", return_value=project_root),
+            ):
+                res = index.execute_coding_tool_endpoint({
+                    "name": "execute_workspace_commands",
+                    "projectRoot": project_root,
+                    "arguments": {"commands": ['php -r "sleep(30); echo \'DONE\';"']},
+                })
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(len(captured_cmds), 1)
+        self.assertIn("-EncodedCommand ", captured_cmds[0])
+        b64_part = captured_cmds[0].split("-EncodedCommand ", 1)[1].strip()
+        decoded = base64.b64decode(b64_part).decode("utf-16le")
+        self.assertIn('php -r "sleep(30); echo \'DONE\';"', decoded)
+
+    def test_encoded_powershell_builder_preserves_quotes_and_path_prepend(self):
+        import base64
+        import index
+
+        for user_cmd in [
+            'php -r "sleep(30); echo \'DONE\';"',
+            'node -e "console.log(\'ok\')"',
+            "php -v",
+            "php yii migrate/new --migrationPath=vendor/pkg/migrations --interactive=0",
+        ]:
+            built = index._build_encoded_powershell_command(
+                user_cmd,
+                working_dir=r"C:\workspace\app",
+                path_prefix="$env:Path = 'C:\\xampp\\php;' + $env:Path; ",
+            )
+            self.assertIn("-EncodedCommand ", built)
+            self.assertNotIn(" -Command ", built)
+            b64_part = built.split("-EncodedCommand ", 1)[1].strip()
+            decoded = base64.b64decode(b64_part).decode("utf-16le")
+            self.assertIn("$env:Path = 'C:\\xampp\\php;' + $env:Path;", decoded)
+            self.assertIn(user_cmd, decoded)
+
+    async def test_cancel_during_execute_workspace_commands_emits_terminal_exit(self):
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as project_root:
+            sent = []
+            state = {"pending": {}, "completed": {}, "tasks": set(), "cancelled_request_ids": []}
+            provider = SimpleNamespace(id="test-provider", type="groq", model="test-model")
+
+            def fake_complete(*_args, **_kwargs):
+                return ({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "tc-sleep",
+                        "function": {
+                            "name": "execute_workspace_commands",
+                            "arguments": json.dumps({"commands": ["php -r \"sleep(30);\""]}),
+                        },
+                    }],
+                }, provider)
+
+            async def fake_send(payload):
+                sent.append(payload)
+
+            async def cancelled_wait(*_args, **_kwargs):
+                raise asyncio.CancelledError()
+
+            with (
+                patch("coding_websocket.ProjectContextLock.resolve_authoritative_root", return_value=project_root),
+                patch("coding_websocket.ProjectContextLock.lock"),
+                patch("coding_websocket.set_backend_project_state"),
+                patch("coding_websocket.detect_project_architecture", return_value={}),
+                patch("coding_websocket._resolve_semantic_task_with_model", new=AsyncMock(return_value={
+                    "is_deterministic": False, "route_to_code": True, "resolved_by_model": True,
+                    "semanticTask": {"intent": "RUN_COMMAND", "goal": "Run sleep", "confidence": 0.95},
+                })),
+                patch("coding_websocket.complete_coding_model", side_effect=fake_complete),
+                patch("coding_websocket._wait_for_tool", side_effect=cancelled_wait),
+            ):
+                with self.assertRaises(asyncio.CancelledError):
+                    await coding_websocket._run_coding_turn_impl(
+                        {
+                            "requestId": "req-cancel-cmd",
+                            "sessionId": "sess-cancel-cmd",
+                            "projectRoot": project_root,
+                            "messages": [{"role": "user", "content": "Run php sleep"}],
+                        },
+                        fake_send,
+                        state,
+                        SimpleNamespace(get_active_provider=lambda: provider),
+                        "",
+                    )
+            exits = [m for m in sent if m.get("type") == "agent_terminal_event" and m.get("phase") == "exit"]
+            self.assertEqual(len(exits), 1)
+            self.assertEqual(exits[0].get("status"), "CANCELLED")
+            self.assertEqual(exits[0].get("exitCode"), -1)
+
+    def test_inline_cli_code_not_extracted_as_domain_concept_and_encoded_command(self):
+        import base64
+        import coding_websocket
+        import index
+
+        req = "Run php -r \"sleep(2); echo 'DONE';\" (read-only, do not modify any files or database)."
+        topics = coding_websocket._proposal_topic_terms({"userRequest": req})
+        self.assertNotIn("sleep", topics)
+        self.assertNotIn("echo", topics)
+        self.assertNotIn("done", topics)
+
+        next_action = coding_websocket.compute_next_best_action(
+            {
+                "toolHistory": [{
+                    "name": "execute_workspace_commands",
+                    "result": {"ok": True, "data": {"executed": True, "exitCode": 0, "stdout": "", "stderr": ""}},
+                }],
+            },
+            {"intent": coding_websocket.TaskIntent.BUG_INVESTIGATION, "loop_mode": "RUN_COMMAND", "request": req, "proposal_required": False},
+        )
+        self.assertEqual(next_action.get("action"), "synthesize_report")
+
+        no_concept_action = coding_websocket.compute_next_best_action(
+            {"toolHistory": []},
+            {"intent": coding_websocket.TaskIntent.BUG_INVESTIGATION, "loop_mode": "RUN_COMMAND", "request": req, "proposal_required": False},
+        )
+        self.assertNotEqual(no_concept_action.get("target"), "sleep")
+
+        encoded = index._build_encoded_powershell_command(
+            "php -r \"sleep(2); echo 'DONE';\"",
+            working_dir=r"C:\xampp\htdocs\samarth\uims_newtheme",
+            path_prefix="$env:Path = 'C:\\xampp\\php;' + $env:Path; ",
+        )
+        self.assertIn("-EncodedCommand ", encoded)
+        b64_part = encoded.split("-EncodedCommand ", 1)[1].strip()
+        decoded = base64.b64decode(b64_part).decode("utf-16le")
+        self.assertIn("$ProgressPreference = 'SilentlyContinue'", decoded)
+        self.assertIn("php -r \"sleep(2); echo 'DONE';\"", decoded)
+
+        noisy = (
+            "#< CLIXML\n"
+            "<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">"
+            "<Obj S=\"progress\" RefId=\"0\"><MS><S N=\"T\">Preparing modules</S></MS></Obj></Objs>\n"
+            "DONE\n"
+        )
+        self.assertEqual(index._strip_powershell_clixml(noisy), "DONE")
+
+        lean_tools = coding_websocket._select_compact_toolset(
+            loop_mode="RUN_COMMAND",
+            semantic_task={},
+            raw_request=req,
+        )
+        self.assertIn("execute_workspace_commands", lean_tools)
+        self.assertLessEqual(len(lean_tools), 7)
+
+    async def test_run_command_single_approval_and_zero_llm_fast_path_synthesis(self):
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as project_root:
+            sent = []
+            state = {"pending": {}, "completed": {}, "tasks": set(), "cancelled_request_ids": []}
+            provider = SimpleNamespace(id="test-provider", type="gemini", model="gemini-3-flash-preview")
+            llm_calls = {"n": 0}
+            tool_dispatches = {"n": 0}
+
+            def fake_complete(*_args, **_kwargs):
+                llm_calls["n"] += 1
+                return ({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": f"tc-done-{llm_calls['n']}",
+                        "function": {
+                            "name": "execute_workspace_commands",
+                            "arguments": json.dumps({"commands": ["php -r \"sleep(2); echo 'DONE';\""]}),
+                        },
+                    }],
+                }, provider)
+
+            async def fake_send(payload):
+                sent.append(payload)
+
+            async def fake_wait(*_args, **_kwargs):
+                tool_dispatches["n"] += 1
+                return {
+                    "ok": True,
+                    "tool": "execute_workspace_commands",
+                    "data": {"executed": True, "exitCode": 0, "stdout": "DONE", "stderr": ""},
+                }
+
+            with (
+                patch("coding_websocket.ProjectContextLock.resolve_authoritative_root", return_value=project_root),
+                patch("coding_websocket.ProjectContextLock.lock"),
+                patch("coding_websocket.set_backend_project_state"),
+                patch("coding_websocket.detect_project_architecture", return_value={}),
+                patch("coding_websocket.complete_coding_model", side_effect=fake_complete),
+                patch("coding_websocket._wait_for_tool", side_effect=fake_wait),
+            ):
+                await coding_websocket._run_coding_turn_impl(
+                    {
+                        "requestId": "req-fast-run-cmd",
+                        "sessionId": "sess-fast-run-cmd",
+                        "projectRoot": project_root,
+                        "messages": [{"role": "user", "content": "Run php -r \"sleep(2); echo 'DONE';\" (read-only)"}],
+                    },
+                    fake_send,
+                    state,
+                    SimpleNamespace(get_active_provider=lambda: provider),
+                    "",
+                )
+            self.assertEqual(llm_calls["n"], 1)
+            self.assertEqual(tool_dispatches["n"], 1)
+            done = next(m for m in sent if m.get("type") == "done")
+            self.assertEqual(done.get("status"), "COMPLETED")
+            self.assertIn("DONE", done.get("content") or "")
+
+    def test_long_429_retry_after_fails_over_without_sleeping(self):
+        import coding_provider
+
+        coding_provider.clear_coding_provider_quota_block("gemini-fast-test")
+        provider = SimpleNamespace(
+            id="gemini-fast-test",
+            type="gemini",
+            model="gemini-3-flash-preview",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+            enabled=True,
+            priority=1,
+            configuration_error=None,
+            capabilities=None,
+        )
+        registry = SimpleNamespace(
+            active_provider_id="gemini-fast-test",
+            fallback_enabled=True,
+            get_active_provider=lambda: provider,
+            get_provider=lambda pid: provider if pid == "gemini-fast-test" else None,
+            get_all_providers=lambda: [provider],
+            get_providers=lambda: [provider],
+        )
+        attempted = []
+
+        def fake_request(cand, *_args, **_kwargs):
+            attempted.append(cand.model)
+            if len(attempted) == 1:
+                raise RuntimeError("Error code: 429 - Rate limit reached. Please retry in 60s")
+            return {"role": "assistant", "content": "Recovered via fast failover"}
+
+        with (
+            patch.object(coding_provider, "_api_key", return_value="test-key"),
+            patch.object(coding_provider, "_request_provider_completion", side_effect=fake_request),
+            patch.object(coding_provider.time, "sleep") as mock_sleep,
+        ):
+            msg, used = coding_provider.complete_coding_model(
+                registry,
+                "",
+                [{"role": "user", "content": "hello"}],
+                None,
+                provider_id="gemini-fast-test",
+                require_tool_call=False,
+            )
+        self.assertEqual(msg.get("content"), "Recovered via fast failover")
+        self.assertGreaterEqual(len(attempted), 2)
+        self.assertNotEqual(attempted[1], attempted[0])
+        self.assertTrue(all(c.args[0] < 1.0 for c in mock_sleep.call_args_list), mock_sleep.call_args_list)
+
+    def test_active_429_cooldown_pre_skips_in_zero_ms(self):
+        import coding_provider
+
+        coding_provider.clear_coding_provider_quota_block("gemini-preskip-test")
+        provider = SimpleNamespace(
+            id="gemini-preskip-test",
+            type="gemini",
+            model="gemini-3-flash-preview",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+            enabled=True,
+            priority=1,
+            configuration_error=None,
+            capabilities=None,
+        )
+        registry = SimpleNamespace(
+            active_provider_id="gemini-preskip-test",
+            fallback_enabled=True,
+            get_active_provider=lambda: provider,
+            get_provider=lambda pid: provider if pid == "gemini-preskip-test" else None,
+            get_all_providers=lambda: [provider],
+            get_providers=lambda: [provider],
+        )
+        # Seed active 429 cooldown on primary model before complete_coding_model is called.
+        bkey = coding_provider._quota_block_key("gemini-preskip-test", "gemini-3-flash-preview")
+        with coding_provider._provider_cooldowns_lock:
+            coding_provider._provider_cooldowns[bkey] = coding_provider.time.monotonic() + 45.0
+        attempted = []
+
+        def fake_request(cand, *_args, **_kwargs):
+            attempted.append(cand.model)
+            return {"role": "assistant", "content": "Healthy fallback direct hit"}
+
+        with (
+            patch.object(coding_provider, "_api_key", return_value="test-key"),
+            patch.object(coding_provider, "_request_provider_completion", side_effect=fake_request),
+            patch.object(coding_provider.time, "sleep") as mock_sleep,
+        ):
+            msg, used = coding_provider.complete_coding_model(
+                registry,
+                "",
+                [{"role": "user", "content": "hello"}],
+                None,
+                provider_id="gemini-preskip-test",
+                require_tool_call=False,
+            )
+        coding_provider.clear_coding_provider_quota_block("gemini-preskip-test")
+        self.assertEqual(msg.get("content"), "Healthy fallback direct hit")
+        self.assertEqual(len(attempted), 1)
+        self.assertNotEqual(attempted[0], "gemini-3-flash-preview")
+        self.assertEqual(mock_sleep.call_count, 0)
+
+
+class PromptCachingTelemetryTests(unittest.TestCase):
+    def test_static_system_prefix_byte_identical_and_dynamic_context_trailing(self):
+        import coding_websocket
+
+        static_sys = "Static coding system instructions v1"
+        static_ctx = "Workspace scope: app/"
+        turn1 = coding_websocket.build_cache_friendly_coding_conversation(
+            static_system=static_sys,
+            static_context=static_ctx,
+            history_messages=[{"role": "user", "content": "Inspect controller"}],
+            dynamic_context_parts=["[GIT WORKSPACE CONTEXT]\nM app.py", "[TERMINAL CONTEXT]\nline 1"],
+            task_state_message={"role": "user", "content": "Current bounded AgentTaskState:\n{\"turn\": 1}"},
+        )
+        turn2 = coding_websocket.build_cache_friendly_coding_conversation(
+            static_system=static_sys,
+            static_context=static_ctx,
+            history_messages=[
+                {"role": "user", "content": "Inspect controller"},
+                {"role": "assistant", "content": "Checked."},
+                {"role": "user", "content": "Now fix tests"},
+            ],
+            dynamic_context_parts=["[GIT WORKSPACE CONTEXT]\nM tests/test_app.py", "[TERMINAL CONTEXT]\nline 2"],
+            task_state_message={"role": "user", "content": "Current bounded AgentTaskState:\n{\"turn\": 2}"},
+        )
+        self.assertEqual(turn1[0]["role"], "system")
+        self.assertEqual(turn2[0]["role"], "system")
+        self.assertEqual(turn1[0]["content"], turn2[0]["content"])
+        self.assertEqual(turn1[-2]["role"], "user")
+        self.assertIn("[DYNAMIC TURN CONTEXT]", turn1[-2]["content"])
+        self.assertEqual(turn1[-1]["role"], "user")
+        self.assertTrue(turn1[-1]["content"].startswith("Current bounded AgentTaskState"))
+        self.assertNotIn("M app.py", turn1[0]["content"])
+        self.assertNotIn("M tests/test_app.py", turn2[0]["content"])
+
+    def test_extract_provider_cache_usage_for_gemini_anthropic_openai_and_snapshot(self):
+        import coding_provider
+
+        gem = coding_provider.extract_provider_cache_usage(
+            "gemini",
+            {"promptTokenCount": 4000, "cachedContentTokenCount": 3200, "candidatesTokenCount": 150},
+        )
+        self.assertEqual(gem["cached_tokens"], 3200)
+        self.assertEqual(gem["uncached_input_tokens"], 800)
+        self.assertEqual(gem["cache_hit_pct"], 80.0)
+
+        ant = coding_provider.extract_provider_cache_usage(
+            "anthropic",
+            {"input_tokens": 500, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 3400, "output_tokens": 200},
+        )
+        self.assertEqual(ant["cached_tokens"], 3400)
+        self.assertEqual(ant["uncached_input_tokens"], 600)
+        self.assertEqual(ant["cache_hit_pct"], 85.0)
+
+        oai = coding_provider.extract_provider_cache_usage(
+            "openai",
+            {"prompt_tokens": 2000, "completion_tokens": 100, "prompt_tokens_details": {"cached_tokens": 1500}},
+        )
+        self.assertEqual(oai["cached_tokens"], 1500)
+        self.assertEqual(oai["uncached_input_tokens"], 500)
+        self.assertEqual(oai["cache_hit_pct"], 75.0)
+
+        with coding_provider._provider_usage_lock:
+            saved_stats = dict(coding_provider._provider_usage_stats)
+            for k in coding_provider._provider_usage_stats:
+                coding_provider._provider_usage_stats[k] = 0.0 if isinstance(coding_provider._provider_usage_stats[k], float) else (None if k == "lastUpdatedAt" else 0)
+        try:
+            coding_provider._record_provider_usage(
+                input_tokens=gem["input_tokens"],
+                output_tokens=gem["output_tokens"],
+                cached_tokens=gem["cached_tokens"],
+                uncached_input_tokens=gem["uncached_input_tokens"],
+                cache_hit_pct=gem["cache_hit_pct"],
+            )
+            snap = coding_provider.get_coding_provider_health_snapshot()
+            self.assertEqual(snap["usage"]["cached_tokens"], 3200)
+            self.assertEqual(snap["usage"]["uncached_input_tokens"], 800)
+            self.assertEqual(snap["usage"]["cache_hit_pct"], 80.0)
+        finally:
+            with coding_provider._provider_usage_lock:
+                coding_provider._provider_usage_stats.clear()
+                coding_provider._provider_usage_stats.update(saved_stats)
+
+    def test_anthropic_payload_includes_ephemeral_cache_control(self):
+        import coding_provider
+
+        captured = {}
+
+        class _Resp:
+            status_code = 200
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input_tokens": 100, "cache_read_input_tokens": 900, "output_tokens": 20},
+                }
+
+        def fake_post(url, headers=None, json_body=None, timeout=None):
+            captured["body"] = json_body
+            return _Resp()
+
+        provider = SimpleNamespace(
+            id="ant-cache-test",
+            type="anthropic",
+            model="claude-sonnet-4-5",
+            base_url="https://api.anthropic.com/v1",
+        )
+        tools = [
+            {"type": "function", "function": {"name": "read_file", "description": "Read", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "find_files", "description": "Find", "parameters": {"type": "object", "properties": {}}}},
+        ]
+        metrics = {"contextBudgetTokens": 16000, "contextBudgetBytes": 64000, "effectiveInputBudget": 16000}
+        with patch.object(coding_provider, "_httpx_post_cancellable", side_effect=fake_post):
+            res = coding_provider._anthropic_request(
+                provider,
+                "sk-ant-test",
+                [{"role": "system", "content": "Static system block"}, {"role": "user", "content": "Hi"}],
+                tools,
+                context_metrics=metrics,
+            )
+        self.assertEqual(res.get("content"), "ok")
+        sys_blocks = captured["body"]["system"]
+        self.assertIsInstance(sys_blocks, list)
+        self.assertEqual(sys_blocks[0]["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(captured["body"]["tools"][-1]["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(metrics["usage"]["cached_tokens"], 900)
+        self.assertEqual(metrics["usage"]["cache_hit_pct"], 90.0)
+
+
+class ExternalReadonlyPathAclTests(unittest.TestCase):
+    def test_php_node_python_permission_denied_extracts_blocked_external_paths(self):
+        import os
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as ws_dir, tempfile.TemporaryDirectory() as ext_dir:
+            ext_php = os.path.join(ext_dir, "_name.php")
+            with open(ext_php, "w", encoding="utf-8") as fh:
+                fh.write("<?php // config\n")
+            raw_result = {
+                "ok": False,
+                "data": {
+                    "executed": True,
+                    "exitCode": 1,
+                    "stderr": (
+                        f"PHP Warning: require_once({ext_php}): Failed to open stream: Permission denied "
+                        f"in {os.path.join(ws_dir, 'config', '_name.php')} on line 2"
+                    ),
+                },
+            }
+            annotated = coding_websocket._attach_sandbox_external_path_diagnostic(raw_result, ws_dir)
+            data = annotated["data"]
+            self.assertEqual(data.get("code"), "SANDBOX_EXTERNAL_PATH_BLOCKED")
+            self.assertEqual(data.get("blockedExternalPaths"), [os.path.normpath(ext_php)])
+
+            # Also verify Node EACCES and Python PermissionError extraction
+            node_paths = coding_websocket.extract_blocked_external_paths(
+                f"Error: EACCES: permission denied, open '{ext_php}'",
+                ws_dir,
+                require_exists=True,
+            )
+            py_paths = coding_websocket.extract_blocked_external_paths(
+                f"PermissionError: [Errno 13] Permission denied: '{ext_php}'",
+                ws_dir,
+                require_exists=True,
+            )
+            self.assertEqual(node_paths, [os.path.normpath(ext_php)])
+            self.assertEqual(py_paths, [os.path.normpath(ext_php)])
+
+    def test_system_root_unc_and_traversal_paths_rejected(self):
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as ws_dir:
+            for bad in (
+                r"C:\Windows\System32\cmd.exe",
+                r"C:\\",
+                r"C:\Program Files",
+                r"C:\ProgramData\secret.json",
+                r"\\fileserver\share\config.php",
+                r"..\outside.php",
+            ):
+                self.assertIsNone(
+                    coding_websocket.is_safe_external_readonly_candidate(bad, ws_dir, require_exists=False),
+                    f"Expected rejection for {bad}",
+                )
+                res = coding_websocket.allow_external_readonly_path(ws_dir, bad)
+                self.assertFalse(res.get("ok"))
+
+    def test_allow_external_readonly_path_grants_only_rx_and_r(self):
+        import os
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as ws_dir, tempfile.TemporaryDirectory() as ext_dir:
+            ext_file = os.path.join(ext_dir, "_name.php")
+            with open(ext_file, "w", encoding="utf-8") as fh:
+                fh.write("<?php\n")
+            invoked_cmds = []
+
+            def fake_runner(cmd, **_kwargs):
+                invoked_cmds.append(list(cmd))
+                return SimpleNamespace(returncode=0, stdout="processed 1 files", stderr="")
+
+            res = coding_websocket.allow_external_readonly_path(
+                ws_dir,
+                ext_file,
+                retry_command="php yii migrate/status --interactive=0",
+                runner=fake_runner,
+            )
+            self.assertTrue(res.get("ok"))
+            self.assertEqual(res.get("mode"), "READ_ONLY")
+            self.assertTrue(res.get("canRetry"))
+            self.assertEqual(res.get("grantedPath"), os.path.normpath(ext_file))
+            self.assertEqual(len(invoked_cmds), 2)
+            self.assertEqual(invoked_cmds[0], ["icacls", os.path.normpath(ext_dir), "/grant", "*S-1-15-2-1:(RX)"])
+            self.assertEqual(invoked_cmds[1], ["icacls", os.path.normpath(ext_file), "/grant", "*S-1-15-2-1:(R)"])
+            for cmd in invoked_cmds:
+                joined = " ".join(cmd)
+                self.assertNotIn(":(F)", joined)
+                self.assertNotIn(":(M)", joined)
+                self.assertNotIn(":(W)", joined)
+
+    def test_ensure_workspace_ancestor_traverse_acl_non_inheriting_rx_only(self):
+        import coding_websocket
+
+        invoked = []
+
+        def fake_runner(cmd, **_kwargs):
+            invoked.append(list(cmd))
+            return SimpleNamespace(returncode=0, stdout="processed 1 files", stderr="")
+
+        res = coding_websocket.ensure_workspace_ancestor_traverse_acl(
+            r"C:\xampp\htdocs\samarth\uims_newtheme",
+            runner=fake_runner,
+        )
+        self.assertTrue(res.get("ok"))
+        self.assertEqual(
+            res.get("ancestors"),
+            [r"C:\xampp", r"C:\xampp\htdocs", r"C:\xampp\htdocs\samarth"],
+        )
+        self.assertEqual(len(invoked), 3)
+        for idx, anc in enumerate([r"C:\xampp", r"C:\xampp\htdocs", r"C:\xampp\htdocs\samarth"]):
+            self.assertEqual(invoked[idx], ["icacls", anc, "/grant", "*S-1-15-2-1:(RX)"])
+            joined = " ".join(invoked[idx])
+            self.assertNotIn("(OI)", joined)
+            self.assertNotIn("(CI)", joined)
+            self.assertNotIn(":(W)", joined)
+            self.assertNotIn(":(M)", joined)
+            self.assertNotIn(":(F)", joined)
+            self.assertNotEqual(invoked[idx][1].lower(), "c:\\")
+
+    def test_allow_external_readonly_path_delegates_to_supervisor_ipc_first(self):
+        import os
+        import sys
+        import index as server_index
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as ws_dir, tempfile.TemporaryDirectory() as ext_dir:
+            ext_file = os.path.join(ext_dir, "_name.php")
+            with open(ext_file, "w", encoding="utf-8") as fh:
+                fh.write("<?php\n")
+            seen_calls = []
+
+            def fake_sup_grant(ws_root, path_arg):
+                seen_calls.append((ws_root, path_arg))
+                return {
+                    "ok": True,
+                    "grantedPath": os.path.normpath(ext_file),
+                    "parentDir": os.path.normpath(ext_dir),
+                    "mode": "READ_ONLY",
+                }
+
+            with patch.object(sys, "platform", "win32"), patch.object(
+                server_index,
+                "grant_external_readonly_path_via_supervisor",
+                side_effect=fake_sup_grant,
+            ):
+                res = coding_websocket.allow_external_readonly_path(ws_dir, ext_file)
+            self.assertTrue(res.get("ok"))
+            self.assertEqual(res.get("mode"), "READ_ONLY")
+            self.assertEqual(res.get("via"), "supervisor")
+            self.assertEqual(len(seen_calls), 1)
+
+
+class CliMigrationToolScopingAndVendorFindTests(unittest.TestCase):
+    def test_cli_migration_prompt_excludes_preview_and_browser_tools(self):
+        import coding_websocket
+
+        prompt = (
+            "Check pending migrations for module admissionnov26 in this project "
+            "(read-only: locate the admissionnov26 migration path and run "
+            "php yii migrate/new --migrationPath=<path> --interactive=0)."
+        )
+        self.assertTrue(coding_websocket._should_exclude_preview_browser_tools(prompt, False))
+        _, inc_bv, _, is_btt = coding_websocket._classify_browser_turn(prompt)
+        self.assertFalse(inc_bv)
+        self.assertFalse(is_btt)
+        selected = coding_websocket._select_compact_toolset(
+            loop_mode="RUN_COMMAND",
+            raw_request=prompt,
+            semantic_task={"resolvedResources": ["CODE", "REPOSITORY"], "intent": {"primary": "RUN_COMMAND"}},
+            can_execute_commands=True,
+            include_browser_verifier=True,
+            is_browser_test_turn=False,
+        )
+        self.assertNotIn("start_local_preview_server", selected)
+        self.assertNotIn("browser_test_url", selected)
+        self.assertIn("execute_workspace_commands", selected)
+        self.assertIn("find_files", selected)
+
+    def test_find_files_targeted_vendor_subpath_finds_migrations_while_root_skips_vendor(self):
+        import os
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as ws_dir:
+            mig_dir = os.path.join(ws_dir, "vendor", "uims", "admissionnov26", "src", "modules", "admission", "migrations")
+            os.makedirs(mig_dir, exist_ok=True)
+            mig_file = os.path.join(mig_dir, "m261101_000001_init.php")
+            with open(mig_file, "w", encoding="utf-8") as fh:
+                fh.write("<?php\n")
+            app_file = os.path.join(ws_dir, "yii")
+            with open(app_file, "w", encoding="utf-8") as fh:
+                fh.write("#!/usr/bin/env php\n")
+
+            root_scan = coding_websocket._find_files_with_targeted_vendor(ws_dir, pattern="*", path_filter="")
+            self.assertTrue(root_scan.get("ok"))
+            self.assertIn("yii", root_scan.get("files", []))
+
+            vendor_scan = coding_websocket._find_files_with_targeted_vendor(
+                ws_dir,
+                pattern="*",
+                path_filter="vendor/uims/admissionnov26",
+            )
+            self.assertTrue(vendor_scan.get("ok"))
+            self.assertIn(
+                "vendor/uims/admissionnov26/src/modules/admission/migrations/m261101_000001_init.php",
+                vendor_scan.get("files", []),
+            )
+            self.assertNotIn("yii", vendor_scan.get("files", []))
+
+    def test_mysql_not_running_on_3306_diagnostic_when_port_closed(self):
+        import socket
+        import coding_websocket
+
+        raw_result = {
+            "ok": False,
+            "data": {
+                "executed": True,
+                "exitCode": 1,
+                "stderr": "Exception 'yii\\db\\Exception' with message 'SQLSTATE[HY000] [2002] A connection attempt failed'",
+            },
+        }
+        with patch.object(socket, "create_connection", side_effect=OSError("Connection refused")):
+            annotated = coding_websocket._attach_sandbox_external_path_diagnostic(raw_result, r"C:\xampp\htdocs\samarth\uims_newtheme")
+        data = annotated["data"]
+        self.assertEqual(data.get("code"), "MYSQL_NOT_RUNNING_ON_3306")
+        self.assertIn("Start MySQL in XAMPP", data.get("hint", ""))
+        fast_msg = coding_websocket._format_run_command_fast_reply(
+            "php yii migrate/new",
+            1,
+            data,
+        )
+        self.assertIn("MYSQL_NOT_RUNNING_ON_3306", fast_msg)
+        self.assertIn("Start MySQL in XAMPP", fast_msg)
+
+    def test_continuation_preserves_run_command_cli_cue(self):
+        import coding_websocket
+
+        prior_req = "Check pending migrations and run php yii migrate/new --migrationPath=@vendor/uims/admissionnov26/src/modules/admission/migrations --interactive=0"
+        self.assertTrue(coding_websocket._has_code_or_cli_action_cue(prior_req))
+        self.assertFalse(coding_websocket._has_code_or_cli_action_cue("continue"))
+
+    def test_yii2_migration_guidance_includes_module_db_flag(self):
+        import coding_websocket
+
+        guidance = coding_websocket._build_safe_migration_guidance({"framework": "Yii2"})
+        self.assertIn("config/db_<module>.php", guidance)
+        self.assertIn("--db=db_admissionnov26", guidance)
+
+    def test_format_run_command_fast_reply_preserves_all_ten_migrations(self):
+        import coding_websocket
+
+        stdout = (
+            "Yii Migration Tool (based on Yii v2.0.55)\n\n"
+            "Showing 10 out of 29 new migrations:\n"
+            + "\n".join(f"\tm26010{i}_00000{i}_test_migration_{i}" for i in range(10))
+        )
+        msg = coding_websocket._format_run_command_fast_reply("php yii migrate/new", 0, {"stdout": stdout})
+        self.assertIn("Showing 10 out of 29 new migrations:", msg)
+        for i in range(10):
+            self.assertIn(f"m26010{i}_00000{i}_test_migration_{i}", msg)
+
+    def test_preflight_discover_migration_context_finds_module_and_db_config(self):
+        import os
+        import tempfile
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "vendor", "uims", "admissionnov26", "src", "modules", "admission", "migrations"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "config"), exist_ok=True)
+            with open(os.path.join(tmp, "yii"), "w", encoding="utf-8") as f:
+                f.write("#!/usr/bin/env php\n")
+            with open(os.path.join(tmp, "config", "db_admissionnov26.php"), "w", encoding="utf-8") as f:
+                f.write("<?php return [];")
+            ctx = coding_websocket._preflight_discover_migration_context(
+                tmp,
+                "Check pending migrations for module admissionnov26 (read-only)",
+                {"framework": "Yii2"},
+            )
+            self.assertIsNotNone(ctx)
+            self.assertEqual(ctx.get("dbComponent"), "db_admissionnov26")
+            self.assertIn("@vendor/uims/admissionnov26/src/modules/admission/migrations", ctx.get("migrationPaths", []))
+            self.assertEqual(
+                ctx.get("suggestedCommand"),
+                "php yii migrate/new --migrationPath=@vendor/uims/admissionnov26/src/modules/admission/migrations --db=db_admissionnov26 --interactive=0",
+            )
 
 
 if __name__ == "__main__":

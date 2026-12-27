@@ -25,6 +25,19 @@ export async function listWorkspaceDirectory(
   signal?: AbortSignal,
 ): Promise<WorkspaceDirectoryEntry[]> {
   if (window.electronAPI?.listDeveloperDirectory) {
+    if (!projectRoot || !String(projectRoot).trim()) {
+      return [];
+    }
+    if (window.electronAPI.getDeveloperProjectState) {
+      try {
+        const state = await window.electronAPI.getDeveloperProjectState();
+        if (state?.status !== 'PROJECT_ATTACHED') {
+          return [];
+        }
+      } catch {
+        return [];
+      }
+    }
     return window.electronAPI.listDeveloperDirectory(path);
   }
   const rootQuery = projectRoot ? `&projectRoot=${encodeURIComponent(projectRoot)}` : '';
