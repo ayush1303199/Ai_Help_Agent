@@ -315,7 +315,7 @@ export function MeetingAssistantPage({
 
   return (
     <>
-      <section hidden={!active} className={`${active ? 'flex' : 'hidden'} m-auto w-full max-w-3xl flex-1 flex-col rounded-2xl border border-teal-500/20 bg-slate-900/80 p-5 shadow-xl sm:p-7`}>
+      <section hidden={!active} className={`${active ? 'flex' : 'hidden'} m-auto w-full max-w-3xl flex-1 flex-col`}>
         <MeetingAssistantWorkspace {...workspace} />
       </section>
       <MeetingOverlayBridge active={active} controller={controller} />

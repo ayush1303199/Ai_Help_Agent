@@ -3999,29 +3999,91 @@ def _dir_has_visible_children(dir_path: str) -> bool:
     return False
 
 
+def _is_protected_system_or_secret_path(target: Path) -> bool:
+    """Block sensitive OS hives, SSH/GPG keys, and browser credential stores even on external approval."""
+    norm = str(target).replace("\\", "/").lower()
+    protected_fragments = (
+        "/windows/system32/config",
+        "/windows/syswow64/config",
+        "/.ssh/",
+        "/.gnupg/",
+        "/google/chrome/user data/",
+        "/microsoft/edge/user data/",
+        "/mozilla/firefox/profiles/",
+    )
+    if any(frag in norm for frag in protected_fragments) or norm.endswith(("/.ssh", "/.gnupg")):
+        return True
+    name_low = target.name.lower()
+    if name_low in {"id_rsa", "id_ed25519", "id_ecdsa", "authorized_keys", "sam", "security", "system"}:
+        return True
+    return _is_coding_sensitive(str(target))
+
+
+def _resolve_external_path_if_approved(
+    raw_path: str,
+    root: Path,
+    external_path_approved: bool = False,
+) -> Optional[Path]:
+    """Resolve an absolute external path when approved, or raise SANDBOX_EXTERNAL_PATH_BLOCKED."""
+    raw = str(raw_path or "").strip()
+    if not raw:
+        return None
+    cand = Path(raw)
+    if not cand.is_absolute():
+        return None
+    resolved = cand.resolve()
+    if _is_inside_project_root(root, resolved) or _is_lexical_inside_project_root(root, resolved):
+        return None
+    if _is_protected_system_or_secret_path(resolved):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "PROTECTED_PATH_BLOCKED",
+                "message": f"Access denied: protected OS or credential path ({resolved}).",
+            },
+        )
+    if not external_path_approved:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "SANDBOX_EXTERNAL_PATH_BLOCKED",
+                "message": f"External path outside workspace requires explicit user approval: {resolved}",
+                "externalPath": str(resolved),
+            },
+        )
+    return resolved
+
+
 def _list_coding_directory(
     path: str = ".",
     scope: str = ".",
     project_root: Optional[str] = None,
     depth: int = 1,
+    external_path_approved: bool = False,
 ) -> List[Dict[str, Any]]:
     root = _resolve_coding_project_root(project_root).resolve()
-    clean = _normalize_relative_subpath(path)
-    lexical_target = Path(os.path.abspath(str(root / clean))) if clean else root
-    target = (root / clean).resolve() if clean else root
-    if (not _is_inside_project_root(root, target) or not target.is_dir()) and _is_lexical_inside_project_root(root, lexical_target) and lexical_target.is_dir():
-        target = lexical_target
-    if (not _is_inside_project_root(root, target) and not _is_lexical_inside_project_root(root, target)) or not target.is_dir():
-        if scope and scope != ".":
-            norm_scope = _normalize_relative_subpath(scope)
-            scope_lexical = Path(os.path.abspath(str(root / norm_scope / clean))) if clean else Path(os.path.abspath(str(root / norm_scope)))
-            scope_target = (root / norm_scope / clean).resolve() if clean else (root / norm_scope).resolve()
-            if _is_inside_project_root(root, scope_target) and scope_target.is_dir():
-                target = scope_target
-            elif _is_lexical_inside_project_root(root, scope_lexical) and scope_lexical.is_dir():
-                target = scope_lexical
-    if (not _is_inside_project_root(root, target) and not _is_lexical_inside_project_root(root, target)) or not target.is_dir():
-        raise HTTPException(status_code=400, detail="Invalid directory path.")
+    external_target = _resolve_external_path_if_approved(path, root, external_path_approved=external_path_approved)
+    if external_target is not None:
+        if not external_target.is_dir():
+            raise HTTPException(status_code=400, detail=f"Invalid external directory path: {external_target}")
+        target = external_target
+    else:
+        clean = _normalize_relative_subpath(path)
+        lexical_target = Path(os.path.abspath(str(root / clean))) if clean else root
+        target = (root / clean).resolve() if clean else root
+        if (not _is_inside_project_root(root, target) or not target.is_dir()) and _is_lexical_inside_project_root(root, lexical_target) and lexical_target.is_dir():
+            target = lexical_target
+        if (not _is_inside_project_root(root, target) and not _is_lexical_inside_project_root(root, target)) or not target.is_dir():
+            if scope and scope != ".":
+                norm_scope = _normalize_relative_subpath(scope)
+                scope_lexical = Path(os.path.abspath(str(root / norm_scope / clean))) if clean else Path(os.path.abspath(str(root / norm_scope)))
+                scope_target = (root / norm_scope / clean).resolve() if clean else (root / norm_scope).resolve()
+                if _is_inside_project_root(root, scope_target) and scope_target.is_dir():
+                    target = scope_target
+                elif _is_lexical_inside_project_root(root, scope_lexical) and scope_lexical.is_dir():
+                    target = scope_lexical
+        if (not _is_inside_project_root(root, target) and not _is_lexical_inside_project_root(root, target)) or not target.is_dir():
+            raise HTTPException(status_code=400, detail="Invalid directory path.")
 
     entries: List[Dict[str, Any]] = []
     with os.scandir(target) as it:
@@ -4233,54 +4295,62 @@ def _read_coding_file(
     project_root: Optional[str] = None,
     start_line: Optional[int] = None,
     end_line: Optional[int] = None,
+    external_path_approved: bool = False,
 ) -> Dict[str, Any]:
     root = _resolve_coding_project_root(project_root).resolve()
-    clean = _normalize_relative_subpath(path)
-    if not clean:
-        raise HTTPException(status_code=400, detail="Invalid file path.")
+    external_target = _resolve_external_path_if_approved(path, root, external_path_approved=external_path_approved)
+    if external_target is not None:
+        if not external_target.is_file():
+            raise HTTPException(status_code=400, detail=f"Invalid external file path: {external_target}")
+        target = external_target
+        clean = str(external_target)
+    else:
+        clean = _normalize_relative_subpath(path)
+        if not clean:
+            raise HTTPException(status_code=400, detail="Invalid file path.")
 
-    # 1. Direct path from root (allow in-repo Composer @dev symlinks/junctions lexically inside root)
-    lexical_target = Path(os.path.abspath(str(root / clean)))
-    target = (root / clean).resolve()
-    if (not _is_inside_project_root(root, target) or not target.is_file()) and _is_lexical_inside_project_root(root, lexical_target) and lexical_target.is_file():
-        target = lexical_target
+        # 1. Direct path from root (allow in-repo Composer @dev symlinks/junctions lexically inside root)
+        lexical_target = Path(os.path.abspath(str(root / clean)))
+        target = (root / clean).resolve()
+        if (not _is_inside_project_root(root, target) or not target.is_file()) and _is_lexical_inside_project_root(root, lexical_target) and lexical_target.is_file():
+            target = lexical_target
 
-    # 2. Path relative to scope
-    if not ((_is_inside_project_root(root, target) or _is_lexical_inside_project_root(root, target)) and target.is_file()):
-        norm_scope = _normalize_relative_subpath(scope)
-        if norm_scope and norm_scope != ".":
-            scope_lexical = Path(os.path.abspath(str(root / norm_scope / clean)))
-            scope_target = (root / norm_scope / clean).resolve()
-            if _is_inside_project_root(root, scope_target) and scope_target.is_file():
-                target = scope_target
-            elif _is_lexical_inside_project_root(root, scope_lexical) and scope_lexical.is_file():
-                target = scope_lexical
+        # 2. Path relative to scope
+        if not ((_is_inside_project_root(root, target) or _is_lexical_inside_project_root(root, target)) and target.is_file()):
+            norm_scope = _normalize_relative_subpath(scope)
+            if norm_scope and norm_scope != ".":
+                scope_lexical = Path(os.path.abspath(str(root / norm_scope / clean)))
+                scope_target = (root / norm_scope / clean).resolve()
+                if _is_inside_project_root(root, scope_target) and scope_target.is_file():
+                    target = scope_target
+                elif _is_lexical_inside_project_root(root, scope_lexical) and scope_lexical.is_file():
+                    target = scope_lexical
 
-    # 3. Attached sibling/additionalRoots fallback (read-only)
-    if not ((_is_inside_project_root(root, target) or _is_lexical_inside_project_root(root, target)) and target.is_file()):
-        extra_roots = payload_additional_roots if "payload_additional_roots" in locals() else None
-        extra_target = resolve_read_only_target_across_roots(clean, str(root), extra_roots)
-        if extra_target is not None and extra_target.is_file():
-            target = extra_target
+        # 3. Attached sibling/additionalRoots fallback (read-only)
+        if not ((_is_inside_project_root(root, target) or _is_lexical_inside_project_root(root, target)) and target.is_file()):
+            extra_roots = payload_additional_roots if "payload_additional_roots" in locals() else None
+            extra_target = resolve_read_only_target_across_roots(clean, str(root), extra_roots)
+            if extra_target is not None and extra_target.is_file():
+                target = extra_target
 
-    # 4. Fuzzy search for filename under scope or root
-    if not ((_is_inside_project_root(root, target) or _is_lexical_inside_project_root(root, target)) and target.is_file()):
-        fn_to_find = Path(clean).name.lower()
-        search_root = (root / scope).resolve() if scope and scope != "." and _is_inside_project_root(root, (root / scope).resolve()) else root
-        found_target = None
-        for dirpath, dirnames, filenames in os.walk(str(search_root)):
-            dirnames[:] = [d for d in dirnames if d.lower() not in CODING_IGNORED_NAMES and not _is_coding_sensitive(d)]
-            for fn in filenames:
-                if fn.lower() == fn_to_find and not _is_coding_sensitive(fn):
-                    found_target = Path(dirpath) / fn
+        # 4. Fuzzy search for filename under scope or root
+        if not ((_is_inside_project_root(root, target) or _is_lexical_inside_project_root(root, target)) and target.is_file()):
+            fn_to_find = Path(clean).name.lower()
+            search_root = (root / scope).resolve() if scope and scope != "." and _is_inside_project_root(root, (root / scope).resolve()) else root
+            found_target = None
+            for dirpath, dirnames, filenames in os.walk(str(search_root)):
+                dirnames[:] = [d for d in dirnames if d.lower() not in CODING_IGNORED_NAMES and not _is_coding_sensitive(d)]
+                for fn in filenames:
+                    if fn.lower() == fn_to_find and not _is_coding_sensitive(fn):
+                        found_target = Path(dirpath) / fn
+                        break
+                if found_target:
                     break
-            if found_target:
-                break
-        if found_target and _is_inside_project_root(root, found_target) and found_target.is_file():
-            target = found_target
+            if found_target and _is_inside_project_root(root, found_target) and found_target.is_file():
+                target = found_target
 
-    if not (_is_inside_project_root(root, target) or _is_lexical_inside_project_root(root, target)) or not target.is_file():
-        raise HTTPException(status_code=400, detail=f"Invalid file path: {path}")
+        if not (_is_inside_project_root(root, target) or _is_lexical_inside_project_root(root, target)) or not target.is_file():
+            raise HTTPException(status_code=400, detail=f"Invalid file path: {path}")
     if _is_coding_sensitive(str(target)):
         raise HTTPException(status_code=400, detail="Access denied: sensitive project file.")
     if target.stat().st_size > CODING_MAX_FILE_BYTES:
@@ -4890,24 +4960,53 @@ def _strip_powershell_clixml(text: Any) -> str:
     return cleaned.strip()
 
 
+def _unwrap_powershell_command_wrapper(command: str) -> str:
+    """Unwrap outer `powershell -NoProfile -Command "..."` so `-EncodedCommand` preserves `$_` and quotes."""
+    raw = str(command or "").strip()
+    m = re.match(
+        r"^(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\s+"
+        r"(?:-(?:NoLogo|NoProfile|NonInteractive|WindowStyle\s+\S+|ExecutionPolicy\s+\S+)\s+)*"
+        r"(?:-Command|-c)\s+([\s\S]+)$",
+        raw,
+        re.I,
+    )
+    if not m:
+        return raw
+    inner = m.group(1).strip()
+    if len(inner) >= 2 and inner[0] == '"' and inner[-1] == '"':
+        inner = inner[1:-1].replace('\\"', '"')
+    elif len(inner) >= 2 and inner[0] == "'" and inner[-1] == "'":
+        inner = inner[1:-1].replace("''", "'")
+    return inner.strip()
+
+
 def _build_encoded_powershell_command(
     command: str,
     *,
     working_dir: str = "",
     path_prefix: str = "",
     input_format_none: bool = True,
+    use_agyws_drive: bool = True,
 ) -> str:
     """Wrap a workspace command in UTF-16LE Base64 -EncodedCommand to prevent quote/ParserError issues."""
-    normalized_cmd = _normalize_powershell_51_chain(command)
+    normalized_cmd = _normalize_powershell_51_chain(_unwrap_powershell_command_wrapper(command))
     escaped_dir = str(working_dir or "").replace("'", "''")
-    cd_prefix = (
-        f"{path_prefix}"
-        f"[System.IO.Directory]::SetCurrentDirectory('{escaped_dir}'); "
-        f"New-PSDrive -Name AGYWS -PSProvider FileSystem -Root '{escaped_dir}' -ErrorAction SilentlyContinue | Out-Null; "
-        f"Set-Location AGYWS:\\; "
-        if escaped_dir
-        else path_prefix
-    )
+    if escaped_dir:
+        if use_agyws_drive:
+            cd_prefix = (
+                f"{path_prefix}"
+                f"[System.IO.Directory]::SetCurrentDirectory('{escaped_dir}'); "
+                f"New-PSDrive -Name AGYWS -PSProvider FileSystem -Root '{escaped_dir}' -ErrorAction SilentlyContinue | Out-Null; "
+                f"Set-Location AGYWS:\\; "
+            )
+        else:
+            cd_prefix = (
+                f"{path_prefix}"
+                f"[System.IO.Directory]::SetCurrentDirectory('{escaped_dir}'); "
+                f"Set-Location -LiteralPath '{escaped_dir}'; "
+            )
+    else:
+        cd_prefix = path_prefix
     input_fmt = "-InputFormat None " if input_format_none else ""
     ps_script = f"$ProgressPreference = 'SilentlyContinue'; $InformationPreference = 'SilentlyContinue'; {cd_prefix}{normalized_cmd}"
     ps_b64 = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
@@ -5661,7 +5760,7 @@ def execute_isolated_command_sync(payload: dict) -> dict:
                 command,
                 working_dir=effective_dir,
                 path_prefix=_tc_path_prefix_sync,
-                input_format_none=not (bool(payload.get("createStdinPipe")) or execution_kind == "PERSISTENT_SERVICE"),
+                input_format_none=not (bool(payload.get("createStdinPipe")) or bool(payload.get("usePty")) or execution_kind == "PERSISTENT_SERVICE"),
             )
 
         cmd_digest = hashlib.sha256(shell_cmd.encode("utf-8")).hexdigest()
@@ -5744,6 +5843,7 @@ def execute_isolated_command_sync(payload: dict) -> dict:
         })
 
         # 5. EXECUTE_APPROVED_OPERATION
+        use_pty = bool(payload.get("usePty"))
         exec_req = {
             "operation": "EXECUTE_APPROVED_OPERATION",
             "workerId": worker_id,
@@ -5755,10 +5855,14 @@ def execute_isolated_command_sync(payload: dict) -> dict:
             "executionKind": execution_kind,
             "timeoutMs": timeout_ms,
             "launchContainedProcess": True,
-            "createStdinPipe": bool(payload.get("createStdinPipe") or execution_kind == "PERSISTENT_SERVICE"),
+            "createStdinPipe": bool(payload.get("createStdinPipe") or use_pty or execution_kind == "PERSISTENT_SERVICE"),
+            "usePty": use_pty,
             "allowLoopbackDb": bool(payload.get("allowLoopbackDb")),
             "reuseSessionSandbox": bool(payload.get("reuseSessionSandbox")),
         }
+        if use_pty:
+            exec_req["cols"] = max(20, min(400, int(payload.get("cols") or 120)))
+            exec_req["rows"] = max(5, min(150, int(payload.get("rows") or 30)))
         if payload.get("toolchainPathDirs"):
             exec_req["toolchainPathDirs"] = list(payload.get("toolchainPathDirs"))
         if service_id:
@@ -5816,6 +5920,9 @@ def execute_isolated_command_sync(payload: dict) -> dict:
             "rawStdout": raw_out,
             "rawStderr": raw_err,
             "workerPid": exec_res.get("workerPid"),
+            "workerId": worker_id,
+            "sessionId": session_id,
+            "usePty": bool(exec_res.get("usePty", use_pty)),
             **({"supervisor": supervisor_meta} if supervisor_meta is not None else {}),
             "serviceStarted": is_persistent and cmd_ok,
             "stdinPipeCreated": bool(exec_res.get("stdinPipeCreated")),
@@ -8261,11 +8368,17 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                 project_root,
                 start_line=args.get("startLine"),
                 end_line=args.get("endLine"),
+                external_path_approved=bool(args.get("externalPathApproved") is True),
             )
             return {"ok": True, "data": SecretProtector.redact_data(data)}
         elif canonical == "list_directory":
             rel_path = str(args.get("relativePath") or args.get("path") or args.get("dir") or scope or ".").strip()
-            entries = _list_coding_directory(rel_path, scope, project_root)
+            entries = _list_coding_directory(
+                rel_path,
+                scope,
+                project_root,
+                external_path_approved=bool(args.get("externalPathApproved") is True),
+            )
             return {"ok": True, "data": SecretProtector.redact_data(entries)}
         elif canonical == "find_files":
             pattern = str(args.get("pattern") or args.get("query") or args.get("glob") or "*").strip()
@@ -8273,10 +8386,16 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
             raw_ext = args.get("extensions") if isinstance(args.get("extensions"), list) else None
             max_res = int(args.get("maxResults") or 200)
             extra_roots = args.get("additionalRoots") if isinstance(args.get("additionalRoots"), list) else None
+            root_for_find = _resolve_coding_project_root(project_root).resolve()
+            ext_find_root = _resolve_external_path_if_approved(
+                path_filter,
+                root_for_find,
+                external_path_approved=bool(args.get("externalPathApproved") is True),
+            )
             res = find_project_files(
-                str(_resolve_coding_project_root(project_root)),
+                str(ext_find_root) if ext_find_root is not None else str(root_for_find),
                 pattern=pattern,
-                path_filter=path_filter,
+                path_filter="" if ext_find_root is not None else path_filter,
                 extensions=[str(e) for e in raw_ext] if raw_ext else None,
                 max_results=max_res,
                 additional_roots=[str(r) for r in extra_roots] if extra_roots else None,
@@ -8407,13 +8526,22 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
         elif canonical in ("edit_file", "write_file"):
             rel_path = str(args.get("relativePath") or args.get("filePath") or args.get("path") or args.get("file") or "").strip()
             root = _resolve_coding_project_root(project_root).resolve()
-            clean = _normalize_relative_subpath(rel_path)
-            if not clean:
-                return {"ok": False, "error": "Invalid file path."}
-            target_path = (root / clean).resolve()
-            if not _is_inside_project_root(root, target_path) or _is_coding_sensitive(str(target_path)):
-                return {"ok": False, "error": "Access denied: path is outside the attached project root or sensitive."}
-            rel_norm = str(target_path.relative_to(root)).replace("\\", "/")
+            ext_write_target = _resolve_external_path_if_approved(
+                rel_path,
+                root,
+                external_path_approved=bool(args.get("externalPathApproved") is True),
+            )
+            if ext_write_target is not None:
+                target_path = ext_write_target
+                rel_norm = str(target_path)
+            else:
+                clean = _normalize_relative_subpath(rel_path)
+                if not clean:
+                    return {"ok": False, "error": "Invalid file path."}
+                target_path = (root / clean).resolve()
+                if not _is_inside_project_root(root, target_path) or _is_coding_sensitive(str(target_path)):
+                    return {"ok": False, "error": "Access denied: path is outside the attached project root or sensitive."}
+                rel_norm = str(target_path.relative_to(root)).replace("\\", "/")
             old_content = target_path.read_text(encoding="utf-8", errors="replace") if target_path.is_file() else ""
             if canonical == "write_file":
                 new_content = str(args.get("content") if args.get("content") is not None else args.get("replacement") or "")
@@ -8706,8 +8834,31 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                             "message": f"Destructive command blocked by safety policy: {_cmd}",
                         },
                     }
-            root_str = str(_resolve_coding_project_root(project_root))
-            if sys.platform != "win32":
+            bypass_sandbox = bool(args.get("bypassSandbox") is True or payload.get("bypassSandbox") is True)
+            host_execution_approved = bool(args.get("hostExecutionApproved") is True)
+            if bypass_sandbox and not host_execution_approved:
+                return {
+                    "ok": False,
+                    "data": {
+                        "executed": False,
+                        "status": "APPROVAL_REQUIRED",
+                        "processIsolationGate": "BLOCKED",
+                        "hostFallback": "ZERO",
+                        "reason": "Host execution (bypassSandbox) requires explicit per-action user approval.",
+                    },
+                    "error": {
+                        "code": "HOST_EXECUTION_APPROVAL_REQUIRED",
+                        "message": "Host execution (bypassSandbox) requires explicit per-action user approval.",
+                    },
+                }
+            if bypass_sandbox and host_execution_approved:
+                try:
+                    root_str = str(_resolve_coding_project_root(project_root))
+                except HTTPException:
+                    root_str = str(Path.home().resolve())
+            else:
+                root_str = str(_resolve_coding_project_root(project_root))
+            if sys.platform != "win32" and not (bypass_sandbox and host_execution_approved):
                 return {
                     "ok": False,
                     "data": {
@@ -8762,7 +8913,43 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                             effective_dir = str(candidate_dir.resolve())
                     except Exception:
                         pass
-                if not is_server and not is_synthetic_test and bool(args.get("warmShell") or payload.get("warmShell")):
+                if bypass_sandbox and host_execution_approved:
+                    ps_script_cmd = _build_encoded_powershell_command(
+                        cmd,
+                        working_dir=effective_dir,
+                        path_prefix=_tc_path_prefix,
+                        input_format_none=True,
+                        use_agyws_drive=False,
+                    )
+                    try:
+                        host_proc = subprocess.run(
+                            ps_script_cmd,
+                            cwd=effective_dir,
+                            capture_output=True,
+                            text=True,
+                            timeout=120,
+                            shell=False,
+                        )
+                        res = {
+                            "ok": host_proc.returncode == 0,
+                            "exitCode": host_proc.returncode,
+                            "actualExitCode": host_proc.returncode,
+                            "stdout": host_proc.stdout or "",
+                            "stderr": host_proc.stderr or "",
+                            "workerPid": None,
+                            "processIsolationGate": "HOST_OPT_IN",
+                            "hostFallback": "EXPLICIT_USER_APPROVED",
+                        }
+                    except subprocess.TimeoutExpired:
+                        res = {
+                            "ok": False,
+                            "exitCode": -1,
+                            "stdout": "",
+                            "stderr": "Host command timed out after 120s.",
+                            "processIsolationGate": "HOST_OPT_IN",
+                            "hostFallback": "EXPLICIT_USER_APPROVED",
+                        }
+                elif not is_server and not is_synthetic_test and bool(args.get("warmShell") or payload.get("warmShell")):
                     res = execute_warm_shell_command(
                         workspace_root=root_str,
                         command=cmd,
@@ -8840,10 +9027,11 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                         res_stdout = f"{res_stdout}\n{endpoint_info}".strip() if res_stdout else endpoint_info
 
                 worker_id = res.get("workerId") or (res.get("isolationEvidence") or {}).get("workerId")
+                cmd_isolation = "HOST_OPT_IN" if (bypass_sandbox and host_execution_approved) else "APPCONTAINER_JOB_CONTAINED"
                 executed_results.append({
                     "command": cmd,
                     "cwd": effective_dir,
-                    "isolation": "APPCONTAINER_JOB_CONTAINED",
+                    "isolation": cmd_isolation,
                     "ok": res.get("ok"),
                     "exitCode": res.get("exitCode"),
                     "stdout": res_stdout,
@@ -8857,6 +9045,7 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
             last_result = executed_results[-1] if executed_results else {}
             raw_stdout = "\n".join(r.get("stdout", "") for r in executed_results if r.get("stdout"))
             raw_stderr = "\n".join(r.get("stderr", "") for r in executed_results if r.get("stderr"))
+            is_host_opt_in = bool(bypass_sandbox and host_execution_approved)
             return {
                 "ok": all_ok,
                 "tool": "execute_workspace_commands",
@@ -8877,11 +9066,11 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                     "serviceStarted": any(bool(r.get("pid")) for r in executed_results),
                     "commands": commands_list,
                     "cwd": root_str,
-                    "isolation": "APPCONTAINER_JOB_CONTAINED",
+                    "isolation": "HOST_OPT_IN" if is_host_opt_in else "APPCONTAINER_JOB_CONTAINED",
                     "results": executed_results,
-                    "isolated": True,
-                    "processIsolationGate": "ALLOWED",
-                    "hostFallback": "ZERO",
+                    "isolated": not is_host_opt_in,
+                    "processIsolationGate": "HOST_OPT_IN" if is_host_opt_in else "ALLOWED",
+                    "hostFallback": "EXPLICIT_USER_APPROVED" if is_host_opt_in else "ZERO",
                 },
             }
         elif canonical == "run_verification":

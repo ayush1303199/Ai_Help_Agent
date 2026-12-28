@@ -801,6 +801,10 @@ CODING_TOOLS = [
                         "type": "string",
                         "description": "Reason for executing these commands (e.g. 'Install missing project dependencies and start project server').",
                     },
+                    "bypassSandbox": {
+                        "type": "boolean",
+                        "description": "Set true ONLY when host-level OS/hardware telemetry, external path access, or network access outside AppContainer is genuinely required. Requires explicit per-action user approval.",
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -2230,6 +2234,74 @@ def _is_capability_question(request: str) -> bool:
     ))
 
 
+def _is_meta_change_or_capability_question(request: str) -> bool:
+    """Detect interrogative capability or self-edit/git-status questions without a concrete edit target."""
+    raw = str(request or "").strip()
+    if not raw:
+        return False
+    if _is_capability_question(raw):
+        return True
+    has_meta_subject = bool(re.search(
+        r"^(?:does|do|did|have|has|are|can|could|will|would|what\s+files|which\s+files|kya)\s+"
+        r"(?:you|your|the\s+(?:code|agent|ai)|any\s+files|files)\b"
+        r"|\b(?:did\s+you|does\s+you|do\s+you|have\s+you|can\s+you|are\s+you\s+able\s+to)\b",
+        raw,
+        re.I,
+    ))
+    has_change_verb = bool(re.search(
+        r"\b(?:chang(?:e|ed|es|ing)|edit(?:ed|ing|s)?|modif(?:y|ied|ies|ying)|"
+        r"updat(?:e|ed|ing)|touch(?:ed)?|alter(?:ed)?)\b",
+        raw,
+        re.I,
+    ))
+    has_concrete_edit_target = bool(re.search(
+        r"\b[A-Za-z0-9_.-]+\.(?:php|ts|tsx|js|jsx|py|java|go|rb|cs|rs|json|ya?ml|html|css|sql)\b|"
+        r"\b(?:fix\s+(?:this|the|a)?\s*bug|implement|refactor|proposal|diff|patch)\b",
+        raw,
+        re.I,
+    ))
+    return has_meta_subject and has_change_verb and not has_concrete_edit_target
+
+
+def _build_verified_workspace_change_context(
+    project_root: Optional[str],
+    applied_file_changes: Optional[List[Any]] = None,
+) -> Optional[str]:
+    """Build a read-only git status + session edit summary for meta change/capability questions."""
+    if not project_root or not os.path.isdir(project_root):
+        return None
+    import subprocess
+    git_lines: List[str] = []
+    git_note = ""
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--short"],
+            cwd=project_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode == 0:
+            git_lines = [line.rstrip() for line in (proc.stdout or "").splitlines() if line.strip()][:25]
+            git_note = "clean (0 uncommitted changes)" if not git_lines else "\n".join(git_lines)
+        else:
+            git_note = "unavailable (not a git repository or git error)"
+    except Exception:
+        git_note = "unavailable"
+    applied = [str(item) for item in (applied_file_changes or []) if str(item).strip()][:20]
+    lines = [
+        "[VERIFIED WORKSPACE CHANGE STATE]",
+        f"Attached workspace: {project_root}",
+        f"Session applied edits: {', '.join(applied) if applied else 'none in this session'}",
+        f"git status --short:\n{git_note}",
+        "Answer the user's question directly and honestly using this verified state, and note that code edits are always approval-gated (`1–4` / Review) before writing to disk.",
+    ]
+    return "\n".join(lines)
+
+
 def _registered_mutation_capability(connection_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
     if not _coding_connection_has_mutation_capability(connection_id):
         return None
@@ -2423,7 +2495,7 @@ def _requires_proposal_for_conversation(messages: List[Dict[str, Any]]) -> bool:
     if not user_requests:
         return False
     latest_request = user_requests[-1]
-    if _is_capability_question(latest_request):
+    if _is_meta_change_or_capability_question(latest_request):
         return False
     if EXPLANATION_FOLLOW_UP_PATTERN.search(latest_request):
         return False
@@ -2789,6 +2861,64 @@ def _is_readonly_system_info_query(raw_request: str) -> bool:
     ))
 
 
+def _is_pc_maintenance_action_query(raw_request: str) -> bool:
+    """Return True when the prompt asks for a general OS/PC/system action rather than repo code editing."""
+    req = str(raw_request or "").strip()
+    if not req:
+        return False
+    if re.search(
+        r"\b(?:repo|repository|codebase|source|function|class|component|module|migration|sql|database|git|branch|commit|test|tests|unit\s+test|lint|typecheck|build)\b",
+        req,
+        re.I,
+    ):
+        return False
+    has_action = bool(re.search(
+        r"\b(?:clean|cleanup|empty|clear|flush|free|restart|reset|check|status|enable|disable|kill|stop|start|prune|remove|delete|saaf|hatao|khali)\b",
+        req,
+        re.I,
+    ))
+    has_os_target = bool(re.search(
+        r"\b(?:pc|computer|laptop|windows|os|system|disk|drive|storage|cache|temp|tmp|service|driver|audio|mic|microphone|port|process|network|wifi|dns|recycle|bin|bean)\b",
+        req,
+        re.I,
+    ))
+    return has_action and has_os_target
+
+
+def _should_require_host_bypass_for_commands(raw_request: str, commands: List[str]) -> bool:
+    """Return True when a command targets host OS/hardware/user-profile telemetry outside AppContainer."""
+    if _is_readonly_system_info_query(raw_request) or _is_pc_maintenance_action_query(raw_request):
+        return True
+    joined = "\n".join(str(c or "") for c in (commands or []))
+    return bool(re.search(
+        r"\b(?:Win32_LogicalDisk|Get-CimInstance|Get-WmiObject|Clear-RecycleBin|Get-PnpDevice|pnputil|Restart-Service|Get-Service|Get-Volume|Get-Disk|Get-Partition)\b"
+        r"|C:\\Users\\|\$env:(?:USERPROFILE|LOCALAPPDATA|APPDATA)",
+        joined,
+        re.I,
+    ))
+
+
+def _requires_post_command_analysis(raw_request: str) -> bool:
+    """Return True when the user asked for categorization, cleanup advice, or breakdown after running a command."""
+    req = str(raw_request or "").strip()
+    if not req:
+        return False
+    return bool(re.search(
+        r"\b(?:kya\s+hata|kiya\s+hata|kya\s+hta|kiya\s+hta|kya\s+delete|kiya\s+delete|"
+        r"safe\s+to\s+delete|recommend|suggest|breakdown|kaun\s+(?:kaun\s+)?kitna|koi\s+issue\s+na\s+ho|"
+        r"analyze|analyse|summarize)\b",
+        req,
+        re.I,
+    ))
+
+
+def _select_slim_run_command_tools(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep only the core command/file tools to stay well under tight provider TPM limits."""
+    allowed = {"execute_workspace_commands", "read_file", "list_directory"}
+    slim = [t for t in tools if (t.get("function") or {}).get("name") in allowed]
+    return slim or tools
+
+
 def _classify_coding_loop_mode(
     raw_request: str,
     selected_intent: str,
@@ -2826,7 +2956,7 @@ def _classify_coding_loop_mode(
         req,
         re.I,
     ))
-    if _is_readonly_system_info_query(req) and not explicit_no_command and not explicit_edit and not proposal_required:
+    if (_is_readonly_system_info_query(req) or _is_pc_maintenance_action_query(req)) and not explicit_no_command and not proposal_required:
         return "RUN_COMMAND"
     if explicit_read_only and not explicit_run and not explicit_edit and not proposal_required:
         return "READ_ONLY"
@@ -8586,6 +8716,19 @@ def _serialize_coding_tool_result(result: Any, terms: Optional[Set[str]] = None)
         if best is not None:
             return best
 
+    if isinstance(data, dict):
+        compact_data = dict(data)
+        for drop_key in ("formattedStdout", "formattedStderr", "rawStdout", "rawStderr", "results"):
+            compact_data.pop(drop_key, None)
+        for text_key, cap in (("stdout", 2500), ("stderr", 1500), ("content", 2500), ("message", 1000)):
+            if isinstance(compact_data.get(text_key), str) and len(compact_data[text_key]) > cap:
+                compact_data[text_key] = compact_data[text_key][:cap] + "\n... (truncated)"
+        compact_res = dict(safe_result)
+        compact_res["data"] = compact_data
+        compact_json = json.dumps(compact_res, ensure_ascii=False, default=str)
+        if len(compact_json) <= MAX_CODING_TOOL_RESULT_CHARS:
+            return compact_json
+
     return json.dumps({
         "ok": False,
         "error": f"Tool result exceeded the {MAX_CODING_TOOL_RESULT_CHARS}-character evidence limit.",
@@ -9246,7 +9389,7 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
             raw_cmd = arguments.get("command") or arguments.get("script") or ""
             raw_cmds = [str(raw_cmd)] if str(raw_cmd).strip() else []
         normalized_args["commands"] = [
-            str(c).strip()[:CODING_MAX_PATH_CHARS]
+            str(c).strip()[:4000]
             for c in raw_cmds
             if str(c).strip()
         ]
@@ -9262,6 +9405,9 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
                 )
         normalized_args["rationale"] = str(arguments.get("rationale") or arguments.get("reason") or "").strip()[:CODING_MAX_PATH_CHARS]
         normalized_args["reason"] = normalized_args["rationale"]
+        normalized_args["bypassSandbox"] = bool(arguments.get("bypassSandbox"))
+        normalized_args.pop("hostExecutionApproved", None)
+        normalized_args.pop("externalPathApproved", None)
     elif canonical_name == "command_status":
         normalized_args["sessionId"] = str(arguments.get("sessionId") or arguments.get("commandId") or "").strip()[:120]
         tail = arguments.get("tailLines", 100)
@@ -10289,11 +10435,29 @@ def _should_force_browser_correction(
 
 def _build_run_command_guidance(raw_request: str = "") -> str:
     """Smart multi-stack entrypoint discovery and command-execution guidance for RUN_COMMAND."""
+    if _is_readonly_system_info_query(raw_request) and _requires_post_command_analysis(raw_request):
+        return (
+            "Run-command mode (PC telemetry & analysis): do NOT create permanent files in the repo. "
+            "If you need a multi-line Python or PowerShell script, write it to a temporary file in `$env:TEMP` "
+            "(e.g. `$p = Join-Path $env:TEMP ('agy_' + [guid]::NewGuid().ToString('N') + '.py')`), run it, and delete it in `finally { Remove-Item $p -Force -ErrorAction SilentlyContinue }` "
+            "in ONE `execute_workspace_commands` call with `bypassSandbox: true`. "
+            "STRICT GROUNDING RULE: NEVER invent illustrative/example tables or placeholder numbers (e.g. 'example output' or '120.45 GB'). "
+            "Quote the EXACT measured numbers, filenames, and paths verbatim from tool `stdout`, and NEVER print raw `(Evidence ev-...)` UUIDs."
+        )
     if _is_readonly_system_info_query(raw_request):
         return (
-            "Run-command mode (read-only system telemetry): for PC/disk/storage/RAM/CPU/OS checks, "
-            "immediately call `execute_workspace_commands` directly (e.g., `Get-PSDrive -PSProvider FileSystem` on Windows) "
-            "without scanning workspace entrypoints or replying with manual copy-paste instructions."
+            "Run-command mode (read-only system telemetry): for PC/disk/storage/RAM/CPU/OS checks on Windows, "
+            "prefer `Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID, VolumeName, @{N='Free(GB)';E={[math]::Round($_.FreeSpace/1GB,2)}}, @{N='Total(GB)';E={[math]::Round($_.Size/1GB,2)}} | Format-Table -AutoSize` "
+            "with `bypassSandbox: true` in `execute_workspace_commands` (instead of `Get-PSDrive`, which returns `0 0 0` inside AppContainer). "
+            "NEVER invent example numbers or print raw `(Evidence ev-...)` UUIDs; quote exact `stdout` verbatim. "
+            "Do NOT reply with manual copy-paste instructions."
+        )
+    if _is_pc_maintenance_action_query(raw_request):
+        return (
+            "Run-command mode (PC/OS action): do NOT search or explore the code repository first. "
+            "Directly call `execute_workspace_commands` on Step 1 with the exact PowerShell/CLI command "
+            "(set `bypassSandbox: true` when host-level OS, shell, service, driver, or storage access outside AppContainer is needed). "
+            "NEVER invent example numbers or print raw `(Evidence ev-...)` UUIDs. Do NOT reply with manual copy-paste instructions."
         )
     return (
         "Run-command mode: inspect root files via `list_directory` first (do NOT blindly assume `package.json`). "
@@ -16007,6 +16171,8 @@ async def _dispatch_coding_tool(
         tool_payload["action"] = "WORKSPACE_COMMAND_EXECUTION_REQUEST"
         tool_payload["commands"] = arguments.get("commands", [])
         tool_payload["rationale"] = arguments.get("rationale") or arguments.get("reason") or ""
+        if arguments.get("bypassSandbox"):
+            tool_payload["bypassSandbox"] = True
     await _send(send_json, tool_payload)
 
 
@@ -16977,17 +17143,22 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         })
         return
 
+    pc_no_workspace_mode = False
     if not project_root:
-        await _send(send_json, {
-            "type": "error",
-            "requestId": request_id,
-            "code": "PROJECT_CONTEXT_UNAVAILABLE",
-            "classification": "PROJECT_CONTEXT_UNAVAILABLE",
-            "message": "Unable to access the active project repository.",
-        })
-        return
+        if payload.get("pcMode") is True or _is_readonly_system_info_query(raw_request):
+            project_root = str(Path.home().resolve())
+            pc_no_workspace_mode = True
+        else:
+            await _send(send_json, {
+                "type": "error",
+                "requestId": request_id,
+                "code": "PROJECT_CONTEXT_UNAVAILABLE",
+                "classification": "PROJECT_CONTEXT_UNAVAILABLE",
+                "message": "Unable to access the active project repository.",
+            })
+            return
     project_root = str(Path(project_root).resolve())
-    is_project_attached = bool(project_root)
+    is_project_attached = not pc_no_workspace_mode
     try:
         context_identity = await asyncio.to_thread(
             register_coding_request_context,
@@ -17858,6 +18029,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             proposal_required = False
             proposal_goal = None
         intent_info["proposal_required"] = proposal_required
+    if _is_meta_change_or_capability_question(request):
+        if selected_intent == "SOURCE_CHANGE":
+            selected_intent = "CODE_QUESTION"
+        proposal_required = False
+        proposal_goal = None
+        intent_info["proposal_required"] = False
+        intent_info["intent"] = TaskIntent.QUESTION
     if selected_semantics:
         if selected_semantics.get("goal"):
             request_understanding["goal"] = selected_semantics["goal"]
@@ -20429,6 +20607,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                     "role": "system",
                                     "content": _pf_search,
                                 })
+                if _is_meta_change_or_capability_question(raw_request or ""):
+                    _ws_change_ctx = _build_verified_workspace_change_context(project_root, applied_file_changes)
+                    if _ws_change_ctx:
+                        conversation.append({
+                            "role": "system",
+                            "content": _ws_change_ctx,
+                        })
             if round_number == 0 and (
                 "DATABASE" in (semantic_task.get("resolvedResources") or [])
                 or re.search(r"\b(migrat\w*|seeder|seed)\b", raw_request or "", re.I)
@@ -20714,11 +20899,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     )
                     if exec_tool_def:
                         inspection_tools.append(exec_tool_def)
-                if should_force_workspace_commands:
-                    forced_tools = [
-                        t for t in CODING_TOOLS
-                        if (t.get("function") or {}).get("name") in ("execute_workspace_commands", "read_file", "list_directory", "find_files")
-                    ]
+                if should_force_workspace_commands or loop_mode == "RUN_COMMAND":
+                    forced_tools = _select_slim_run_command_tools(CODING_TOOLS)
                     if forced_tools:
                         inspection_tools = forced_tools
             if should_force_browser_test:
@@ -20977,10 +21159,11 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             "ACTION_REPLANNED",
                         )
                     else:
-                        active_tools = [
-                            t for t in CODING_TOOLS
-                            if (t.get("function") or {}).get("name") in ("execute_workspace_commands", "read_file", "list_directory")
-                        ] if (should_force_workspace_commands and can_execute_commands) else inspection_tools
+                        active_tools = (
+                            _select_slim_run_command_tools(CODING_TOOLS)
+                            if (can_execute_commands and (should_force_workspace_commands or loop_mode == "RUN_COMMAND"))
+                            else inspection_tools
+                        )
                         message, selected_provider, round_streamed_live = await _complete_coding_model_streaming(
                             send_json,
                             registry,
@@ -20993,10 +21176,11 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             session_id,
                         )
             else:
-                active_tools = [
-                    t for t in CODING_TOOLS
-                    if (t.get("function") or {}).get("name") in ("execute_workspace_commands", "read_file", "list_directory")
-                ] if (should_force_workspace_commands and can_execute_commands) else inspection_tools
+                active_tools = (
+                    _select_slim_run_command_tools(CODING_TOOLS)
+                    if (can_execute_commands and (should_force_workspace_commands or loop_mode == "RUN_COMMAND"))
+                    else inspection_tools
+                )
                 _mc_t0 = time.monotonic()
                 _mc_outcome = "ok"
                 round_conv = _compact_coding_conversation(conversation)
@@ -23444,6 +23628,15 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             else:
                                 if name == "execute_workspace_commands" and project_root:
                                     await asyncio.to_thread(ensure_workspace_ancestor_traverse_acl, project_root)
+                                if (
+                                    name == "execute_workspace_commands"
+                                    and not arguments.get("bypassSandbox")
+                                    and _should_require_host_bypass_for_commands(
+                                        raw_request or "",
+                                        list(arguments.get("commands") or []),
+                                    )
+                                ):
+                                    arguments = {**arguments, "bypassSandbox": True}
                                 await _dispatch_coding_tool(
                                     send_json,
                                     action,
@@ -24194,6 +24387,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         and has_execution_result
                         and loop_mode == "RUN_COMMAND"
                         and not is_browser_test_turn
+                        and exit_code_val == 0
+                        and not _requires_post_command_analysis(raw_request or "")
                     ):
                         _fast_reply = _format_run_command_fast_reply(v_cmd, exit_code_val, v_data)
                         _llm_ms = int(stage_timings.get("llmWaitMs", 0))
@@ -24450,6 +24645,22 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     "name": name,
                     "content": serialized,
                 })
+                if (
+                    name == "execute_workspace_commands"
+                    and isinstance(result, dict)
+                    and result.get("ok") is True
+                    and _requires_post_command_analysis(raw_request or "")
+                ):
+                    _raw_out = str(((result.get("data") or {}).get("stdout") if isinstance(result.get("data"), dict) else "") or "").strip()
+                    if _raw_out:
+                        conversation.append({
+                            "role": "system",
+                            "content": (
+                                "Quote the exact measured numbers, filenames, and folder sizes verbatim from the `execute_workspace_commands` stdout below. "
+                                "NEVER invent illustrative/example tables or placeholder numbers, and NEVER print raw `(Evidence ev-...)` IDs.\n"
+                                f"Observed stdout (up to 4000 chars):\n{_raw_out[:4000]}"
+                            ),
+                        })
                 if _should_activate_deferred_database(semantic_task):
                     db_config, db_caps = await _activate_deferred_database_resource(
                         send_json,

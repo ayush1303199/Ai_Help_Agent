@@ -1493,6 +1493,7 @@ function renderTextWithFileRefs(
 function renderInlineMarkdown(text: string, onOpenFileAtLine?: (filePath: string, line?: number) => void, depth = 0): React.ReactNode {
   const normalized = text
     .replace(/\s*【ev-[^】\n]+】/g, '')
+    .replace(/\s*\((?:Evidence\s+)?ev-[^)\n]+\)/gi, '')
     .replace(/\\([`*_#|>])/g, '$1');
   const parts = normalized.split(/(\[[^\]]+\]\(https?:\/\/[^)\s]+\)|\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g);
 
@@ -3892,16 +3893,30 @@ export function CodingAgentWorkspace({
           <p className="font-semibold text-amber-200">
             Allow {pendingPermissionPrompt.commandPrefix ? `${pendingPermissionPrompt.commandPrefix} command` : 'command execution'}?
           </p>
-          <span className="rounded border border-emerald-500/40 bg-emerald-950/60 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+          <span
+            className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+              pendingPermissionPrompt.sandboxMode === 'HOST_OPT_IN'
+                ? 'border-rose-500/50 bg-rose-950/60 text-rose-200'
+                : pendingPermissionPrompt.sandboxMode === 'EXTERNAL_PATH_ACCESS'
+                  ? 'border-amber-500/50 bg-amber-950/60 text-amber-200'
+                  : 'border-emerald-500/40 bg-emerald-950/60 text-emerald-300'
+            }`}
+          >
             {pendingPermissionPrompt.sandboxMode || 'APPCONTAINER_JOB_CONTAINED'}
           </span>
         </div>
         <p className="mt-1.5 rounded border border-slate-800 bg-slate-950/90 px-2.5 py-1.5 font-mono text-[11px] text-slate-100 break-all">
-          <span className="mr-1.5 text-slate-500">..\{extractProjectName(projectRoot || '') || 'workspace'} $</span>
+          <span className="mr-1.5 text-slate-500">
+            ..\{pendingPermissionPrompt.sandboxMode === 'HOST_OPT_IN' ? 'host' : (extractProjectName(projectRoot || '') || 'pc')} $
+          </span>
           <span className="text-amber-200">{pendingPermissionPrompt.command}</span>
         </p>
         <p className="mt-1 text-[10px] text-slate-400">
-          Approval required · Sandbox isolated (hostFallback: ZERO)
+          {pendingPermissionPrompt.sandboxMode === 'HOST_OPT_IN'
+            ? 'Host Execution Approval Required · Runs directly on host outside AppContainer (explicit user approval)'
+            : pendingPermissionPrompt.sandboxMode === 'EXTERNAL_PATH_ACCESS'
+              ? 'External Path Access · Outside attached workspace (explicit user approval)'
+              : 'Approval required · Sandbox isolated (hostFallback: ZERO)'}
         </p>
         <div className="mt-2 space-y-1">
           {options.map((opt, idx) => {
@@ -5543,6 +5558,15 @@ export function CodingAgentWorkspace({
               </div>
             )}
           </div>
+          {!projectRoot && (
+            <span
+              data-testid="pc-no-workspace-badge"
+              title="No workspace attached — running in approval-gated PC mode (%USERPROFILE%)"
+              className="rounded-[var(--radius-sm)] border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-200"
+            >
+              PC Mode
+            </span>
+          )}
           {!projectRoot && canSelectProject && (
             <button
               type="button"

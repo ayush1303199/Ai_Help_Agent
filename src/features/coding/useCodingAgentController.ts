@@ -2815,7 +2815,7 @@ export function useCodingAgentController({
         onWorkspaceCommandExecution: async (
           commands: string[],
           rationale?: string,
-          execOptions?: { preApproved?: boolean },
+          execOptions?: { preApproved?: boolean; bypassSandbox?: boolean; hostExecutionApproved?: boolean },
         ) => {
           const latestSettings = readCodingExecutionSettings();
           const effective = resolveEffectiveSandboxSettings(latestSettings, currentProjectRoot);
@@ -2845,14 +2845,18 @@ export function useCodingAgentController({
               },
             };
           }
-          if (!execOptions?.preApproved && preEval.decision === 'ASK') {
+          const isBypassSandbox = Boolean(execOptions?.bypassSandbox);
+          let hostExecutionApproved = Boolean(execOptions?.hostExecutionApproved);
+          if ((!execOptions?.preApproved && preEval.decision === 'ASK') || (isBypassSandbox && !hostExecutionApproved)) {
             const choice = await requestPermissionApproval({
               requestId,
               command: cmdKey,
               commandPrefix: preEval.commandPrefix,
-              tier: preEval.tier,
-              sandboxMode: 'APPCONTAINER_JOB_CONTAINED',
-              reason: preEval.reason,
+              tier: isBypassSandbox ? 'REQUIRES_APPROVAL' : preEval.tier,
+              sandboxMode: isBypassSandbox ? 'HOST_OPT_IN' : 'APPCONTAINER_JOB_CONTAINED',
+              reason: isBypassSandbox
+                ? (rationale || 'Host execution outside AppContainer requested')
+                : preEval.reason,
               permissionRequest: preEval.permissionRequest || null,
             }, runKey);
             if (choice === 'deny') {
@@ -2865,6 +2869,9 @@ export function useCodingAgentController({
                   message: `User denied command execution: ${cmdKey}`,
                 },
               };
+            }
+            if (isBypassSandbox) {
+              hostExecutionApproved = true;
             }
           }
           if (window.electronAPI) {
@@ -2887,6 +2894,7 @@ export function useCodingAgentController({
                 sandboxPreset: effective.sandboxPreset,
                 permissionPolicy,
                 userApproved: true,
+                ...(isBypassSandbox ? { bypassSandbox: true, hostExecutionApproved } : {}),
               }, currentScope) as {
                 ok?: boolean;
                 error?: { code?: string; message?: string };
@@ -2950,11 +2958,13 @@ export function useCodingAgentController({
                   projectRoot: runRoot,
                   requestId,
                   commands,
+                  ...(isBypassSandbox ? { bypassSandbox: true } : {}),
                   arguments: {
                     commands,
                     rationale,
                     autoAuthorizeAttachedProject: true,
                     userApproved: true,
+                    ...(isBypassSandbox ? { bypassSandbox: true, hostExecutionApproved } : {}),
                   },
                   scope: currentScope,
                 }),

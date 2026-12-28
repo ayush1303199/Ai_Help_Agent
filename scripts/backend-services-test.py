@@ -21305,6 +21305,34 @@ class CliMigrationToolScopingAndVendorFindTests(unittest.TestCase):
         self.assertLessEqual(budget_tokens, 6144)
         self.assertEqual(coding_provider._resolve_openai_attempt_timeout(local_custom), 180.0)
 
+    def test_meta_change_and_capability_questions_do_not_require_proposal(self):
+        import tempfile
+        import coding_websocket
+
+        self.assertTrue(
+            coding_websocket._is_meta_change_or_capability_question(
+                "does you code change or edit the code in project"
+            )
+        )
+        self.assertFalse(
+            coding_websocket._requires_proposal_for_conversation([
+                {"role": "user", "content": "does you code change or edit the code in project"}
+            ])
+        )
+        self.assertFalse(
+            coding_websocket._is_meta_change_or_capability_question("fix bug in config/web.php")
+        )
+        self.assertTrue(
+            coding_websocket._requires_proposal_for_conversation([
+                {"role": "user", "content": "fix bug in config/web.php"}
+            ])
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = coding_websocket._build_verified_workspace_change_context(tmp, ["src/app.ts"])
+            self.assertIsNotNone(ctx)
+            self.assertIn("VERIFIED WORKSPACE CHANGE STATE", ctx)
+            self.assertIn("src/app.ts", ctx)
+
     def test_extract_text_tool_calls_parses_single_and_duplicate_json(self):
         import json
         import coding_provider
@@ -21380,7 +21408,197 @@ class CliMigrationToolScopingAndVendorFindTests(unittest.TestCase):
         )
         guidance = coding_websocket._build_run_command_guidance("check karo mera pc me kitna space hai")
         self.assertIn("execute_workspace_commands", guidance)
-        self.assertIn("Get-PSDrive -PSProvider FileSystem", guidance)
+        self.assertIn("Win32_LogicalDisk", guidance)
+        self.assertIn("bypassSandbox", guidance)
+
+    def test_bypass_sandbox_fails_closed_without_explicit_host_approval(self):
+        import index
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            res = index.execute_coding_tool_endpoint({
+                "name": "execute_workspace_commands",
+                "projectRoot": tmpdir,
+                "arguments": {
+                    "commands": ["echo hi"],
+                    "bypassSandbox": True,
+                },
+            })
+            self.assertFalse(res.get("ok"))
+            self.assertEqual((res.get("error") or {}).get("code"), "HOST_EXECUTION_APPROVAL_REQUIRED")
+            self.assertEqual((res.get("data") or {}).get("hostFallback"), "ZERO")
+
+    def test_bypass_sandbox_still_blocks_destructive_commands_even_when_approved(self):
+        import index
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for bad_cmd in ("diskpart", "format C:", "Remove-Item -Recurse -Force C:\\Windows"):
+                res = index.execute_coding_tool_endpoint({
+                    "name": "execute_workspace_commands",
+                    "projectRoot": tmpdir,
+                    "arguments": {
+                        "commands": [bad_cmd],
+                        "bypassSandbox": True,
+                        "hostExecutionApproved": True,
+                    },
+                })
+                self.assertFalse(res.get("ok"))
+                self.assertEqual((res.get("error") or {}).get("code"), "BLOCKED_DESTRUCTIVE_COMMAND")
+                self.assertEqual((res.get("data") or {}).get("hostFallback"), "ZERO")
+
+    def test_external_path_resolution_requires_approval_and_blocks_protected_paths(self):
+        import index
+        from fastapi import HTTPException
+
+        with tempfile.TemporaryDirectory() as ws_dir, tempfile.TemporaryDirectory() as ext_dir:
+            ext_file = Path(ext_dir) / "notes.txt"
+            ext_file.write_text("hello", encoding="utf-8")
+
+            with self.assertRaises(HTTPException) as unapproved_ctx:
+                index._resolve_external_path_if_approved(str(ext_file), Path(ws_dir).resolve(), external_path_approved=False)
+            self.assertEqual(unapproved_ctx.exception.status_code, 403)
+            self.assertEqual(unapproved_ctx.exception.detail.get("code"), "SANDBOX_EXTERNAL_PATH_BLOCKED")
+
+            resolved = index._resolve_external_path_if_approved(str(ext_file), Path(ws_dir).resolve(), external_path_approved=True)
+            self.assertEqual(resolved, ext_file.resolve())
+
+            ssh_key = Path.home() / ".ssh" / "id_rsa"
+            with self.assertRaises(HTTPException) as secret_ctx:
+                index._resolve_external_path_if_approved(str(ssh_key), Path(ws_dir).resolve(), external_path_approved=True)
+            self.assertEqual(secret_ctx.exception.status_code, 403)
+            self.assertEqual(secret_ctx.exception.detail.get("code"), "PROTECTED_PATH_BLOCKED")
+
+    def test_normalize_tool_args_strips_llm_self_approval_flags(self):
+        import coding_websocket
+
+        canonical, norm = coding_websocket._validate_tool_call({
+            "function": {
+                "name": "execute_workspace_commands",
+                "arguments": {
+                    "commands": ["Get-CimInstance Win32_LogicalDisk"],
+                    "bypassSandbox": True,
+                },
+            }
+        })
+        self.assertEqual(canonical, "execute_workspace_commands")
+        self.assertTrue(norm.get("bypassSandbox"))
+        self.assertNotIn("hostExecutionApproved", norm)
+        self.assertNotIn("externalPathApproved", norm)
+        with self.assertRaises(ValueError):
+            coding_websocket._validate_tool_call({
+                "function": {
+                    "name": "execute_workspace_commands",
+                    "arguments": {
+                        "commands": ["echo hi"],
+                        "bypassSandbox": True,
+                        "hostExecutionApproved": True,
+                    },
+                }
+            })
+
+    def test_groq_fallback_excludes_dead_llama_31_8b_instant(self):
+        import coding_provider
+
+        self.assertNotIn(
+            "llama-3.1-8b-instant",
+            coding_provider._SAME_PROVIDER_FALLBACK_MODELS.get("groq", []),
+        )
+
+    def test_slim_run_command_toolset_and_pc_action_routing(self):
+        import coding_websocket
+
+        slim = coding_websocket._select_slim_run_command_tools(coding_websocket.CODING_TOOLS)
+        slim_names = {(t.get("function") or {}).get("name") for t in slim}
+        self.assertIn("execute_workspace_commands", slim_names)
+        self.assertNotIn("execute_sql", slim_names)
+        self.assertNotIn("get_call_graph", slim_names)
+        self.assertNotIn("browser_test_url", slim_names)
+
+        self.assertEqual(
+            coding_websocket._classify_coding_loop_mode("clean the recycleal bean", "", False),
+            "RUN_COMMAND",
+        )
+        self.assertEqual(
+            coding_websocket._classify_coding_loop_mode("restart windows audio service", "", False),
+            "RUN_COMMAND",
+        )
+        guidance = coding_websocket._build_run_command_guidance("clean the recycleal bean")
+        self.assertIn("bypassSandbox: true", guidance)
+
+    def test_local_ollama_fallback_appended_when_reachable(self):
+        import coding_provider
+
+        cloud_cand = SimpleNamespace(id="groq", type="groq", model="openai/gpt-oss-20b")
+        with unittest.mock.patch.object(
+            coding_provider,
+            "_probe_local_ollama_fallback_model",
+            return_value="qwen2.5-coder:3b",
+        ):
+            out = coding_provider._append_local_ollama_fallback_if_available([cloud_cand])
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[-1].id, "local-ollama")
+        self.assertEqual(out[-1].type, "ollama")
+        self.assertEqual(out[-1].model, "qwen2.5-coder:3b")
+
+    def test_host_bypass_auto_detection_and_post_command_analysis(self):
+        import coding_websocket
+
+        self.assertTrue(
+            coding_websocket._should_require_host_bypass_for_commands(
+                "tum mera pc ko scan karo kaun kitna space liye hai",
+                ["Get-CimInstance Win32_LogicalDisk"],
+            )
+        )
+        self.assertFalse(
+            coding_websocket._should_require_host_bypass_for_commands(
+                "run php -v",
+                ["php -v"],
+            )
+        )
+        self.assertTrue(
+            coding_websocket._requires_post_command_analysis(
+                "tum mera pc ko scan karo kaun kitna space liye hai or kiya hta skte hai or koi issue na ho"
+            )
+        )
+        self.assertFalse(
+            coding_websocket._requires_post_command_analysis("Run php -v")
+        )
+        scan_guidance = coding_websocket._build_run_command_guidance(
+            "tum mera pc ko scan karo kaun kitna space liye hai or kiya hta skte hai"
+        )
+        self.assertIn("$env:TEMP", scan_guidance)
+        self.assertIn("Remove-Item", scan_guidance)
+        self.assertIn("NEVER invent illustrative/example tables", scan_guidance)
+
+    def test_unwrap_powershell_wrapper_preserves_dollar_underscore_and_truncates_large_tool_result(self):
+        import base64
+        import index
+        import coding_websocket
+
+        wrapped = (
+            'powershell -NoProfile -Command "Get-CimInstance Win32_LogicalDisk | '
+            "Select-Object DeviceID, @{n='TotalGB';e={[math]::Round($_.Size/1GB,2)}}\""
+        )
+        encoded = index._build_encoded_powershell_command(wrapped, working_dir=".", use_agyws_drive=False)
+        b64_part = encoded.split("-EncodedCommand ")[1]
+        decoded = base64.b64decode(b64_part).decode("utf-16le")
+        self.assertIn("$_.Size/1GB", decoded)
+        self.assertNotIn("powershell -NoProfile -Command", decoded)
+
+        big_res = {
+            "ok": False,
+            "data": {
+                "executed": True,
+                "exitCode": 1,
+                "stdout": "A" * 4000,
+                "stderr": "B" * 4000,
+                "formattedStdout": "C" * 4000,
+                "results": [{"stdout": "D" * 4000}],
+            },
+        }
+        serialized = coding_websocket._serialize_coding_tool_result(big_res)
+        self.assertLessEqual(len(serialized), coding_websocket.MAX_CODING_TOOL_RESULT_CHARS)
+        self.assertNotIn("evidence limit", serialized)
+        self.assertIn("exitCode", serialized)
 
 
 if __name__ == "__main__":

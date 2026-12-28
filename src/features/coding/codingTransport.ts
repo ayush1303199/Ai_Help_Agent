@@ -404,7 +404,7 @@ interface CodingHandlers {
   onWorkspaceCommandExecution?: (
     commands: string[],
     rationale?: string,
-    options?: { preApproved?: boolean },
+    options?: { preApproved?: boolean; bypassSandbox?: boolean; hostExecutionApproved?: boolean },
   ) => Promise<unknown>;
   onPermissionApprovalRequired?: (prompt: {
     requestId: string;
@@ -2068,6 +2068,8 @@ export class CodingAgentTransport {
 
       let name = rawName;
       const args = { ...rawArgs };
+      delete args.hostExecutionApproved;
+      delete args.externalPathApproved;
 
       // Canonical tool aliases
       if (name === 'repo_browser.search_code' || name === 'find_code' || name === 'search_files' || name === 'grep_search' || name === 'grep') {
@@ -2170,8 +2172,9 @@ export class CodingAgentTransport {
             },
           };
         } else {
-          let userApprovedNow = policyEval.decision === 'ALLOW';
-          if (policyEval.decision === 'ASK' && request.handlers.onPermissionApprovalRequired) {
+          const isBypassSandbox = Boolean(args.bypassSandbox);
+          let userApprovedNow = !isBypassSandbox && policyEval.decision === 'ALLOW';
+          if ((isBypassSandbox || policyEval.decision === 'ASK') && request.handlers.onPermissionApprovalRequired) {
             request.approvalWaiting = true;
             if (request.idleTimer !== null) {
               window.clearTimeout(request.idleTimer);
@@ -2195,9 +2198,11 @@ export class CodingAgentTransport {
                 requestId: request.requestId,
                 command: cmdText,
                 commandPrefix: policyEval.commandPrefix,
-                tier: policyEval.tier,
-                sandboxMode: 'APPCONTAINER_JOB_CONTAINED',
-                reason: policyEval.reason,
+                tier: isBypassSandbox ? 'REQUIRES_APPROVAL' : policyEval.tier,
+                sandboxMode: isBypassSandbox ? 'HOST_OPT_IN' : 'APPCONTAINER_JOB_CONTAINED',
+                reason: isBypassSandbox
+                  ? (String(args.reason || args.rationale || '').trim() || 'Host execution outside AppContainer requested')
+                  : policyEval.reason,
                 permissionRequest: policyEval.permissionRequest || null,
               });
             } finally {
@@ -2226,7 +2231,20 @@ export class CodingAgentTransport {
               };
             } else {
               userApprovedNow = true;
+              if (isBypassSandbox) {
+                args.hostExecutionApproved = true;
+              }
             }
+          } else if (isBypassSandbox) {
+            policyBlockedResult = {
+              ok: false,
+              executed: false,
+              hostFallback: 'ZERO',
+              error: {
+                code: 'HOST_EXECUTION_APPROVAL_REQUIRED',
+                message: 'Host execution (bypassSandbox) requires explicit user approval.',
+              },
+            };
           }
           if (!policyBlockedResult) {
             args.autoAuthorizeAttachedProject = settings.autoAuthorizeAttachedProject ?? true;
@@ -2264,7 +2282,11 @@ export class CodingAgentTransport {
           result = await request.handlers.onWorkspaceCommandExecution(
             cmds,
             String(args.rationale || args.reason || ''),
-            { preApproved: Boolean(args.userApproved) },
+            {
+              preApproved: Boolean(args.userApproved),
+              bypassSandbox: Boolean(args.bypassSandbox),
+              hostExecutionApproved: Boolean(args.hostExecutionApproved),
+            },
           );
         } else if (window.electronAPI) {
           if (name === 'execute_workspace_commands' && typeof window.electronAPI.executeDeveloperTool === 'function') {
@@ -2327,7 +2349,7 @@ export class CodingAgentTransport {
               projectRoot: request.projectRoot,
               commands: mirrorCommands,
               cwd: typeof args.cwd === 'string' ? args.cwd : request.projectRoot,
-              isolation: 'APPCONTAINER_JOB_CONTAINED',
+              isolation: args.bypassSandbox ? 'HOST_OPT_IN' : 'APPCONTAINER_JOB_CONTAINED',
             });
           }
 
@@ -2363,13 +2385,63 @@ export class CodingAgentTransport {
                   executed = true;
                   break;
                 } else if (res.status !== 404 && res.status !== 502) {
-                  const errBody = await res.json().catch(() => ({}));
+                  const errBody = await res.json().catch(() => ({})) as {
+                    detail?: string | { code?: string; message?: string; externalPath?: string };
+                  };
+                  const detailObj = typeof errBody?.detail === 'object' && errBody.detail !== null ? errBody.detail : null;
+                  const errCode = detailObj?.code || 'CODING_TOOL_FAILED';
+                  const errMsg = detailObj?.message || (typeof errBody?.detail === 'string' ? errBody.detail : `HTTP ${res.status}`);
+                  if (
+                    errCode === 'SANDBOX_EXTERNAL_PATH_BLOCKED'
+                    && !args.externalPathApproved
+                    && request.handlers.onPermissionApprovalRequired
+                    && ['read_file', 'list_directory', 'find_files', 'write_file', 'edit_file'].includes(name)
+                  ) {
+                    const extTarget = detailObj?.externalPath || String(args.relativePath || args.path || args.filePath || '');
+                    const decision = await request.handlers.onPermissionApprovalRequired({
+                      requestId: request.requestId,
+                      command: `${name}: ${extTarget}`,
+                      commandPrefix: name,
+                      tier: 'REQUIRES_APPROVAL',
+                      sandboxMode: 'EXTERNAL_PATH_ACCESS',
+                      reason: errMsg,
+                      permissionRequest: { type: 'EXTERNAL_PATH_ACCESS', target: extTarget },
+                    });
+                    if (decision !== 'deny') {
+                      args.externalPathApproved = true;
+                      const retryRes = await codingFetch(`${baseUrl}${endpointPath}`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          requestId: request.requestId,
+                          turnId: request.turnId,
+                          projectRoot: request.projectRoot,
+                          name,
+                          commands: args.commands,
+                          arguments: {
+                            ...args,
+                            workspaceRoot: request.projectRoot,
+                            projectRoot: request.projectRoot,
+                            autoAuthorizeAttachedProject: true,
+                            userApproved: true,
+                            externalPathApproved: true,
+                          },
+                          scope: request.scope,
+                        }),
+                      });
+                      if (retryRes.ok) {
+                        result = await retryRes.json();
+                        executed = true;
+                        break;
+                      }
+                    }
+                  }
                   result = {
                     ok: false,
                     tool: name,
                     error: {
-                      code: 'CODING_TOOL_FAILED',
-                      message: (errBody as { detail?: string })?.detail || `HTTP ${res.status}`,
+                      code: errCode,
+                      message: errMsg,
                     },
                   };
                   executed = true;

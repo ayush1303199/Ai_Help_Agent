@@ -645,7 +645,6 @@ _SAME_PROVIDER_FALLBACK_MODELS: Dict[str, List[str]] = {
         "llama-3.3-70b-versatile",
         "openai/gpt-oss-120b",
         "openai/gpt-oss-20b",
-        "llama-3.1-8b-instant",
         "qwen/qwen3-32b",
     ],
     "gemini": [
@@ -655,6 +654,56 @@ _SAME_PROVIDER_FALLBACK_MODELS: Dict[str, List[str]] = {
         "gemini-3.5-flash-lite",
     ],
 }
+
+
+_LOCAL_OLLAMA_FALLBACK_CACHE: Dict[str, Any] = {"ts": 0.0, "model": None}
+
+
+def _probe_local_ollama_fallback_model(timeout_seconds: float = 0.4) -> Optional[str]:
+    now = time.monotonic()
+    cached_ts = float(_LOCAL_OLLAMA_FALLBACK_CACHE.get("ts") or 0.0)
+    if (now - cached_ts) < 15.0:
+        return _LOCAL_OLLAMA_FALLBACK_CACHE.get("model")
+    selected: Optional[str] = None
+    try:
+        resp = httpx.get("http://127.0.0.1:11434/api/tags", timeout=min(0.4, max(0.1, float(timeout_seconds))))
+        if resp.status_code == 200:
+            data = resp.json() if resp.content else {}
+            models = [
+                str(m.get("name") or "").strip()
+                for m in (data.get("models") or [])
+                if isinstance(m, dict) and str(m.get("name") or "").strip()
+            ]
+            if models:
+                selected = next((m for m in models if ":3b" in m.lower()), models[0])
+    except Exception:
+        selected = None
+    _LOCAL_OLLAMA_FALLBACK_CACHE["ts"] = now
+    _LOCAL_OLLAMA_FALLBACK_CACHE["model"] = selected
+    return selected
+
+
+def _append_local_ollama_fallback_if_available(candidates: List[Any]) -> List[Any]:
+    if any(
+        str(getattr(c, "type", "") or "").lower() == "ollama"
+        or str(getattr(c, "id", "") or "").lower() == "local-ollama"
+        for c in candidates
+    ):
+        return candidates
+    model_name = _probe_local_ollama_fallback_model()
+    if not model_name:
+        return candidates
+    from types import SimpleNamespace
+    fallback_cand = SimpleNamespace(
+        id="local-ollama",
+        type="ollama",
+        name="Ollama (Local)",
+        base_url="http://127.0.0.1:11434/v1",
+        model=model_name,
+        api_key="ollama",
+        enabled=True,
+    )
+    return [*candidates, fallback_cand]
 
 
 def _expand_same_provider_candidates(candidates: List[Any]) -> List[Any]:
@@ -4016,6 +4065,44 @@ def complete_coding_model(
                     if len(tpm_candidates) <= 1:
                         break
                     continue
+    if not provider_id:
+        ollama_extended = _append_local_ollama_fallback_if_available(ordered_candidates)
+        if len(ollama_extended) > len(ordered_candidates):
+            ollama_cand = ollama_extended[-1]
+            try:
+                _ol_messages, _ol_tools, _ol_metrics = compile_coding_context(
+                    messages,
+                    tools,
+                    provider_id=ollama_cand.id,
+                    provider_type="ollama",
+                    model=ollama_cand.model,
+                    request_id=request_id,
+                    session_id=session_id,
+                    phase="FINALIZATION" if not tools else "TOOL_LOOP",
+                    require_tool_call=require_tool_call,
+                    strict=False,
+                    compaction_stage=0,
+                    compaction_reason="local_ollama_fallback",
+                )
+                _ol_msg = _request_provider_completion(
+                    ollama_cand,
+                    "ollama",
+                    _ol_messages,
+                    _ol_tools,
+                    require_tool_call,
+                    _ol_metrics,
+                    on_token=on_token,
+                    on_thought=on_thought,
+                )
+                return normalize_model_output(
+                    _ol_msg,
+                    provider="ollama",
+                    model=ollama_cand.model,
+                    request_id=request_id,
+                    session_id=session_id,
+                ), ollama_cand
+            except Exception as ol_err:
+                errors.append(f"local-ollama ({ollama_cand.model}): {str(ol_err)[:200]}")
     failure_message = "Coding Agent provider request failed. " + " | ".join(errors)
     if last_provider_error is not None:
         raise CodingProviderRequestError(
