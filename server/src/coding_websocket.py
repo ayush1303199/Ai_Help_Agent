@@ -2813,9 +2813,41 @@ def _is_slash_plan_request(raw_request: str) -> bool:
     return bool(re.match(r"^\s*/plan(?:\s|$)", str(raw_request or ""), re.I))
 
 
+def _is_git_branch_task(raw_request: str) -> bool:
+    """Return True when the prompt asks to inspect, create, or switch a Git branch or submodule."""
+    req = str(raw_request or "").strip()
+    if not req:
+        return False
+    return bool(re.search(
+        r"\b(?:branch|branches|checkout|submodule|sb-v\d+|git\s+(?:branch|checkout|switch|status|log|diff)|(?:make|create|switch)\s+(?:a\s+)?branch)\b",
+        req,
+        re.I,
+    ))
+
+
+def _strip_internal_evidence_ids(text: str) -> str:
+    """Strip leaked internal `ev-<uuid>:...` evidence tokens while keeping clean file:line references."""
+    if not isinstance(text, str) or not text:
+        return str(text or "")
+    cleaned = re.sub(r"\s*【\s*ev-[^】\n]+】", "", text)
+    cleaned = re.sub(r"\s*\(\s*(?:Evidence\s+)?ev-[0-9a-f-]{8,}[^)\n]*\)", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"\s*\[\s*ev-[0-9a-f-]{8,}[^\]\n]*\]", "", cleaned, flags=re.I)
+    cleaned = re.sub(
+        r"\s*\bev-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?::[0-9a-f-]+(?::\d+)*)?\b",
+        "",
+        cleaned,
+        flags=re.I,
+    )
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r" +([.,;:])", r"\1", cleaned)
+    return cleaned.strip()
+
+
 def _has_code_or_cli_action_cue(raw_request: str) -> bool:
     """Return True when the prompt requests code edits, script creation, or CLI/migration execution."""
     req = str(raw_request or "")
+    if _is_git_branch_task(req):
+        return True
     if re.search(r"\b(?:execute_workspace_commands|edit_file|write_file|delete_file|rename_file)\b", req, re.I):
         return True
     if re.search(
@@ -8556,6 +8588,49 @@ def _add_line_numbers_to_read_content(content: str, start_line: int = 1) -> str:
     return "\n".join(f"{start_line + idx}: {line}" for idx, line in enumerate(content.splitlines()))
 
 
+def _head_tail_truncate(text: str, cap: int) -> str:
+    """Truncate text to at most `cap` chars while preserving head, tail, and omitted count."""
+    s = str(text or "")
+    if len(s) <= cap:
+        return s
+    if cap < 80:
+        return s[:cap]
+    head_len = max(20, int(cap * 0.65))
+    tail_len = max(16, cap - head_len - 40)
+    omitted = max(0, len(s) - head_len - tail_len)
+    marker = f"\n... [truncated {omitted} chars] ...\n"
+    out = s[:head_len] + marker + s[-tail_len:]
+    return out[:cap] if len(out) > cap else out
+
+
+def _unwrap_powershell_command_text(cmd: str) -> str:
+    """Unwrap outer `powershell -NoProfile -Command "..."` so `$_` and quotes stay intact."""
+    raw = str(cmd or "").strip()
+    m = re.match(
+        r"^(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\s+"
+        r"(?:-(?:NoLogo|NoProfile|NonInteractive|WindowStyle\s+\S+|ExecutionPolicy\s+\S+)\s+)*"
+        r"(?:-Command|-c)\s+([\s\S]+)$",
+        raw,
+        re.I,
+    )
+    if not m:
+        return raw
+    inner = m.group(1).strip()
+    if len(inner) >= 2 and inner[0] == '"' and inner[-1] == '"':
+        inner = inner[1:-1].replace('\\"', '"')
+    elif len(inner) >= 2 and inner[0] == "'" and inner[-1] == "'":
+        inner = inner[1:-1].replace("''", "'")
+    return inner.strip()
+
+
+def _encode_powershell_command_utf16le(cmd: str) -> str:
+    """Encode a PowerShell command via UTF-16LE Base64 -EncodedCommand to preserve `$` / `$_`."""
+    import base64
+    inner = _unwrap_powershell_command_text(cmd)
+    b64 = base64.b64encode(inner.encode("utf-16le")).decode("ascii")
+    return f"powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {b64}"
+
+
 def _serialize_coding_tool_result(result: Any, terms: Optional[Set[str]] = None) -> str:
     safe_result = SecretProtector.redact_data(result)
     if isinstance(safe_result, dict) and isinstance(safe_result.get("data"), dict):
@@ -8720,18 +8795,35 @@ def _serialize_coding_tool_result(result: Any, terms: Optional[Set[str]] = None)
         compact_data = dict(data)
         for drop_key in ("formattedStdout", "formattedStderr", "rawStdout", "rawStderr", "results"):
             compact_data.pop(drop_key, None)
-        for text_key, cap in (("stdout", 2500), ("stderr", 1500), ("content", 2500), ("message", 1000)):
+        for text_key, cap in (("stdout", 2400), ("stderr", 1400), ("content", 2400), ("message", 900)):
             if isinstance(compact_data.get(text_key), str) and len(compact_data[text_key]) > cap:
-                compact_data[text_key] = compact_data[text_key][:cap] + "\n... (truncated)"
+                compact_data[text_key] = _head_tail_truncate(compact_data[text_key], cap)
+        for k, v in list(compact_data.items()):
+            if isinstance(v, str) and len(v) > 1200:
+                compact_data[k] = _head_tail_truncate(v, 1200)
+        compact_data["truncated"] = True
         compact_res = dict(safe_result)
+        compact_res["truncated"] = True
+        compact_res["data"] = compact_data
+        compact_json = json.dumps(compact_res, ensure_ascii=False, default=str)
+        if len(compact_json) <= MAX_CODING_TOOL_RESULT_CHARS:
+            return compact_json
+        for text_key, cap in (("stdout", 1200), ("stderr", 600), ("content", 1200), ("message", 400)):
+            if isinstance(compact_data.get(text_key), str) and len(compact_data[text_key]) > cap:
+                compact_data[text_key] = _head_tail_truncate(compact_data[text_key], cap)
         compact_res["data"] = compact_data
         compact_json = json.dumps(compact_res, ensure_ascii=False, default=str)
         if len(compact_json) <= MAX_CODING_TOOL_RESULT_CHARS:
             return compact_json
 
+    raw_fallback = json.dumps(safe_result, ensure_ascii=False, default=str)
     return json.dumps({
-        "ok": False,
-        "error": f"Tool result exceeded the {MAX_CODING_TOOL_RESULT_CHARS}-character evidence limit.",
+        "ok": bool(safe_result.get("ok", True)) if isinstance(safe_result, dict) else True,
+        "truncated": True,
+        "data": {
+            "truncated": True,
+            "preview": _head_tail_truncate(raw_fallback, MAX_CODING_TOOL_RESULT_CHARS - 256),
+        },
     }, ensure_ascii=False)
 
 
@@ -9389,7 +9481,7 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
             raw_cmd = arguments.get("command") or arguments.get("script") or ""
             raw_cmds = [str(raw_cmd)] if str(raw_cmd).strip() else []
         normalized_args["commands"] = [
-            str(c).strip()[:4000]
+            _unwrap_powershell_command_text(str(c).strip()[:4000])
             for c in raw_cmds
             if str(c).strip()
         ]
@@ -10437,9 +10529,9 @@ def _build_run_command_guidance(raw_request: str = "") -> str:
     """Smart multi-stack entrypoint discovery and command-execution guidance for RUN_COMMAND."""
     if _is_readonly_system_info_query(raw_request) and _requires_post_command_analysis(raw_request):
         return (
-            "Run-command mode (PC telemetry & analysis): do NOT create permanent files in the repo. "
-            "If you need a multi-line Python or PowerShell script, write it to a temporary file in `$env:TEMP` "
-            "(e.g. `$p = Join-Path $env:TEMP ('agy_' + [guid]::NewGuid().ToString('N') + '.py')`), run it, and delete it in `finally { Remove-Item $p -Force -ErrorAction SilentlyContinue }` "
+            "Run-command mode (PC telemetry & analysis): do NOT create permanent files in the repo, and NEVER run `Get-ChildItem C:\\ -Recurse` or scan `C:\\Windows` (it times out at 120s). "
+            "Instead, scan only user/dev folders (`Downloads`, `AppData\\Local`, `AppData\\Roaming`, `Desktop`, `Documents`, `.gemini`, `.ollama`, `C:\\xampp`) "
+            "using a temporary Python `os.scandir` script in `$env:TEMP` with a 25s time guard and `finally { Remove-Item $p -Force -ErrorAction SilentlyContinue }` "
             "in ONE `execute_workspace_commands` call with `bypassSandbox: true`. "
             "STRICT GROUNDING RULE: NEVER invent illustrative/example tables or placeholder numbers (e.g. 'example output' or '120.45 GB'). "
             "Quote the EXACT measured numbers, filenames, and paths verbatim from tool `stdout`, and NEVER print raw `(Evidence ev-...)` UUIDs."
@@ -10458,6 +10550,14 @@ def _build_run_command_guidance(raw_request: str = "") -> str:
             "Directly call `execute_workspace_commands` on Step 1 with the exact PowerShell/CLI command "
             "(set `bypassSandbox: true` when host-level OS, shell, service, driver, or storage access outside AppContainer is needed). "
             "NEVER invent example numbers or print raw `(Evidence ev-...)` UUIDs. Do NOT reply with manual copy-paste instructions."
+        )
+    if _is_git_branch_task(raw_request):
+        return (
+            "Run-command mode (Git / branch workflow): once the target module or repo path (e.g. `vendor/uims/<module>`) "
+            "is identified from `composer.json` or `config/web.php`, STOP redundant `find_files`/`list_directory` loops and "
+            "proceed directly to `execute_workspace_commands` (approval-gated) using `git -C <repo_or_vendor_module_path> branch -a` "
+            "and `git -C <path> checkout -b <new_branch> <base_branch>` instead of searching files for branch names. "
+            "In your final reply, give a concise summary in short bullets (NO bloated multi-column evidence dumps, NO raw `ev-<uuid>` IDs; use clean `file:line` references like `config/web.php:560-585`)."
         )
     return (
         "Run-command mode: inspect root files via `list_directory` first (do NOT blindly assume `package.json`). "
@@ -10503,7 +10603,7 @@ def _record_missing_read_path(rel_path: str, result: Any, missing_read_paths: Se
 
 
 _CLI_MIGRATION_NO_BROWSER_RE = re.compile(
-    r"(?:\b(?:php\s+yii|yii|artisan|migrate(?:/(?:new|status|up|history))?|migrationPath|composer|npm\s+test|pytest|git\s+(?:status|log|diff|pull|push))\b)",
+    r"(?:\b(?:php\s+yii|yii|artisan|migrate(?:/(?:new|status|up|history))?|migrationPath|composer|npm\s+test|pytest|git\s+(?:status|log|diff|pull|push|branch|checkout|switch)|branch|checkout|submodule|sb-v\d+)\b)",
     re.I,
 )
 _EXPLICIT_BROWSER_PREVIEW_CUE_RE = re.compile(
@@ -25254,7 +25354,19 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     "isFinal": True,
                 })
         if content:
-            content = _strip_leaked_tool_json_from_text(content)
+            content = _strip_internal_evidence_ids(_strip_leaked_tool_json_from_text(content))
+        if executed_commands_in_turn and (
+            not content
+            or re.match(r"^(?:I need to investigate the current state|Let me investigate|I will inspect)", content.strip(), re.I)
+        ):
+            _observed_blocks = []
+            for _cmd_k, _cmd_res in executed_commands_in_turn.items():
+                _d = (_cmd_res.get("data") if isinstance(_cmd_res, dict) else {}) or {}
+                _out_txt = str(_d.get("stdout") or "").strip()
+                if _d.get("exitCode") == 0 and _out_txt:
+                    _observed_blocks.append(f"**Observed output (`{_cmd_k[:120]}`):**\n```text\n{_out_txt[:2500]}\n```")
+            if _observed_blocks:
+                content = "\n\n".join(_observed_blocks)
         if not final_streamed_live and not round_streamed_live and content:
             words_and_spaces = re.findall(r"\S+\s*|\n", content)
             phrase_buf: List[str] = []

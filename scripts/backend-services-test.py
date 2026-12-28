@@ -21567,6 +21567,7 @@ class CliMigrationToolScopingAndVendorFindTests(unittest.TestCase):
         )
         self.assertIn("$env:TEMP", scan_guidance)
         self.assertIn("Remove-Item", scan_guidance)
+        self.assertIn("Get-ChildItem C:\\ -Recurse", scan_guidance)
         self.assertIn("NEVER invent illustrative/example tables", scan_guidance)
 
     def test_unwrap_powershell_wrapper_preserves_dollar_underscore_and_truncates_large_tool_result(self):
@@ -21599,6 +21600,72 @@ class CliMigrationToolScopingAndVendorFindTests(unittest.TestCase):
         self.assertLessEqual(len(serialized), coding_websocket.MAX_CODING_TOOL_RESULT_CHARS)
         self.assertNotIn("evidence limit", serialized)
         self.assertIn("exitCode", serialized)
+
+    def test_powershell_dollar_underscore_encoded_without_double_wrapping(self):
+        import base64
+        import coding_websocket
+
+        wrapped = (
+            "powershell -NoProfile -Command \"Get-CimInstance Win32_LogicalDisk | "
+            "Select-Object @{n='FreeGB';e={[math]::Round($_.FreeSpace/1GB,2)}}\""
+        )
+        canonical, norm = coding_websocket._validate_tool_call({
+            "function": {
+                "name": "execute_workspace_commands",
+                "arguments": {"commands": [wrapped]},
+            }
+        })
+        self.assertEqual(canonical, "execute_workspace_commands")
+        self.assertIn("$_.FreeSpace/1GB", norm["commands"][0])
+        self.assertNotIn("powershell -NoProfile -Command", norm["commands"][0])
+        encoded = coding_websocket._encode_powershell_command_utf16le(norm["commands"][0])
+        decoded = base64.b64decode(encoded.split("-EncodedCommand ")[1]).decode("utf-16le")
+        self.assertIn("$_.FreeSpace/1GB", decoded)
+        self.assertNotIn(".FreeSpace/1GB", decoded.replace("$_.FreeSpace/1GB", ""))
+
+    def test_10k_output_returns_head_tail_truncated_instead_of_error(self):
+        import coding_websocket
+
+        big_payload = {
+            "ok": True,
+            "data": {
+                "executed": True,
+                "exitCode": 0,
+                "stdout": "HEAD_" + ("X" * 10000) + "_TAIL",
+                "stderr": "",
+            },
+        }
+        serialized = coding_websocket._serialize_coding_tool_result(big_payload)
+        self.assertLessEqual(len(serialized), coding_websocket.MAX_CODING_TOOL_RESULT_CHARS)
+        parsed = json.loads(serialized)
+        self.assertTrue(parsed.get("truncated"))
+        self.assertNotIn("evidence limit", serialized)
+        self.assertIn("HEAD_", parsed["data"]["stdout"])
+        self.assertIn("_TAIL", parsed["data"]["stdout"])
+        self.assertIn("truncated", parsed["data"]["stdout"])
+
+    def test_git_branch_prompt_keeps_execute_workspace_commands_and_excludes_browser_tools(self):
+        import coding_websocket
+
+        prompt = "check module admissionnov26 and make branch through sb-v6"
+        self.assertTrue(coding_websocket._is_git_branch_task(prompt))
+        self.assertTrue(coding_websocket._has_code_or_cli_action_cue(prompt))
+        self.assertTrue(coding_websocket._should_exclude_preview_browser_tools(prompt, False))
+        guidance = coding_websocket._build_run_command_guidance(prompt)
+        self.assertIn("execute_workspace_commands", guidance)
+        self.assertIn("git -C", guidance)
+
+    def test_strip_internal_evidence_ids_removes_ev_uuids_and_preserves_file_lines(self):
+        import coding_websocket
+
+        raw = (
+            "Configured in config/web.php:560-585 (Evidence ev-cd8f8217-1ab0-4308-aa2f-334bc35ec1aa:1:2) "
+            "and composer.json:102 ev-cd8f8217-1ab0-4308-aa2f-334bc35ec1aa:2:1."
+        )
+        cleaned = coding_websocket._strip_internal_evidence_ids(raw)
+        self.assertIn("config/web.php:560-585", cleaned)
+        self.assertIn("composer.json:102", cleaned)
+        self.assertNotIn("ev-cd8f8217-1ab0-4308-aa2f-334bc35ec1aa", cleaned)
 
 
 if __name__ == "__main__":
