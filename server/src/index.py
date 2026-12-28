@@ -4475,6 +4475,7 @@ def _search_coding_code(
                     "dirMatches": fast_dir_matches,
                     "fileMatches": fast_file_matches,
                     "filesVisited": len(fast_file_matches) + len(fast_results),
+                    "durationMs": fast_res.get("durationMs"),
                     "truncated": bool(fast_res.get("truncated")),
                 }
     except Exception:

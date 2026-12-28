@@ -2772,6 +2772,23 @@ def _has_code_or_cli_action_cue(raw_request: str) -> bool:
     return has_verb and has_target
 
 
+def _is_readonly_system_info_query(raw_request: str) -> bool:
+    """Return True when the prompt asks for read-only PC/disk/system telemetry."""
+    req = str(raw_request or "").strip()
+    if not req:
+        return False
+    return bool(re.search(
+        r"\b(?:"
+        r"disk\s+space|free\s+space|drive\s+space|storage\s+(?:left|free|available|usage|check)|"
+        r"kitn[aei]\s+space|space\s+(?:hai|bacha|kitna|check)|"
+        r"pc\s+me\s+(?:kitna\s+)?space|system\s+info(?:rmation)?|"
+        r"(?:ram|memory|cpu)\s+(?:usage|free|available|check)"
+        r")\b",
+        req,
+        re.I,
+    ))
+
+
 def _classify_coding_loop_mode(
     raw_request: str,
     selected_intent: str,
@@ -2809,6 +2826,8 @@ def _classify_coding_loop_mode(
         req,
         re.I,
     ))
+    if _is_readonly_system_info_query(req) and not explicit_no_command and not explicit_edit and not proposal_required:
+        return "RUN_COMMAND"
     if explicit_read_only and not explicit_run and not explicit_edit and not proposal_required:
         return "READ_ONLY"
     if force_workspace_command_tool or intent_upper in {
@@ -10268,8 +10287,14 @@ def _should_force_browser_correction(
     )
 
 
-def _build_run_command_guidance() -> str:
+def _build_run_command_guidance(raw_request: str = "") -> str:
     """Smart multi-stack entrypoint discovery and command-execution guidance for RUN_COMMAND."""
+    if _is_readonly_system_info_query(raw_request):
+        return (
+            "Run-command mode (read-only system telemetry): for PC/disk/storage/RAM/CPU/OS checks, "
+            "immediately call `execute_workspace_commands` directly (e.g., `Get-PSDrive -PSProvider FileSystem` on Windows) "
+            "without scanning workspace entrypoints or replying with manual copy-paste instructions."
+        )
     return (
         "Run-command mode: inspect root files via `list_directory` first (do NOT blindly assume `package.json`). "
         "Prefer real application entrypoints in priority order: "
@@ -20483,7 +20508,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             elif round_number == 0 and loop_mode == "RUN_COMMAND" and can_execute_commands:
                 conversation.append({
                     "role": "system",
-                    "content": _build_run_command_guidance(),
+                    "content": _build_run_command_guidance(raw_request or ""),
                 })
             if round_number == 0 and include_browser_verifier and not is_browser_test_turn:
                 conversation.append({

@@ -864,6 +864,17 @@ def _context_window_tokens(provider: Any) -> Optional[int]:
     return declared
 
 
+def _is_local_ollama_provider(provider: Any) -> bool:
+    ptype = str(getattr(provider, "type", "") or "").strip().lower()
+    burl = str(getattr(provider, "base_url", "") or "").strip().lower()
+    if ptype == "ollama":
+        return True
+    return bool(
+        re.match(r"^https?://(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])(?::11434)?(?::\d+)?(?:/|$)", burl)
+        and (":11434" in burl or "ollama" in burl or ptype in ("custom", "custom-openai"))
+    )
+
+
 def _request_context_budget(provider: Any, strict: bool) -> tuple[int, int]:
     limits = [CODING_CONTEXT_BUDGET_TOKENS]
     if CODING_PROVIDER_INPUT_LIMIT_TOKENS > 0:
@@ -875,6 +886,8 @@ def _request_context_budget(provider: Any, strict: bool) -> tuple[int, int]:
         limits.append(CODING_CONTEXT_FALLBACK_BUDGET_TOKENS)
     total_tokens = min(limits)
     input_tokens = max(0, math.floor(total_tokens * CODING_CONTEXT_SAFETY_RATIO) - CODING_MAX_COMPLETION_TOKENS)
+    if _is_local_ollama_provider(provider):
+        input_tokens = min(input_tokens, 4096 if strict else 6144)
     if strict:
         input_tokens = math.floor(input_tokens * CODING_CONTEXT_RETRY_RATIO)
         if str(getattr(provider, "type", "") or "").lower() == "groq":
@@ -2022,9 +2035,10 @@ def _extract_text_tool_calls(
 
 
 def _resolve_openai_attempt_timeout(provider: Any) -> float:
-    ptype = str(getattr(provider, "type", "") or "").strip().lower()
+    if _is_local_ollama_provider(provider):
+        return 180.0
     burl = str(getattr(provider, "base_url", "") or "").strip().lower()
-    if ptype == "ollama" or re.match(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:/|$)", burl):
+    if re.match(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:/|$)", burl):
         return 180.0
     return float(_CODING_ATTEMPT_TIMEOUT_SECONDS)
 
@@ -2237,6 +2251,7 @@ def _request_provider_completion(
         for t in ordered_tools
         if isinstance(t, dict)
     } - {""}
+    is_local_ollama = _is_local_ollama_provider(provider)
     request = {
         "model": provider.model,
         "messages": _openai_messages(messages),
@@ -2245,13 +2260,18 @@ def _request_provider_completion(
         "max_tokens": (
             min(CODING_MAX_COMPLETION_TOKENS, 450)
             if (ordered_tools and "qwen3.8-27b" in str(provider.model or "").lower())
-            else CODING_MAX_COMPLETION_TOKENS
+            else (min(CODING_MAX_COMPLETION_TOKENS, 1024) if is_local_ollama else CODING_MAX_COMPLETION_TOKENS)
         ),
     }
     if ordered_tools:
         request["tool_choice"] = "required" if require_tool_call else "auto"
     if context_metrics is not None:
         _enforce_provider_payload_budget(request, context_metrics)
+    if is_local_ollama:
+        request["extra_body"] = {
+            "keep_alive": "15m",
+            "options": {"num_ctx": 8192},
+        }
     client = OpenAI(
         api_key=api_key,
         base_url=provider.base_url or None,

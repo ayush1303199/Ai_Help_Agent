@@ -1490,8 +1490,10 @@ function renderTextWithFileRefs(
   });
 }
 
-function renderInlineMarkdown(text: string, onOpenFileAtLine?: (filePath: string, line?: number) => void) {
-  const normalized = text.replace(/\\([`*_#|>])/g, '$1');
+function renderInlineMarkdown(text: string, onOpenFileAtLine?: (filePath: string, line?: number) => void, depth = 0): React.ReactNode {
+  const normalized = text
+    .replace(/\s*【ev-[^】\n]+】/g, '')
+    .replace(/\\([`*_#|>])/g, '$1');
   const parts = normalized.split(/(\[[^\]]+\]\(https?:\/\/[^)\s]+\)|\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g);
 
   return parts.map((part, index) => {
@@ -1499,8 +1501,8 @@ function renderInlineMarkdown(text: string, onOpenFileAtLine?: (filePath: string
     if (link) {
       return <a key={index} href={link[2]} target="_blank" rel="noopener noreferrer" className="text-sky-300 underline decoration-sky-500/50 underline-offset-2 hover:text-sky-200">{link[1]}</a>;
     }
-    if (part.startsWith('**') && part.endsWith('**')) {
-      return <strong key={index}>{part.slice(2, -2)}</strong>;
+    if (part.startsWith('**') && part.endsWith('**') && depth < 3) {
+      return <strong key={index}>{renderInlineMarkdown(part.slice(2, -2), onOpenFileAtLine, depth + 1)}</strong>;
     }
     if (part.startsWith('`') && part.endsWith('`')) {
       const inner = part.slice(1, -1);
@@ -1520,8 +1522,8 @@ function renderInlineMarkdown(text: string, onOpenFileAtLine?: (filePath: string
       }
       return <code key={index} className="rounded bg-slate-800 px-1 py-0.5 text-sky-200">{inner}</code>;
     }
-    if (part.startsWith('*') && part.endsWith('*')) {
-      return <em key={index}>{part.slice(1, -1)}</em>;
+    if (part.startsWith('*') && part.endsWith('*') && depth < 3) {
+      return <em key={index}>{renderInlineMarkdown(part.slice(1, -1), onOpenFileAtLine, depth + 1)}</em>;
     }
     return renderTextWithFileRefs(part, `t-${index}`, onOpenFileAtLine);
   });

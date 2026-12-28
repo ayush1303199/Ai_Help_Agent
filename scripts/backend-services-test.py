@@ -21290,6 +21290,21 @@ class CliMigrationToolScopingAndVendorFindTests(unittest.TestCase):
             self.assertIn("VERIFIED PRE-FLIGHT RIPGREP HITS", bundle)
             self.assertIn("config/web.php", bundle)
 
+    def test_local_ollama_provider_caps_context_budget_and_uses_extended_timeout(self):
+        from types import SimpleNamespace
+        import coding_provider
+
+        local_custom = SimpleNamespace(
+            type="custom",
+            base_url="http://127.0.0.1:11434/v1",
+            model="qwen2.5-coder:3b",
+            context_window_tokens=32768,
+        )
+        self.assertTrue(coding_provider._is_local_ollama_provider(local_custom))
+        budget_tokens, _ = coding_provider._request_context_budget(local_custom, strict=False)
+        self.assertLessEqual(budget_tokens, 6144)
+        self.assertEqual(coding_provider._resolve_openai_attempt_timeout(local_custom), 180.0)
+
     def test_extract_text_tool_calls_parses_single_and_duplicate_json(self):
         import json
         import coding_provider
@@ -21351,6 +21366,21 @@ class CliMigrationToolScopingAndVendorFindTests(unittest.TestCase):
         self.assertEqual(coding_provider._resolve_openai_attempt_timeout(local_prov), 180.0)
         self.assertEqual(coding_provider._resolve_openai_attempt_timeout(ollama_prov), 180.0)
         self.assertLess(coding_provider._resolve_openai_attempt_timeout(cloud_prov), 180.0)
+
+    def test_readonly_system_info_query_routes_to_run_command(self):
+        import coding_websocket
+
+        self.assertEqual(
+            coding_websocket._classify_coding_loop_mode("check karo mera pc me kitna space hai", "", False),
+            "RUN_COMMAND",
+        )
+        self.assertEqual(
+            coding_websocket._classify_coding_loop_mode("check disk free space on this PC", "", False),
+            "RUN_COMMAND",
+        )
+        guidance = coding_websocket._build_run_command_guidance("check karo mera pc me kitna space hai")
+        self.assertIn("execute_workspace_commands", guidance)
+        self.assertIn("Get-PSDrive -PSProvider FileSystem", guidance)
 
 
 if __name__ == "__main__":
