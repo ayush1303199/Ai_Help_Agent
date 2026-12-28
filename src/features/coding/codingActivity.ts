@@ -36,6 +36,7 @@ export interface CodingActivityResult {
   caseSensitive?: boolean;
   includes?: string[];
   matchPreviews?: CodingSearchMatchPreview[];
+  durationMs?: number;
   rowCount?: number;
   lineCount?: number;
   byteSize?: number;
@@ -291,6 +292,8 @@ export function parseCodingActivityEvent(value: unknown): CodingActivityEvent | 
       }
       if (previews.length > 0) result.matchPreviews = previews;
     }
+    const rawDurationMs = nonnegativeInteger(rawResult.durationMs);
+    if (rawDurationMs !== undefined) result.durationMs = rawDurationMs;
   }
 
   const error = isRecord(value.error) ? {

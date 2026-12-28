@@ -21259,6 +21259,99 @@ class CliMigrationToolScopingAndVendorFindTests(unittest.TestCase):
             gem_models.index("gemini-3.1-flash-lite-preview"),
         )
 
+    def test_strip_leaked_tool_json_from_text_removes_raw_tool_calls(self):
+        import coding_websocket
+
+        raw = (
+            'Found config in config/web.php.\n'
+            '{"tool": "read_file", "arguments": {"path": "vendor/composer/installed.json", "startLine": 1}}\n'
+            'Done.'
+        )
+        cleaned = coding_websocket._strip_leaked_tool_json_from_text(raw)
+        self.assertNotIn('"tool"', cleaned)
+        self.assertIn("Found config in config/web.php.", cleaned)
+        self.assertIn("Done.", cleaned)
+
+    def test_preflight_ripgrep_search_bundle_returns_top_hits_before_call_one(self):
+        import os
+        import tempfile
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = os.path.join(tmp, "config")
+            os.makedirs(cfg_dir, exist_ok=True)
+            with open(os.path.join(cfg_dir, "web.php"), "w", encoding="utf-8") as fh:
+                fh.write("<?php\nreturn ['modules' => ['admissionnov26' => ['class' => 'Module']]];\n")
+            bundle = coding_websocket._preflight_ripgrep_search_bundle(
+                tmp,
+                "Find where admissionnov26 is configured in this project (read-only).",
+            )
+            self.assertIsNotNone(bundle)
+            self.assertIn("VERIFIED PRE-FLIGHT RIPGREP HITS", bundle)
+            self.assertIn("config/web.php", bundle)
+
+    def test_extract_text_tool_calls_parses_single_and_duplicate_json(self):
+        import json
+        import coding_provider
+
+        raw = (
+            '{"name": "list_directory", "arguments": {"relativePath": "app/models"}}\n'
+            '{"name": "list_directory", "arguments": {"relativePath": "app/models"}}'
+        )
+        norm = coding_provider._normalize(
+            {"role": "assistant", "content": raw},
+            allowed_tool_names={"list_directory", "read_file"},
+        )
+        self.assertIsNone(norm.get("content"))
+        self.assertEqual(len(norm.get("tool_calls") or []), 2)
+        self.assertEqual(norm["tool_calls"][0]["function"]["name"], "list_directory")
+        self.assertEqual(
+            json.loads(norm["tool_calls"][0]["function"]["arguments"]),
+            {"relativePath": "app/models"},
+        )
+
+    def test_extract_text_tool_calls_parses_qwen_xml_tool_call(self):
+        import json
+        import coding_provider
+
+        raw = (
+            "<tool_call>\n"
+            "<function=list_directory>\n"
+            "<parameter=relativePath>app/models</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        norm = coding_provider.normalize_model_output(
+            {"role": "assistant", "content": raw},
+            provider="ollama",
+            model="qwen2.5-coder:3b",
+            allowed_tool_names={"list_directory"},
+        )
+        self.assertIsNone(norm.get("content"))
+        self.assertEqual(len(norm.get("tool_calls") or []), 1)
+        self.assertEqual(norm["tool_calls"][0]["function"]["name"], "list_directory")
+        self.assertEqual(
+            json.loads(norm["tool_calls"][0]["function"]["arguments"]),
+            {"relativePath": "app/models"},
+        )
+
+    def test_stream_prefix_guard_allows_normal_prose_with_braces(self):
+        import coding_provider
+
+        self.assertFalse(coding_provider._is_potential_tool_call_prefix("Sure, here is {x: 1}"))
+        self.assertTrue(coding_provider._is_potential_tool_call_prefix('{"name": "list_directory"'))
+        self.assertTrue(coding_provider._is_potential_tool_call_prefix("<tool_call>"))
+
+    def test_local_loopback_ollama_uses_180s_timeout(self):
+        import coding_provider
+
+        local_prov = SimpleNamespace(type="custom", base_url="http://127.0.0.1:11434/v1")
+        ollama_prov = SimpleNamespace(type="ollama", base_url="http://localhost:11434/v1")
+        cloud_prov = SimpleNamespace(type="groq", base_url="https://api.groq.com/openai/v1")
+        self.assertEqual(coding_provider._resolve_openai_attempt_timeout(local_prov), 180.0)
+        self.assertEqual(coding_provider._resolve_openai_attempt_timeout(ollama_prov), 180.0)
+        self.assertLess(coding_provider._resolve_openai_attempt_timeout(cloud_prov), 180.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

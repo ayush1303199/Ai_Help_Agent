@@ -500,6 +500,23 @@ function InlineCommandPanelCard({
   );
 }
 
+function renderHighlightedSnippet(snippet: string, query?: string) {
+  const cleanQuery = String(query || '').replace(/^\*+|\*+$/g, '').trim();
+  if (!cleanQuery || cleanQuery.length < 2) return snippet;
+  const idx = snippet.toLowerCase().indexOf(cleanQuery.toLowerCase());
+  if (idx < 0) return snippet;
+  const before = snippet.slice(0, idx);
+  const hit = snippet.slice(idx, idx + cleanQuery.length);
+  const after = snippet.slice(idx + cleanQuery.length);
+  return (
+    <>
+      {before}
+      <mark className="rounded bg-amber-400/25 px-0.5 text-amber-200">{hit}</mark>
+      {after}
+    </>
+  );
+}
+
 function CodingActivityEntry({
   item,
   projectName = 'workspace',
@@ -513,7 +530,7 @@ function CodingActivityEntry({
   onOpenFileAtLine?: (filePath: string, line?: number) => void | Promise<void>;
   onOpenInTerminal?: () => void;
 }) {
-  const [matchesExpanded, setMatchesExpanded] = useState(false);
+  const [matchesExpandedOverride, setMatchesExpandedOverride] = useState<boolean | null>(null);
   const [selectedReplayIndex, setSelectedReplayIndex] = useState<number | null>(null);
   if (!('event' in item)) {
     return <div className="coding-step-enter flex items-start gap-2 py-1 pl-1 text-[11px] text-slate-400">
@@ -573,6 +590,8 @@ function CodingActivityEntry({
   const fileCount = result?.fileCount ?? (isSearchTool ? result?.paths?.length : undefined);
   const matchPreviews = result?.matchPreviews;
   const hasMatchPreviews = Boolean(isSearchTool && matchPreviews && matchPreviews.length > 0);
+  const matchesExpanded = matchesExpandedOverride ?? hasMatchPreviews;
+  const searchDurationMs = isSearchTool && typeof result?.durationMs === 'number' ? result.durationMs : undefined;
   const listCount = isListTool && typeof result?.count === 'number' ? result.count : undefined;
   const additions = result?.additions;
   const deletions = result?.deletions;
@@ -616,7 +635,7 @@ function CodingActivityEntry({
         isFileTool && targetFile && onOpenFileAtLine
           ? () => { void onOpenFileAtLine(targetFile, typeof startLine === 'number' ? startLine : undefined); }
           : isSearchTool && !isRunning && hasMatchPreviews
-            ? () => setMatchesExpanded((prev) => !prev)
+            ? () => setMatchesExpandedOverride((prev) => !(prev ?? hasMatchPreviews))
             : undefined
       }
       role={(isFileTool && onOpenFileAtLine) || (isSearchTool && !isRunning && hasMatchPreviews) ? 'button' : undefined}
@@ -633,7 +652,7 @@ function CodingActivityEntry({
             ? (event) => {
                 if (event.key === 'Enter' || event.key === ' ') {
                   event.preventDefault();
-                  setMatchesExpanded((prev) => !prev);
+                  setMatchesExpandedOverride((prev) => !(prev ?? hasMatchPreviews));
                 }
               }
             : undefined
@@ -649,6 +668,9 @@ function CodingActivityEntry({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <span className={`font-medium ${isRunning ? 'text-sky-300' : 'text-slate-300'}`}>
+            {isSearchTool && isRunning && (
+              <span className="mr-1.5 inline-block h-1.5 w-1.5 animate-ping rounded-full bg-sky-400 align-middle" aria-hidden="true" />
+            )}
             {actionVerb}
           </span>
           {extBadge && (
@@ -693,7 +715,7 @@ function CodingActivityEntry({
               aria-expanded={hasMatchPreviews ? matchesExpanded : undefined}
               onClick={(e) => {
                 e.stopPropagation();
-                if (hasMatchPreviews) setMatchesExpanded((prev) => !prev);
+                if (hasMatchPreviews) setMatchesExpandedOverride((prev) => !(prev ?? hasMatchPreviews));
               }}
               className={`rounded-full border border-slate-700/80 bg-slate-900/80 px-2 py-0.5 text-[10px] text-slate-300 transition-colors ${
                 hasMatchPreviews ? 'cursor-pointer hover:border-sky-500/50 hover:text-sky-200' : 'cursor-default'
@@ -701,6 +723,7 @@ function CodingActivityEntry({
             >
               {matchCount} {matchCount === 1 ? 'match' : 'matches'}
               {typeof fileCount === 'number' && fileCount > 0 ? ` · ${fileCount} ${fileCount === 1 ? 'file' : 'files'}` : ''}
+              {searchDurationMs !== undefined ? ` · ${searchDurationMs}ms` : ''}
               {hasMatchPreviews ? (matchesExpanded ? ' ▾' : ' ▸') : ''}
             </button>
           )}
@@ -780,7 +803,7 @@ function CodingActivityEntry({
               <span className="shrink-0">{match.file}{match.line ? `:${match.line}` : ''}</span>
               {match.snippet && (
                 <span className="truncate text-[10px] text-slate-400">
-                  {match.snippet}
+                  {renderHighlightedSnippet(match.snippet, targetFile)}
                 </span>
               )}
             </button>

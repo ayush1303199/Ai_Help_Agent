@@ -1871,6 +1871,164 @@ class ModelOutputValidationError(RuntimeError):
         self.diagnostic = diagnostic
 
 
+_RAW_TOOL_CALL_STREAM_PREFIXES = ('{"tool_calls"', '{"name"', '```json', '<tool_call>')
+
+
+def _is_potential_tool_call_prefix(text: str) -> bool:
+    lead = str(text or "").lstrip()
+    if not lead:
+        return True
+    for marker in _RAW_TOOL_CALL_STREAM_PREFIXES:
+        if lead.startswith(marker):
+            return True
+        if len(lead) < len(marker) and marker.startswith(lead):
+            return True
+    return False
+
+
+def _coerce_xml_param_value(raw_val: str) -> Any:
+    val = str(raw_val or "")
+    if val.startswith("\r\n"):
+        val = val[2:]
+    elif val.startswith("\n"):
+        val = val[1:]
+    if val.endswith("\r\n"):
+        val = val[:-2]
+    elif val.endswith("\n"):
+        val = val[:-1]
+    stripped = val.strip()
+    if stripped and (stripped[0] in "{[" or stripped in ("true", "false", "null")):
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            pass
+    return val
+
+
+def _extract_text_tool_calls(
+    content_text: Optional[str],
+    allowed_tool_names: Optional[set] = None,
+) -> tuple[List[Dict[str, Any]], str]:
+    """Extract raw JSON or <tool_call> XML tool invocations from assistant text."""
+    text = str(content_text or "")
+    if not text.strip():
+        return [], text
+    extracted: List[Dict[str, Any]] = []
+    spans: List[tuple[int, int]] = []
+
+    def _accept_call(name_raw: Any, args_raw: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(name_raw, str) or not name_raw.strip():
+            return None
+        name = name_raw.strip()
+        if allowed_tool_names is not None and name not in allowed_tool_names:
+            return None
+        if isinstance(args_raw, str):
+            try:
+                args_obj = json.loads(args_raw)
+            except json.JSONDecodeError:
+                return None
+        elif args_raw is None:
+            args_obj = {}
+        elif isinstance(args_raw, dict):
+            args_obj = args_raw
+        else:
+            return None
+        if not isinstance(args_obj, dict):
+            return None
+        return {
+            "id": f"text-tool-{len(extracted) + 1}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args_obj, ensure_ascii=False)},
+        }
+
+    # 1. Qwen-style <tool_call><function=NAME><parameter=KEY>VAL</parameter></function></tool_call>
+    xml_block_re = re.compile(
+        r"<tool_call>\s*<function=([A-Za-z0-9_.-]+)>(.*?)</function>\s*</tool_call>",
+        re.DOTALL | re.IGNORECASE,
+    )
+    xml_param_re = re.compile(
+        r"<parameter=([A-Za-z0-9_.-]+)>(.*?)</parameter>",
+        re.DOTALL | re.IGNORECASE,
+    )
+    for m in xml_block_re.finditer(text):
+        fn_name = m.group(1)
+        body = m.group(2)
+        args_dict: Dict[str, Any] = {}
+        for pm in xml_param_re.finditer(body):
+            args_dict[pm.group(1).strip()] = _coerce_xml_param_value(pm.group(2))
+        call_obj = _accept_call(fn_name, args_dict)
+        if call_obj is not None:
+            extracted.append(call_obj)
+            spans.append((m.start(), m.end()))
+
+    # 2. JSON objects {"name": ..., "arguments": {...}} or {"tool_calls": [...]}
+    decoder = json.JSONDecoder()
+    idx = 0
+    n = len(text)
+    while idx < n:
+        brace = text.find("{", idx)
+        if brace == -1:
+            break
+        if any(s <= brace < e for s, e in spans):
+            idx = brace + 1
+            continue
+        try:
+            obj, end_idx = decoder.raw_decode(text, brace)
+        except json.JSONDecodeError:
+            idx = brace + 1
+            continue
+        matched_here = False
+        if isinstance(obj, dict):
+            if isinstance(obj.get("tool_calls"), list):
+                sub_calls: List[Dict[str, Any]] = []
+                for item in obj["tool_calls"]:
+                    if not isinstance(item, dict):
+                        continue
+                    fn = item.get("function") if isinstance(item.get("function"), dict) else item
+                    c_obj = _accept_call(fn.get("name"), fn.get("arguments"))
+                    if c_obj is not None:
+                        sub_calls.append(c_obj)
+                if sub_calls:
+                    extracted.extend(sub_calls)
+                    spans.append((brace, end_idx))
+                    matched_here = True
+            elif "name" in obj and ("arguments" in obj or "parameters" in obj):
+                c_obj = _accept_call(
+                    obj.get("name"),
+                    obj.get("arguments") if "arguments" in obj else obj.get("parameters"),
+                )
+                if c_obj is not None:
+                    extracted.append(c_obj)
+                    spans.append((brace, end_idx))
+                    matched_here = True
+        idx = end_idx if matched_here else brace + 1
+
+    if not extracted:
+        return [], text
+
+    # Strip matched tool-call spans from text and clean empty JSON code fences
+    spans.sort()
+    pieces: List[str] = []
+    cursor = 0
+    for s, e in spans:
+        if s > cursor:
+            pieces.append(text[cursor:s])
+        cursor = max(cursor, e)
+    if cursor < n:
+        pieces.append(text[cursor:])
+    cleaned = "".join(pieces)
+    cleaned = re.sub(r"```(?:json)?\s*```", "", cleaned, flags=re.IGNORECASE).strip()
+    return extracted, cleaned
+
+
+def _resolve_openai_attempt_timeout(provider: Any) -> float:
+    ptype = str(getattr(provider, "type", "") or "").strip().lower()
+    burl = str(getattr(provider, "base_url", "") or "").strip().lower()
+    if ptype == "ollama" or re.match(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:/|$)", burl):
+        return 180.0
+    return float(_CODING_ATTEMPT_TIMEOUT_SECONDS)
+
+
 def normalize_model_output(
     message: Any,
     *,
@@ -1878,6 +2036,7 @@ def normalize_model_output(
     model: str,
     request_id: Optional[str] = None,
     session_id: Optional[str] = None,
+    allowed_tool_names: Optional[set] = None,
 ) -> Dict[str, Any]:
     """Validate provider output before it reaches the Coding tool router."""
     failure = None
@@ -1918,6 +2077,14 @@ def normalize_model_output(
                         "type": "function",
                         "function": {"name": name.strip(), "arguments": json.dumps(arguments, ensure_ascii=False)},
                     })
+                if failure is None and not calls and content:
+                    extracted_calls, cleaned_content = _extract_text_tool_calls(
+                        content,
+                        allowed_tool_names=allowed_tool_names,
+                    )
+                    if extracted_calls:
+                        calls = extracted_calls
+                        content = cleaned_content
                 if failure is None and not content and not calls:
                     failure = "response contains neither non-empty text nor a valid tool call"
                 if failure is None:
@@ -2065,6 +2232,11 @@ def _request_provider_completion(
         )
     else:
         ordered_tools = []
+    allowed_tool_names = {
+        str((t.get("function") or {}).get("name") or "").strip()
+        for t in ordered_tools
+        if isinstance(t, dict)
+    } - {""}
     request = {
         "model": provider.model,
         "messages": _openai_messages(messages),
@@ -2083,13 +2255,15 @@ def _request_provider_completion(
     client = OpenAI(
         api_key=api_key,
         base_url=provider.base_url or None,
-        timeout=_CODING_ATTEMPT_TIMEOUT_SECONDS,
+        timeout=_resolve_openai_attempt_timeout(provider),
         max_retries=0,
     )
     if on_token is not None:
         streamed_parts: List[str] = []
         tool_calls_by_index: Dict[int, Dict[str, Any]] = {}
         emitted_any = False
+        stream_buffer = ""
+        streaming_confirmed_prose = False
         try:
             _record_provider_dispatch(context_metrics)
             stream_resp = client.chat.completions.create(**{**request, "stream": True})
@@ -2113,13 +2287,23 @@ def _request_provider_completion(
                 delta_text = getattr(delta, "content", None)
                 if isinstance(delta_text, str) and delta_text:
                     streamed_parts.append(delta_text)
-                    # Do not leak raw tool-call JSON fragments into user-facing chat stream
-                    if not (not emitted_any and delta_text.lstrip().startswith('{"tool_calls"')):
+                    # Suppress raw tool-call JSON/XML prefixes from streaming into user-facing chat
+                    if streaming_confirmed_prose:
                         emitted_any = True
                         try:
                             on_token(delta_text)
                         except Exception:
                             pass
+                    else:
+                        stream_buffer += delta_text
+                        if not _is_potential_tool_call_prefix(stream_buffer):
+                            streaming_confirmed_prose = True
+                            emitted_any = True
+                            try:
+                                on_token(stream_buffer)
+                            except Exception:
+                                pass
+                            stream_buffer = ""
                 delta_tcs = getattr(delta, "tool_calls", None) or []
                 for tc in delta_tcs:
                     idx = int(getattr(tc, "index", 0) or 0)
@@ -2150,14 +2334,23 @@ def _request_provider_completion(
                     if entry["function"]["name"]
                 ]
                 if ordered_calls:
-                    return _normalize({"role": "assistant", "content": joined, "tool_calls": ordered_calls})
+                    return _normalize(
+                        {"role": "assistant", "content": joined, "tool_calls": ordered_calls},
+                        allowed_tool_names=allowed_tool_names or None,
+                    )
             if joined.strip():
-                return _normalize({"role": "assistant", "content": joined})
+                return _normalize(
+                    {"role": "assistant", "content": joined},
+                    allowed_tool_names=allowed_tool_names or None,
+                )
         except CodingRequestCancelledError:
             raise
         except Exception as stream_err:
             if emitted_any and streamed_parts and not tool_calls_by_index:
-                return _normalize({"role": "assistant", "content": "".join(streamed_parts)})
+                return _normalize(
+                    {"role": "assistant", "content": "".join(streamed_parts)},
+                    allowed_tool_names=allowed_tool_names or None,
+                )
             stream_err_lower = str(stream_err).lower()
             if (
                 not emitted_any
@@ -2271,7 +2464,7 @@ def _request_provider_completion(
         raw = retry_choice.message.model_dump(exclude_none=True) if retry_choice and retry_choice.message else None
         if raw is None:
             raw = {"role": "assistant", "content": None}
-    normalized = _normalize(raw)
+    normalized = _normalize(raw, allowed_tool_names=allowed_tool_names or None)
     if json_text_retry:
         try:
             payload = json.loads(str(normalized.get("content") or ""))
@@ -2375,15 +2568,28 @@ def _first_tool_name(message: Any) -> Optional[str]:
     return str(name)[:120] if name is not None else None
 
 
-def _normalize(message: Any) -> Any:
+def _normalize(message: Any, allowed_tool_names: Optional[set] = None) -> Any:
     if not isinstance(message, dict):
         return message
-    if _text(message.get("content")) or message.get("tool_calls"):
-        return message
-    for field in ("output_text", "text"):
-        value = _text(message.get(field))
-        if value:
-            return {**message, "content": value}
+    content_val = _text(message.get("content"))
+    if not content_val:
+        for field in ("output_text", "text"):
+            value = _text(message.get(field))
+            if value:
+                content_val = value
+                message = {**message, "content": value}
+                break
+    if not message.get("tool_calls") and content_val:
+        extracted_calls, cleaned_content = _extract_text_tool_calls(
+            content_val,
+            allowed_tool_names=allowed_tool_names,
+        )
+        if extracted_calls:
+            return {
+                **message,
+                "content": cleaned_content or None,
+                "tool_calls": extracted_calls,
+            }
     return message
 
 

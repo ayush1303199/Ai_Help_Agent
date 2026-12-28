@@ -1962,7 +1962,7 @@ async def attach_coding_project_endpoint(payload: Dict[str, Any], request: Reque
                     project_root=cached_root,
                     allow_rebind=True,
                 )
-                threading.Thread(target=warm_session_sandbox_sync, args=(cached_root,), daemon=True).start()
+                prewarm_warm_shell_async(cached_root)
                 return {
                     "projectRoot": cached_root,
                     "status": "PROJECT_ATTACHED",
@@ -1999,7 +1999,7 @@ async def attach_coding_project_endpoint(payload: Dict[str, Any], request: Reque
         )
         if not allow_dev_browser_attach:
             await asyncio.to_thread(_finalize_attach_project_sync, canonical_root)
-        threading.Thread(target=warm_session_sandbox_sync, args=(canonical_root,), daemon=True).start()
+        prewarm_warm_shell_async(canonical_root)
         return {
             "projectRoot": canonical_root,
             "status": "PROJECT_ATTACHED",

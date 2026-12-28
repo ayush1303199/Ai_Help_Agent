@@ -13810,6 +13810,61 @@ def compact_coding_messages(
     }
 
 
+_RG_FILE_LIST_CACHE: Dict[tuple[str, bool], tuple[float, List[str]]] = {}
+_RG_FILE_LIST_CACHE_TTL_S = 15.0
+
+
+def _get_cached_rg_files(
+    rg_bin: str,
+    scan_root: Path,
+    exclude_globs: List[str],
+    *,
+    skip_vendor: bool,
+    timeout_s: float = 4.0,
+) -> Optional[List[str]]:
+    """Run or reuse a 15s-TTL cached `rg --files` listing for fast sub-50ms repeated searches."""
+    import subprocess
+    import time
+
+    cache_key = (str(scan_root).lower(), bool(skip_vendor))
+    now = time.monotonic()
+    cached = _RG_FILE_LIST_CACHE.get(cache_key)
+    if cached is not None and (now - cached[0]) < _RG_FILE_LIST_CACHE_TTL_S:
+        return cached[1]
+
+    cmd = [rg_bin, "--no-ignore", "--files"]
+    aihelpignore_file = scan_root / ".aihelpignore"
+    if aihelpignore_file.is_file():
+        cmd.extend(["--ignore-file", str(aihelpignore_file)])
+    for g in exclude_globs:
+        cmd.extend(["--glob", g])
+    if skip_vendor:
+        cmd.extend(["--glob", "!**/vendor/**"])
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(scan_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(1.0, float(timeout_s)),
+            creationflags=creationflags,
+        )
+        files = [
+            line.strip().replace("\\", "/").lstrip("./")
+            for line in (proc.stdout or "").splitlines()
+            if line.strip()
+        ]
+        if len(_RG_FILE_LIST_CACHE) > 24:
+            _RG_FILE_LIST_CACHE.clear()
+        _RG_FILE_LIST_CACHE[cache_key] = (now, files)
+        return files
+    except Exception:
+        return None
+
+
 def _resolve_ripgrep_binary() -> Optional[str]:
     """Locate bundled @vscode/ripgrep binary or system rg on PATH."""
     import shutil
@@ -13847,7 +13902,9 @@ def _rg_search_project_code(
 ) -> Optional[Dict[str, Any]]:
     import json
     import subprocess
+    import time
 
+    t_start = time.perf_counter()
     top_k = max(1, min(int(max_matches or 40), 40))
     exclude_globs = [
         "!.git/**", "!**/node_modules/**", "!**/runtime/**", "!**/storage/**", "!**/cache/**",
@@ -13893,31 +13950,42 @@ def _rg_search_project_code(
                 except OSError:
                     path_filter_norm = sub.lower()
 
+        # Skip huge Composer vendor/ (>25 packages) on Pass 1 for <200ms speed; Pass 2 checks vendor/ if Pass 1 has 0 hits.
+        explicit_vendor = bool(re.search(r"(?:^|[\\/])vendor(?:[\\/]|$)", str(path_filter or ""), re.I))
+        skip_vendor_pass1 = False
+        if not explicit_vendor and not path_filter_norm:
+            vendor_dir = scan_root / "vendor"
+            try:
+                if vendor_dir.is_dir():
+                    vendor_entries = 0
+                    for _ in vendor_dir.iterdir():
+                        vendor_entries += 1
+                        if vendor_entries > 25:
+                            skip_vendor_pass1 = True
+                            break
+            except OSError:
+                pass
+
+        pass_excludes = list(exclude_globs)
+        if skip_vendor_pass1:
+            pass_excludes.append("!**/vendor/**")
+
         base_args = [rg_bin, "--no-ignore"]
         aihelpignore_file = scan_root / ".aihelpignore"
         if aihelpignore_file.is_file():
             base_args.extend(["--ignore-file", str(aihelpignore_file)])
-        for g in exclude_globs:
+        for g in pass_excludes:
             base_args.extend(["--glob", g])
         for ig in include_globs:
             base_args.extend(["--glob", ig])
 
-        # 1) Path/filename matches via rg --files (matches full path + dirs + .gitignore'd files)
-        try:
-            p_proc = subprocess.run(
-                [*base_args, "--files"],
-                cwd=str(scan_root),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=min(4.0, time_budget_s),
-                creationflags=creationflags,
-            )
-            q_low = q_raw.lower()
-            for line in (p_proc.stdout or "").splitlines():
-                clean = line.strip().replace("\\", "/").lstrip("./")
-                if not clean:
+        # 1) Path/filename matches via cached rg --files (<5ms on cache hit) or --iglob
+        skip_parts = {".git", "node_modules", "runtime", "storage", "cache", "logs", "uploads", "assets", "dist", "build", "target", ".venv", "venv", "__pycache__", ".next", ".nuxt", ".idea", ".vscode", "coverage"}
+        q_low = q_raw.lower()
+        cached_files = _get_cached_rg_files(rg_bin, scan_root, exclude_globs, skip_vendor=skip_vendor_pass1, timeout_s=min(4.0, time_budget_s)) if not include_globs else None
+        if cached_files is not None:
+            for clean in cached_files:
+                if any(part.lower() in skip_parts for part in clean.split("/")[:-1]):
                     continue
                 if path_filter_norm and path_filter_norm not in clean.lower():
                     continue
@@ -13931,8 +13999,39 @@ def _rg_search_project_code(
                         dir_matches.append(parent_dir)
                 if len(file_matches) >= top_k:
                     break
-        except Exception:
-            return None
+        else:
+            try:
+                q_pat = q_raw if any(ch in q_raw for ch in ("*", "?", "[")) else f"*{q_raw}*"
+                p_proc = subprocess.run(
+                    [rg_bin, "--no-ignore", "--files", "--iglob", q_pat, "--iglob", f"**/{q_pat}/**", *sum([["--glob", g] for g in pass_excludes], [])],
+                    cwd=str(scan_root),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=min(4.0, time_budget_s),
+                    creationflags=creationflags,
+                )
+                for line in (p_proc.stdout or "").splitlines():
+                    clean = line.strip().replace("\\", "/").lstrip("./")
+                    if not clean:
+                        continue
+                    if any(part.lower() in skip_parts for part in clean.split("/")[:-1]):
+                        continue
+                    if path_filter_norm and path_filter_norm not in clean.lower():
+                        continue
+                    disp = f"{rel_prefix}/{clean}".strip("/") if rel_prefix else clean
+                    if q_low in clean.lower() or q_low in disp.lower():
+                        if disp not in seen_files:
+                            seen_files.add(disp)
+                            file_matches.append(disp)
+                        parent_dir = disp.rsplit("/", 1)[0] if "/" in disp else ""
+                        if parent_dir and q_low in parent_dir.lower() and parent_dir not in dir_matches:
+                            dir_matches.append(parent_dir)
+                    if len(file_matches) >= top_k:
+                        break
+            except Exception:
+                return None
 
         # 2) Content matches via rg --json
         rg_cmd = [
@@ -13997,6 +14096,7 @@ def _rg_search_project_code(
     return {
         "ok": True,
         "engine": "ripgrep",
+        "durationMs": max(1, int(round((time.perf_counter() - t_start) * 1000))),
         "query": q_raw,
         "dirMatches": dir_matches[:top_k],
         "fileMatches": file_matches[:top_k],
@@ -14357,7 +14457,7 @@ def find_project_files(
     rg_bin = _resolve_ripgrep_binary()
     if rg_bin:
         import fnmatch
-        import subprocess
+        t_find_start = time.perf_counter()
         pat_raw_rg = str(pattern or "*").strip() or "*"
         pat_norm_rg = pat_raw_rg.replace("\\", "/").lower()
         if "/" not in pat_norm_rg and not any(ch in pat_norm_rg for ch in ("*", "?", "[")):
@@ -14370,9 +14470,9 @@ def find_project_files(
             "!**/.venv/**", "!**/venv/**", "!**/__pycache__/**", "!**/.next/**", "!**/.idea/**",
             "!.env", "!.env.*", "!*.pem", "!*.key", "!**/bower-asset/**", "!**/npm-asset/**",
         ]
+        explicit_vendor_find = bool(re.search(r"(?:^|[\\/])vendor(?:[\\/]|$)", str(path_filter or ""), re.I))
         ext_set_rg = {f".{str(e).strip().lstrip('*.').lower()}" for e in (extensions or []) if str(e).strip().lstrip('*.')}
         rg_files: List[str] = []
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         for root_path, root_label in roots_to_scan:
             scan_root = root_path
             rel_prefix = root_label
@@ -14389,57 +14489,52 @@ def find_project_files(
                             path_filter_norm = sub.lower()
                     except OSError:
                         path_filter_norm = sub.lower()
-            cmd = [rg_bin, "--no-ignore", "--files"]
-            aihelpignore_file = scan_root / ".aihelpignore"
-            if aihelpignore_file.is_file():
-                cmd.extend(["--ignore-file", str(aihelpignore_file)])
-            for g in rg_excludes:
-                cmd.extend(["--glob", g])
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(scan_root),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=min(5.0, float(time_budget_s)),
-                    creationflags=creationflags,
-                )
-                for line in (proc.stdout or "").splitlines():
-                    clean = line.strip().replace("\\", "/").lstrip("./")
-                    if not clean:
-                        continue
-                    disp = f"{rel_prefix}/{clean}".strip("/") if rel_prefix else clean
-                    if PolicyGate.SENSITIVE_FILES_PATTERN.search(disp):
-                        continue
-                    if path_filter_norm and path_filter_norm not in clean.lower() and path_filter_norm not in disp.lower():
-                        continue
-                    if ext_set_rg and Path(clean).suffix.lower() not in ext_set_rg:
-                        continue
-                    fname_low = Path(clean).name.lower()
-                    clean_low = clean.lower()
-                    disp_low = disp.lower()
-                    if (
-                        fnmatch.fnmatch(fname_low, pat_norm_rg)
-                        or fnmatch.fnmatch(fname_low, pat_glob_alt_rg)
-                        or fnmatch.fnmatch(clean_low, pat_norm_rg)
-                        or fnmatch.fnmatch(clean_low, pat_glob_alt_rg)
-                        or fnmatch.fnmatch(disp_low, pat_norm_rg)
-                        or fnmatch.fnmatch(disp_low, pat_glob_alt_rg)
-                    ):
-                        rg_files.append(disp)
-                        if len(rg_files) >= cap_rg:
-                            break
-            except Exception:
+            skip_vendor_find = False
+            if not explicit_vendor_find and not path_filter_norm:
+                vendor_dir = scan_root / "vendor"
+                try:
+                    if vendor_dir.is_dir():
+                        vendor_entries = 0
+                        for _ in vendor_dir.iterdir():
+                            vendor_entries += 1
+                            if vendor_entries > 25:
+                                skip_vendor_find = True
+                                break
+                except OSError:
+                    pass
+            listed = _get_cached_rg_files(rg_bin, scan_root, rg_excludes, skip_vendor=skip_vendor_find, timeout_s=min(5.0, float(time_budget_s)))
+            if listed is None:
                 rg_files = []
                 break
+            for clean in listed:
+                disp = f"{rel_prefix}/{clean}".strip("/") if rel_prefix else clean
+                if PolicyGate.SENSITIVE_FILES_PATTERN.search(disp):
+                    continue
+                if path_filter_norm and path_filter_norm not in clean.lower() and path_filter_norm not in disp.lower():
+                    continue
+                if ext_set_rg and Path(clean).suffix.lower() not in ext_set_rg:
+                    continue
+                fname_low = Path(clean).name.lower()
+                clean_low = clean.lower()
+                disp_low = disp.lower()
+                if (
+                    fnmatch.fnmatch(fname_low, pat_norm_rg)
+                    or fnmatch.fnmatch(fname_low, pat_glob_alt_rg)
+                    or fnmatch.fnmatch(clean_low, pat_norm_rg)
+                    or fnmatch.fnmatch(clean_low, pat_glob_alt_rg)
+                    or fnmatch.fnmatch(disp_low, pat_norm_rg)
+                    or fnmatch.fnmatch(disp_low, pat_glob_alt_rg)
+                ):
+                    rg_files.append(disp)
+                    if len(rg_files) >= cap_rg:
+                        break
             if len(rg_files) >= cap_rg:
                 break
         deduped = sorted(dict.fromkeys(rg_files))[:cap_rg]
         return {
             "ok": True,
             "engine": "ripgrep",
+            "durationMs": max(1, int(round((time.perf_counter() - t_find_start) * 1000))),
             "pattern": pat_raw_rg,
             "files": deduped,
             "count": len(deduped),

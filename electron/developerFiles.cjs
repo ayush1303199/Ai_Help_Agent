@@ -891,6 +891,7 @@ function runRipgrepArgs(args, cwd, timeoutMs = 8000) {
 }
 
 async function searchCode(query, ownerWebContentsId, relativeScope = '.') {
+  const tStart = Date.now();
   let rawQuery = typeof query === 'string' ? query.trim() : '';
   const hasWildcard = rawQuery.includes('*') && !/[[\]()+?{}^$\\|]/.test(rawQuery);
   if (hasWildcard) {
@@ -1015,6 +1016,7 @@ async function searchCode(query, ownerWebContentsId, relativeScope = '.') {
   const result = {
     query,
     scope,
+    durationMs: Math.max(1, Date.now() - tStart),
     results: truncatedResults,
     filesVisited: visitedFiles.size,
     truncated: results.length > topKLimit,
@@ -2299,6 +2301,7 @@ async function restoreWorkspaceCheckpoint(ownerWebContentsId, checkpointId) {
 }
 
 async function findFiles(pattern = '*', ownerWebContentsId, relativeScope = '.', options = {}) {
+  const tStart = Date.now();
   const root = await validateProjectRoot(ownerWebContentsId);
   const rawPattern = String(pattern || '*').trim() || '*';
   const maxResults = Math.max(1, Math.min(200, Number(options.maxResults) || 50));
@@ -2361,6 +2364,7 @@ async function findFiles(pattern = '*', ownerWebContentsId, relativeScope = '.',
     ok: true,
     pattern: rawPattern,
     scope,
+    durationMs: Math.max(1, Date.now() - tStart),
     files: matched.slice(0, maxResults),
     truncated: matched.length > maxResults,
   };

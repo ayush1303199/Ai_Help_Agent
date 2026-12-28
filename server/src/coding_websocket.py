@@ -10810,6 +10810,72 @@ def _preflight_discover_migration_context(
     }
 
 
+def _strip_leaked_tool_json_from_text(text: str) -> str:
+    """Remove raw tool-call JSON fragments (e.g. {'tool': 'read_file', ...}) leaked by fallback models."""
+    raw = str(text or "")
+    if not raw or ('"tool"' not in raw and '"arguments"' not in raw):
+        return raw
+    cleaned = re.sub(
+        r"```(?:json)?\s*\{\s*\"tool\"\s*:\s*\"[^\"]+\"[\s\S]*?\}\s*```",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"\{\s*\"tool\"\s*:\s*\"[^\"]+\"\s*,\s*\"arguments\"\s*:\s*\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}\s*\}",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
+def _preflight_ripgrep_search_bundle(project_root: str, request_text: str) -> Optional[str]:
+    """Run a fast (<300ms) ripgrep preflight search for locate/where/configured prompts to avoid 4-5 sequential LLM turns."""
+    if not project_root or not os.path.isdir(project_root):
+        return None
+    stop_words = {
+        "find", "where", "locate", "show", "check", "configured", "configure", "config",
+        "defined", "define", "definition", "this", "project", "read", "only", "readonly",
+        "without", "modifying", "modify", "files", "file", "code", "please", "the", "and",
+        "for", "with", "from", "into", "about", "what", "which", "that", "does", "used",
+    }
+    raw_tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_.-]{2,}", request_text or "")
+    candidates = [t for t in raw_tokens if t.lower() not in stop_words and not t.startswith("-")]
+    if not candidates:
+        return None
+    # Prefer the most specific identifier (digits/underscores/camelCase or longest)
+    target = max(candidates, key=lambda t: (bool(re.search(r"[\d_]|[a-z][A-Z]", t)), len(t)))
+    try:
+        res = _fast_search_project_code(
+            project_root,
+            target,
+            max_matches=15,
+            time_budget_s=2.0,
+        )
+    except Exception:
+        return None
+    if not isinstance(res, dict) or not res.get("ok"):
+        return None
+    file_hits = list(res.get("fileMatches") or [])[:8]
+    line_hits = list(res.get("matches") or [])[:12]
+    if not file_hits and not line_hits:
+        return None
+    lines = [
+        f"[VERIFIED PRE-FLIGHT RIPGREP HITS FOR `{target}`]",
+        "Top matches are already verified on disk. Answer directly if sufficient, or batch `read_file` calls in parallel in 1 turn — do NOT repeat broad `search_code` loops.",
+    ]
+    if file_hits:
+        lines.append("Matching files: " + ", ".join(file_hits))
+    for hit in line_hits:
+        p = hit.get("path") or ""
+        ln = hit.get("line") or 0
+        snip = str(hit.get("snippet") or hit.get("text") or "").strip()[:160]
+        if p:
+            lines.append(f"- {p}:{ln} | {snip}")
+    return "\n".join(lines)
+
+
 def _build_safe_migration_guidance(framework_info: Optional[Dict[str, str]]) -> str:
     """Return Antigravity-style approval-gated migration execution guidance for the detected framework."""
     fw = str((framework_info or {}).get("framework") or "")
@@ -10817,7 +10883,7 @@ def _build_safe_migration_guidance(framework_info: Optional[Dict[str, str]]) -> 
         return (
             "[SAFE MIGRATION WORKFLOW (Yii2)]\n"
             "1. When a module name is mentioned, call `find_files(pattern=\"*<module>*\")` FIRST (or `find_files(pattern=\"*migrations*\", path=<discovered_module_dir>)`, plus `list_directory` and `read_file` on `config/console.php` + `config/db*.php` — especially `config/db_<module>.php` such as `config/db_admissionnov26.php`) BEFORE calling `execute_workspace_commands` — a root-wide `*migrations*` glob can hit result caps before reaching the target module, and NEVER guess `@app/modules/.../migrations` without verifying the exact directory exists.\n"
-            "2. Once the exact path is verified, directly propose `php yii migrate/new --migrationPath=<detected_path> --interactive=0` (ALWAYS include `--db=<component>`, e.g. `--db=db_admissionnov26`, whenever `config/db_<module>.php` or `config/console.php` defines a module-specific DB component) on the first `execute_workspace_commands` call (approval-gated) — do NOT waste an approval round running `php yii help migrate` or `php -v` first.\n"
+            "2. Once the exact path is verified, directly propose `php yii migrate/new --migrationPath=<detected_path> --interactive=0` (for PENDING/NEW migrations ALWAYS use `migrate/new`, NEVER `migrate/history` which only lists already-applied migrations; ALWAYS include `--db=<component>`, e.g. `--db=db_admissionnov26`, whenever `config/db_<module>.php` or `config/console.php` defines a module-specific DB component) on the first `execute_workspace_commands` call (approval-gated) — do NOT waste an approval round running `php yii help migrate` or `php -v` first.\n"
             "3. Then propose the exact non-interactive apply command via `execute_workspace_commands` (approval-gated, NEVER omit `--interactive=0`):\n"
             "   `php yii migrate/up --migrationPath=<detected_path> --interactive=0` (with `--db=<component>` if applicable)\n"
             "4. If `execute_workspace_commands` returns `SANDBOX_EXTERNAL_PATH_BLOCKED`, do NOT retry the blocked command — report the exact external path blocker and continue any remaining read-only model/config inspection.\n"
@@ -11675,7 +11741,7 @@ def _activity_event_payload(
         collection_key = None
         if isinstance(data, dict):
             for key in (
-                "results", "symbols", "references", "entries", "items", "files", "directories",
+                "results", "matches", "fileMatches", "symbols", "references", "entries", "items", "files", "directories",
                 "tables", "constraints", "indexes", "rows",
             ):
                 if isinstance(data.get(key), list):
@@ -11758,6 +11824,9 @@ def _activity_event_payload(
                 safe_result["fileCount"] = len(distinct_files) if distinct_files else (len(safe_result.get("paths") or []))
                 if previews:
                     safe_result["matchPreviews"] = previews
+                raw_dur_ms = data.get("durationMs") if isinstance(data, dict) else None
+                if isinstance(raw_dur_ms, (int, float)) and not isinstance(raw_dur_ms, bool) and raw_dur_ms >= 0:
+                    safe_result["durationMs"] = int(round(raw_dur_ms))
         if tool in ("read_file", "repo_browser.read_file", "repo_browser.open_file", "open_file"):
             line_range = data.get("lineRange") if isinstance(data, dict) and isinstance(data.get("lineRange"), dict) else None
             res_start = (
@@ -20314,12 +20383,27 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                 _pf_lines.append(f"Verified DB config: {', '.join(_preflight_mig['dbConfigs'])} (component: {_preflight_mig.get('dbComponent')})")
                             _pf_lines.append(
                                 "These paths are already verified on disk. Skip redundant search/list/read rounds and directly call "
-                                f"`execute_workspace_commands` on this turn with: `{_preflight_mig['suggestedCommand']}`"
+                                f"`execute_workspace_commands` on this turn with: `{_preflight_mig['suggestedCommand']}` "
+                                "(do NOT substitute `migrate/history` when checking pending migrations)."
                             )
                             conversation.append({
                                 "role": "system",
                                 "content": "\n".join(_pf_lines),
                             })
+                        elif (
+                            round_number == 0
+                            and project_root
+                            and os.path.isdir(project_root)
+                            and not _preflight_mig
+                            and not is_browser_test_turn
+                            and re.search(r"\b(?:where|find|locate|defined|configured|definition|references?)\b", raw_request or "", re.I)
+                        ):
+                            _pf_search = _preflight_ripgrep_search_bundle(project_root, raw_request or "")
+                            if _pf_search:
+                                conversation.append({
+                                    "role": "system",
+                                    "content": _pf_search,
+                                })
             if round_number == 0 and (
                 "DATABASE" in (semantic_task.get("resolvedResources") or [])
                 or re.search(r"\b(migrat\w*|seeder|seed)\b", raw_request or "", re.I)
@@ -24933,6 +25017,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     "diff": content,
                     "isFinal": True,
                 })
+        if content:
+            content = _strip_leaked_tool_json_from_text(content)
         if not final_streamed_live and not round_streamed_live and content:
             words_and_spaces = re.findall(r"\S+\s*|\n", content)
             phrase_buf: List[str] = []

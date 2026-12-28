@@ -208,6 +208,18 @@ def _save_temp_screenshot(png_bytes: bytes) -> str:
     return str(file_path)
 
 
+def _ensure_staged_playwright_browsers_path() -> None:
+    """Prefer staged repo/packaged playwright-browsers when PLAYWRIGHT_BROWSERS_PATH is unset."""
+    if os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+        return
+    repo_staged = Path(__file__).resolve().parents[2] / "resources" / "playwright-browsers"
+    try:
+        if repo_staged.is_dir() and any(repo_staged.iterdir()):
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(repo_staged)
+    except OSError:
+        pass
+
+
 async def _run_browser_session(
     url: str,
     actions: Optional[List[Dict[str, Any]]],
@@ -238,6 +250,7 @@ async def _run_browser_session(
     context = None
     page = None
 
+    _ensure_staged_playwright_browsers_path()
     try:
         async with async_playwright() as p:
             try:
@@ -2095,6 +2108,7 @@ async def run_browser_tester_subagent(
 
             return await EMBEDDED_BROWSER.run_on_loop(_run_on_embedded_tab())
 
+        _ensure_staged_playwright_browsers_path()
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
             context = await browser.new_context(viewport={"width": 1280, "height": 800})
