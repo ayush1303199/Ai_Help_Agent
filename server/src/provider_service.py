@@ -189,6 +189,21 @@ def get_stt_provider(
     return gemini_fallback
 
 
+def get_gemini_tts_provider(
+    registry: Any,
+    resolve_api_key: Callable[[str], str],
+) -> Optional[Any]:
+    """Return an enabled Gemini provider with a saved API key for Gemini TTS."""
+    active = registry.get_active_provider() if hasattr(registry, "get_active_provider") else None
+    if active and active.enabled and active.type.lower() == "gemini" and resolve_api_key(active.id):
+        return active
+    for provider in registry.get_all_providers():
+        if provider.enabled and provider.type.lower() == "gemini" and resolve_api_key(provider.id):
+            return provider
+    return None
+
+
+
 def get_stt_provider_candidate(registry: Any) -> Optional[Any]:
     """Return the preferred enabled speech-capable provider, regardless of key state."""
     configured = registry.get_provider(registry.stt_provider_id) if registry.stt_provider_id else None
@@ -206,3 +221,18 @@ def get_stt_provider_candidate(registry: Any) -> Optional[Any]:
                 return provider
             gemini_fallback = provider
     return gemini_fallback
+
+
+def get_gemini_tts_provider(
+    registry: Any,
+    resolve_api_key: Callable[[str], str],
+) -> Optional[Any]:
+    """Return an enabled Gemini provider with a saved API key for Gemini TTS."""
+    active = registry.get_active_provider() if hasattr(registry, "get_active_provider") else None
+    if active and active.enabled and active.type.lower() == "gemini" and resolve_api_key(active.id):
+        return active
+    for provider in registry.get_all_providers():
+        if provider.enabled and provider.type.lower() == "gemini" and resolve_api_key(provider.id):
+            return provider
+    return None
+

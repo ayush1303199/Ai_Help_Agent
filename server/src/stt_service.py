@@ -106,6 +106,7 @@ class SttService:
             else self._transcription_prompt
         )
         stt_language = "auto"
+        glossary_terms: list[str] = []
         if source.startswith("meeting_"):
             stt_language = request.headers.get("x-stt-language", "auto").strip().lower()
             if stt_language not in {"auto", "en", "hi", "hinglish"}:
@@ -199,26 +200,54 @@ class SttService:
 
             if provider.type.lower() == "gemini":
                 mime_type = (file.content_type or "audio/webm").split(";", 1)[0].strip()
-                body = {
-                    "contents": [{
-                        "role": "user",
-                        "parts": [
-                            {"text": (
-                                f"{transcription_prompt} "
-                                "Return only the transcript, preserving the original language. "
-                                "Do not answer or summarize it."
-                            )},
-                            {"inlineData": {
-                                "mimeType": mime_type,
-                                "data": base64.b64encode(contents).decode("ascii"),
-                            }},
-                        ],
-                    }],
-                }
-                url = (
-                    f"{provider.base_url.rstrip('/')}/models/"
-                    f"{quote(provider.model, safe='')}:generateContent"
+                model_lower = (provider.model or "").strip().lower()
+                uses_dedicated_transcribe = (
+                    model_lower == "gemini-transcribe-1"
+                    or model_lower.startswith("gemini-transcribe-")
+                    or model_lower.startswith("gemini-3.5-transcribe")
                 )
+                if uses_dedicated_transcribe:
+                    base_url = (provider.base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+                    if base_url.endswith("/openai"):
+                        base_url = base_url[:-len("/openai")].rstrip("/")
+                    if not base_url.endswith("/v1beta"):
+                        base_url = f"{base_url}/v1beta"
+                    transcription_config: Dict[str, Any] = {"mode": "smart"}
+                    if glossary_terms:
+                        transcription_config["custom_vocabulary"] = glossary_terms[:1000]
+                    body = {
+                        "model": provider.model,
+                        "input": [{
+                            "type": "audio",
+                            "data": base64.b64encode(contents).decode("ascii"),
+                            "mime_type": mime_type,
+                        }],
+                        "generation_config": {
+                            "transcription_config": transcription_config,
+                        },
+                    }
+                    url = f"{base_url}/interactions"
+                else:
+                    body = {
+                        "contents": [{
+                            "role": "user",
+                            "parts": [
+                                {"text": (
+                                    f"{transcription_prompt} "
+                                    "Return only the transcript, preserving the original language. "
+                                    "Do not answer or summarize it."
+                                )},
+                                {"inlineData": {
+                                    "mimeType": mime_type,
+                                    "data": base64.b64encode(contents).decode("ascii"),
+                                }},
+                            ],
+                        }],
+                    }
+                    url = (
+                        f"{provider.base_url.rstrip('/')}/models/"
+                        f"{quote(provider.model, safe='')}:generateContent"
+                    )
                 parsed_endpoint = urlparse(url)
                 for attempt in range(self._retry_attempts + 1):
                     self._diagnostic(
@@ -255,8 +284,18 @@ class SttService:
                         )
                         response.raise_for_status()
                         payload = response.json()
-                        parts = (payload.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
-                        text = "".join(str(part.get("text") or "") for part in parts).strip()
+                        if uses_dedicated_transcribe:
+                            transcript_parts = [
+                                str(item.get("text") or "")
+                                for step in (payload.get("steps") or [])
+                                if isinstance(step, dict) and step.get("type") == "model_output"
+                                for item in (step.get("content") or [])
+                                if isinstance(item, dict) and item.get("type") == "text" and item.get("text")
+                            ]
+                            text = " ".join(part.strip() for part in transcript_parts if part.strip()).strip()
+                        else:
+                            parts = (payload.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
+                            text = "".join(str(part.get("text") or "") for part in parts).strip()
                         break
                     except Exception as error:
                         retryable = self._retryable(error)

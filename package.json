@@ -63,6 +63,7 @@
     "test:coding-diff": "node scripts/test-all.mjs --test coding-diff-test.mjs",
     "test:document-service": "node scripts/test-all.mjs --test document-service-test.mjs",
     "test:stt-service": "node scripts/test-all.mjs --test stt-service-test.mjs",
+    "test:tts-service": "node scripts/test-all.mjs --test tts-service-test.mjs",
     "test:backend-services": "node scripts/test-all.mjs --test backend-services-test.py",
     "test:interview-context": "node scripts/test-all.mjs --test interview-context-test.mjs",
     "test:context-dialog": "node scripts/test-all.mjs --test context-dialog-test.mjs",

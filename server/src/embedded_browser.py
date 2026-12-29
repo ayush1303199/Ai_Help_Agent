@@ -1040,3 +1040,156 @@ def _title_from_url(url: str) -> str:
 
 
 EMBEDDED_BROWSER = EmbeddedBrowserManager()
+
+
+def _external_allowlist_path() -> Path:
+    local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(local_app) / "Ai_Help_Agent" / "external_browser_allowlist.json"
+
+
+def is_safe_external_url(raw_url: str) -> tuple[bool, str, str]:
+    """Validate an external (non-localhost) HTTP(S) URL against SSRF, scheme, and metadata IPs.
+
+    Returns (ok, domain, reason).
+    """
+    import ipaddress
+    import socket
+
+    candidate = str(raw_url or "").strip()
+    if not candidate:
+        return False, "", "URL is required."
+    parsed = urlparse(candidate)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return False, "", f"Blocked URL scheme '{scheme or 'none'}': only http:// and https:// are allowed."
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False, "", "URL hostname is missing."
+    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or host.endswith(".localhost") or host.endswith(".local"):
+        return False, host, f"Blocked loopback/local host '{host}' in external browser tool; use browser_test_url for localhost."
+    if host == "169.254.169.254" or host.endswith(".internal"):
+        return False, host, f"Blocked cloud metadata/internal host: {host}"
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if ip_obj.is_private or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast or ip_obj.is_loopback:
+            return False, host, f"Blocked private/link-local IP: {host}"
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            for info in infos:
+                addr = info[4][0]
+                ip_obj = ipaddress.ip_address(addr)
+                if ip_obj.is_private or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast or ip_obj.is_loopback:
+                    return False, host, f"Blocked private/link-local resolved IP ({addr}) for host {host}"
+        except Exception:
+            pass
+    return True, host, ""
+
+
+def load_external_domain_allowlist(store_path: Optional[Path] = None) -> List[str]:
+    p = store_path or _external_allowlist_path()
+    if not p.is_file():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return sorted({str(d).strip().lower() for d in data if str(d).strip()})
+    except Exception:
+        pass
+    return []
+
+
+def is_external_domain_allowed(domain: str, store_path: Optional[Path] = None) -> bool:
+    host = str(domain or "").strip().lower()
+    if not host:
+        return False
+    allowed = load_external_domain_allowlist(store_path)
+    return any(host == entry or host.endswith(f".{entry}") for entry in allowed)
+
+
+def allow_external_domain(domain: str, store_path: Optional[Path] = None) -> List[str]:
+    host = str(domain or "").strip().lower()
+    p = store_path or _external_allowlist_path()
+    current = set(load_external_domain_allowlist(p))
+    if host:
+        current.add(host)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    ordered = sorted(current)
+    p.write_text(json.dumps(ordered, indent=2), encoding="utf-8")
+    return ordered
+
+
+def remove_external_domain(domain: str, store_path: Optional[Path] = None) -> List[str]:
+    host = str(domain or "").strip().lower()
+    p = store_path or _external_allowlist_path()
+    current = [d for d in load_external_domain_allowlist(p) if d != host]
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(current, indent=2), encoding="utf-8")
+    return current
+
+
+async def execute_external_browser_action(
+    project_root: str,
+    arguments: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Execute a bounded external browser action (navigate, extract_text, click, screenshot)."""
+    from coding_intelligence import SecretProtector
+
+    action = str(arguments.get("action") or "navigate").strip().lower()
+    url = str(arguments.get("url") or "").strip()
+    selector = str(arguments.get("selector") or "").strip()
+    max_chars = max(500, min(16000, int(arguments.get("maxChars") or 6000)))
+
+    if url:
+        ok_url, domain, reason = is_safe_external_url(url)
+        if not ok_url:
+            return {"ok": False, "code": "EXTERNAL_URL_BLOCKED", "error": reason}
+    else:
+        domain = ""
+
+    tab = None
+    try:
+        tab = await EMBEDDED_BROWSER.get_active_tab(project_root or "__general_external__")
+    except Exception as exc:
+        return {"ok": False, "code": "BROWSER_UNAVAILABLE", "error": SecretProtector.redact_text(str(exc))[:300]}
+
+    page = tab.page
+    try:
+        if action == "navigate" or (url and page.url != url):
+            if not url:
+                return {"ok": False, "code": "URL_REQUIRED", "error": "url is required for navigate."}
+            await page.goto(url, wait_until="domcontentloaded", timeout=15000)
+        if action == "click":
+            if not selector:
+                return {"ok": False, "code": "SELECTOR_REQUIRED", "error": "selector is required for click."}
+            await page.locator(selector).first.click(timeout=8000)
+            await page.wait_for_timeout(400)
+
+        current_url = str(page.url or url)
+        ok_final, final_domain, reason_final = is_safe_external_url(current_url)
+        if not ok_final:
+            return {"ok": False, "code": "EXTERNAL_URL_BLOCKED", "error": reason_final}
+
+        title = SecretProtector.redact_text(str(await page.title() or ""))[:200]
+        if selector and action == "extract_text":
+            text_raw = str(await page.locator(selector).first.inner_text(timeout=5000) or "")
+        else:
+            text_raw = str(await page.evaluate("() => (document.body && document.body.innerText) || ''") or "")
+        safe_text = SecretProtector.redact_text(text_raw)[:max_chars]
+
+        screenshot_b64 = ""
+        if action in ("screenshot", "navigate", "click"):
+            raw_png = await page.screenshot(type="png", full_page=False)
+            screenshot_b64 = base64.b64encode(raw_png).decode("ascii")
+
+        return {
+            "ok": True,
+            "action": action,
+            "url": current_url,
+            "domain": final_domain or domain,
+            "title": title,
+            "text": safe_text,
+            "screenshotBase64": screenshot_b64[:200000] if screenshot_b64 else "",
+        }
+    except Exception as exc:
+        return {"ok": False, "code": "EXTERNAL_BROWSER_ERROR", "error": SecretProtector.redact_text(str(exc))[:300]}

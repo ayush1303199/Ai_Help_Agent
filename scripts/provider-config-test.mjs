@@ -9,6 +9,7 @@ import {
   getProviderModelValidationError,
   isValidCombination,
   isValidCustomProviderEndpoint,
+  providerRequiresApiKey,
   supportsToolCalling,
 } from '../src/config/providerRegistry.helpers.ts';
 import { providerRegistry, validateProviderRegistry } from '../src/config/providerRegistry.ts';
@@ -34,9 +35,9 @@ assert.equal(getCapabilityState('groq', 'qwen/qwen3.8-27b', 'vision'), 'SUPPORTE
 assert.equal(getCapabilityState('groq', 'openai/gpt-oss-20b', 'vision'), 'UNKNOWN');
 assert.deepEqual(
   getModelsForProvider('gemini').map((model) => model.id),
-  ['gemini-3.6-flash'],
+  ['gemini-3-flash-preview', 'gemini-3.1-flash-lite-preview', 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3.6-flash'],
 );
-assert.equal(getDefaultModel('gemini'), 'gemini-3.6-flash');
+assert.equal(getDefaultModel('gemini'), 'gemini-3-flash-preview');
 assert.equal(
   getDefaultModel('gemini'),
   getModelsForProvider('gemini')[0].id,
@@ -61,6 +62,12 @@ assert.equal(
 );
 assert.equal(supportsToolCalling('gemini', 'gemini-3.6-flash'), true);
 assert.equal(supportsToolCalling('groq', 'openai/gpt-oss-20b'), true);
+assert.equal(getProviderConfig('ollama').baseURL, 'http://127.0.0.1:11434/v1');
+assert.equal(providerRequiresApiKey('ollama'), false);
+assert.equal(isValidCombination('ollama', 'qwen2.5-coder:3b'), true);
+assert.equal(getProviderConfig('lmstudio').baseURL, 'http://127.0.0.1:1234/v1');
+assert.equal(providerRequiresApiKey('lmstudio'), false);
+assert.equal(isValidCombination('lmstudio', 'llama-3.2-3b-instruct'), true);
 assert.equal(getProviderConfig('nvidia').baseURL, 'https://integrate.api.nvidia.com/v1');
 assert.equal(getDefaultModel('nvidia'), 'nvidia/nemotron-3.5-super-vl-120b-a12b');
 assert.equal(isValidCombination('nvidia', 'nvidia/nemotron-3.5-super-vl-120b-a12b'), true);
@@ -284,7 +291,7 @@ assert.match(
 );
 assert.match(emptyProviderRestore, /if \(restoredProviders\.length > 0\)/);
 const providerFlowStart = appSource.indexOf('const saveConfiguredProvider');
-const providerFlowEnd = appSource.indexOf('const saveAgentPermissions', providerFlowStart);
+const providerFlowEnd = appSource.indexOf('const setConfiguredActiveProvider', providerFlowStart);
 assert.notEqual(providerFlowStart, -1);
 assert.notEqual(providerFlowEnd, -1);
 assert.doesNotMatch(appSource.slice(providerFlowStart, providerFlowEnd), /beginDeveloperConversation|developer:conversation-start/);

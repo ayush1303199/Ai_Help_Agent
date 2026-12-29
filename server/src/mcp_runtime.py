@@ -235,8 +235,58 @@ def resolve_mcp_config_path(project_root: Optional[str] = None) -> Path:
     return Path.home() / ".gemini" / "ai_help_agent_mcp_config.json"
 
 
-def load_mcp_config(project_root: Optional[str] = None) -> Dict[str, Any]:
+def _substitute_plugin_vars(value: Any, variables: Dict[str, str]) -> Any:
+    if isinstance(value, str):
+        out = value
+        for k, v in variables.items():
+            out = out.replace(f"${{{k}}}", v)
+        return out
+    if isinstance(value, list):
+        return [_substitute_plugin_vars(item, variables) for item in value]
+    if isinstance(value, dict):
+        return {k: _substitute_plugin_vars(v, variables) for k, v in value.items()}
+    return value
+
+
+def _load_enabled_plugin_mcp_servers(
+    plugins_root: Optional[str] = None,
+    state_path: Optional[str] = None,
+) -> Dict[str, Dict[str, Any]]:
+    try:
+        from coding_intelligence import PluginRuntimeManager
+        enabled_dirs = PluginRuntimeManager.get_enabled_plugin_dirs(plugins_root, state_path)
+    except Exception:
+        return {}
+    servers: Dict[str, Dict[str, Any]] = {}
+    for _plugin_id, plugin_dir, saved_vars in enabled_dirs:
+        mcp_path = Path(plugin_dir) / "mcp_config.json"
+        if not mcp_path.is_file():
+            continue
+        try:
+            parsed = json.loads(mcp_path.read_text(encoding="utf-8"))
+            raw_map = parsed.get("mcpServers") if isinstance(parsed, dict) else None
+            if not isinstance(raw_map, dict):
+                continue
+            for srv_name, srv_cfg in raw_map.items():
+                if not isinstance(srv_cfg, dict) or not str(srv_name).strip():
+                    continue
+                substituted = _substitute_plugin_vars(srv_cfg, saved_vars)
+                servers[str(srv_name).strip()] = substituted
+        except Exception:
+            continue
+    return servers
+
+
+def load_mcp_config(
+    project_root: Optional[str] = None,
+    *,
+    plugins_root: Optional[str] = None,
+    plugin_state_path: Optional[str] = None,
+) -> Dict[str, Any]:
     merged_servers: Dict[str, Any] = {}
+    plugin_servers = _load_enabled_plugin_mcp_servers(plugins_root, plugin_state_path)
+    if plugin_servers:
+        merged_servers.update(plugin_servers)
     config_path = resolve_mcp_config_path(project_root)
     if config_path.is_file():
         try:

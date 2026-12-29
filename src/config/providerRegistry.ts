@@ -23,7 +23,7 @@ export interface ProviderConfig {
   models: ModelConfig[];
   showInUI?: boolean;
   capabilities?: Partial<Record<CapabilityName, CapabilityState>>;
-  authentication: { type: 'apiKey' | 'oauth' | 'custom' };
+  authentication: { type: 'apiKey' | 'oauth' | 'custom'; requiresApiKey?: boolean };
   endpoint: { required: boolean; configurable: boolean };
   customModelAllowed?: boolean;
 }
@@ -73,6 +73,9 @@ export function validateProviderRegistry(
     }
     if (provider.authentication && !['apiKey', 'oauth', 'custom'].includes(provider.authentication.type)) {
       errors.push(`${providerId}: authentication type is invalid.`);
+    }
+    if (provider.authentication?.requiresApiKey !== undefined && typeof provider.authentication.requiresApiKey !== 'boolean') {
+      errors.push(`${providerId}: authentication.requiresApiKey must be a boolean.`);
     }
     if (provider.endpoint && (
       typeof provider.endpoint.required !== 'boolean'

@@ -24,6 +24,7 @@ import {
 } from './features/coding/codingExecutionSettings';
 import { readCodingConversationStates, readSavedCodingProjects } from './features/coding/codingSessionStore';
 import { McpServersSettingsTab } from './features/coding/McpServersSettingsTab';
+import { PluginsSettingsTab } from './ui/PluginsSettingsTab';
 import {
   allowsCustomModel,
   getDefaultModel,
@@ -34,6 +35,7 @@ import {
   isValidCustomProviderEndpoint,
   isProviderEndpointConfigurable,
   isProviderEndpointRequired,
+  providerRequiresApiKey,
   type ProviderId,
 } from './config/providerRegistry.helpers';
 import {
@@ -247,7 +249,7 @@ function App() {
   const [backgroundSearch, setBackgroundSearch] = useState('');
   const [backgroundOptionsOpen, setBackgroundOptionsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'providers' | 'permissions' | 'mcp'>('providers');
+  const [settingsTab, setSettingsTab] = useState<'providers' | 'permissions' | 'mcp' | 'plugins'>('providers');
   const [codingSandboxSettings, setCodingSandboxSettings] = useState<CodingExecutionSettings>(() => readCodingExecutionSettings());
   const [selectedSandboxProjectKey, setSelectedSandboxProjectKey] = useState<string>('');
   const [brokerProjectRoots, setBrokerProjectRoots] = useState<string[]>([]);
@@ -340,6 +342,9 @@ function App() {
   const [providerBaseURL, setProviderBaseURL] = useState('');
   const [providerSaving, setProviderSaving] = useState(false);
   const [providerRefreshing, setProviderRefreshing] = useState(false);
+  const [discoveringLocal, setDiscoveringLocal] = useState(false);
+  const [localProviders, setLocalProviders] = useState<Array<{ id: string; type: string; name: string; baseUrl: string; models: string[]; defaultModel: string }>>([]);
+  const [localDiscoveryMessage, setLocalDiscoveryMessage] = useState('');
   const providerHydrationPromiseRef = useRef<Promise<void> | null>(null);
   const providerHydrationAbortControllerRef = useRef<AbortController | null>(null);
   const [selfTestingProviderId, setSelfTestingProviderId] = useState<string | null>(null);
@@ -741,6 +746,7 @@ function App() {
   };
   const providerModelChoices = providerId ? getModelsForProvider(providerId) : [];
   const isCustomProvider = providerId ? allowsCustomModel(providerId) : false;
+  const requiresApiKey = providerId ? providerRequiresApiKey(providerId) : true;
   const providerModelError = providerId
     ? getProviderModelValidationError(providerId, providerModel)
       || (isProviderEndpointRequired(providerId)
@@ -760,7 +766,7 @@ function App() {
     && Boolean(providerId)
     && !providerModelError
     && providerFormDirty
-    && (Boolean(providerKey.trim()) || Boolean(editingProvider));
+    && (!requiresApiKey || Boolean(providerKey.trim()) || Boolean(editingProvider));
 
   const loadConfiguredProviders = useCallback(async (signal: AbortSignal) => {
     const response = await authenticatedBackendFetch(`${HTTP_URL}/api/settings/providers`, { signal });
@@ -988,8 +994,9 @@ function App() {
       return;
     }
     const editingProvider = configuredProviders.find((provider) => provider.id === editingProviderId);
-    if (!providerModel.trim() || (!editingProvider && !providerKey.trim())) {
-      setError(editingProvider ? 'Model is required.' : 'API key and model are required.');
+    const needsKey = providerRequiresApiKey(providerId);
+    if (!providerModel.trim() || (!editingProvider && needsKey && !providerKey.trim())) {
+      setError(editingProvider ? 'Model is required.' : needsKey ? 'API key and model are required.' : 'Model is required.');
       return;
     }
     const modelError = providerModelError;
@@ -1068,6 +1075,44 @@ function App() {
 
   const cancelProviderEdit = () => {
     resetProviderForm();
+    setError('');
+  };
+
+  const detectLocalProviders = async () => {
+    setDiscoveringLocal(true);
+    setLocalDiscoveryMessage('');
+    try {
+      const response = await authenticatedBackendFetch(`${HTTP_URL}/api/providers/local/discover`);
+      const data = await response.json();
+      if (!response.ok) throw new Error(providerResponseError(data, 'Could not probe local providers.'));
+      const found = Array.isArray(data.providers) ? data.providers : [];
+      setLocalProviders(found);
+      setLocalDiscoveryMessage(
+        found.length > 0
+          ? `Detected ${found.length} local provider${found.length > 1 ? 's' : ''}. Click a model below to fill the form.`
+          : 'No running Ollama (11434) or LM Studio (1234) server was found on localhost.',
+      );
+    } catch (err) {
+      setLocalProviders([]);
+      setLocalDiscoveryMessage((err as Error).message);
+    } finally {
+      setDiscoveringLocal(false);
+    }
+  };
+
+  const applyDetectedLocalModel = (
+    localProvider: { id: string; type: string; name: string; baseUrl: string },
+    modelId: string,
+  ) => {
+    const mappedType = (localProvider.type === 'ollama' ? 'ollama' : 'lmstudio') as ProviderId;
+    setEditingProviderId(null);
+    setProviderId(mappedType);
+    setProviderKey('');
+    setProviderLabel(localProvider.name);
+    setProviderBaseURL(localProvider.baseUrl);
+    setProviderModel(modelId);
+    setProviderModelIsCustom(true);
+    setProviderEnabled(true);
     setError('');
   };
 
@@ -1596,6 +1641,7 @@ function App() {
               <button type="button" onClick={() => setSettingsTab('providers')} className={`rounded-md px-3 py-2 text-xs font-medium ${settingsTab === 'providers' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}>AI Providers</button>
               <button type="button" onClick={() => setSettingsTab('permissions')} className={`rounded-md px-3 py-2 text-xs font-medium ${settingsTab === 'permissions' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}>Permissions</button>
               <button type="button" data-testid="settings-tab-mcp" onClick={() => setSettingsTab('mcp')} className={`rounded-md px-3 py-2 text-xs font-medium ${settingsTab === 'mcp' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}>MCP Servers</button>
+              <button type="button" data-testid="settings-tab-plugins" onClick={() => setSettingsTab('plugins')} className={`rounded-md px-3 py-2 text-xs font-medium ${settingsTab === 'plugins' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400'}`}>Plugins</button>
             </div>
             {settingsTab === 'providers' && (
               <>
@@ -1614,10 +1660,41 @@ function App() {
               onSetActive={(provider) => void setConfiguredActiveProvider(provider)}
               onSelfTest={(provider) => void selfTestConfiguredProvider(provider)}
             />
-            <div className="mb-2 flex items-center justify-between">
+            <div className="mb-2 flex items-center justify-between gap-2">
               <label className="block text-xs font-medium text-slate-300">{editingProvider ? `Edit ${editingProvider.label}` : 'Add provider instance'}</label>
-              {editingProvider && <button type="button" onClick={cancelProviderEdit} disabled={providerSaving} className="text-[11px] text-slate-400 hover:text-white">Cancel edit</button>}
+              <div className="flex items-center gap-2">
+                {!editingProvider && (
+                  <button type="button" onClick={() => void detectLocalProviders()} disabled={discoveringLocal || providerSaving} className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-emerald-300 hover:border-emerald-400 disabled:opacity-50">
+                    {discoveringLocal ? 'Detecting...' : 'Detect Local Models'}
+                  </button>
+                )}
+                {editingProvider && <button type="button" onClick={cancelProviderEdit} disabled={providerSaving} className="text-[11px] text-slate-400 hover:text-white">Cancel edit</button>}
+              </div>
             </div>
+            {!editingProvider && (localDiscoveryMessage || localProviders.length > 0) && (
+              <div className="mb-3 rounded-lg border border-slate-700/80 bg-slate-800/70 p-2.5">
+                {localDiscoveryMessage && <p className="text-[11px] text-slate-300">{localDiscoveryMessage}</p>}
+                {localProviders.length > 0 && (
+                  <div className="mt-2 space-y-1.5">
+                    {localProviders.map((lp) => (
+                      <div key={lp.id} className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] font-medium text-slate-400">{lp.name}:</span>
+                        {lp.models.map((modelId) => (
+                          <button
+                            type="button"
+                            key={`${lp.id}:${modelId}`}
+                            onClick={() => applyDetectedLocalModel(lp, modelId)}
+                            className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-300 hover:bg-emerald-500/20"
+                          >
+                            {modelId}
+                          </button>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             <label className="mb-2 block text-[11px] font-medium text-slate-400">Provider</label>
             <div className="mb-4 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
               {getProviderIds().map((id) => (
@@ -1629,8 +1706,16 @@ function App() {
             <label className="mb-2 block text-xs font-medium text-slate-300">Instance label</label>
             <input value={providerLabel} onChange={(event) => setProviderLabel(event.target.value)} placeholder="Label (for example: Backup provider)" disabled={providerSaving} className="mb-3 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2.5 text-sm text-slate-100 outline-none focus:border-emerald-400 disabled:opacity-50" />
             <label className="mb-3 flex cursor-pointer items-center gap-2 text-xs text-slate-300"><input type="checkbox" checked={providerEnabled} onChange={(event) => setProviderEnabled(event.target.checked)} disabled={providerSaving} className="h-4 w-4 accent-emerald-500" /> Enabled for requests</label>
-            <label className="mb-2 block text-xs font-medium text-slate-300">API key</label>
-            <input type="password" value={providerKey} onChange={(event) => setProviderKey(event.target.value)} placeholder={editingProvider ? 'Leave blank to keep the current key' : 'Paste API key'} autoComplete="new-password" disabled={providerSaving} className="mb-4 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2.5 text-sm text-slate-100 outline-none focus:border-emerald-400 disabled:opacity-50" />
+            {requiresApiKey ? (
+              <>
+                <label className="mb-2 block text-xs font-medium text-slate-300">API key</label>
+                <input type="password" value={providerKey} onChange={(event) => setProviderKey(event.target.value)} placeholder={editingProvider ? 'Leave blank to keep the current key' : 'Paste API key'} autoComplete="new-password" disabled={providerSaving} className="mb-4 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2.5 text-sm text-slate-100 outline-none focus:border-emerald-400 disabled:opacity-50" />
+              </>
+            ) : (
+              <p className="mb-4 rounded-lg border border-slate-700/80 bg-slate-800/50 px-3 py-2 text-xs text-slate-400">
+                No API key required for this local provider.
+              </p>
+            )}
             <label className="mb-2 block text-xs font-medium text-slate-300">Model</label>
             <select
               value={providerModelIsCustom ? CUSTOM_PROVIDER_MODEL : providerModel}
@@ -1787,6 +1872,9 @@ function App() {
             )}
             {settingsTab === 'mcp' && (
               <McpServersSettingsTab />
+            )}
+            {settingsTab === 'plugins' && (
+              <PluginsSettingsTab />
             )}
           </div>
         </div>

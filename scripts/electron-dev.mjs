@@ -167,18 +167,19 @@ try {
     console.log(`[DEV] Reusing the existing backend on ports ${httpService.port}, ${websocketService.port}, and ${codingWebsocketService.port}.`);
   }
 
+  await Promise.all([
+    waitForHttp(`${httpService.baseUrl}/api/health`),
+    waitForTcp(websocketService.port),
+    waitForTcp(codingWebsocketService.port),
+  ]);
+
   if (!frontendAlreadyRunning) {
     start(viteCommand, ['--host', devServer.host, '--port', String(devServer.port), '--strictPort']);
   } else {
     console.log(`[DEV] Reusing the existing Vite frontend on port ${devServer.port}.`);
   }
 
-  await Promise.all([
-    waitForTcp(devServer.port),
-    waitForHttp(`${httpService.baseUrl}/api/health`),
-    waitForTcp(websocketService.port),
-    waitForTcp(codingWebsocketService.port),
-  ]);
+  await waitForTcp(devServer.port);
   const softwareGpuArgs = [
     '--disable-gpu',
     '--disable-gpu-sandbox',

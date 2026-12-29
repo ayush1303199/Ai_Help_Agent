@@ -63,6 +63,8 @@ def load_provider_registry() -> Dict[str, Dict[str, Any]]:
         authentication = provider.get("authentication")
         if not isinstance(authentication, dict) or authentication.get("type") not in {"apiKey", "oauth", "custom"}:
             raise RuntimeError(f"Provider registry entry '{provider_id}' has invalid authentication metadata.")
+        if "requiresApiKey" in authentication and not isinstance(authentication["requiresApiKey"], bool):
+            raise RuntimeError(f"Provider registry entry '{provider_id}' has invalid requiresApiKey metadata.")
         if "customModelAllowed" in provider and not isinstance(provider["customModelAllowed"], bool):
             raise RuntimeError(f"Provider registry entry '{provider_id}' has invalid custom-model metadata.")
         default_model = provider.get("defaultModel") or ""
@@ -72,6 +74,17 @@ def load_provider_registry() -> Dict[str, Dict[str, Any]]:
 
 
 PROVIDER_REGISTRY = load_provider_registry()
+
+
+def provider_requires_api_key(provider_type: str) -> bool:
+    """Return False only when the provider explicitly marks requiresApiKey: false."""
+    entry = PROVIDER_REGISTRY.get(str(provider_type or "").strip().lower())
+    if not isinstance(entry, dict):
+        return True
+    auth = entry.get("authentication")
+    if isinstance(auth, dict) and auth.get("requiresApiKey") is False:
+        return False
+    return True
 
 
 class ProviderModelConfigurationError(ValueError):

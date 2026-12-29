@@ -21668,5 +21668,464 @@ class CliMigrationToolScopingAndVendorFindTests(unittest.TestCase):
         self.assertNotIn("ev-cd8f8217-1ab0-4308-aa2f-334bc35ec1aa", cleaned)
 
 
+class LocalProviderAndSlimToolsTests(unittest.TestCase):
+    def test_local_small_model_receives_compact_tool_subset(self):
+        import coding_provider
+        import coding_websocket
+
+        provider = SimpleNamespace(
+            type="ollama",
+            base_url="http://127.0.0.1:11434/v1",
+            model="qwen2.5-coder:3b",
+        )
+        self.assertTrue(coding_provider.is_local_or_small_provider(provider))
+        slim = coding_provider.select_local_slim_tools(coding_websocket.CODING_TOOLS)
+        self.assertGreaterEqual(len(slim), 6)
+        self.assertLessEqual(len(slim), 8)
+        slim_names = [t["function"]["name"] for t in slim]
+        self.assertIn("read_file", slim_names)
+        self.assertIn("edit_file", slim_names)
+        self.assertIn("execute_workspace_commands", slim_names)
+
+    def test_json_text_to_tool_call_fallback_parses_raw_and_fenced_json(self):
+        import coding_provider
+
+        raw = '{"name": "read_file", "arguments": {"path": "README.md"}}'
+        calls, cleaned = coding_provider._extract_text_tool_calls(raw, {"read_file", "edit_file"})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "read_file")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"path": "README.md"})
+        self.assertEqual(cleaned.strip(), "")
+
+        fenced = '```json\n{"name": "provider_self_test", "arguments": null}\n```'
+        f_calls, _ = coding_provider._extract_text_tool_calls(fenced, {"provider_self_test"})
+        self.assertEqual(len(f_calls), 1)
+        self.assertEqual(f_calls[0]["function"]["name"], "provider_self_test")
+        self.assertEqual(json.loads(f_calls[0]["function"]["arguments"]), {})
+
+    def test_local_discover_endpoint_handles_mocked_and_offline_servers(self):
+        import coding_provider
+        import index as backend_index
+
+        fake_resp_ok = SimpleNamespace(
+            status_code=200,
+            content=b'{"models":[{"name":"qwen2.5-coder:3b"}]}',
+            json=lambda: {"models": [{"name": "qwen2.5-coder:3b"}]},
+        )
+        fake_resp_empty = SimpleNamespace(status_code=404, content=b"", json=lambda: {})
+
+        def fake_get(url, timeout=1.0):
+            if "11434" in url:
+                return fake_resp_ok
+            return fake_resp_empty
+
+        with patch.object(coding_provider.httpx, "get", side_effect=fake_get):
+            res = backend_index.discover_local_providers_endpoint(request=None)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["count"], 1)
+        self.assertEqual(res["providers"][0]["type"], "ollama")
+        self.assertEqual(res["providers"][0]["models"], ["qwen2.5-coder:3b"])
+
+        with patch.object(coding_provider.httpx, "get", side_effect=OSError("connection refused")):
+            offline = backend_index.discover_local_providers_endpoint(request=None)
+        self.assertTrue(offline["ok"])
+        self.assertEqual(offline["count"], 0)
+        self.assertEqual(offline["providers"], [])
+
+
+class GeneralAgentOpenWebAndExternalBrowserTests(unittest.TestCase):
+    def test_general_mode_runs_tool_calling_turn_without_workspace(self):
+        import coding_websocket
+
+        async def _run():
+            sent = []
+
+            async def _send_json(payload):
+                sent.append(payload)
+
+            fake_provider = SimpleNamespace(
+                id="local-ollama",
+                type="ollama",
+                base_url="http://127.0.0.1:11434/v1",
+                model="qwen2.5-coder:3b",
+            )
+            fake_registry = SimpleNamespace(
+                get_provider=lambda _pid: fake_provider,
+                get_active_provider=lambda: fake_provider,
+            )
+            call_count = {"n": 0}
+
+            def _fake_complete(reg, cfg, msgs, tools, *args, **kwargs):
+                call_count["n"] += 1
+                tool_names = [t["function"]["name"] for t in (tools or [])]
+                if call_count["n"] == 1:
+                    self.assertLessEqual(len(tool_names), 8)
+                    self.assertEqual(
+                        set(tool_names),
+                        {"web_search", "fetch_url", "external_browser_action", "read_file", "write_file", "delegate_subagent"},
+                    )
+                    return ({
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "call-general-1",
+                            "type": "function",
+                            "function": {
+                                "name": "web_search",
+                                "arguments": json.dumps({"query": "latest AI news"}),
+                            },
+                        }],
+                    }, fake_provider)
+                return ({"role": "assistant", "content": "General research complete."}, fake_provider)
+
+            fake_ddg = MagicMock()
+            fake_ddg.__enter__.return_value.read.return_value = json.dumps({
+                "Heading": "AI News",
+                "AbstractText": "Summary of AI news",
+                "AbstractURL": "https://example.org/ai-news",
+                "RelatedTopics": [],
+            }).encode("utf-8")
+
+            state = {"pending": {}, "completed": {}, "tasks": set()}
+            with patch.object(coding_websocket, "complete_coding_model", side_effect=_fake_complete), \
+                 patch.object(coding_websocket, "get_backend_project_state", return_value={"attached": False, "projectRoot": ""}), \
+                 patch("urllib.request.urlopen", return_value=fake_ddg):
+                await coding_websocket.handle_coding_payload(
+                    json.dumps({
+                        "type": "chat",
+                        "requestId": "req-gen-1",
+                        "sessionId": "sess-gen-1",
+                        "projectRoot": "",
+                        "messages": [{"role": "user", "content": "Search the web for latest AI news and summarize it."}],
+                    }),
+                    _send_json,
+                    state,
+                    fake_registry,
+                    Path("."),
+                )
+                if state["tasks"]:
+                    await asyncio.gather(*list(state["tasks"]))
+            self.assertFalse(any(e.get("code") == "PROJECT_CONTEXT_UNAVAILABLE" for e in sent))
+            done_events = [e for e in sent if e.get("type") == "done"]
+            self.assertEqual(len(done_events), 1)
+            self.assertEqual(done_events[0].get("status"), "COMPLETED")
+            self.assertIn("General research complete.", done_events[0].get("content", ""))
+
+        asyncio.run(_run())
+
+    def test_open_web_search_allows_non_dev_queries_and_strips_evidence_ids(self):
+        import coding_websocket
+
+        fake_ddg = MagicMock()
+        fake_ddg.__enter__.return_value.read.return_value = json.dumps({
+            "Heading": "World Cup 2026",
+            "AbstractText": "Schedule info ev-cd8f8217-1ab0-4308-aa2f-334bc35ec1aa:1:2",
+            "AbstractURL": "https://example.org/wc2026",
+            "RelatedTopics": [{"FirstURL": "https://example.org/teams", "Text": "Teams - Participating nations"}],
+        }).encode("utf-8")
+        with patch("urllib.request.urlopen", return_value=fake_ddg):
+            res = coding_websocket._execute_open_web_search({"query": "World Cup 2026 schedule"}, default_open_web=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mode"], "open_web")
+        self.assertGreaterEqual(res["count"], 2)
+        self.assertEqual(res["results"][0]["url"], "https://example.org/wc2026")
+        self.assertNotIn("ev-cd8f8217-1ab0-4308-aa2f-334bc35ec1aa", res["results"][0]["snippet"])
+
+    def test_external_browser_blocks_ssrf_and_requires_domain_approval_while_verifier_stays_localhost(self):
+        import tempfile
+        import browser_verifier
+        import coding_websocket
+        import embedded_browser
+
+        # 1. Blocks 169.254.169.254 and file://
+        meta_res = coding_websocket._check_external_browser_permission({"url": "http://169.254.169.254/latest/meta-data/"})
+        self.assertFalse(meta_res["allowed"])
+        self.assertEqual(meta_res["code"], "EXTERNAL_URL_BLOCKED")
+
+        file_res = coding_websocket._check_external_browser_permission({"url": "file:///C:/Windows/System32/drivers/etc/hosts"})
+        self.assertFalse(file_res["allowed"])
+        self.assertEqual(file_res["code"], "EXTERNAL_URL_BLOCKED")
+
+        # 2. Non-allowlisted domain requires explicit approval
+        with tempfile.TemporaryDirectory() as tmpdir:
+            allowlist_file = Path(tmpdir) / "allowlist.json"
+            approval_res = coding_websocket._check_external_browser_permission(
+                {"url": "https://example.org/docs"},
+                allowlist_path=allowlist_file,
+            )
+            self.assertFalse(approval_res["allowed"])
+            self.assertTrue(approval_res.get("requiresApproval"))
+            self.assertEqual(approval_res["code"], "EXTERNAL_DOMAIN_APPROVAL_REQUIRED")
+            self.assertEqual(approval_res["question"], "Allow visiting example.org?")
+
+            # After explicit allow, it is permitted
+            embedded_browser.allow_external_domain("example.org", store_path=allowlist_file)
+            allowed_res = coding_websocket._check_external_browser_permission(
+                {"url": "https://example.org/docs"},
+                allowlist_path=allowlist_file,
+            )
+            self.assertTrue(allowed_res["allowed"])
+
+        # 3. browser_verifier.py remains strictly localhost-only
+        with self.assertRaises(ValueError):
+            browser_verifier.validate_localhost_url("https://example.org/docs")
+
+
+class PluginRuntimeAndMcpConfigTests(unittest.TestCase):
+    def test_disabling_plugin_excludes_rules_skills_and_mcp_and_enabling_activates(self):
+        import tempfile
+        import coding_intelligence
+        import mcp_runtime
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            plugins_root = root / "plugins"
+            state_file = root / "plugins_state.json"
+            p_dir = plugins_root / "demo-plugin"
+            (p_dir / "rules").mkdir(parents=True)
+            (p_dir / "skills" / "demo-skill").mkdir(parents=True)
+            (p_dir / "plugin.json").write_text(
+                json.dumps({"name": "demo-plugin", "displayName": "Demo Plugin", "version": "1.0.0"}),
+                encoding="utf-8",
+            )
+            (p_dir / "rules" / "demo.md").write_text(
+                "---\ntrigger: always_on\n---\nAlways verify demo plugin rule.\n",
+                encoding="utf-8",
+            )
+            (p_dir / "skills" / "demo-skill" / "SKILL.md").write_text(
+                "---\nname: demo-skill\ndescription: Demo skill from plugin\n---\nRun demo workflow.\n",
+                encoding="utf-8",
+            )
+            (p_dir / "mcp_config.json").write_text(
+                json.dumps({
+                    "mcpServers": {
+                        "demo-mcp": {
+                            "url": "https://mcp.example.com/rpc",
+                            "headers": {"Authorization": "Bearer ${DEMO_TOKEN}"},
+                            "variables": [{"name": "DEMO_TOKEN", "title": "Demo Token", "description": "Auth token"}],
+                        }
+                    }
+                }),
+                encoding="utf-8",
+            )
+
+            # Save variable and enable plugin
+            coding_intelligence.PluginRuntimeManager.save_plugin_config(
+                "demo-plugin",
+                {"DEMO_TOKEN": "tok-live-123"},
+                plugins_root=str(plugins_root),
+                state_path=str(state_file),
+            )
+            coding_intelligence.PluginRuntimeManager.set_plugin_enabled(
+                "demo-plugin",
+                True,
+                plugins_root=str(plugins_root),
+                state_path=str(state_file),
+            )
+
+            with patch.object(
+                coding_intelligence.PluginRuntimeManager,
+                "get_enabled_plugin_dirs",
+                side_effect=lambda *a, **kw: coding_intelligence.PluginRuntimeManager.get_enabled_plugin_dirs.__wrapped__(
+                    coding_intelligence.PluginRuntimeManager,
+                    str(plugins_root),
+                    str(state_file),
+                ) if hasattr(coding_intelligence.PluginRuntimeManager.get_enabled_plugin_dirs, "__wrapped__") else [
+                    ("demo-plugin", str(p_dir.resolve()), {"DEMO_TOKEN": "tok-live-123"})
+                ],
+            ):
+                rules = coding_intelligence.ScopedRulesManager.load_rules("")
+                skills = coding_intelligence.AgentSkillsManager.discover_skills("")
+                self.assertTrue(any("plugin:demo-plugin/" in r["source"] for r in rules))
+                self.assertTrue(any(s["name"] == "demo-skill" for s in skills))
+
+            mcp_enabled = mcp_runtime.load_mcp_config(
+                None,
+                plugins_root=str(plugins_root),
+                plugin_state_path=str(state_file),
+            )
+            self.assertIn("demo-mcp", mcp_enabled["mcpServers"])
+            self.assertEqual(
+                mcp_enabled["mcpServers"]["demo-mcp"]["headers"]["Authorization"],
+                "Bearer tok-live-123",
+            )
+
+            # Disable plugin -> excluded from MCP, rules, and skills
+            coding_intelligence.PluginRuntimeManager.set_plugin_enabled(
+                "demo-plugin",
+                False,
+                plugins_root=str(plugins_root),
+                state_path=str(state_file),
+            )
+            mcp_disabled = mcp_runtime.load_mcp_config(
+                None,
+                plugins_root=str(plugins_root),
+                plugin_state_path=str(state_file),
+            )
+            self.assertNotIn("demo-mcp", mcp_disabled["mcpServers"])
+            enabled_dirs = coding_intelligence.PluginRuntimeManager.get_enabled_plugin_dirs(
+                plugins_root=str(plugins_root),
+                state_path=str(state_file),
+            )
+            self.assertEqual(enabled_dirs, [])
+
+    def test_saving_plugin_config_persists_and_masks_secrets_in_api(self):
+        import tempfile
+        import coding_intelligence
+        import index as backend_index
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            plugins_root = root / "plugins"
+            state_file = root / "plugins_state.json"
+            p_dir = plugins_root / "secret-plugin"
+            p_dir.mkdir(parents=True)
+            (p_dir / "mcp_config.json").write_text(
+                json.dumps({
+                    "mcpServers": {
+                        "srv": {
+                            "command": "node",
+                            "args": ["index.js"],
+                            "variables": [
+                                {"name": "MY_API_KEY", "title": "API Key"},
+                                {"name": "PUBLIC_HOST", "title": "Public Host"},
+                            ],
+                        }
+                    }
+                }),
+                encoding="utf-8",
+            )
+
+            saved = coding_intelligence.PluginRuntimeManager.save_plugin_config(
+                "secret-plugin",
+                {"MY_API_KEY": "sk-super-secret-999", "PUBLIC_HOST": "api.example.com"},
+                plugins_root=str(plugins_root),
+                state_path=str(state_file),
+            )
+            self.assertTrue(saved["ok"])
+            vars_by_name = {v["name"]: v for v in saved["plugin"]["variables"]}
+            self.assertTrue(vars_by_name["MY_API_KEY"]["isSecret"])
+            self.assertTrue(vars_by_name["MY_API_KEY"]["hasValue"])
+            self.assertEqual(vars_by_name["MY_API_KEY"]["value"], "[REDACTED]")
+            self.assertNotIn("sk-super-secret-999", json.dumps(saved))
+            self.assertEqual(vars_by_name["PUBLIC_HOST"]["value"], "api.example.com")
+
+            with patch.object(
+                coding_intelligence.PluginRuntimeManager,
+                "list_plugins",
+                return_value=coding_intelligence.PluginRuntimeManager.list_plugins(
+                    plugins_root=str(plugins_root),
+                    state_path=str(state_file),
+                ),
+            ):
+                api_res = backend_index.list_plugins_endpoint(request=None)
+            self.assertTrue(api_res["ok"])
+            self.assertNotIn("sk-super-secret-999", json.dumps(api_res))
+            self.assertEqual(api_res["plugins"][0]["id"], "secret-plugin")
+
+
+class LocalOllamaLatencyOptimizationTests(unittest.TestCase):
+    def test_local_ollama_request_includes_keep_alive_num_ctx_and_lean_prompt(self):
+        import coding_provider
+        import coding_websocket
+
+        lean_prompt = coding_websocket.build_lean_local_system_prompt("C:/repo/demo")
+        self.assertLess(len(lean_prompt), 450)
+        self.assertLess(len(lean_prompt), len(coding_websocket.CODING_ENGINEERING_POLICY))
+
+        captured_kwargs = {}
+
+        class _FakeCompletions:
+            def create(self, **kwargs):
+                captured_kwargs.update(kwargs)
+                msg = SimpleNamespace(
+                    content="OK",
+                    tool_calls=None,
+                    model_dump=lambda **kw: {"role": "assistant", "content": "OK"},
+                )
+                return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=None)
+
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+        provider = SimpleNamespace(
+            id="local-ollama",
+            type="ollama",
+            base_url="http://127.0.0.1:11434/v1",
+            model="llama3.2:3b",
+        )
+        long_tool_payload = "X" * 5000
+        msgs = [
+            {"role": "system", "content": lean_prompt},
+            {"role": "user", "content": "turn 1"},
+            {"role": "assistant", "content": "reply 1"},
+            {"role": "user", "content": "turn 2"},
+            {"role": "tool", "tool_call_id": "t1", "name": "read_file", "content": long_tool_payload},
+            {"role": "user", "content": "turn 3"},
+        ]
+
+        fake_reg = SimpleNamespace(
+            get_provider=lambda _pid: provider,
+            get_active_provider=lambda: provider,
+            get_all_providers=lambda: [provider],
+        )
+        with patch.object(coding_provider, "OpenAI", return_value=fake_client), \
+             patch.object(coding_provider, "_api_key", return_value="ollama"):
+            coding_provider.complete_coding_model(
+                fake_reg,
+                Path("."),
+                msgs,
+                coding_websocket.CODING_TOOLS,
+                "local-ollama",
+            )
+
+        self.assertEqual(captured_kwargs["extra_body"]["keep_alive"], "15m")
+        self.assertEqual(captured_kwargs["extra_body"]["options"]["num_ctx"], coding_provider.LOCAL_NUM_CTX)
+        self.assertLessEqual(len(captured_kwargs["tools"]), 8)
+        tool_msgs = [m for m in captured_kwargs["messages"] if m.get("role") == "tool"]
+        self.assertTrue(all(len(m["content"]) <= 2600 for m in tool_msgs))
+
+    def test_local_provider_skips_auxiliary_semantic_router_llm_call_and_caches_discovery(self):
+        import coding_provider
+        import coding_websocket
+
+        local_prov = SimpleNamespace(
+            id="local-ollama",
+            type="ollama",
+            base_url="http://127.0.0.1:11434/v1",
+            model="qwen2.5-coder:3b",
+        )
+        fake_reg = SimpleNamespace(
+            get_provider=lambda _pid: local_prov,
+            get_active_provider=lambda: local_prov,
+        )
+
+        with patch.object(coding_websocket, "complete_coding_model", side_effect=AssertionError("Should not call LLM")):
+            decision = asyncio.run(
+                coding_websocket._resolve_semantic_task_with_model(
+                    fake_reg,
+                    Path("."),
+                    [{"role": "user", "content": "Inspect README.md"}],
+                    {"projectAttached": True},
+                    "local-ollama",
+                    "req-local-fast",
+                    "sess-local-fast",
+                )
+            )
+        self.assertTrue(decision.get("localFastPath"))
+        self.assertEqual(decision.get("operation"), "ROUTE_TO_CODE")
+
+        coding_provider._LOCAL_DISCOVERY_CACHE["ts"] = 0.0
+        coding_provider._LOCAL_DISCOVERY_CACHE["data"] = None
+        probe_calls = {"n": 0}
+
+        def _fake_get(url, timeout=1.0):
+            probe_calls["n"] += 1
+            return SimpleNamespace(status_code=404, content=b"", json=lambda: {})
+
+        with patch.object(coding_provider.httpx, "get", side_effect=_fake_get):
+            coding_provider.discover_local_providers(use_cache=True)
+            coding_provider.discover_local_providers(use_cache=True)
+        self.assertEqual(probe_calls["n"], 2)  # Only 1 uncached round (Ollama + LM Studio), 2nd call hit 10s cache
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

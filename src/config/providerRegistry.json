@@ -182,6 +182,28 @@
       }
     ]
   },
+  "ollama": {
+    "displayName": "Ollama (Local)",
+    "baseURL": "http://127.0.0.1:11434/v1",
+    "adapter": "openai-compatible",
+    "defaultModel": "",
+    "authentication": { "type": "custom", "requiresApiKey": false },
+    "endpoint": { "required": true, "configurable": true },
+    "customModelAllowed": true,
+    "capabilities": { "chat": "SUPPORTED", "streaming": "SUPPORTED", "stt": "UNKNOWN" },
+    "models": []
+  },
+  "lmstudio": {
+    "displayName": "LM Studio (Local)",
+    "baseURL": "http://127.0.0.1:1234/v1",
+    "adapter": "openai-compatible",
+    "defaultModel": "",
+    "authentication": { "type": "custom", "requiresApiKey": false },
+    "endpoint": { "required": true, "configurable": true },
+    "customModelAllowed": true,
+    "capabilities": { "chat": "SUPPORTED", "streaming": "SUPPORTED", "stt": "UNKNOWN" },
+    "models": []
+  },
   "custom": {
     "displayName": "Custom OpenAI-compatible",
     "baseURL": "",

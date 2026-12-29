@@ -2,10 +2,13 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolvePythonExecutable } from './python-runtime.mjs';
 
 const serverRoot = path.resolve(fileURLToPath(new URL('../server', import.meta.url)));
 const repositoryRoot = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
+const pythonExecutable = resolvePythonExecutable({ repositoryRoot });
 const codingRuntimeEnvironment = {
+  PYTHON: pythonExecutable,
   AI_CODING_AUTH_TOKEN: process.env.AI_CODING_AUTH_TOKEN || randomBytes(32).toString('base64url'),
   AI_CODING_MUTATION_HANDSHAKE_SECRET: process.env.AI_CODING_MUTATION_HANDSHAKE_SECRET
     || randomBytes(32).toString('base64url'),
@@ -17,7 +20,7 @@ const codingRuntimeEnvironment = {
     : (process.env.AI_CODING_DEV_BROWSER_ATTACH || '1'),
 };
 const childEnvironment = { ...process.env, ...codingRuntimeEnvironment };
-const server = spawn(process.env.PYTHON || 'python', ['src/index.py'], {
+const server = spawn(pythonExecutable, ['src/index.py'], {
   cwd: serverRoot,
   stdio: 'inherit',
   windowsHide: true,

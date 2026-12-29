@@ -28,6 +28,10 @@ export function allowsCustomModel(providerId: string): boolean {
   return getProviderConfig(providerId)?.customModelAllowed === true;
 }
 
+export function providerRequiresApiKey(providerId: string): boolean {
+  return getProviderConfig(providerId)?.authentication?.requiresApiKey !== false;
+}
+
 export function isProviderEndpointConfigurable(providerId: string): boolean {
   return getProviderConfig(providerId)?.endpoint?.configurable !== false;
 }

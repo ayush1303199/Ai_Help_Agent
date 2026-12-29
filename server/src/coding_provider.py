@@ -79,7 +79,7 @@ def _httpx_post_cancellable(url: str, *, headers: Dict[str, str], json_body: Dic
 OPENAI_COMPATIBLE = {
     "groq", "openai", "deepseek", "openrouter", "together", "llama",
     "mistral", "xai", "perplexity", "fireworks", "cerebras", "nvidia",
-    "custom", "custom-openai",
+    "ollama", "lmstudio", "custom", "custom-openai",
 }
 CODING_MAX_COMPLETION_TOKENS = max(1024, CODING_COMPLETION_TOKENS)
 _logger = logging.getLogger(__name__)
@@ -556,8 +556,19 @@ def get_coding_provider_health_snapshot(registry: Any = None) -> Dict[str, Any]:
     }
 
 
-def discover_local_providers(timeout_s: float = 1.2) -> Dict[str, Any]:
-    """Probe loopback Ollama (11434) and LM Studio (1234) with short timeouts; zero secrets."""
+_LOCAL_DISCOVERY_LOCK = threading.Lock()
+_LOCAL_DISCOVERY_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+LOCAL_DISCOVERY_CACHE_TTL_S = 10.0
+LOCAL_NUM_CTX = max(2048, min(32768, int(os.environ.get("AI_CODING_LOCAL_NUM_CTX") or "8192")))
+
+
+def discover_local_providers(timeout_s: float = 1.2, use_cache: bool = True) -> Dict[str, Any]:
+    """Probe loopback Ollama (11434) and LM Studio (1234) with short timeouts and 10s cache; zero secrets."""
+    if use_cache:
+        with _LOCAL_DISCOVERY_LOCK:
+            cached = _LOCAL_DISCOVERY_CACHE.get("data")
+            if cached is not None and (time.monotonic() - float(_LOCAL_DISCOVERY_CACHE.get("ts") or 0.0)) < LOCAL_DISCOVERY_CACHE_TTL_S:
+                return dict(cached)
     bounded_timeout = max(0.2, min(2.0, float(timeout_s or 1.2)))
     found: List[Dict[str, Any]] = []
 
@@ -605,7 +616,12 @@ def discover_local_providers(timeout_s: float = 1.2) -> Dict[str, Any]:
     except Exception:
         pass
 
-    return {"ok": True, "providers": found, "count": len(found)}
+    result = {"ok": True, "providers": found, "count": len(found)}
+    if use_cache:
+        with _LOCAL_DISCOVERY_LOCK:
+            _LOCAL_DISCOVERY_CACHE["ts"] = time.monotonic()
+            _LOCAL_DISCOVERY_CACHE["data"] = dict(result)
+    return result
 
 
 class CodingProviderRequestError(RuntimeError):
@@ -913,6 +929,26 @@ def _context_window_tokens(provider: Any) -> Optional[int]:
     return declared
 
 
+def _trim_local_messages_and_results(
+    messages: List[Dict[str, Any]],
+    *,
+    max_recent_messages: int = 6,
+    max_tool_chars: int = 2500,
+) -> List[Dict[str, Any]]:
+    """Trim older conversation turns and cap tool-result payloads for fast local KV-cache/prefill."""
+    system_msgs = [m for m in messages if isinstance(m, dict) and m.get("role") == "system"]
+    non_system = [m for m in messages if isinstance(m, dict) and m.get("role") != "system"]
+    if len(non_system) > max_recent_messages:
+        non_system = non_system[-max_recent_messages:]
+    trimmed: List[Dict[str, Any]] = []
+    for m in [*system_msgs[:2], *non_system]:
+        copy_m = dict(m)
+        if copy_m.get("role") == "tool" and isinstance(copy_m.get("content"), str) and len(copy_m["content"]) > max_tool_chars:
+            copy_m["content"] = copy_m["content"][:max_tool_chars] + "\n...[truncated for local context]"
+        trimmed.append(copy_m)
+    return trimmed
+
+
 def _is_local_ollama_provider(provider: Any) -> bool:
     ptype = str(getattr(provider, "type", "") or "").strip().lower()
     burl = str(getattr(provider, "base_url", "") or "").strip().lower()
@@ -922,6 +958,88 @@ def _is_local_ollama_provider(provider: Any) -> bool:
         re.match(r"^https?://(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])(?::11434)?(?::\d+)?(?:/|$)", burl)
         and (":11434" in burl or "ollama" in burl or ptype in ("custom", "custom-openai"))
     )
+
+
+_SMALL_MODEL_SIZE_RE = re.compile(r"(?:^|[:\-_/])(\d+(?:\.\d+)?)b(?:\b|[-_]|$)", re.I)
+
+
+def is_local_or_small_provider(provider: Any) -> bool:
+    """Return True for local providers (Ollama/LM Studio/loopback) or small (<= 8B) models."""
+    if _is_local_ollama_provider(provider):
+        return True
+    ptype = str(getattr(provider, "type", "") or "").strip().lower()
+    if ptype in {"ollama", "lmstudio"}:
+        return True
+    burl = str(getattr(provider, "base_url", "") or "").strip().lower()
+    if re.match(r"^https?://(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])(?::\d+)?(?:/|$)", burl):
+        return True
+    model_id = str(getattr(provider, "model", "") or "").strip()
+    match = _SMALL_MODEL_SIZE_RE.search(model_id)
+    if match:
+        try:
+            if float(match.group(1)) <= 8.0:
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+_LOCAL_SLIM_READ_ONLY_TOOLS = (
+    "read_file",
+    "list_directory",
+    "find_files",
+    "search_code",
+    "get_file_outline",
+    "view_code_item",
+)
+
+_LOCAL_SLIM_CORE_TOOLS = (
+    "read_file",
+    "edit_file",
+    "write_file",
+    "list_directory",
+    "find_files",
+    "search_code",
+    "execute_workspace_commands",
+    "run_verification",
+)
+
+
+def select_local_slim_tools(
+    tools: Optional[List[Dict[str, Any]]],
+    *,
+    can_execute_commands: bool = True,
+    read_only: bool = False,
+    max_tools: int = 8,
+) -> List[Dict[str, Any]]:
+    """Return a compact <= 8 tool subset for local/small models so schemas stay focused."""
+    if not tools:
+        return []
+    priority = _LOCAL_SLIM_READ_ONLY_TOOLS if read_only else _LOCAL_SLIM_CORE_TOOLS
+    by_name: Dict[str, Dict[str, Any]] = {}
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        name = str((tool.get("function") or {}).get("name") or "").strip()
+        if not name:
+            continue
+        if not can_execute_commands and name in {"execute_workspace_commands", "run_verification"}:
+            continue
+        by_name.setdefault(name, tool)
+
+    selected: List[Dict[str, Any]] = []
+    for name in priority:
+        if name in by_name:
+            selected.append(by_name[name])
+            if len(selected) >= max_tools:
+                return selected
+
+    for name, tool in by_name.items():
+        if name not in priority:
+            selected.append(tool)
+            if len(selected) >= max_tools:
+                break
+    return selected
 
 
 def _request_context_budget(provider: Any, strict: bool) -> tuple[int, int]:
@@ -1373,7 +1491,7 @@ def _compact_tool_schema(tools: Optional[List[Dict[str, Any]]], stage: int) -> O
         fn_name = str(function.get("name") or "")
         if stage >= 5 and fn_name in optional_tools_at_high_stage and len(tools) > 3:
             continue
-        description = str(function.get("description") or "")[:180] if stage == 0 else (str(function.get("description") or "").splitlines()[0][:80] if stage == 1 else "")
+        description = str(function.get("description") or "")[:180] if stage == 0 else ((str(function.get("description") or "").splitlines() or [""])[0][:80] if stage == 1 else "")
         compacted.append({
             **{key: value for key, value in tool.items() if key != "function"},
             "function": {
@@ -2288,9 +2406,15 @@ def _request_provider_completion(
     if provider_type not in OPENAI_COMPATIBLE and provider_type != "gemini":
         raise RuntimeError(f"No Coding Agent adapter is available for provider '{provider_type}'.")
 
+    is_local_small = is_local_or_small_provider(provider)
     if tools:
+        raw_tools = [t for t in tools if isinstance(t, dict)]
+        if len(raw_tools) > 8 and is_local_small:
+            raw_tools = select_local_slim_tools(raw_tools)
+        if is_local_small:
+            raw_tools = _compact_tool_schema(raw_tools, 1) or raw_tools
         ordered_tools = sorted(
-            [t for t in tools if isinstance(t, dict)],
+            raw_tools,
             key=lambda t: str((t.get("function") or {}).get("name") or ""),
         )
     else:
@@ -2301,9 +2425,10 @@ def _request_provider_completion(
         if isinstance(t, dict)
     } - {""}
     is_local_ollama = _is_local_ollama_provider(provider)
+    effective_messages = _trim_local_messages_and_results(messages) if is_local_small else messages
     request = {
         "model": provider.model,
-        "messages": _openai_messages(messages),
+        "messages": _openai_messages(effective_messages),
         "tools": ordered_tools or None,
         "temperature": 0.2,
         "max_tokens": (
@@ -2316,10 +2441,10 @@ def _request_provider_completion(
         request["tool_choice"] = "required" if require_tool_call else "auto"
     if context_metrics is not None:
         _enforce_provider_payload_budget(request, context_metrics)
-    if is_local_ollama:
+    if is_local_ollama or is_local_small:
         request["extra_body"] = {
             "keep_alive": "15m",
-            "options": {"num_ctx": 8192},
+            "options": {"num_ctx": LOCAL_NUM_CTX},
         }
     client = OpenAI(
         api_key=api_key,

@@ -23,7 +23,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from coding_provider import (
     CodingContextTooLargeError,
@@ -1499,15 +1499,34 @@ CODING_TOOLS = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "Search live documentation and package registries (React, Next.js, Tailwind, Stripe, TypeScript, Python, Node.js, FastAPI, npm/PyPI) and fetch allowlisted docs.",
+            "description": "Search the open web or live documentation/package registries and return structured results (title, url, snippet).",
             "parameters": {
                 "type": "object",
                 "required": ["query"],
                 "properties": {
-                    "query": {"type": "string", "maxLength": 200, "description": "Framework/library API query or error code."},
+                    "query": {"type": "string", "maxLength": 200, "description": "Search query or error code."},
                     "packageName": {"type": "string", "maxLength": 120, "description": "Optional npm or PyPI package name."},
-                    "url": {"type": "string", "description": "Optional specific allowlisted documentation URL to fetch."},
+                    "url": {"type": "string", "description": "Optional URL to fetch."},
                     "includeLiveWeb": {"type": "boolean", "description": "Whether to perform live web/doc lookup (default true)."},
+                    "openWeb": {"type": "boolean", "description": "Search the open web (default true for general/non-coding queries; optional for coding)."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "external_browser_action",
+            "description": "Permission-gated external (non-localhost) browser automation. Requires user approval for non-allowlisted domains and blocks file://, chrome://, and private/metadata IPs.",
+            "parameters": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {"type": "string", "enum": ["navigate", "extract_text", "click", "screenshot"]},
+                    "url": {"type": "string", "description": "Target https:// or http:// external URL."},
+                    "selector": {"type": "string", "description": "CSS selector for click or extract_text."},
+                    "maxChars": {"type": "integer", "minimum": 500, "maximum": 16000},
                 },
                 "additionalProperties": False,
             },
@@ -7656,6 +7675,17 @@ def _format_investigation_observation_fallback(semantic_task: Any) -> str:
     return "Investigation incomplete: no verified project observations or evidence were recorded in the project scope."
 
 
+def build_lean_local_system_prompt(project_root: Optional[str] = None) -> str:
+    """Compact low-token system prompt for local/small models to minimize prefill latency."""
+    ws_note = f"Workspace: {project_root}" if project_root else "No workspace attached."
+    return (
+        "You are a concise, accurate AI coding and research assistant. "
+        f"{ws_note} "
+        "Use the provided tools when you need files, search, commands, or web info; "
+        "only report paths, symbols, and outputs you directly observed."
+    )
+
+
 async def _resolve_semantic_task_with_model(
     registry: Any,
     config_path: Any,
@@ -7665,6 +7695,31 @@ async def _resolve_semantic_task_with_model(
     request_id: str,
     session_id: str,
 ) -> Dict[str, Any]:
+    try:
+        from coding_provider import is_local_or_small_provider
+
+        prov = (
+            registry.get_provider(provider_id)
+            if (registry and provider_id and hasattr(registry, "get_provider"))
+            else (registry.get_active_provider() if (registry and hasattr(registry, "get_active_provider")) else None)
+        )
+        if prov and is_local_or_small_provider(prov):
+            last_user = next(
+                (str(m.get("content") or "") for m in reversed(messages or []) if isinstance(m, dict) and m.get("role") == "user"),
+                "",
+            )
+            return {
+                "operation": "ROUTE_TO_CODE",
+                "intent": "SOURCE_CHANGE",
+                "goal": last_user[:300],
+                "resources": ["CODE"],
+                "confidence": 0.9,
+                "continuity_detected": False,
+                "arguments": {},
+                "localFastPath": True,
+            }
+    except Exception:
+        pass
     system = (
         f"{CODING_ENGINEERING_POLICY} "
         "FIRST DECISION — USER INTENT: Before considering repository tools, projectRoot, or database capabilities, "
@@ -9183,7 +9238,28 @@ def _apply_pending_clarification_answer(
     user_reply: str,
     conversation: List[Dict[str, Any]],
 ) -> bool:
-    """Attach pending `ask_question` context when the user replies with a choice or custom answer."""
+    """Attach pending `ask_question` or external browser approval context when the user replies."""
+    ext_pending = state.pop("pending_external_browser_approval", None)
+    if isinstance(ext_pending, dict) and ext_pending.get("domain"):
+        domain = str(ext_pending["domain"]).strip().lower()
+        reply_clean = str(user_reply or "").strip()
+        reply_l = reply_clean.lower()
+        if "always allow" in reply_l:
+            from embedded_browser import allow_external_domain
+            allow_external_domain(domain)
+            state.setdefault("external_browser_approved_domains", set()).add(domain)
+            decision = f"ALWAYS_ALLOWED ({domain})"
+        elif "allow" in reply_l or reply_l in ("yes", "y", "ok", "approve"):
+            state.setdefault("external_browser_approved_domains", set()).add(domain)
+            decision = f"ALLOWED_ONCE ({domain})"
+        else:
+            decision = f"DENIED ({domain})"
+        conversation.append({
+            "role": "system",
+            "content": f"User responded to external browser domain approval for {domain}: {decision}.",
+        })
+        return True
+
     pending = state.pop("pending_clarification_cards", None)
     if not isinstance(pending, dict) or not pending.get("questions"):
         return False
@@ -9697,6 +9773,17 @@ def _validate_tool_call(call: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
             normalized_args["url"] = str(arguments["url"]).strip()[:CODING_MAX_PATH_CHARS]
         if isinstance(arguments.get("includeLiveWeb"), bool):
             normalized_args["includeLiveWeb"] = arguments["includeLiveWeb"]
+        if isinstance(arguments.get("openWeb"), bool):
+            normalized_args["openWeb"] = arguments["openWeb"]
+    elif canonical_name == "external_browser_action":
+        act = str(arguments.get("action") or "navigate").strip().lower()
+        normalized_args["action"] = act if act in ("navigate", "extract_text", "click", "screenshot") else "navigate"
+        if arguments.get("url"):
+            normalized_args["url"] = str(arguments["url"]).strip()[:CODING_MAX_PATH_CHARS]
+        if arguments.get("selector"):
+            normalized_args["selector"] = str(arguments["selector"]).strip()[:300]
+        if isinstance(arguments.get("maxChars"), int) and not isinstance(arguments.get("maxChars"), bool):
+            normalized_args["maxChars"] = max(500, min(16000, arguments["maxChars"]))
     elif canonical_name == "save_memory":
         normalized_args["key"] = str(arguments.get("key") or "").strip()[:120]
         normalized_args["note"] = str(arguments.get("note") or arguments.get("content") or "").strip()[:2500]
@@ -9845,6 +9932,7 @@ async def _complete_coding_model_streaming(
     emitted_chunks: List[str] = []
     emitted_thoughts: List[str] = []
     thought_t0 = time.monotonic()
+    first_token_ms: Optional[int] = None
     last_diff_emit_len = 0
 
     def _on_token(delta: str) -> None:
@@ -9896,6 +9984,8 @@ async def _complete_coding_model_streaming(
                 chunk = _strip_stray_leading_zero_prefix(chunk)
                 if not chunk:
                     continue
+                if first_token_ms is None:
+                    first_token_ms = max(1, int((time.monotonic() - thought_t0) * 1000))
             emitted_chunks.append(chunk)
             await _send(send_json, {
                 "type": "chunk",
@@ -9947,6 +10037,13 @@ async def _complete_coding_model_streaming(
         status="generating",
         wait_label=wait_label,
     )
+    total_ms = max(1, int((time.monotonic() - thought_t0) * 1000))
+    await _send(send_json, {
+        "type": "latency_telemetry",
+        "requestId": request_id,
+        "ttftMs": first_token_ms if first_token_ms is not None else total_ms,
+        "totalMs": total_ms,
+    })
     if not emitted_thoughts and phase_thought_hint:
         await _send(send_json, {
             "type": "thought",
@@ -15551,6 +15648,7 @@ def _execute_git_inspect_tool(arguments: Dict[str, Any], project_root: Optional[
         return {"ok": False, "error": SecretProtector.redact_text(str(exc))[:300]}
 
 
+
 def _confine_git_rel_path(project_root: Optional[str], rel_path: str) -> Tuple[Optional[Path], Optional[Path], Optional[Dict[str, Any]]]:
     if not project_root or not Path(project_root).is_dir():
         return None, None, {"ok": False, "code": "INVALID_WORKSPACE", "error": "Active workspaceRoot is required."}
@@ -15602,6 +15700,7 @@ def _execute_git_log_tool(arguments: Dict[str, Any], project_root: Optional[str]
         return {"ok": False, "error": SecretProtector.redact_text(str(exc))[:300]}
 
 
+
 def _execute_git_blame_tool(arguments: Dict[str, Any], project_root: Optional[str]) -> Dict[str, Any]:
     raw_path = str(arguments.get("path") or "").strip()
     if not raw_path:
@@ -15643,6 +15742,7 @@ def _execute_git_blame_tool(arguments: Dict[str, Any], project_root: Optional[st
         return {"ok": True, "path": rel, "startLine": start_line, "endLine": end_line, "lines": lines_out}
     except Exception as exc:
         return {"ok": False, "error": SecretProtector.redact_text(str(exc))[:300]}
+
 
 
 def _execute_git_mutate_tool(
@@ -15710,6 +15810,7 @@ def _execute_git_mutate_tool(
         return {"ok": False, "error": SecretProtector.redact_text(str(exc))[:300]}
 
 
+
 def _confine_git_rel_path(project_root: Optional[str], rel_path: str) -> Tuple[Optional[Path], Optional[Path], Optional[Dict[str, Any]]]:
     if not project_root or not Path(project_root).is_dir():
         return None, None, {"ok": False, "code": "INVALID_WORKSPACE", "error": "Active workspaceRoot is required."}
@@ -15761,6 +15862,7 @@ def _execute_git_log_tool(arguments: Dict[str, Any], project_root: Optional[str]
         return {"ok": False, "error": SecretProtector.redact_text(str(exc))[:300]}
 
 
+
 def _execute_git_blame_tool(arguments: Dict[str, Any], project_root: Optional[str]) -> Dict[str, Any]:
     raw_path = str(arguments.get("path") or "").strip()
     if not raw_path:
@@ -15802,6 +15904,7 @@ def _execute_git_blame_tool(arguments: Dict[str, Any], project_root: Optional[st
         return {"ok": True, "path": rel, "startLine": start_line, "endLine": end_line, "lines": lines_out}
     except Exception as exc:
         return {"ok": False, "error": SecretProtector.redact_text(str(exc))[:300]}
+
 
 
 def _redact_git_remote_urls(text: str) -> str:
@@ -15988,6 +16091,112 @@ def _execute_fetch_url_tool(arguments: Dict[str, Any]) -> Dict[str, Any]:
         }
     except Exception as exc:
         return {"ok": False, "error": SecretProtector.redact_text(str(exc))[:300]}
+
+
+def _execute_open_web_search(
+    arguments: Dict[str, Any],
+    *,
+    default_open_web: bool = False,
+) -> Dict[str, Any]:
+    """Search the open web (when openWeb is True) or return allowlisted dev-doc search metadata."""
+    import urllib.parse
+    import urllib.request
+
+    query_text = SecretProtector.redact_text(str(arguments.get("query") or arguments.get("q") or "").strip())[:200]
+    raw_url = str(arguments.get("url") or "").strip()
+    open_web = arguments["openWeb"] if isinstance(arguments.get("openWeb"), bool) else default_open_web
+
+    if not open_web:
+        fetched = _execute_fetch_url_tool({"url": raw_url}) if raw_url else None
+        return {
+            "ok": True,
+            "mode": "allowlisted_docs",
+            "query": query_text,
+            "allowlistedDomains": [
+                "nodejs.org", "developer.mozilla.org", "www.typescriptlang.org",
+                "docs.python.org", "registry.npmjs.org", "pypi.org",
+                "crates.io", "docs.rs", "pkg.go.dev", "react.dev",
+                "nextjs.org", "tailwindcss.com", "vitejs.dev", "docs.stripe.com",
+                "fastapi.tiangolo.com", "docs.pydantic.dev",
+            ],
+            **({"fetched": fetched} if fetched else {}),
+            "trust": {"isExternal": True, "untrusted": True, "evidenceTier": "EXTERNAL_DOCUMENTATION"},
+        }
+
+    results: List[Dict[str, str]] = []
+    search_error = ""
+    if query_text:
+        try:
+            encoded_q = urllib.parse.quote_plus(query_text)
+            ddg_url = f"https://api.duckduckgo.com/?q={encoded_q}&format=json&no_html=1&skip_disambig=1"
+            req = urllib.request.Request(ddg_url, headers={"User-Agent": "AiHelpAgent-WebSearch/1.0"})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                payload = json.loads(resp.read(262144).decode("utf-8", errors="replace") or "{}")
+            if isinstance(payload, dict):
+                abstract_text = str(payload.get("AbstractText") or "").strip()
+                abstract_url = str(payload.get("AbstractURL") or "").strip()
+                heading = str(payload.get("Heading") or query_text).strip()
+                if abstract_text and abstract_url:
+                    results.append({
+                        "title": _strip_internal_evidence_ids(SecretProtector.redact_text(heading))[:160],
+                        "url": abstract_url,
+                        "snippet": _strip_internal_evidence_ids(SecretProtector.redact_text(abstract_text))[:400],
+                    })
+                for topic in (payload.get("RelatedTopics") or [])[:12]:
+                    if not isinstance(topic, dict):
+                        continue
+                    t_url = str(topic.get("FirstURL") or "").strip()
+                    t_text = str(topic.get("Text") or "").strip()
+                    if t_url and t_text:
+                        results.append({
+                            "title": _strip_internal_evidence_ids(SecretProtector.redact_text(t_text.split(" - ")[0]))[:160],
+                            "url": t_url,
+                            "snippet": _strip_internal_evidence_ids(SecretProtector.redact_text(t_text))[:400],
+                        })
+                    if len(results) >= 8:
+                        break
+        except Exception as exc:
+            search_error = SecretProtector.redact_text(str(exc))[:240]
+
+    fetched = _execute_fetch_url_tool({"url": raw_url}) if raw_url else None
+    return {
+        "ok": True if (results or (fetched and fetched.get("ok")) or not search_error) else False,
+        "mode": "open_web",
+        "query": query_text,
+        "results": results[:8],
+        "count": len(results[:8]),
+        **({"fetched": fetched} if fetched else {}),
+        **({"error": search_error} if search_error and not results else {}),
+        "trust": {"isExternal": True, "untrusted": True, "evidenceTier": "EXTERNAL_WEB"},
+    }
+
+
+def _check_external_browser_permission(
+    arguments: Dict[str, Any],
+    *,
+    session_approved_domains: Optional[set] = None,
+    allowlist_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Validate external browser URL safety and check domain allowlist / session approval."""
+    from embedded_browser import is_external_domain_allowed, is_safe_external_url
+
+    raw_url = str(arguments.get("url") or "").strip()
+    if not raw_url:
+        return {"ok": True, "allowed": True, "domain": "", "url": ""}
+    ok_url, domain, reason = is_safe_external_url(raw_url)
+    if not ok_url:
+        return {"ok": False, "allowed": False, "code": "EXTERNAL_URL_BLOCKED", "domain": domain, "error": reason}
+    if (session_approved_domains and domain in session_approved_domains) or is_external_domain_allowed(domain, allowlist_path):
+        return {"ok": True, "allowed": True, "domain": domain, "url": raw_url}
+    return {
+        "ok": False,
+        "allowed": False,
+        "requiresApproval": True,
+        "code": "EXTERNAL_DOMAIN_APPROVAL_REQUIRED",
+        "domain": domain,
+        "url": raw_url,
+        "question": f"Allow visiting {domain}?",
+    }
 
 
 def parse_test_runner_output(raw_output: str, command: str = "") -> Optional[Dict[str, Any]]:
@@ -17243,9 +17452,22 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         })
         return
 
+    def _is_workspace_only_request_without_project(req_text: str) -> bool:
+        req = str(req_text or "").strip()
+        if not req:
+            return True
+        return bool(re.search(
+            r"\b(?:db|database|sql|mysql|postgres|postgresql|sqlite|mongodb|table|tables|schema|"
+            r"username|useranme|password|passwod|credential|credentials|env|\.env|"
+            r"git|commit|branch|repo|repository|codebase|workspace|project\s+files?|"
+            r"pytest|npm\s+(?:test|run|install)|migrate|migration|migrations|artisan|composer|cargo|dotnet)\b",
+            req,
+            re.I,
+        ))
+
     pc_no_workspace_mode = False
     if not project_root:
-        if payload.get("pcMode") is True or _is_readonly_system_info_query(raw_request):
+        if payload.get("pcMode") is True or _is_readonly_system_info_query(raw_request) or not _is_workspace_only_request_without_project(raw_request):
             project_root = str(Path.home().resolve())
             pc_no_workspace_mode = True
         else:
@@ -17323,7 +17545,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
             "message": _provider_recovery_block_message(provider_recovery),
         })
         return
-    await asyncio.to_thread(UNIVERSAL_INDEX.scan_and_update, project_root, max_files=150)
+    if not pc_no_workspace_mode:
+        await asyncio.to_thread(UNIVERSAL_INDEX.scan_and_update, project_root, max_files=150)
     ProjectContextLock.lock(project_root, session_id=session_id, task_id=request_id, scope=scope)
     previous_messages = [
         message for message in supplied[:-1]
@@ -20379,11 +20602,23 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     }
                     break
 
+    _active_prov_for_prompt = (
+        registry.get_provider(selected_provider_id)
+        if (registry and selected_provider_id and hasattr(registry, "get_provider"))
+        else (registry.get_active_provider() if (registry and hasattr(registry, "get_active_provider")) else None)
+    )
+    _use_lean_local_prompt = False
+    try:
+        from coding_provider import is_local_or_small_provider
+        _use_lean_local_prompt = bool(_active_prov_for_prompt and is_local_or_small_provider(_active_prov_for_prompt))
+    except Exception:
+        _use_lean_local_prompt = False
+
     conversation = build_cache_friendly_coding_conversation(
-        static_system=system,
-        static_context=context,
-        history_messages=task_conversation_messages,
-        dynamic_context_parts=dynamic_context_parts,
+        static_system=build_lean_local_system_prompt(project_root) if _use_lean_local_prompt else system,
+        static_context=context[:2500] if (_use_lean_local_prompt and context) else context,
+        history_messages=task_conversation_messages[-6:] if _use_lean_local_prompt else task_conversation_messages,
+        dynamic_context_parts=dynamic_context_parts[:2] if _use_lean_local_prompt else dynamic_context_parts,
         task_state_message=task_state_context_message,
     )
     _apply_pending_clarification_answer(state, raw_request, conversation)
@@ -20494,7 +20729,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     )
                 )
             )
-            is_project_attached = bool(project_root) or _active_backend_project.get("status") == "PROJECT_ATTACHED"
+            is_project_attached = (not pc_no_workspace_mode) and (bool(project_root) or _active_backend_project.get("status") == "PROJECT_ATTACHED")
             is_slash_plan = _is_slash_plan_request(raw_request)
             loop_mode = (
                 "READ_ONLY"
@@ -20566,41 +20801,21 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     )
                 )
             )
-            if is_non_project_intent:
-                direct_messages = [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are a helpful AI coding assistant. Answer the user's question or request directly, "
-                            "clearly, and concisely. Do not call any tools or inspect repository files."
-                        ),
-                    },
-                    *supplied[-CODING_MAX_HISTORY_MESSAGES:],
-                ]
-                direct_msg, _direct_prov = await asyncio.to_thread(
-                    complete_coding_model,
-                    registry,
-                    config_path,
-                    direct_messages,
-                    None,
-                    selected_provider_id,
-                    False,
-                    request_id,
-                    session_id,
-                )
-                direct_content = SecretProtector.redact_text(str((direct_msg or {}).get("content") or ""))[:12000]
-                await _send(send_json, {"type": "token", "requestId": request_id, "content": direct_content})
-                await _send(send_json, {
-                    "type": "done",
-                    "requestId": request_id,
-                    "content": direct_content,
-                    "status": "COMPLETED",
-                    "readOnly": True,
-                    "writeRequired": False,
-                    "proposalRequired": False,
-                    "applyRequired": False,
-                })
-                return
+            is_general_assistant_turn = bool(
+                is_non_project_intent
+                or not is_project_attached
+                or not (project_root and os.path.isdir(project_root))
+            )
+            general_assistant_tool_names = {
+                "web_search",
+                "fetch_url",
+                "external_browser_action",
+                "read_file",
+                "write_file",
+                "delegate_subagent",
+            }
+            if is_general_assistant_turn:
+                pass
             read_only_tool_names = {
                 "list_directory",
                 "repo_browser.list_directory",
@@ -20652,7 +20867,10 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 discovered_mcp_tools=discovered_mcp_tools,
             )
             use_compact_toolset = True
-            inspection_tools = [] if is_non_project_intent else [
+            inspection_tools = [
+                tool for tool in CODING_TOOLS
+                if tool.get("function", {}).get("name") in general_assistant_tool_names
+            ] if is_general_assistant_turn else [
                 tool for tool in CODING_TOOLS
                 if (
                     (not use_compact_toolset or (tool.get("function", {}).get("name") in compact_core_tools))
@@ -20962,12 +21180,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     allowed_tool_names = allowed_tool_names & _ro_allowed
                 inspection_tools = [
                     tool for tool in CODING_TOOLS
-                    if tool["function"]["name"] in allowed_tool_names
+                    if tool["function"]["name"] in (general_assistant_tool_names if is_general_assistant_turn else allowed_tool_names)
                 ]
-            inspection_tools = _tools_for_task_resources(
-                inspection_tools,
-                semantic_task,
-            )
+            if not is_general_assistant_turn:
+                inspection_tools = _tools_for_task_resources(
+                    inspection_tools,
+                    semantic_task,
+                )
             _ensure_tools: List[str] = []
             if "DATABASE" in semantic_task.get("resolvedResources", []) or (
                 is_browser_test_turn and re.search(r"\b(?:login|log\s*in|signin|sign\s*in|user|auth)\b", raw_request or "", re.I)
@@ -21025,6 +21244,22 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 ]
                 if forced_swarm_tools:
                     inspection_tools = forced_swarm_tools
+            try:
+                from coding_provider import is_local_or_small_provider, select_local_slim_tools
+
+                _active_provider_obj = (
+                    registry.get_provider(selected_provider_id)
+                    if (registry and selected_provider_id and hasattr(registry, "get_provider"))
+                    else (registry.get_active_provider() if (registry and hasattr(registry, "get_active_provider")) else None)
+                )
+                if _active_provider_obj and is_local_or_small_provider(_active_provider_obj) and len(inspection_tools) > 8:
+                    inspection_tools = select_local_slim_tools(
+                        inspection_tools,
+                        can_execute_commands=can_execute_commands,
+                        read_only=(loop_mode == "READ_ONLY"),
+                    )
+            except Exception:
+                pass
             require_tool = (
                 (proposal_required and 0 < round_number < 12 and not has_relevant_source_evidence)
                 or (gate_requires_more_evidence and round_number < 12 and not (can_execute_commands and has_read_evidence))
@@ -23458,6 +23693,51 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     elif name == "fetch_url":
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         result = await asyncio.to_thread(_execute_fetch_url_tool, arguments)
+                    elif name == "web_search":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        result = await asyncio.to_thread(
+                            _execute_open_web_search,
+                            arguments,
+                            default_open_web=is_general_assistant_turn,
+                        )
+                    elif name == "external_browser_action":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        _ext_approved = state.setdefault("external_browser_approved_domains", set())
+                        _ext_perm = _check_external_browser_permission(
+                            arguments,
+                            session_approved_domains=_ext_approved,
+                        )
+                        if not _ext_perm.get("allowed"):
+                            if _ext_perm.get("requiresApproval"):
+                                _ext_domain = str(_ext_perm.get("domain") or "")
+                                _ext_questions = [{
+                                    "question": f"Allow visiting {_ext_domain}?",
+                                    "options": ["Allow once", f"Always allow {_ext_domain}", "Deny"],
+                                }]
+                                await _send(send_json, {
+                                    "type": "clarification_cards",
+                                    "requestId": request_id,
+                                    "sessionId": session_id,
+                                    "toolCallId": tool_call_id,
+                                    "questions": _ext_questions,
+                                })
+                                state["pending_external_browser_approval"] = {
+                                    "domain": _ext_domain,
+                                    "url": _ext_perm.get("url") or "",
+                                }
+                                result = {
+                                    "ok": False,
+                                    "code": "EXTERNAL_DOMAIN_APPROVAL_REQUIRED",
+                                    "awaitingUserResponse": True,
+                                    "domain": _ext_domain,
+                                }
+                                await _publish_activity_event(send_json, action, request_id, session_id, "PASSED", result=result)
+                                final_text = f"Approval needed: Allow visiting {_ext_domain}?"
+                                break
+                            result = _ext_perm
+                        else:
+                            from embedded_browser import execute_external_browser_action
+                            result = await execute_external_browser_action(project_root or "", arguments)
                     elif name == "git_stage_commit":
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         result = await asyncio.to_thread(_execute_git_mutate_tool, arguments, project_root, False)

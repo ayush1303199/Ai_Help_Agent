@@ -168,6 +168,7 @@ const scripts = [
   'coding-performance-investigation-test.mjs',
   'document-service-test.mjs',
   'stt-service-test.mjs',
+  'tts-service-test.mjs',
   'interview-context-test.mjs',
   'context-dialog-test.mjs',
   'configuration-ui-test.mjs',

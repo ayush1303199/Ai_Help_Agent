@@ -41,6 +41,7 @@ from provider_model_contract import (
     provider_model_for_capability,
     provider_model_error,
     provider_model_is_valid,
+    provider_requires_api_key,
 )
 from provider_presets import PROVIDER_PRESETS
 from backend_config import (
@@ -93,6 +94,7 @@ from coding_intelligence import (
 from provider_service import (
     get_active_provider_with_api_key as resolve_active_provider,
     get_api_key as resolve_api_key,
+    get_gemini_tts_provider as resolve_gemini_tts_provider,
     get_stt_provider as resolve_stt_provider,
     get_stt_provider_candidate as resolve_stt_provider_candidate,
     provider_operation_capabilities,
@@ -100,6 +102,7 @@ from provider_service import (
     classify_provider_error,
 )
 from stt_service import SttService
+from tts_service import GeminiTtsService
 
 load_dotenv()
 _logger = logging.getLogger(__name__)
@@ -230,6 +233,7 @@ TRUSTED_RENDERER_ORIGINS = _resolve_trusted_renderer_origins()
 registry = ProviderRegistry(config_path=str(CONFIG_PATH))
 registry.initialize(os.environ, PROVIDER_PRESETS)
 stt_service: SttService
+tts_service: GeminiTtsService
 
 
 def _install_proactor_connection_reset_filter(loop: asyncio.AbstractEventLoop) -> None:
@@ -450,7 +454,12 @@ class BrowserGoogleSearchRequest(BaseModel):
 
 
 def get_api_key(provider_id: str) -> str:
-    return resolve_api_key(registry, CONFIG_PATH, provider_id)
+    key = resolve_api_key(registry, CONFIG_PATH, provider_id)
+    if not key:
+        provider = registry.get_provider(provider_id)
+        if provider and not provider_requires_api_key(provider.type):
+            return provider.type
+    return key
 
 
 def get_active_provider_with_api_key() -> tuple[Optional[Any], str]:
@@ -459,6 +468,10 @@ def get_active_provider_with_api_key() -> tuple[Optional[Any], str]:
 
 def get_stt_provider() -> Optional[Any]:
     return resolve_stt_provider(registry, get_api_key)
+
+
+def get_gemini_tts_provider() -> Optional[Any]:
+    return resolve_gemini_tts_provider(registry, get_api_key)
 
 
 def get_speech_capable_provider_candidate() -> Optional[Any]:
@@ -1313,6 +1326,61 @@ async def browser_google_search(payload: BrowserGoogleSearchRequest) -> Dict[str
         "nextStartIndex": page_start("nextPage"),
         "previousStartIndex": page_start("previousPage"),
     }
+
+
+@app.get("/api/plugins")
+def list_plugins_endpoint(request: Request = None) -> Dict[str, Any]:
+    """List installed plugins from ~/.gemini/config/plugins/ with masked variable values."""
+    client_host = str(getattr(getattr(request, "client", None), "host", "") or "").strip()
+    if client_host and client_host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
+        raise HTTPException(status_code=403, detail="Plugin management is restricted to loopback requests.")
+    from coding_intelligence import PluginRuntimeManager
+
+    plugins = PluginRuntimeManager.list_plugins()
+    return {"ok": True, "plugins": plugins, "count": len(plugins)}
+
+
+@app.post("/api/plugins/{plugin_id}/toggle")
+def toggle_plugin_endpoint(plugin_id: str, payload: Dict[str, Any], request: Request = None) -> Dict[str, Any]:
+    """Enable or disable a local plugin."""
+    client_host = str(getattr(getattr(request, "client", None), "host", "") or "").strip()
+    if client_host and client_host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
+        raise HTTPException(status_code=403, detail="Plugin management is restricted to loopback requests.")
+    if not isinstance(payload, dict) or not isinstance(payload.get("enabled"), bool):
+        raise HTTPException(status_code=400, detail="enabled (boolean) is required.")
+    from coding_intelligence import PluginRuntimeManager
+
+    res = PluginRuntimeManager.set_plugin_enabled(plugin_id, payload["enabled"])
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res.get("error") or "Plugin not found.")
+    return res
+
+
+@app.post("/api/plugins/{plugin_id}/config")
+def save_plugin_config_endpoint(plugin_id: str, payload: Dict[str, Any], request: Request = None) -> Dict[str, Any]:
+    """Save plugin-scoped mcp_config.json variables with secret masking."""
+    client_host = str(getattr(getattr(request, "client", None), "host", "") or "").strip()
+    if client_host and client_host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
+        raise HTTPException(status_code=403, detail="Plugin management is restricted to loopback requests.")
+    if not isinstance(payload, dict) or not isinstance(payload.get("variables"), dict):
+        raise HTTPException(status_code=400, detail="variables (object) is required.")
+    from coding_intelligence import PluginRuntimeManager
+
+    res = PluginRuntimeManager.save_plugin_config(plugin_id, payload["variables"])
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res.get("error") or "Plugin not found.")
+    return res
+
+
+@app.get("/api/providers/local/discover")
+def discover_local_providers_endpoint(request: Request = None) -> Dict[str, Any]:
+    """Probe loopback Ollama (11434) and LM Studio (1234) with short timeouts; zero secrets."""
+    client_host = str(getattr(getattr(request, "client", None), "host", "") or "").strip()
+    if client_host and client_host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
+        raise HTTPException(status_code=403, detail="Local provider discovery is restricted to loopback requests.")
+    from coding_provider import discover_local_providers
+
+    return discover_local_providers(timeout_s=0.8)
 
 
 @app.get("/api/settings/providers")
@@ -10809,8 +10877,11 @@ def add_or_update_provider(payload: Dict[str, Any], request: Request = None) -> 
     create_new = payload.get("createNew") is True
     enabled = payload.get("enabled") if isinstance(payload.get("enabled"), bool) else None
 
-    if not provider_type or not model or (not api_key and not provider_id):
+    requires_key = provider_requires_api_key(provider_type)
+    if not provider_type or not model or (requires_key and not api_key and not provider_id):
         raise HTTPException(status_code=400, detail="Provider type and model are required; a new provider also needs an API key.")
+    if not requires_key and not api_key and not provider_id:
+        api_key = provider_type
     configuration_error = provider_model_error(provider_type, model, base_url)
     if configuration_error:
         raise HTTPException(status_code=400, detail=configuration_error)
@@ -11310,6 +11381,16 @@ async def transcribe_audio(
     return await stt_service.transcribe(request, file)
 
 
+@app.post("/api/tts")
+async def synthesize_speech(payload: Dict[str, Any]) -> Any:
+    return await tts_service.synthesize(
+        text=str(payload.get("text") or ""),
+        voice=str(payload.get("voice") or "Kore"),
+        style=str(payload.get("style") or "clear, natural, and conversational"),
+        model=str(payload.get("model") or "gemini-3.8-flash-lite-tts"),
+    )
+
+
 def _message_dict(message: Any) -> Dict[str, Any]:
     if hasattr(message, "model_dump"):
         return message.model_dump(exclude_none=True)
@@ -11467,6 +11548,10 @@ stt_service = SttService(
     retry_delay=provider_retry_delay_seconds,
     retryable=is_stt_retryable,
 )
+tts_service = GeminiTtsService(
+    get_provider=get_gemini_tts_provider,
+    get_api_key=get_api_key,
+)
 
 
 def is_context_limit_error(error: Exception) -> bool:
@@ -11584,6 +11669,24 @@ def complete_model(
                             )
                         message = _normalize_message_text(raw_message)
                         content_source = message.pop("_content_source", None)
+                        if tools and not message.get("tool_calls") and message.get("content"):
+                            try:
+                                from coding_provider import _extract_text_tool_calls
+
+                                allowed_names = {
+                                    str((t.get("function") or {}).get("name") or "").strip()
+                                    for t in tools
+                                    if isinstance(t, dict)
+                                } - {""}
+                                extracted_calls, cleaned_content = _extract_text_tool_calls(
+                                    message.get("content"),
+                                    allowed_names or None,
+                                )
+                                if extracted_calls:
+                                    message["tool_calls"] = extracted_calls
+                                    message["content"] = cleaned_content
+                            except Exception:
+                                pass
                         if content_source:
                             print(
                                 "[PROVIDER_TEXT_FALLBACK] "

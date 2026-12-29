@@ -13502,6 +13502,14 @@ class ScopedRulesManager:
                         full = os.path.join(global_rules_dir, entry)
                         if os.path.isfile(full):
                             candidates.append((full, gemini_home, False, "~/.gemini/"))
+        for plugin_id, plugin_dir, _vars in PluginRuntimeManager.get_enabled_plugin_dirs():
+            plugin_rules_dir = os.path.join(plugin_dir, "rules")
+            if os.path.isdir(plugin_rules_dir):
+                for entry in sorted(os.listdir(plugin_rules_dir))[:20]:
+                    if entry.lower().endswith(".md"):
+                        full = os.path.join(plugin_rules_dir, entry)
+                        if os.path.isfile(full):
+                            candidates.append((full, plugin_dir, False, f"plugin:{plugin_id}/"))
 
         for full_path, base_dir, default_always, prefix in candidates:
             try:
@@ -13605,6 +13613,10 @@ class AgentSkillsManager:
         gemini_skills = os.path.realpath(os.path.join(os.path.expanduser("~"), ".gemini", "config", "skills"))
         if os.path.isdir(gemini_skills):
             roots.append((gemini_skills, gemini_skills))
+        for _plugin_id, plugin_dir, _vars in PluginRuntimeManager.get_enabled_plugin_dirs():
+            plugin_skills = os.path.join(plugin_dir, "skills")
+            if os.path.isdir(plugin_skills):
+                roots.append((plugin_skills, plugin_dir))
 
         for skills_dir, base_dir in roots:
             try:
@@ -15017,6 +15029,261 @@ _CURATED_LOCAL_CATALOG: List[Dict[str, str]] = [
 ]
 
 
+class PluginRuntimeManager:
+    """Persistent state, variable config, and activation manager for ~/.gemini/config/plugins/."""
+
+    _SECRET_TOKENS = ("KEY", "TOKEN", "SECRET", "PASS", "AUTH")
+
+    @classmethod
+    def default_plugins_root(cls) -> str:
+        return os.path.realpath(os.path.join(os.path.expanduser("~"), ".gemini", "config", "plugins"))
+
+    @classmethod
+    def default_state_path(cls) -> str:
+        local_app = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".local", "share")
+        return os.path.join(local_app, "Ai_Help_Agent", "plugins_state.json")
+
+    @classmethod
+    def is_secret_var(cls, name: str) -> bool:
+        upper = str(name or "").upper()
+        return any(tok in upper for tok in cls._SECRET_TOKENS)
+
+    @classmethod
+    def _load_state(cls, state_path: Optional[str] = None) -> Dict[str, Any]:
+        p = state_path or cls.default_state_path()
+        if not os.path.isfile(p):
+            return {}
+        try:
+            with open(p, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    @classmethod
+    def _save_state(cls, state: Dict[str, Any], state_path: Optional[str] = None) -> None:
+        p = state_path or cls.default_state_path()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = f"{p}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2, ensure_ascii=False)
+        os.replace(tmp, p)
+
+    @classmethod
+    def _inspect_plugin_dir(cls, plugin_id: str, plugin_dir: str, entry_state: Dict[str, Any]) -> Dict[str, Any]:
+        manifest: Dict[str, Any] = {}
+        manifest_path = os.path.join(plugin_dir, "plugin.json")
+        if os.path.isfile(manifest_path):
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as fh:
+                    parsed = json.load(fh)
+                if isinstance(parsed, dict):
+                    manifest = parsed
+            except Exception:
+                manifest = {}
+
+        skills_count = 0
+        skills_dir = os.path.join(plugin_dir, "skills")
+        if os.path.isdir(skills_dir):
+            skills_count = sum(
+                1 for e in os.listdir(skills_dir)
+                if os.path.isfile(os.path.join(skills_dir, e, "SKILL.md"))
+            )
+
+        rules_count = 0
+        rules_dir = os.path.join(plugin_dir, "rules")
+        if os.path.isdir(rules_dir):
+            rules_count = sum(
+                1 for e in os.listdir(rules_dir)
+                if e.lower().endswith(".md") and os.path.isfile(os.path.join(rules_dir, e))
+            )
+
+        agents_count = 0
+        agents_dir = os.path.join(plugin_dir, "agents")
+        if os.path.isdir(agents_dir):
+            agents_count = sum(
+                1 for e in os.listdir(agents_dir)
+                if e.lower().endswith(".md") and os.path.isfile(os.path.join(agents_dir, e))
+            )
+
+        mcp_servers: Dict[str, Any] = {}
+        declared_vars: Dict[str, Dict[str, str]] = {}
+        mcp_path = os.path.join(plugin_dir, "mcp_config.json")
+        if os.path.isfile(mcp_path):
+            try:
+                with open(mcp_path, "r", encoding="utf-8") as fh:
+                    mcp_data = json.load(fh)
+                if isinstance(mcp_data, dict) and isinstance(mcp_data.get("mcpServers"), dict):
+                    mcp_servers = mcp_data["mcpServers"]
+                    for srv in mcp_servers.values():
+                        if not isinstance(srv, dict):
+                            continue
+                        for v in (srv.get("variables") or []):
+                            if isinstance(v, dict) and str(v.get("name") or "").strip():
+                                v_name = str(v["name"]).strip()
+                                declared_vars[v_name] = {
+                                    "name": v_name,
+                                    "title": str(v.get("title") or v_name),
+                                    "description": str(v.get("description") or ""),
+                                }
+            except Exception:
+                mcp_servers = {}
+
+        saved_vars = entry_state.get("variables") if isinstance(entry_state.get("variables"), dict) else {}
+        for k in saved_vars.keys():
+            ks = str(k).strip()
+            if ks and ks not in declared_vars:
+                declared_vars[ks] = {"name": ks, "title": ks, "description": ""}
+
+        if "enabled" in entry_state and isinstance(entry_state["enabled"], bool):
+            enabled = entry_state["enabled"]
+        else:
+            has_unfilled_required = any(
+                not str(saved_vars.get(v_name) or "").strip()
+                for v_name in declared_vars
+            )
+            enabled = not has_unfilled_required
+
+        variables_out: List[Dict[str, Any]] = []
+        for v_name, meta in sorted(declared_vars.items()):
+            raw_val = str(saved_vars.get(v_name) or "")
+            is_secret = cls.is_secret_var(v_name)
+            has_val = bool(raw_val)
+            variables_out.append({
+                "name": v_name,
+                "title": meta["title"],
+                "description": meta["description"],
+                "isSecret": is_secret,
+                "hasValue": has_val,
+                "value": "[REDACTED]" if (is_secret and has_val) else ("" if is_secret else raw_val),
+            })
+
+        return {
+            "id": plugin_id,
+            "name": str(manifest.get("name") or plugin_id),
+            "displayName": str(manifest.get("displayName") or manifest.get("name") or plugin_id),
+            "version": str(manifest.get("version") or "1.0.0"),
+            "description": str(manifest.get("description") or f"Installed local plugin '{plugin_id}'."),
+            "enabled": enabled,
+            "source": f"~/.gemini/config/plugins/{plugin_id}",
+            "counts": {
+                "skills": skills_count,
+                "rules": rules_count,
+                "agents": agents_count,
+                "mcpServers": len(mcp_servers),
+            },
+            "variables": variables_out,
+        }
+
+    @classmethod
+    def list_plugins(
+        cls,
+        plugins_root: Optional[str] = None,
+        state_path: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        root = os.path.realpath(plugins_root) if plugins_root else cls.default_plugins_root()
+        if not os.path.isdir(root):
+            return []
+        state = cls._load_state(state_path)
+        items: List[Dict[str, Any]] = []
+        try:
+            for entry in sorted(os.listdir(root))[:50]:
+                p_dir = os.path.join(root, entry)
+                if not os.path.isdir(p_dir):
+                    continue
+                real_dir = os.path.realpath(p_dir)
+                if os.path.commonpath([root, real_dir]) != root:
+                    continue
+                entry_state = state.get(entry) if isinstance(state.get(entry), dict) else {}
+                items.append(cls._inspect_plugin_dir(entry, real_dir, entry_state))
+        except Exception:
+            pass
+        return items
+
+    @classmethod
+    def get_enabled_plugin_dirs(
+        cls,
+        plugins_root: Optional[str] = None,
+        state_path: Optional[str] = None,
+    ) -> List[Tuple[str, str, Dict[str, str]]]:
+        root = os.path.realpath(plugins_root) if plugins_root else cls.default_plugins_root()
+        if not os.path.isdir(root):
+            return []
+        state = cls._load_state(state_path)
+        enabled_dirs: List[Tuple[str, str, Dict[str, str]]] = []
+        for item in cls.list_plugins(root, state_path):
+            if not item.get("enabled"):
+                continue
+            p_id = item["id"]
+            p_dir = os.path.realpath(os.path.join(root, p_id))
+            entry_state = state.get(p_id) if isinstance(state.get(p_id), dict) else {}
+            raw_vars = entry_state.get("variables") if isinstance(entry_state.get("variables"), dict) else {}
+            clean_vars = {str(k): str(v) for k, v in raw_vars.items() if str(k).strip()}
+            enabled_dirs.append((p_id, p_dir, clean_vars))
+        return enabled_dirs
+
+    @classmethod
+    def set_plugin_enabled(
+        cls,
+        plugin_id: str,
+        enabled: bool,
+        plugins_root: Optional[str] = None,
+        state_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        root = os.path.realpath(plugins_root) if plugins_root else cls.default_plugins_root()
+        p_dir = os.path.realpath(os.path.join(root, plugin_id))
+        if not plugin_id or not os.path.isdir(p_dir) or os.path.commonpath([root, p_dir]) != root:
+            return {"ok": False, "error": f"Plugin '{plugin_id}' was not found."}
+        state = cls._load_state(state_path)
+        entry = dict(state.get(plugin_id) or {})
+        entry["enabled"] = bool(enabled)
+        state[plugin_id] = entry
+        cls._save_state(state, state_path)
+        try:
+            from mcp_runtime import invalidate_mcp_tool_cache
+            invalidate_mcp_tool_cache()
+        except Exception:
+            pass
+        return {"ok": True, "plugin": cls._inspect_plugin_dir(plugin_id, p_dir, entry)}
+
+    @classmethod
+    def save_plugin_config(
+        cls,
+        plugin_id: str,
+        variables: Dict[str, Any],
+        plugins_root: Optional[str] = None,
+        state_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        root = os.path.realpath(plugins_root) if plugins_root else cls.default_plugins_root()
+        p_dir = os.path.realpath(os.path.join(root, plugin_id))
+        if not plugin_id or not os.path.isdir(p_dir) or os.path.commonpath([root, p_dir]) != root:
+            return {"ok": False, "error": f"Plugin '{plugin_id}' was not found."}
+        state = cls._load_state(state_path)
+        entry = dict(state.get(plugin_id) or {})
+        prev_vars = dict(entry.get("variables") or {}) if isinstance(entry.get("variables"), dict) else {}
+        new_vars: Dict[str, str] = dict(prev_vars)
+        for k, v in (variables or {}).items():
+            ks = str(k or "").strip()
+            if not ks:
+                continue
+            vs = str(v if v is not None else "")
+            if vs == "[REDACTED]" and ks in prev_vars:
+                continue
+            if vs == "":
+                new_vars.pop(ks, None)
+            else:
+                new_vars[ks] = vs
+        entry["variables"] = new_vars
+        state[plugin_id] = entry
+        cls._save_state(state, state_path)
+        try:
+            from mcp_runtime import invalidate_mcp_tool_cache
+            invalidate_mcp_tool_cache()
+        except Exception:
+            pass
+        return {"ok": True, "plugin": cls._inspect_plugin_dir(plugin_id, p_dir, entry)}
+
+
 def discover_local_extensions(
     project_root: str = "",
     *,
@@ -15028,22 +15295,20 @@ def discover_local_extensions(
     k_filter = str(kind or "all").strip().lower()
     skills = AgentSkillsManager.discover_skills(project_root)
 
-    plugins: List[Dict[str, str]] = []
-    plugins_root = os.path.realpath(os.path.join(os.path.expanduser("~"), ".gemini", "config", "plugins"))
-    if os.path.isdir(plugins_root):
-        try:
-            for entry in sorted(os.listdir(plugins_root))[:30]:
-                p_dir = os.path.join(plugins_root, entry)
-                if os.path.isdir(p_dir):
-                    plugins.append({
-                        "name": entry,
-                        "kind": "plugin",
-                        "description": f"Installed local plugin '{entry}'.",
-                        "status": "installed",
-                        "source": f"~/.gemini/config/plugins/{entry}",
-                    })
-        except Exception:
-            pass
+    plugins = [
+        {
+            "id": p["id"],
+            "name": p["name"],
+            "displayName": p["displayName"],
+            "kind": "plugin",
+            "enabled": p["enabled"],
+            "description": p["description"],
+            "status": "enabled" if p["enabled"] else "disabled",
+            "source": p["source"],
+            "counts": p["counts"],
+        }
+        for p in PluginRuntimeManager.list_plugins()
+    ]
 
     mcp_servers: List[Dict[str, Any]] = []
     try:
