@@ -1945,6 +1945,19 @@ export function useCodingAgentController({
           ? 'untrusted'
           : discovery.status === 401 || discovery.status === 403 ? 'unauthorized' : 'unavailable';
         let discMessage = typeof detailRecord?.message === 'string' ? detailRecord.message : typeof detail === 'string' ? detail : `Broker discovery returned HTTP ${discovery.status}.`;
+        if (code === 'BROKER_UNAVAILABLE' && !window.electronAPI) {
+          recordAttachedProject(syncRoot);
+          if (sameProjectRoot(projectRootRef.current, syncRoot)) {
+            setBrokerStatus('unavailable');
+            setGlobalErrorMessage('');
+          }
+          updateRun(syncKey, (curr) => ({
+            ...curr,
+            statusMessage: 'Read-only browser session (no desktop broker registered).',
+            errorMessage: '',
+          }), syncRoot);
+          return;
+        }
         if (code === 'BROKER_PROJECT_UNAUTHORIZED' || code === 'BROKER_PROJECT_NOT_REGISTERED' || discovery.status === 403) {
           discMessage = 'Please open the trusted desktop application and select this project in the Projects sidebar. Browser sessions cannot independently authorize local workspace access.';
         }
@@ -5108,7 +5121,13 @@ export function useCodingAgentController({
         verification?: { status?: string; checks?: Array<{ check?: string; ok?: boolean; exitCode?: number | null; output?: string }> };
       };
       if (!response.ok || !data.ok) {
-        throw new Error(data.detail || `Accept hunk failed (HTTP ${response.status}).`);
+        const detail = data.detail || `Accept hunk failed (HTTP ${response.status}).`;
+        if (/no trusted desktop broker/i.test(detail)) {
+          setBusy(false);
+          onStatus('Preview only (Web) · Open the Desktop App to apply changes.');
+          return;
+        }
+        throw new Error(detail);
       }
 
       const remainingHunks = hunks.filter((h) => h.hunkIndex !== hunkIndex);

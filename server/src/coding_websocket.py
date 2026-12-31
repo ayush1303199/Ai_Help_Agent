@@ -19112,12 +19112,13 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         re.I,
     ):
         dynamic_context_parts.append(
-            "Error / Route Trace Detected — follow all 4 checks before answering:\n"
-            "1. Trace forward from the exact URL/route/endpoint handler in the request (do NOT stop at the first grep match for a class name or assume a sibling/callback method).\n"
-            "2. Search for the exact returned payload keys / error structure / message wording (e.g. via `search_code`) and verify which exact method returns it.\n"
-            "3. Verify every example namespace, class, table, column, or config value directly in the repo or dependency/vendor packages — NEVER guess textbook/generic examples.\n"
+            "Error / Route Trace Detected — follow all 6 checks before answering:\n"
+            "1. Trace forward from the exact URL/route/endpoint handler in the request (do NOT stop at the first grep match or cite the first method in a class — follow the exact call into the service/model method invoked by that route).\n"
+            "2. Search for the exact returned payload keys / error structure / message wording (e.g. via `search_code`) and verify which exact method returns it before naming the failing method.\n"
+            "3. Verify every example namespace, class, table, column, or config value directly in the repo or dependency/vendor packages — NEVER write guessed `(e.g., ...)` placeholders or textbook examples.\n"
             "4. Check whether the queried config/model/DB lookup is cached/memoized; if so, cite the cache layer/constant and note that cache invalidation/flushing is required after a DB/config fix.\n"
-            "5. General searches skip dependency directories (`vendor/`, `node_modules/`) by default, so 0 matches does NOT mean a class is missing! When an import/use line references a package inside `vendor/` or `node_modules/`, pass that explicit package `path` to `find_files`, `search_code`, or `read_file` (read-only) before assuming autoload/install failure or running `composer dump-autoload`."
+            "5. General searches skip dependency directories (`vendor/`, `node_modules/`) by default, so 0 matches does NOT mean a class is missing! When an import/use line references a package inside `vendor/` or `node_modules/`, pass that explicit package `path` to `find_files`, `search_code`, or `read_file` (read-only) before assuming autoload/install failure.\n"
+            "6. Single verified root cause: if the code you read dynamically constructs/resolves a symbol/class/module from config/DB/runtime state, lead DIRECTLY with that exact verified call chain and `file:line`. Do NOT pad or contradict it with generic guesses like 'namespace mismatch', 'missing import/use statement', or 'autoloader issue' unless you directly observed an actual mismatch in the file."
         )
     if investigation_gate_required:
         system += (
@@ -21151,11 +21152,16 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     final_message = message
                     break
                 _final_text = str(message.get("content") or "")
+                _project_has_dep_dir = bool(
+                    project_root
+                    and any(os.path.isdir(os.path.join(project_root, _d)) for _d in ("vendor", "node_modules"))
+                )
                 _mentions_dep_path = bool(re.search(r"\b(?:vendor|node_modules)/[A-Za-z0-9_@.-]+", _final_text, re.I))
                 _makes_missing_or_autoload_claim = bool(
                     re.search(
-                        r"\b(?:file\s+is\s+missing|class\s+file\s+is\s+missing|missing\s+dependency|"
-                        r"vendor\s+directory\s+may\s+be\s+corrupted|autoloader.*fail|autoloading\s+failure|"
+                        r"\b(?:missing\s+file|file\s+is\s+missing|class\s+file\s+is\s+missing|missing\s+dependency|"
+                        r"vendor\s+directory\s+may\s+be\s+corrupted|autoloader\s+issue|autoloader\s+cannot|"
+                        r"autoloader.*fail|autoloading\s+failure|class\s+loader|cannot\s+locate\s+the\s+class|"
                         r"dump-autoload|composer\s+install|npm\s+install|not\s+properly\s+installed|"
                         r"namespace\s+mismatch)\b",
                         _final_text,
@@ -21170,10 +21176,25 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     )
                     for _act in semantic_task.get("actions", [])
                 )
+                _claims_dynamic_and_generic_contradiction = bool(
+                    _read_any_dep_file
+                    and re.search(
+                        r"\b(?:namespace\s+mismatch|missing\s+(?:use|import)\s+statement|"
+                        r"autoloader\s+issue|autoloading\s+failure|dump-autoload)\b",
+                        _final_text,
+                        re.I,
+                    )
+                    and re.search(
+                        r"\b(?:dynamically|dynamic\s+(?:resolution|dispatch|invocation|construction|lookup|class|import)|"
+                        r"ReflectionClass|importlib|getattr)\b",
+                        _final_text,
+                        re.I,
+                    )
+                )
                 if (
                     not hallucination_guard_nudged
                     and project_root
-                    and _mentions_dep_path
+                    and (_mentions_dep_path or _project_has_dep_dir)
                     and _makes_missing_or_autoload_claim
                     and not _read_any_dep_file
                     and round_number < max_coding_rounds - 1
@@ -21193,6 +21214,29 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             "Either (1) list the package root and call `read_file` on the actual source file "
                             "inside the dependency (check for `src/` subdirectories), OR (2) if the path genuinely "
                             "cannot be read, explicitly label the root cause UNVERIFIED and state what could not be inspected."
+                        ),
+                    })
+                    continue
+                if (
+                    not hallucination_guard_nudged
+                    and _claims_dynamic_and_generic_contradiction
+                    and round_number < max_coding_rounds - 1
+                ):
+                    hallucination_guard_nudged = True
+                    logger.info(
+                        "CODING_CONTRADICTORY_ROOT_CAUSE_INTERCEPTED requestId=%s stripping generic mismatch/autoloader filler",
+                        request_id,
+                    )
+                    conversation.append({
+                        "role": "system",
+                        "content": (
+                            "CONSISTENCY GATE: Your draft answer identifies dynamic runtime resolution in a file you read, "
+                            "yet ALSO includes contradictory generic boilerplate ('namespace mismatch', 'missing use/import', "
+                            "or 'autoloader/dump-autoload'). Rewrite your final answer cleanly: "
+                            "(1) Remove those unverified generic claims unless you directly quote a literal mismatch line from a file; "
+                            "(2) Lead directly with the single verified runtime root cause and exact `file:line` call chain "
+                            "(matching the exact error payload method if you read it); "
+                            "(3) Mention any caching layer you observed in the code and that cache invalidation is required after updating config/DB."
                         ),
                     })
                     continue
@@ -23201,7 +23245,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                             if not _term_cmds and isinstance(arguments.get("command"), str) and arguments["command"].strip():
                                 _term_cmds = [arguments["command"].strip()]
                             _is_pure_shell_search = bool(_term_cmds) and all(
-                                re.match(r"^\s*(?:grep|rg|ripgrep|findstr|Select-String|Get-ChildItem)\b", seg.strip(), re.I)
+                                re.match(r"^\s*(?:grep|rg|ripgrep|findstr|Select-String|Get-ChildItem|find\s+\S+.*-(?:name|iname|type|maxdepth))\b", seg.strip(), re.I)
                                 and not re.search(r"(?:>>?|\b(?:rm|del|remove-item|set-content|out-file|sed\s+-i)\b)", seg, re.I)
                                 for cmd_item in _term_cmds
                                 for seg in re.split(r"\s*(?:&&|;|\|\|)\s*", cmd_item)

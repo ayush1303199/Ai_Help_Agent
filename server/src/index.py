@@ -4777,7 +4777,7 @@ def _search_coding_code(
         if isinstance(fast_res, dict) and fast_res.get("ok"):
             fast_dir_matches = list(fast_res.get("dirMatches") or [])[:25]
             fast_file_matches = list(fast_res.get("fileMatches") or [])[:40]
-            if effective_path_filter or is_regex or includes or fast_dir_matches or fast_file_matches:
+            if True:
                 identity = ProjectContextLock.identify_project_root(str(root))
                 fast_results: List[Dict[str, Any]] = []
                 for fpath in fast_file_matches[:25]:

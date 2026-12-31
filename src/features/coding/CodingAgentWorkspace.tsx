@@ -5787,15 +5787,33 @@ export function CodingAgentWorkspace({
                   const failoverEvt = [...activity]
                     .reverse()
                     .find((ev) => String((ev as { phase?: string }).phase || '').toLowerCase() === 'provider_failover') as { phase?: string; message?: string } | undefined;
-                  if (!failoverEvt) return null;
-                  const note = String(failoverEvt.message || 'Fallback active').trim();
+                  const usedLiteInStatus = Boolean(
+                    statusMessage
+                    && /Coding used\b/i.test(statusMessage)
+                    && /\blite\b/i.test(statusMessage)
+                    && !/\blite\b/i.test(providerHealth?.activeModel || ''),
+                  );
+                  if (!failoverEvt && !usedLiteInStatus) return null;
+                  const note = failoverEvt
+                    ? String(failoverEvt.message || 'Fallback active').trim()
+                    : String(statusMessage || 'Fallback active').trim();
+                  const isLiteFallback = usedLiteInStatus || /\blite\b/i.test(note);
+                  const badgeLabel = isLiteFallback ? 'Lite fallback (429) — verify' : note;
+                  const badgeTitle = isLiteFallback
+                    ? `${note} — Primary model is rate-limited; smaller Lite fallback models may miss multi-hop root causes.`
+                    : note;
                   return (
                     <span
                       data-testid="provider-fallback-badge"
-                      title={note}
-                      className="inline-flex min-w-0 max-w-[140px] shrink items-center gap-1 whitespace-nowrap rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-mono text-amber-300"
+                      title={badgeTitle}
+                      className={`inline-flex min-w-0 max-w-[180px] shrink items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 text-[10px] font-mono ${
+                        isLiteFallback
+                          ? 'border-amber-400/60 bg-amber-500/20 text-amber-200'
+                          : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                      }`}
                     >
-                      <span className="truncate">{note}</span>
+                      {isLiteFallback && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-300" aria-hidden="true" />}
+                      <span className="truncate">{badgeLabel}</span>
                     </span>
                   );
                 })()}
