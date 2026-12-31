@@ -16404,6 +16404,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         context_identity.get("repositoryId"),
     )
     session = CODING_TASK_STORE.get_or_create(session_id, project_root=project_root, scope=scope)
+    allow_weak_fallback = bool(payload.get("allowWeakFallback") is True)
     prior_semantic_task = session.get("agentTaskState") or session.get("semanticTask")
     provider_resume_confirmed = (
         payload.get("resumeProviderTask") is True
@@ -20772,6 +20773,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                 or consecutive_tool_failures >= 2
                                 or shallow_reasoning_count >= 2
                             ),
+                            "allowWeakFallback": allow_weak_fallback,
                         },
                     )
                 except Exception as _mc_err:

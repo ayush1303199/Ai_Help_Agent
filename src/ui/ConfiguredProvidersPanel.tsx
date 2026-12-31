@@ -36,6 +36,8 @@ interface ConfiguredProvidersPanelProps {
   activeProviderId: string | null;
   speechProviderId: string;
   onSpeechProviderChange: (providerId: string) => void;
+  allowWeakFallback?: boolean;
+  onAllowWeakFallbackChange?: (enabled: boolean) => void;
   selfTestingProviderId: string | null;
   providerRefreshing: boolean;
   onRefresh: () => void;
@@ -52,6 +54,8 @@ export function ConfiguredProvidersPanel({
   activeProviderId,
   speechProviderId,
   onSpeechProviderChange,
+  allowWeakFallback = false,
+  onAllowWeakFallbackChange,
   selfTestingProviderId,
   providerRefreshing,
   onRefresh,
@@ -161,6 +165,32 @@ export function ConfiguredProvidersPanel({
           Automatic mode prefers enabled, key-configured Groq/OpenAI speech providers by priority, then uses Gemini native audio transcription. Select a provider explicitly to override automatic choice.
         </p>
       </div>
+      {onAllowWeakFallbackChange && (
+        <div className="mb-1 rounded-md border border-slate-700 bg-slate-900 p-2.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <p className="text-[11px] font-medium text-slate-200">Allow weak/lite &amp; local fallback on 429 cooldown</p>
+              <p className="mt-0.5 text-[10px] leading-relaxed text-slate-500">
+                Default OFF (high-accuracy mode). When ON, Coding Agent falls back to Gemini Lite or local Ollama if the primary model hits 429 rate-limit cooldown.
+              </p>
+            </div>
+            <button
+              type="button"
+              data-testid="toggle-weak-fallback-429"
+              aria-pressed={allowWeakFallback}
+              onClick={() => onAllowWeakFallbackChange(!allowWeakFallback)}
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                allowWeakFallback
+                  ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+                  : 'border-slate-600 bg-slate-800 text-slate-300 hover:bg-slate-700'
+              }`}
+            >
+              <span className={`h-2 w-2 rounded-full ${allowWeakFallback ? 'bg-emerald-400' : 'bg-slate-500'}`} aria-hidden="true" />
+              <span>{allowWeakFallback ? 'ON' : 'OFF'}</span>
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

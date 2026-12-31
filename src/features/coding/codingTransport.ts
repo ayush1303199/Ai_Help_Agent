@@ -1600,6 +1600,13 @@ export class CodingAgentTransport {
             }
           : undefined,
         resumeProviderTask: resumeProviderTask || undefined,
+        allowWeakFallback: (() => {
+          try {
+            return typeof window !== 'undefined' && window.localStorage.getItem('ai_help_agent_allow_weak_fallback_on_429') === '1';
+          } catch {
+            return false;
+          }
+        })(),
       }));
     } catch (error) {
       const pending = this.requests.get(requestId);

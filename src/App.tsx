@@ -378,6 +378,23 @@ function App() {
   const [configuredProviders, setConfiguredProviders] = useState<ConfiguredProvider[]>([]);
   const [activeProviderId, setActiveProviderId] = useState<string | null>(null);
   const [speechProviderId, setSpeechProviderId] = useState('');
+  const [allowWeakFallback, setAllowWeakFallback] = useState(() => {
+    try {
+      return typeof window !== 'undefined' && window.localStorage.getItem('ai_help_agent_allow_weak_fallback_on_429') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const handleAllowWeakFallbackChange = (enabled: boolean) => {
+    setAllowWeakFallback(enabled);
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem('ai_help_agent_allow_weak_fallback_on_429', enabled ? '1' : '0');
+      }
+    } catch {
+      // ignore storage errors
+    }
+  };
   const [effectiveSpeechProviderId, setEffectiveSpeechProviderId] = useState('');
   const [providerLabel, setProviderLabel] = useState('');
   const [providerEnabled, setProviderEnabled] = useState(true);
@@ -1676,6 +1693,8 @@ function App() {
               activeProviderId={activeProviderId}
               speechProviderId={speechProviderId}
               onSpeechProviderChange={(value) => void changeSpeechProvider(value)}
+              allowWeakFallback={allowWeakFallback}
+              onAllowWeakFallbackChange={handleAllowWeakFallbackChange}
               selfTestingProviderId={selfTestingProviderId}
               providerRefreshing={providerRefreshing}
               onRefresh={() => void refreshConfiguredProviders()}
