@@ -166,7 +166,6 @@ export function WorkspaceFileViewerPanel({
           body: JSON.stringify({
             projectRoot,
             path: activeTab.path,
-            content: activeTab.content,
           }),
         });
         if (!liveRes.ok) return;

@@ -237,6 +237,22 @@ class EmbeddedBrowserManager:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._init_lock = asyncio.Lock()
         self._projects: Dict[str, ProjectBrowserState] = {}
+        self._bg_tasks: Set[asyncio.Task[Any]] = set()
+
+    def _spawn_bg_task(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+
+        def _on_done(done: asyncio.Task[Any]) -> None:
+            self._bg_tasks.discard(done)
+            if done.cancelled():
+                return
+            exc = done.exception()
+            if exc is not None:
+                logger.debug("Embedded browser background task error: %s", exc)
+
+        task.add_done_callback(_on_done)
+        return task
 
     def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -321,7 +337,7 @@ class EmbeddedBrowserManager:
         self._projects[key] = state
 
         def _on_page(new_page: Any) -> None:
-            asyncio.create_task(self._adopt_popup_page(state, new_page))
+            self._spawn_bg_task(self._adopt_popup_page(state, new_page))
 
         context.on("page", _on_page)
         return state
@@ -392,7 +408,7 @@ class EmbeddedBrowserManager:
                 if len(tab.console_entries) > MAX_CAPTURED_DIAGNOSTICS:
                     del tab.console_entries[:-MAX_CAPTURED_DIAGNOSTICS]
                 if level in ("error", "warning"):
-                    asyncio.create_task(self._broadcast_tabs_state(state))
+                    self._spawn_bg_task(self._broadcast_tabs_state(state))
             except Exception:
                 pass
 
@@ -406,7 +422,7 @@ class EmbeddedBrowserManager:
             })
             if len(tab.console_entries) > MAX_CAPTURED_DIAGNOSTICS:
                 del tab.console_entries[:-MAX_CAPTURED_DIAGNOSTICS]
-            asyncio.create_task(self._broadcast_tabs_state(state))
+            self._spawn_bg_task(self._broadcast_tabs_state(state))
 
         def _on_response(resp: Any) -> None:
             try:
@@ -432,7 +448,7 @@ class EmbeddedBrowserManager:
                     if len(tab.network_entries) > MAX_CAPTURED_DIAGNOSTICS:
                         del tab.network_entries[:-MAX_CAPTURED_DIAGNOSTICS]
                     if status >= 400:
-                        asyncio.create_task(self._broadcast_tabs_state(state))
+                        self._spawn_bg_task(self._broadcast_tabs_state(state))
             except Exception:
                 pass
 
@@ -447,8 +463,8 @@ class EmbeddedBrowserManager:
                 })
                 if len(tab.console_entries) > MAX_CAPTURED_DIAGNOSTICS:
                     del tab.console_entries[:-MAX_CAPTURED_DIAGNOSTICS]
-                asyncio.create_task(dialog.dismiss())
-                asyncio.create_task(self._broadcast_tabs_state(state))
+                self._spawn_bg_task(dialog.dismiss())
+                self._spawn_bg_task(self._broadcast_tabs_state(state))
             except Exception:
                 pass
 
@@ -465,17 +481,17 @@ class EmbeddedBrowserManager:
                             tab.history_idx = len(tab.history) - 1
                             tab.can_go_back = tab.history_idx > 0
                             tab.can_go_forward = False
-                    asyncio.create_task(self._refresh_tab_meta(state, tab))
+                    self._spawn_bg_task(self._refresh_tab_meta(state, tab))
             except Exception:
                 pass
 
         def _on_load(_page: Any) -> None:
             tab.is_loading = False
-            asyncio.create_task(self._refresh_tab_meta(state, tab, emit_frame=True))
+            self._spawn_bg_task(self._refresh_tab_meta(state, tab, emit_frame=True))
 
         def _on_close(_page: Any) -> None:
             if tab_id in state.tabs:
-                asyncio.create_task(self._remove_tab_record(state, tab_id))
+                self._spawn_bg_task(self._remove_tab_record(state, tab_id))
 
         page.on("console", _on_console)
         page.on("pageerror", _on_pageerror)
@@ -534,7 +550,7 @@ class EmbeddedBrowserManager:
             tab.screencast_started = True
 
             def _on_screencast_frame(params: Dict[str, Any]) -> None:
-                asyncio.create_task(self._handle_screencast_frame(state, tab, params))
+                self._spawn_bg_task(self._handle_screencast_frame(state, tab, params))
 
             cdp.on("Page.screencastFrame", _on_screencast_frame)
             await cdp.send(

@@ -23,24 +23,33 @@ import { codingFetch, type AgentTerminalEntry, type BrowserApprovalDecision, typ
 import type { DeveloperDiffFile } from './codingDiff';
 import type { TeamworkRunUiState } from './TeamworkProgressPanel';
 import type { ClarificationCardsEventPayload, SwarmBoardEventPayload } from './codingTransport';
-import { InlineProposalActionCard } from './InlineProposalActionCard';
 import type { CodingExecutionSettings } from './codingExecutionSettings';
 import { evictProjectFileTreeCache, ProjectFileTreeExplorer, prewarmWorkspaceFileTrees } from './ProjectFileTreeExplorer';
 import { openProjectInExplorer } from './workspaceProjectApi';
-import { TaskActivityPanel } from './TaskActivityPanel';
 import { ClarificationActionCard } from './ClarificationActionCard';
 import { CodingWorkspaceLayout } from './workspace/layout/CodingWorkspaceLayout';
-import { WorkspaceDock } from './workspace/layout/WorkspaceDock';
 import { useWorkspaceLayout } from './workspace/layout/useWorkspaceLayout';
 import { ChatTurnMinimapRail, type ChatTurnMarker, type ChatTurnStatus } from './workspace/chat/ChatTurnMinimapRail';
 import { QueuedMessagesBar, type QueuedChatMessage } from './workspace/chat/QueuedMessagesBar';
 import { useWorkspaceFileViewer } from './workspace/viewer/useWorkspaceFileViewer';
 import type { CodingInboxTaskItem } from './useCodingAgentController';
-import {
-  WorkspaceArtifactsPanel,
-  type CodingArtifact,
-  type InlineReviewComment,
+import type {
+  CodingArtifact,
+  InlineReviewComment,
 } from './workspace/artifacts/WorkspaceArtifactsPanel';
+
+const InlineProposalActionCard = lazy(() =>
+  import('./InlineProposalActionCard').then((mod) => ({ default: mod.InlineProposalActionCard })),
+);
+const TaskActivityPanel = lazy(() =>
+  import('./TaskActivityPanel').then((mod) => ({ default: mod.TaskActivityPanel })),
+);
+const WorkspaceDock = lazy(() =>
+  import('./workspace/layout/WorkspaceDock').then((mod) => ({ default: mod.WorkspaceDock })),
+);
+const WorkspaceArtifactsPanel = lazy(() =>
+  import('./workspace/artifacts/WorkspaceArtifactsPanel').then((mod) => ({ default: mod.WorkspaceArtifactsPanel })),
+);
 
 const TeamworkProgressPanel = lazy(() =>
   import('./TeamworkProgressPanel').then((mod) => ({ default: mod.TeamworkProgressPanel })),
@@ -6968,20 +6977,22 @@ export function CodingAgentWorkspace({
                   ? 'Reverted workspace changes.'
                   : 'Proposal details'}
             </p>
-            <InlineProposalActionCard
-              files={proposal.files}
-              state={proposal.state}
-              busy={busy}
-              deleteConfirmationRequired={Boolean(proposal.workflowApproval?.deleteConfirmationRequired || proposal.deleteConfirmationRequired)}
-              deleteConfirmed={deleteConfirmed}
-              onDeleteConfirmationChange={onDeleteConfirmationChange}
-              onApprove={onApproveProposal}
-              onApply={onApplyProposal}
-              onReject={onRejectProposal}
-              onUndo={onUndoProposal}
-              onOpenInViewer={(fp) => { void handleOpenFileAtLine(fp); }}
-              trace={proposal.debugTrace}
-            />
+            <Suspense fallback={DOCK_PANEL_FALLBACK}>
+              <InlineProposalActionCard
+                files={proposal.files}
+                state={proposal.state}
+                busy={busy}
+                deleteConfirmationRequired={Boolean(proposal.workflowApproval?.deleteConfirmationRequired || proposal.deleteConfirmationRequired)}
+                deleteConfirmed={deleteConfirmed}
+                onDeleteConfirmationChange={onDeleteConfirmationChange}
+                onApprove={onApproveProposal}
+                onApply={onApplyProposal}
+                onReject={onRejectProposal}
+                onUndo={onUndoProposal}
+                onOpenInViewer={(fp) => { void handleOpenFileAtLine(fp); }}
+                trace={proposal.debugTrace}
+              />
+            </Suspense>
           </section>
         )}
         {proposal.autoRepairEnabled && <p role="status" className="mt-2 rounded-md border border-sky-500/30 bg-sky-500/5 p-2 text-[11px] text-sky-100">Auto mode enabled for this approved scope · up to 3 repair attempts · no automatic deletions.</p>}
@@ -9190,6 +9201,7 @@ export function CodingAgentWorkspace({
           </div>
         }
         dockArea={
+          <Suspense fallback={DOCK_PANEL_FALLBACK}>
           <WorkspaceDock
             activeTab={workspaceLayout.activeTab}
             onSelectTab={workspaceLayout.setActiveTab}
@@ -9686,10 +9698,12 @@ export function CodingAgentWorkspace({
                   )}
                 </section>
                 {typeof window !== 'undefined' && Boolean(window.electronAPI?.listDeveloperTaskHistory) && (
-                  <TaskActivityPanel
-                    projectRoot={projectRoot}
-                    activeTaskId={proposal?.id}
-                  />
+                  <Suspense fallback={DOCK_PANEL_FALLBACK}>
+                    <TaskActivityPanel
+                      projectRoot={projectRoot}
+                      activeTaskId={proposal?.id}
+                    />
+                  </Suspense>
                 )}
               </div>
             }
@@ -9716,15 +9730,17 @@ export function CodingAgentWorkspace({
               </Suspense>
             }
             artifactsContent={
-              <WorkspaceArtifactsPanel
-                artifacts={conversationArtifacts}
-                activeArtifactId={activeArtifactId}
-                onSelectArtifact={setActiveArtifactId}
-                comments={reviewComments}
-                onAddComment={handleAddReviewComment}
-                onProceedPlan={handleProceedPlan}
-                busy={busy || streaming}
-              />
+              <Suspense fallback={DOCK_PANEL_FALLBACK}>
+                <WorkspaceArtifactsPanel
+                  artifacts={conversationArtifacts}
+                  activeArtifactId={activeArtifactId}
+                  onSelectArtifact={setActiveArtifactId}
+                  comments={reviewComments}
+                  onAddComment={handleAddReviewComment}
+                  onProceedPlan={handleProceedPlan}
+                  busy={busy || streaming}
+                />
+              </Suspense>
             }
             memoryCount={memoryCount}
             memoryContent={
@@ -9764,6 +9780,7 @@ export function CodingAgentWorkspace({
               void handleOpenFileAtLine(fp);
             }}
           />
+          </Suspense>
         }
       />
       {addProjectModalOpen && (

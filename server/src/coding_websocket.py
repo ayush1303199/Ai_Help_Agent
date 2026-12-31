@@ -9830,12 +9830,31 @@ def _should_force_browser_correction(
     )
 
 
+_BG_TASKS: Set[asyncio.Task[Any]] = set()
+
+
+def _track_bg_task(task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+    """Retain a reference to fire-and-forget tasks (Python 3.12 GC safety) and log unexpected errors."""
+    _BG_TASKS.add(task)
+
+    def _on_done(done: asyncio.Task[Any]) -> None:
+        _BG_TASKS.discard(done)
+        if done.cancelled():
+            return
+        exc = done.exception()
+        if exc is not None:
+            logger.warning("Background websocket task error: %s", exc)
+
+    task.add_done_callback(_on_done)
+    return task
+
+
 def _build_run_command_guidance(raw_request: str = "") -> str:
     """Smart multi-stack entrypoint discovery and command-execution guidance for RUN_COMMAND."""
     if _is_readonly_system_info_query(raw_request) and _requires_post_command_analysis(raw_request):
         return (
             "Run-command mode (PC telemetry & analysis): do NOT create permanent files in the repo, and NEVER run `Get-ChildItem C:\\ -Recurse` or scan `C:\\Windows` (it times out at 120s). "
-            "Instead, scan only user/dev folders (`Downloads`, `AppData\\Local`, `AppData\\Roaming`, `Desktop`, `Documents`, `.gemini`, `.ollama`, `C:\\xampp`) "
+            "Instead, scan only user/dev folders (`Downloads`, `AppData\\Local`, `AppData\\Roaming`, `Desktop`, `Documents`, `.gemini`, `.ollama`, local web-server roots) "
             "using a temporary Python `os.scandir` script in `$env:TEMP` with a 25s time guard and `finally { Remove-Item $p -Force -ErrorAction SilentlyContinue }` "
             "in ONE `execute_workspace_commands` call with `bypassSandbox: true`. "
             "STRICT GROUNDING RULE: NEVER invent illustrative/example tables or placeholder numbers (e.g. 'example output' or '120.45 GB'). "
@@ -9901,10 +9920,100 @@ def _short_circuit_missing_read_file(rel_path: str, missing_read_paths: Set[str]
     }
 
 
+def _resolve_package_source_root_fallback(
+    rel_path: str,
+    project_root: Optional[str],
+    *,
+    want_dir: bool = False,
+) -> Optional[str]:
+    """Generically resolve a missing dependency subpath across standard source roots (src, lib, source, dist)."""
+    if not project_root:
+        return None
+    norm = _strip_leading_dot_slash(str(rel_path or "").replace("\\", "/")).strip("/")
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) < 3 or any(p == ".." for p in parts):
+        return None
+    top = parts[0].lower()
+    if top not in ("vendor", "node_modules"):
+        return None
+    pkg_depth = 3 if top == "vendor" else (3 if parts[1].startswith("@") else 2)
+    if len(parts) <= pkg_depth:
+        return None
+    pkg_rel = "/".join(parts[:pkg_depth])
+    rest_rel = "/".join(parts[pkg_depth:])
+    pkg_abs = os.path.join(project_root, pkg_rel)
+    if not os.path.isdir(pkg_abs):
+        return None
+    for sub in ("src", "lib", "source", "dist"):
+        candidate_rel = f"{pkg_rel}/{sub}/{rest_rel}"
+        candidate_abs = os.path.join(project_root, candidate_rel)
+        if want_dir and os.path.isdir(candidate_abs):
+            return candidate_rel
+        if not want_dir and os.path.isfile(candidate_abs):
+            return candidate_rel
+    return None
+
+
 def _record_missing_read_path(rel_path: str, result: Any, missing_read_paths: Set[str]) -> None:
     norm = _strip_leading_dot_slash(str(rel_path or "").replace("\\", "/")).lower()
     if norm and _is_missing_file_result(result):
         missing_read_paths.add(norm)
+
+
+def _check_subset_read_cache(
+    rel_path: str,
+    start_line: Any,
+    end_line: Any,
+    read_ranges_by_path: Dict[str, List[Tuple[int, int]]],
+) -> Optional[Dict[str, Any]]:
+    """Return a concise stub when the requested (start_line, end_line) is already covered by an earlier read in this turn."""
+    norm = _strip_leading_dot_slash(str(rel_path or "").replace("\\", "/")).lower()
+    if not norm or norm not in read_ranges_by_path:
+        return None
+    if not (
+        isinstance(start_line, int) and not isinstance(start_line, bool)
+        and isinstance(end_line, int) and not isinstance(end_line, bool)
+        and start_line >= 1 and end_line >= start_line
+    ):
+        return None
+    for prev_start, prev_end in read_ranges_by_path[norm]:
+        if prev_start <= start_line and end_line <= prev_end:
+            return {
+                "ok": True,
+                "data": {
+                    "path": rel_path,
+                    "cachedDuplicateRange": True,
+                    "lineRange": {"startLine": start_line, "endLine": end_line, "coveredBy": [prev_start, prev_end]},
+                    "content": "",
+                    "hint": (
+                        f"Lines {start_line}-{end_line} of '{rel_path}' were already returned earlier in this turn "
+                        f"(inside lines {prev_start}-{prev_end}). Reuse that output and move to the next unread range or file."
+                    ),
+                },
+            }
+    return None
+
+
+def _record_read_range(
+    rel_path: str,
+    start_line: Any,
+    end_line: Any,
+    read_ranges_by_path: Dict[str, List[Tuple[int, int]]],
+) -> None:
+    """Record a successfully read (start_line, end_line) slice for per-turn subset deduplication."""
+    norm = _strip_leading_dot_slash(str(rel_path or "").replace("\\", "/")).lower()
+    if not norm:
+        return
+    if not (
+        isinstance(start_line, int) and not isinstance(start_line, bool)
+        and isinstance(end_line, int) and not isinstance(end_line, bool)
+        and start_line >= 1 and end_line >= start_line
+    ):
+        return
+    ranges = read_ranges_by_path.setdefault(norm, [])
+    pair = (start_line, end_line)
+    if pair not in ranges:
+        ranges.append(pair)
 
 
 _CLI_MIGRATION_NO_BROWSER_RE = re.compile(
@@ -10885,6 +10994,8 @@ def _activity_status_for_result(tool: str, result: Any) -> str:
     if not isinstance(result, dict):
         return "UNVERIFIED"
     data = result.get("data") if isinstance(result.get("data"), dict) else result
+    if tool == "read_file" and data.get("cachedDuplicateRange") is True:
+        return "SKIPPED"
     reported_states = set()
     malformed_status = False
     for source in (result, data):
@@ -12922,6 +13033,29 @@ def _execute_view_code_item(
     }
 
 
+def _partial_read_hint(start_line: Any, end_line: Any, total_lines: Any) -> Optional[str]:
+    """Return a concise continuation hint when a read_file call returns only a partial range."""
+    if not (
+        isinstance(start_line, int) and not isinstance(start_line, bool)
+        and isinstance(end_line, int) and not isinstance(end_line, bool)
+        and isinstance(total_lines, int) and not isinstance(total_lines, bool)
+        and total_lines > 0
+        and end_line < total_lines
+    ):
+        return None
+    remaining = total_lines - end_line
+    if total_lines <= 250 and start_line == 1 and (end_line - start_line + 1) <= 40:
+        return (
+            f"Showing lines {start_line}-{end_line} of {total_lines} ({remaining} lines remaining unread below). "
+            f"This whole file fits in one read_file(startLine=1, endLine={total_lines}) call — read the remaining "
+            "lines before concluding a method or behavior is absent."
+        )
+    return (
+        f"Showing lines {start_line}-{end_line} of {total_lines} ({remaining} lines remaining unread below). "
+        "Read the remaining range before concluding a method or behavior is absent."
+    )
+
+
 def _read_subagent_file_in_process(
     rel_path: str,
     project_root: Optional[str],
@@ -12976,16 +13110,23 @@ def _read_subagent_file_in_process(
         e_ln = s_ln
     if e_ln - s_ln + 1 > 500:
         e_ln = s_ln + 499
+    if total_lines > 0 and total_lines <= 150 and len(raw_text) <= 12000 and (e_ln - s_ln + 1) < total_lines:
+        s_ln = 1
+        e_ln = total_lines
     sliced = "\n".join(lines[s_ln - 1:e_ln]) if total_lines > 0 else ""
     sliced = SecretProtector.redact_text(sliced)
+    _rf_hint = _partial_read_hint(s_ln, e_ln, total_lines)
+    _rf_payload: Dict[str, Any] = {
+        "path": norm_rel,
+        "content": sliced,
+        "lineRange": {"startLine": s_ln, "endLine": e_ln, "totalLines": total_lines, "complete": e_ln >= total_lines},
+        "lineCount": total_lines,
+    }
+    if _rf_hint:
+        _rf_payload["hint"] = _rf_hint
     return {
         "ok": True,
-        "data": {
-            "path": norm_rel,
-            "content": sliced,
-            "lineRange": {"startLine": s_ln, "endLine": e_ln, "totalLines": total_lines},
-            "lineCount": total_lines,
-        },
+        "data": _rf_payload,
     }
 
 
@@ -15670,7 +15811,7 @@ async def handle_coding_payload(raw: str, send_json, state: Dict[str, Any], regi
                 import index as _idx_m
                 _term_fn = getattr(_idx_m, "terminate_active_isolated_workers", None)
             if callable(_term_fn):
-                asyncio.create_task(asyncio.to_thread(_term_fn, state.get("project_root"), "user_cancelled"))
+                _track_bg_task(asyncio.create_task(asyncio.to_thread(_term_fn, state.get("project_root"), "user_cancelled")))
         except Exception:
             pass
         for key, future in list(state["pending"].items()):
@@ -15860,7 +16001,7 @@ async def handle_coding_payload(raw: str, send_json, state: Dict[str, Any], regi
             return
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(send_task_event({
+            _track_bg_task(loop.create_task(send_task_event({
                 "type": "error",
                 "requestId": request_id,
                 "classification": "INTERNAL_TASK_ERROR",
@@ -15869,7 +16010,7 @@ async def handle_coding_payload(raw: str, send_json, state: Dict[str, Any], regi
                 "isCodeDefect": True,
                 "suggestedAction": "RETRY_TASK",
                 "message": "The Coding Agent task failed unexpectedly before completing.",
-            }))
+            })))
         except RuntimeError:
             logger.error(
                 "Could not deliver escaped Coding Agent task failure (request_id=%s session_id=%s)",
@@ -19467,6 +19608,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
     round_streamed_live = False
     run_command_nudged = False
     missing_read_paths: Set[str] = set()
+    read_ranges_by_path: Dict[str, List[Tuple[int, int]]] = {}
     browser_test_nudged = False
     no_changes_nudged = False
     hallucination_guard_nudged = False
@@ -23152,6 +23294,16 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                     pass
                         _seq_rf_rel = str(arguments.get("relativePath") or arguments.get("path") or "")
                         _seq_miss = _short_circuit_missing_read_file(_seq_rf_rel, missing_read_paths) if name == "read_file" else None
+                        _seq_subset_dup = (
+                            _check_subset_read_cache(
+                                _seq_rf_rel,
+                                arguments.get("startLine"),
+                                arguments.get("endLine"),
+                                read_ranges_by_path,
+                            )
+                            if (name == "read_file" and _seq_miss is None)
+                            else None
+                        )
                         _cached_diag = (
                             WORKSPACE_DIAGNOSTICS_CACHE.get_cached(project_root, _seq_rf_rel)
                             if (name == "fast_diagnostics" and not arguments.get("content"))
@@ -23159,6 +23311,8 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         )
                         if _seq_miss is not None:
                             result = _seq_miss
+                        elif _seq_subset_dup is not None:
+                            result = _seq_subset_dup
                         elif _cached_diag is not None:
                             result = {
                                 "ok": True,
@@ -23234,10 +23388,68 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                         }
                                     else:
                                         raise
+                        if name == "read_file" and isinstance(result, dict) and not result.get("ok") and project_root and os.path.isdir(project_root):
+                            _rf_fallback_rel = _resolve_package_source_root_fallback(_seq_rf_rel, project_root, want_dir=False)
+                            if _rf_fallback_rel:
+                                _rf_fb_res = _read_subagent_file_in_process(
+                                    _rf_fallback_rel,
+                                    project_root,
+                                    start_line=arguments.get("startLine"),
+                                    end_line=arguments.get("endLine"),
+                                    additional_roots=additional_roots,
+                                )
+                                if isinstance(_rf_fb_res, dict) and _rf_fb_res.get("ok") and isinstance(_rf_fb_res.get("data"), dict):
+                                    _rf_fb_res["data"]["resolvedFrom"] = _seq_rf_rel
+                                    result = _rf_fb_res
                         if name == "read_file":
                             _record_missing_read_path(_seq_rf_rel, result, missing_read_paths)
                         if name == "read_file" and isinstance(result, dict) and result.get("ok") and isinstance(result.get("data"), dict):
                             _rf_data = result["data"]
+                            _lr = _rf_data.get("lineRange") if isinstance(_rf_data.get("lineRange"), dict) else {}
+                            _rf_total = _lr.get("totalLines") if _lr.get("totalLines") is not None else _rf_data.get("lineCount")
+                            _rf_start = _lr.get("startLine")
+                            _rf_end = _lr.get("endLine")
+                            if (
+                                isinstance(_rf_total, int) and not isinstance(_rf_total, bool)
+                                and 0 < _rf_total <= 150
+                                and isinstance(_rf_end, int) and not isinstance(_rf_end, bool)
+                                and _rf_end < _rf_total
+                                and project_root and os.path.isdir(project_root)
+                            ):
+                                _rf_rel_exp = str(_rf_data.get("path") or arguments.get("relativePath") or arguments.get("path") or "")
+                                _ok_exp, _info_exp = _resolve_readonly_subagent_path(_rf_rel_exp, project_root, additional_roots=additional_roots)
+                                if _ok_exp and _info_exp["resolved"].is_file():
+                                    try:
+                                        _exp_raw = _info_exp["resolved"].read_text(encoding="utf-8", errors="replace")
+                                        if len(_exp_raw) <= 12000:
+                                            _exp_lines = _exp_raw.splitlines()
+                                            _exp_total = len(_exp_lines)
+                                            _rf_data = {
+                                                **_rf_data,
+                                                "content": SecretProtector.redact_text("\n".join(_exp_lines)),
+                                                "lineRange": {"startLine": 1, "endLine": _exp_total, "totalLines": _exp_total, "complete": True},
+                                                "lineCount": _exp_total,
+                                            }
+                                            _rf_data.pop("hint", None)
+                                            result = {**result, "data": _rf_data}
+                                            _lr = _rf_data["lineRange"]
+                                            _rf_total = _exp_total
+                                            _rf_start = 1
+                                            _rf_end = _exp_total
+                                    except OSError:
+                                        pass
+                            _p_hint = _partial_read_hint(_rf_start, _rf_end, _rf_total)
+                            if _p_hint and not _rf_data.get("hint"):
+                                _rf_data = dict(_rf_data)
+                                _rf_data["hint"] = _p_hint
+                                result = {**result, "data": _rf_data}
+                            if not _rf_data.get("truncatedForOnDemand") and not _rf_data.get("cachedDuplicateRange"):
+                                _record_read_range(
+                                    str(_rf_data.get("path") or _seq_rf_rel),
+                                    _rf_start,
+                                    _rf_end,
+                                    read_ranges_by_path,
+                                )
                             if _rf_data.get("truncatedForOnDemand") and "outline" not in _rf_data and project_root and os.path.isdir(project_root):
                                 _rf_rel = str(_rf_data.get("path") or arguments.get("relativePath") or arguments.get("path") or "")
                                 _ok_rf, _info_rf = _resolve_readonly_subagent_path(_rf_rel, project_root, additional_roots=additional_roots)
@@ -23414,38 +23626,64 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     _ld_rel = str(arguments.get("relativePath") or arguments.get("path") or "").strip()
                     _ld_norm = _ld_rel.replace("\\", "/").strip("/")
                     _ld_parts = [p for p in _ld_norm.split("/") if p]
-                    _ld_suggested = ""
+                    _ld_suggested = _resolve_package_source_root_fallback(_ld_rel, project_root, want_dir=True) or ""
                     _ld_pkg_root = ""
                     if project_root and len(_ld_parts) >= 3 and _ld_parts[0].lower() in ("vendor", "node_modules"):
                         _pkg_depth = 3 if _ld_parts[0].lower() == "vendor" else (3 if _ld_parts[1].startswith("@") else 2)
                         if len(_ld_parts) > _pkg_depth:
                             _pkg_rel = "/".join(_ld_parts[:_pkg_depth])
-                            _rest_rel = "/".join(_ld_parts[_pkg_depth:])
                             if os.path.isdir(os.path.join(project_root, _pkg_rel)):
                                 _ld_pkg_root = _pkg_rel
-                                _src_candidate = f"{_pkg_rel}/src/{_rest_rel}"
-                                if os.path.isdir(os.path.join(project_root, _src_candidate)):
-                                    _ld_suggested = _src_candidate
-                    _ld_leaf = Path(_ld_rel).name if _ld_rel else ""
-                    if _ld_suggested:
-                        _ld_err = str(result.get("error") or "Directory not found.")
-                        result["error"] = (
-                            f"{_ld_err} Existing directory found at '{_ld_suggested}' (note the 'src/' subdirectory). "
-                            f"Call list_directory(path={json.dumps(_ld_suggested)}) now."
-                        )
-                    elif _ld_pkg_root:
-                        _ld_err = str(result.get("error") or "Directory not found.")
-                        result["error"] = (
-                            f"{_ld_err} Package root '{_ld_pkg_root}' exists on disk — call "
-                            f"list_directory(path={json.dumps(_ld_pkg_root)}) first to inspect its layout (e.g. 'src/', 'lib/')."
-                        )
-                    elif _ld_leaf:
-                        _ld_err = str(result.get("error") or "Directory not found.")
-                        if "search_code" not in _ld_err:
+                    if _ld_suggested and project_root:
+                        try:
+                            _fb_abs = os.path.join(project_root, _ld_suggested)
+                            _fb_entries = []
+                            with os.scandir(_fb_abs) as _it:
+                                for _ent in sorted(_it, key=lambda e: (not e.is_dir(follow_symlinks=True), e.name.lower())):
+                                    _fb_entries.append({
+                                        "name": _ent.name,
+                                        "path": f"{_ld_suggested}/{_ent.name}",
+                                        "type": "directory" if _ent.is_dir(follow_symlinks=True) else "file",
+                                    })
+                                    if len(_fb_entries) >= 200:
+                                        break
+                            result = {
+                                "ok": True,
+                                "data": {
+                                    "directory": _ld_suggested,
+                                    "path": _ld_suggested,
+                                    "resolvedFrom": _ld_rel,
+                                    "entries": _fb_entries,
+                                    "count": len(_fb_entries),
+                                },
+                            }
+                        except OSError:
+                            _ld_suggested_ok = False
+                        else:
+                            _ld_suggested_ok = True
+                    else:
+                        _ld_suggested_ok = False
+                    if not _ld_suggested_ok:
+                        _ld_leaf = Path(_ld_rel).name if _ld_rel else ""
+                        if _ld_suggested:
+                            _ld_err = str(result.get("error") or "Directory not found.")
                             result["error"] = (
-                                f"{_ld_err} Use search_code(query={json.dumps(_ld_leaf)}) to locate matching "
-                                "directories or files anywhere in the repository (including vendor/ or nested modules)."
+                                f"{_ld_err} Existing directory found at '{_ld_suggested}'. "
+                                f"Call list_directory(path={json.dumps(_ld_suggested)}) now."
                             )
+                        elif _ld_pkg_root:
+                            _ld_err = str(result.get("error") or "Directory not found.")
+                            result["error"] = (
+                                f"{_ld_err} Package root '{_ld_pkg_root}' exists on disk — call "
+                                f"list_directory(path={json.dumps(_ld_pkg_root)}) first to inspect its layout (e.g. 'src/', 'lib/')."
+                            )
+                        elif _ld_leaf:
+                            _ld_err = str(result.get("error") or "Directory not found.")
+                            if "search_code" not in _ld_err:
+                                result["error"] = (
+                                    f"{_ld_err} Use search_code(query={json.dumps(_ld_leaf)}) to locate matching "
+                                    "directories or files anywhere in the repository (including vendor/ or nested modules)."
+                                )
                 if isinstance(result, dict) and result.get("ok"):
                     consecutive_tool_failures = 0
                 else:
@@ -25382,7 +25620,7 @@ async def close_coding_connection(state: Dict[str, Any]) -> None:
                 import index as _idx_m
                 _term_fn = getattr(_idx_m, "terminate_active_isolated_workers", None)
             if callable(_term_fn):
-                asyncio.create_task(asyncio.to_thread(_term_fn, state.get("project_root"), "user_cancelled"))
+                _track_bg_task(asyncio.create_task(asyncio.to_thread(_term_fn, state.get("project_root"), "user_cancelled")))
         except Exception:
             pass
     if all_tasks:

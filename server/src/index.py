@@ -267,6 +267,25 @@ def _install_proactor_connection_reset_filter(loop: asyncio.AbstractEventLoop) -
     setattr(loop, "_proactor_reset_filter_installed", True)
 
 
+_BG_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _track_bg_task(task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+    """Retain fire-and-forget tasks (Python 3.12 GC safety) and log unexpected errors."""
+    _BG_TASKS.add(task)
+
+    def _on_done(done: asyncio.Task[Any]) -> None:
+        _BG_TASKS.discard(done)
+        if done.cancelled():
+            return
+        exc = done.exception()
+        if exc is not None:
+            logger.warning("Background server task error: %s", exc)
+
+    task.add_done_callback(_on_done)
+    return task
+
+
 @asynccontextmanager
 async def _app_lifespan(_fastapi_app: FastAPI):
     loop = asyncio.get_running_loop()
@@ -2319,7 +2338,7 @@ def _remove_coding_project_state(project_root: Any, request: Request) -> Dict[st
     try:
         from embedded_browser import EMBEDDED_BROWSER
         loop = asyncio.get_running_loop()
-        loop.create_task(EMBEDDED_BROWSER.close_project_browser(canonical_root))
+        _track_bg_task(loop.create_task(EMBEDDED_BROWSER.close_project_browser(canonical_root)))
     except Exception:
         pass
     try:
@@ -3066,8 +3085,16 @@ async def file_diagnostics_endpoint(payload: Dict[str, Any], request: Request) -
     if Path(rel_path).is_absolute() or ".." in Path(rel_path).parts or _is_blocked_relpath(rel_path):
         raise HTTPException(status_code=403, detail="Path is outside workspace or blocked.")
     root = _resolve_coding_project_root(project_root).resolve()
-    target = (root / rel_path).resolve()
-    if target != root and root not in target.parents:
+    lexical_parts = [p.lower() for p in Path(rel_path).parts]
+    lexical_target = root / rel_path
+    target = lexical_target.resolve()
+    is_vendor_junction = (
+        bool(lexical_parts)
+        and lexical_parts[0] == "vendor"
+        and str(lexical_target).lower().startswith(str(root / "vendor").lower())
+        and target.is_file()
+    )
+    if target != root and root not in target.parents and not is_vendor_junction:
         raise HTTPException(status_code=403, detail="Path escapes workspaceRoot.")
 
     content = payload.get("content")
@@ -4539,6 +4566,28 @@ def _read_coding_file(
                     target = scope_target
                 elif _is_lexical_inside_project_root(root, scope_lexical) and scope_lexical.is_file():
                     target = scope_lexical
+
+        # 2b. Generic dependency package source-root fallback (src, lib, source, dist)
+        if not ((_is_inside_project_root(root, target) or _is_lexical_inside_project_root(root, target)) and target.is_file()):
+            parts = [p for p in clean.replace("\\", "/").split("/") if p]
+            if len(parts) >= 3 and not any(p == ".." for p in parts) and parts[0].lower() in ("vendor", "node_modules"):
+                pkg_depth = 3 if parts[0].lower() == "vendor" else (3 if parts[1].startswith("@") else 2)
+                if len(parts) > pkg_depth:
+                    pkg_rel = "/".join(parts[:pkg_depth])
+                    rest_rel = "/".join(parts[pkg_depth:])
+                    if (root / pkg_rel).is_dir():
+                        for sub in ("src", "lib", "source", "dist"):
+                            cand_rel = f"{pkg_rel}/{sub}/{rest_rel}"
+                            cand_lexical = Path(os.path.abspath(str(root / cand_rel)))
+                            cand_resolved = (root / cand_rel).resolve()
+                            if _is_inside_project_root(root, cand_resolved) and cand_resolved.is_file():
+                                target = cand_resolved
+                                clean = cand_rel
+                                break
+                            if _is_lexical_inside_project_root(root, cand_lexical) and cand_lexical.is_file():
+                                target = cand_lexical
+                                clean = cand_rel
+                                break
 
         # 3. Attached sibling/additionalRoots fallback (read-only)
         if not ((_is_inside_project_root(root, target) or _is_lexical_inside_project_root(root, target)) and target.is_file()):
@@ -8306,7 +8355,7 @@ async def terminal_websocket_endpoint(websocket: WebSocket) -> None:
                         {"type": "done", "requestId": request_id, **res},
                     )
 
-                asyncio.create_task(asyncio.to_thread(_run_cmd))
+                _track_bg_task(asyncio.create_task(asyncio.to_thread(_run_cmd)))
     except WebSocketDisconnect:
         pass
     finally:
@@ -10325,7 +10374,7 @@ def commit_coding_git_endpoint(request: Request, payload: Dict[str, Any]) -> Dic
         err_detail = (commit_res.stderr or commit_res.stdout).strip()[:300]
         raise HTTPException(status_code=400, detail=err_detail or "Git commit failed.")
 
-    sha_res = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(root), capture_output=True, text=True, timeout=5)
+    sha_res = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(root), capture_output=True, text=True, timeout=_GIT_TIMEOUT_S)
     sha = (sha_res.stdout or "").strip()
     summary = (commit_res.stdout or "").strip().splitlines()[0] if (commit_res.stdout or "").strip() else message
     return {
@@ -10349,13 +10398,13 @@ def merge_coding_worktree_endpoint(request: Request, payload: Dict[str, Any]) ->
     if str(wt_path).casefold() == str(root.resolve()).casefold():
         raise HTTPException(status_code=400, detail="Cannot merge the main repository worktree into itself.")
 
-    main_dirty = subprocess.run(["git", "status", "--porcelain"], cwd=str(root), capture_output=True, text=True, timeout=10)
+    main_dirty = subprocess.run(["git", "status", "--porcelain"], cwd=str(root), capture_output=True, text=True, timeout=_GIT_TIMEOUT_S)
     if (main_dirty.stdout or "").strip():
         raise HTTPException(
             status_code=400,
             detail="Main repository has uncommitted changes. Commit or stash them before merging.",
         )
-    wt_dirty = subprocess.run(["git", "status", "--porcelain"], cwd=str(wt_path), capture_output=True, text=True, timeout=10)
+    wt_dirty = subprocess.run(["git", "status", "--porcelain"], cwd=str(wt_path), capture_output=True, text=True, timeout=_GIT_TIMEOUT_S)
     if (wt_dirty.stdout or "").strip():
         raise HTTPException(
             status_code=400,
@@ -10375,9 +10424,9 @@ def merge_coding_worktree_endpoint(request: Request, payload: Dict[str, Any]) ->
         )
         conflicts = [c.strip() for c in (conflict_res.stdout or "").splitlines() if c.strip()]
         if squash:
-            subprocess.run(["git", "reset", "--merge"], cwd=str(root), capture_output=True, text=True, timeout=10)
+            subprocess.run(["git", "reset", "--merge"], cwd=str(root), capture_output=True, text=True, timeout=_GIT_TIMEOUT_S)
         else:
-            subprocess.run(["git", "merge", "--abort"], cwd=str(root), capture_output=True, text=True, timeout=10)
+            subprocess.run(["git", "merge", "--abort"], cwd=str(root), capture_output=True, text=True, timeout=_GIT_TIMEOUT_S)
         return {
             "ok": False,
             "conflicts": conflicts,
@@ -10423,9 +10472,9 @@ def merge_coding_worktree_endpoint(request: Request, payload: Dict[str, Any]) ->
         if rm_res.returncode == 0:
             removed_wt = True
             if branch.startswith("ai/"):
-                subprocess.run(["git", "branch", "-D", branch], cwd=str(root), capture_output=True, text=True, timeout=10)
+                subprocess.run(["git", "branch", "-D", branch], cwd=str(root), capture_output=True, text=True, timeout=_GIT_TIMEOUT_S)
 
-    sha_res = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(root), capture_output=True, text=True, timeout=5)
+    sha_res = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(root), capture_output=True, text=True, timeout=_GIT_TIMEOUT_S)
     return {
         "ok": True,
         "sha": (sha_res.stdout or "").strip(),
