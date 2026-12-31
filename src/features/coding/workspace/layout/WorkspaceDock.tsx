@@ -149,6 +149,7 @@ export function WorkspaceDock({
     'files explorer editor',
     'terminal shell console',
     'problems diagnostics lint',
+    'debug inspector breakpoints',
     'browser web search',
     'browser preview localhost',
     'plugins mcp servers',
@@ -178,15 +179,15 @@ export function WorkspaceDock({
       )}
 
       {/* Dock Top Bar (Antigravity-style tabs & controls) */}
-      <div className="flex h-11 items-center justify-between border-b border-slate-800/70 bg-[#12151b] px-3 shrink-0 select-none">
+      <div className="flex h-11 items-center justify-between border-b border-slate-800/70 bg-[#101012] px-3 shrink-0 select-none">
         <div className="flex items-center gap-1.5 min-w-0">
           <button
             type="button"
             onClick={() => onSelectTab(activeTab === 'home' ? 'explorer' : 'home')}
-            className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+            className={`ui-button-sm border transition-colors cursor-pointer ${
               activeTab === 'home'
-                ? 'bg-slate-800 text-sky-300 border border-slate-700/80 shadow-sm'
-                : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+                ? 'bg-slate-800 text-sky-300 border-slate-700/80'
+                : 'border-slate-700/80 bg-[#101012] text-slate-300 hover:bg-slate-800/80 hover:text-white'
             }`}
           >
             <span>☰</span>
@@ -241,6 +242,7 @@ export function WorkspaceDock({
                     {activeTab === 'viewer' && '📄 File Viewer'}
                     {activeTab === 'terminal' && '💻 powershell.exe'}
                     {activeTab === 'problems' && '⚠ Problems'}
+                    {activeTab === 'debug' && '🐞 Debug'}
                     {activeTab === 'browser' && (
                       browserSubagentStatus && browserSubagentStatus.phase !== 'stopped'
                         ? `▶ ${browserSubagentFrame?.title || browserSubagentStatus.origin || 'Browser Tester'}`
@@ -268,7 +270,7 @@ export function WorkspaceDock({
             }}
             title={activeTab === 'terminal' ? 'New Terminal' : 'Open Tools Overview'}
             aria-label={activeTab === 'terminal' ? 'New Terminal' : 'Open Tools Overview'}
-            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200 text-xs transition-colors ml-2 cursor-pointer shrink-0"
+            className="ui-button-sm w-7 px-0 border border-slate-700/80 bg-[#101012] text-slate-300 hover:bg-slate-800 hover:text-white transition-colors ml-1 cursor-pointer shrink-0"
           >
             +
           </button>
@@ -286,13 +288,13 @@ export function WorkspaceDock({
           )}
         </div>
 
-        <div className="flex items-center gap-1 text-slate-400">
+        <div className="flex items-center gap-1.5 text-slate-400">
           <button
             type="button"
             onClick={onToggleExpand}
             title={isExpanded ? 'Restore dock width' : 'Maximize dock'}
             aria-label={isExpanded ? 'Restore dock width' : 'Maximize dock'}
-            className="rounded p-1 hover:bg-slate-800 hover:text-slate-200 text-xs transition-colors"
+            className="ui-button-sm w-7 px-0 border border-slate-700/80 bg-[#101012] text-slate-300 hover:bg-slate-800 hover:text-white transition-colors cursor-pointer"
           >
             {isExpanded ? '❐' : '□'}
           </button>
@@ -301,7 +303,7 @@ export function WorkspaceDock({
             onClick={onToggleCollapse}
             title="Collapse dock"
             aria-label="Collapse dock"
-            className="flex items-center justify-center rounded p-1 hover:bg-slate-800 hover:text-slate-200 transition-colors"
+            className="ui-button-sm w-7 px-0 border border-slate-700/80 bg-[#101012] text-slate-300 hover:bg-slate-800 hover:text-white transition-colors cursor-pointer"
           >
             <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <rect width="18" height="18" x="3" y="3" rx="2" />
@@ -341,7 +343,7 @@ export function WorkspaceDock({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Filter tools or enter a URL"
-              className="w-full rounded-2xl border border-slate-800 bg-[#161922] pl-9 pr-4 py-2 text-xs text-slate-200 placeholder:text-slate-500 outline-none focus:border-sky-500/60 shadow-inner"
+              className="w-full rounded-2xl border border-slate-800 bg-[#18181b] pl-9 pr-4 py-2 text-xs text-slate-200 placeholder:text-slate-500 outline-none focus:border-sky-500/60 shadow-inner"
             />
           </form>
 
@@ -351,7 +353,7 @@ export function WorkspaceDock({
             <button
               type="button"
               onClick={() => onSelectTab('review')}
-              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300 transition-colors text-left group"
+              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#18181b] hover:text-sky-300 transition-colors text-left group"
             >
               <span className="text-sm opacity-80 group-hover:opacity-100">📝</span>
               <span className="flex-1">Review</span>
@@ -368,7 +370,7 @@ export function WorkspaceDock({
             <button
               type="button"
               onClick={() => onSelectTab('artifacts')}
-              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300 transition-colors text-left group"
+              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#18181b] hover:text-sky-300 transition-colors text-left group"
             >
               <span className="text-sm opacity-80 group-hover:opacity-100">📋</span>
               <span className="flex-1">Artifacts</span>
@@ -385,7 +387,7 @@ export function WorkspaceDock({
               type="button"
               data-testid="overview-memory-button"
               onClick={() => onSelectTab('memory')}
-              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300 transition-colors text-left group"
+              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#18181b] hover:text-sky-300 transition-colors text-left group"
             >
               <span className="text-sm opacity-80 group-hover:opacity-100">🧠</span>
               <span className="flex-1">Memory</span>
@@ -401,7 +403,7 @@ export function WorkspaceDock({
             <button
               type="button"
               onClick={() => onSelectTab('explorer')}
-              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300 transition-colors text-left group"
+              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#18181b] hover:text-sky-300 transition-colors text-left group"
             >
               <span className="text-sm opacity-80 group-hover:opacity-100">📁</span>
               <span className="flex-1">Files</span>
@@ -412,7 +414,7 @@ export function WorkspaceDock({
             <button
               type="button"
               onClick={() => onSelectTab('terminal')}
-              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300 transition-colors text-left group"
+              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#18181b] hover:text-sky-300 transition-colors text-left group"
             >
               <span className="text-sm opacity-80 group-hover:opacity-100">💻</span>
               <span className="flex-1">Terminal</span>
@@ -420,7 +422,7 @@ export function WorkspaceDock({
             )}
 
             {!normalizedDockQuery && modifiedFiles.length > 0 && (
-              <div className="mt-2 rounded-xl border border-slate-800/80 bg-[#12161f] p-2">
+              <div className="mt-2 rounded-xl border border-slate-800/80 bg-[#101012] p-2">
                 <p className="mb-1 px-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                   Modified Files ({modifiedFiles.length})
                 </p>
@@ -450,10 +452,21 @@ export function WorkspaceDock({
             <button
               type="button"
               onClick={() => onSelectTab('problems')}
-              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300 transition-colors text-left group"
+              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#18181b] hover:text-sky-300 transition-colors text-left group"
             >
               <span className="text-sm opacity-80 group-hover:opacity-100">⚠️</span>
               <span className="flex-1">Problems</span>
+            </button>
+            )}
+
+            {debugContent && matchesDockTool('Debug', 'inspector breakpoints') && (
+            <button
+              type="button"
+              onClick={() => onSelectTab('debug')}
+              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#18181b] hover:text-sky-300 transition-colors text-left group"
+            >
+              <span className="text-sm opacity-80 group-hover:opacity-100">🐞</span>
+              <span className="flex-1">Debug</span>
             </button>
             )}
 
@@ -461,7 +474,7 @@ export function WorkspaceDock({
             <button
               type="button"
               onClick={() => onSelectTab('browser')}
-              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300 transition-colors text-left group"
+              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#18181b] hover:text-sky-300 transition-colors text-left group"
             >
               <span className="text-sm opacity-80 group-hover:opacity-100">🌐</span>
               <span className="flex-1">Browser</span>
@@ -475,7 +488,7 @@ export function WorkspaceDock({
                 if (previewUrl) setPendingBrowserUrl(previewUrl);
                 onSelectTab('browser');
               }}
-              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300 transition-colors text-left group"
+              className="w-full flex items-center gap-3.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#18181b] hover:text-sky-300 transition-colors text-left group"
             >
               <span className="text-sm opacity-80 group-hover:opacity-100">🌐</span>
               <span className="flex-1">{previewUrl ? 'Open Preview' : 'Browser Preview'}</span>
@@ -493,7 +506,7 @@ export function WorkspaceDock({
                   onSelectTab('history');
                 }
               }}
-              className="w-full flex items-center justify-between rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#1a1e27] hover:text-sky-300 transition-colors text-left group"
+              className="w-full flex items-center justify-between rounded-xl px-3 py-2 text-xs font-medium text-slate-300 hover:bg-[#18181b] hover:text-sky-300 transition-colors text-left group"
             >
               <div className="flex items-center gap-3.5">
                 <span className="text-sm opacity-80 group-hover:opacity-100">🧩</span>
@@ -522,7 +535,7 @@ export function WorkspaceDock({
                   <div
                     key={item.id}
                     onClick={() => (item.onClick ? item.onClick() : onSelectTab(item.targetTab || 'browser'))}
-                    className="group flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-300 hover:bg-[#1a1e27] hover:text-slate-100 cursor-pointer transition-colors"
+                    className="group flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-300 hover:bg-[#18181b] hover:text-slate-100 cursor-pointer transition-colors"
                   >
                     <span className="flex min-w-0 items-center gap-2.5">
                       <span
@@ -589,7 +602,7 @@ export function WorkspaceDock({
                       <div
                         key={task.id}
                         onClick={() => (task.onClick ? task.onClick() : onSelectTab(task.targetTab || 'terminal'))}
-                        className="group flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-300 hover:bg-[#1a1e27] hover:text-slate-100 cursor-pointer transition-colors"
+                        className="group flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-300 hover:bg-[#18181b] hover:text-slate-100 cursor-pointer transition-colors"
                       >
                         <span className="flex min-w-0 items-center gap-2.5">
                           <span

@@ -858,7 +858,14 @@ function resolveRipgrepBinary() {
   return process.platform === 'win32' ? 'rg.exe' : 'rg';
 }
 
-function runRipgrepArgs(args, cwd, timeoutMs = 8000) {
+function envTimeoutMs(name, fallback, minValue = 500) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= minValue ? Math.floor(parsed) : fallback;
+}
+
+function runRipgrepArgs(args, cwd, timeoutMs = envTimeoutMs('AI_RIPGREP_TIMEOUT_MS', 15000, 1000)) {
   return new Promise((resolve) => {
     const rgBin = resolveRipgrepBinary();
     const child = spawn(rgBin, args, {

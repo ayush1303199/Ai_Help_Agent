@@ -14,7 +14,7 @@ export interface CodingHistoryMessage {
   content: string;
   createdAt?: string;
   feedback?: 'up' | 'down' | null;
-  changedFiles?: Array<{ path: string; additions: number; deletions: number }>;
+  changedFiles?: Array<{ path: string; additions: number; deletions: number; diffPreview?: string }>;
   attachments?: CodingImageAttachment[];
 }
 
@@ -154,6 +154,170 @@ export function writeCodingConversationStates(states: CodingConversationState[])
   }
 }
 
+function parseConversationTimeMs(value: string | undefined): number {
+  if (!value) return 0;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function mergeCodingConversationStates(
+  local: CodingConversationState[],
+  remote: CodingConversationState[],
+  deletedIds?: Iterable<string>,
+): CodingConversationState[] {
+  const removed = new Set(deletedIds ? Array.from(deletedIds, (id) => id.trim()).filter(Boolean) : []);
+  const byId = new Map<string, CodingConversationState>();
+  for (const candidate of [...local, ...remote]) {
+    if (!isConversation(candidate)) continue;
+    const id = candidate.id.trim();
+    if (!id || removed.has(id)) continue;
+    const normalized = normalizeConversationState(candidate);
+    const current = byId.get(id);
+    if (!current) {
+      byId.set(id, normalized);
+      continue;
+    }
+    const candTime = parseConversationTimeMs(normalized.updatedAt);
+    const currTime = parseConversationTimeMs(current.updatedAt);
+    const preservedRoot = normalized.projectRoot || current.projectRoot || null;
+    if (candTime > currTime) {
+      byId.set(id, { ...normalized, projectRoot: preservedRoot });
+    } else if (candTime === currTime && normalized.messages.length >= current.messages.length) {
+      byId.set(id, { ...normalized, projectRoot: preservedRoot });
+    } else if (!current.projectRoot && preservedRoot) {
+      byId.set(id, { ...current, projectRoot: preservedRoot });
+    }
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => parseConversationTimeMs(b.updatedAt) - parseConversationTimeMs(a.updatedAt))
+    .slice(0, MAX_SESSIONS);
+}
+
+export async function fetchSharedCodingConversations(
+  baseUrl: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<CodingConversationState[] | null> {
+  try {
+    const response = await fetchImpl(`${baseUrl.replace(/\/+$/, '')}/api/coding/conversations`);
+    if (!response.ok) return null;
+    const data: unknown = await response.json();
+    if (!data || typeof data !== 'object') return null;
+    const rawList = (data as { conversations?: unknown }).conversations;
+    if (!Array.isArray(rawList)) return null;
+    return rawList.filter(isConversation).slice(0, MAX_SESSIONS).map(normalizeConversationState);
+  } catch {
+    return null;
+  }
+}
+
+export interface CodingConversationSummary {
+  id: string;
+  title: string;
+  projectRoot: string | null;
+  updatedAt: string;
+  messageCount: number;
+  snippet?: string;
+}
+
+export async function fetchSharedConversationSummaries(
+  baseUrl: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<CodingConversationSummary[] | null> {
+  try {
+    const response = await fetchImpl(`${baseUrl.replace(/\/+$/, '')}/api/coding/conversations?summary=1`);
+    if (!response.ok) return null;
+    const data: unknown = await response.json();
+    if (!data || typeof data !== 'object') return null;
+    const rawList = (data as { conversations?: unknown }).conversations;
+    if (!Array.isArray(rawList)) return null;
+    return rawList.filter((item): item is CodingConversationSummary => (
+      Boolean(item) && typeof item === 'object'
+      && typeof (item as CodingConversationSummary).id === 'string'
+      && typeof (item as CodingConversationSummary).updatedAt === 'string'
+    ));
+  } catch {
+    return null;
+  }
+}
+
+export async function searchSharedConversations(
+  baseUrl: string,
+  query: string,
+  fetchImpl: typeof fetch = fetch,
+  limit = 25,
+): Promise<CodingConversationSummary[] | null> {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+  try {
+    const params = new URLSearchParams({ q: trimmed, limit: String(limit) });
+    const response = await fetchImpl(`${baseUrl.replace(/\/+$/, '')}/api/coding/conversations/search?${params.toString()}`);
+    if (!response.ok) return null;
+    const data: unknown = await response.json();
+    if (!data || typeof data !== 'object') return null;
+    const rawList = (data as { results?: unknown }).results;
+    if (!Array.isArray(rawList)) return null;
+    return rawList.filter((item): item is CodingConversationSummary => (
+      Boolean(item) && typeof item === 'object'
+      && typeof (item as CodingConversationSummary).id === 'string'
+      && typeof (item as CodingConversationSummary).updatedAt === 'string'
+    ));
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchSharedConversationById(
+  baseUrl: string,
+  id: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<CodingConversationState | null> {
+  const trimmed = id.trim();
+  if (!trimmed) return null;
+  try {
+    const response = await fetchImpl(`${baseUrl.replace(/\/+$/, '')}/api/coding/conversations/${encodeURIComponent(trimmed)}`);
+    if (!response.ok) return null;
+    const data: unknown = await response.json();
+    if (!data || typeof data !== 'object') return null;
+    const raw = (data as { conversation?: unknown }).conversation;
+    return isConversation(raw) ? normalizeConversationState(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function syncSharedCodingConversations(
+  baseUrl: string,
+  states: CodingConversationState[],
+  options?: { deletedIds?: string[]; fetchImpl?: typeof fetch; keepalive?: boolean; returnFull?: boolean; sourceClientId?: string },
+): Promise<CodingConversationState[] | null> {
+  const fetchImpl = options?.fetchImpl || fetch;
+  const returnFull = options?.returnFull === true;
+  try {
+    const query = returnFull ? '' : '?summary=1';
+    const response = await fetchImpl(`${baseUrl.replace(/\/+$/, '')}/api/coding/conversations${query}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      keepalive: Boolean(options?.keepalive),
+      body: JSON.stringify({
+        conversations: states.slice(0, MAX_SESSIONS),
+        deletedIds: options?.deletedIds || [],
+        returnFull,
+        ...(options?.sourceClientId ? { sourceClientId: options.sourceClientId } : {}),
+      }),
+    });
+    if (!response.ok) return null;
+    const data: unknown = await response.json();
+    if (!data || typeof data !== 'object') return null;
+    const rawList = (data as { conversations?: unknown }).conversations;
+    if (Array.isArray(rawList)) {
+      return rawList.filter(isConversation).slice(0, MAX_SESSIONS).map(normalizeConversationState);
+    }
+    return (data as { ok?: unknown }).ok === true ? [] : null;
+  } catch {
+    return null;
+  }
+}
+
 export function upsertCodingConversationState(
   states: CodingConversationState[],
   state: CodingConversationState,
@@ -162,9 +326,11 @@ export function upsertCodingConversationState(
   const resolvedTitle = state.title?.trim()
     || existing?.title?.trim()
     || formatAntigravityTaskTitle(state.messages.find((m) => m.role === 'user')?.content || '');
+  const resolvedProjectRoot = state.projectRoot || existing?.projectRoot || null;
   const normalizedState: CodingConversationState = {
     ...state,
     title: resolvedTitle,
+    projectRoot: resolvedProjectRoot,
   };
   return [normalizedState, ...states.filter((item) => item.id !== state.id)].slice(0, MAX_SESSIONS);
 }

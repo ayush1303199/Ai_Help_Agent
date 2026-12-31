@@ -21778,25 +21778,24 @@ class GeneralAgentOpenWebAndExternalBrowserTests(unittest.TestCase):
                     }, fake_provider)
                 return ({"role": "assistant", "content": "General research complete."}, fake_provider)
 
-            fake_ddg = MagicMock()
-            fake_ddg.__enter__.return_value.read.return_value = json.dumps({
+            fake_ddg_json = json.dumps({
                 "Heading": "AI News",
                 "AbstractText": "Summary of AI news",
                 "AbstractURL": "https://example.org/ai-news",
                 "RelatedTopics": [],
-            }).encode("utf-8")
+            })
 
             state = {"pending": {}, "completed": {}, "tasks": set()}
             with patch.object(coding_websocket, "complete_coding_model", side_effect=_fake_complete), \
                  patch.object(coding_websocket, "get_backend_project_state", return_value={"attached": False, "projectRoot": ""}), \
-                 patch("urllib.request.urlopen", return_value=fake_ddg):
+                 patch.object(coding_websocket, "_http_get_open_web", return_value=fake_ddg_json):
                 await coding_websocket.handle_coding_payload(
                     json.dumps({
                         "type": "chat",
                         "requestId": "req-gen-1",
                         "sessionId": "sess-gen-1",
                         "projectRoot": "",
-                        "messages": [{"role": "user", "content": "Search the web for latest AI news and summarize it."}],
+                        "messages": [{"role": "user", "content": "Summarize my daily schedule and notes."}],
                     }),
                     _send_json,
                     state,
@@ -21816,20 +21815,44 @@ class GeneralAgentOpenWebAndExternalBrowserTests(unittest.TestCase):
     def test_open_web_search_allows_non_dev_queries_and_strips_evidence_ids(self):
         import coding_websocket
 
-        fake_ddg = MagicMock()
-        fake_ddg.__enter__.return_value.read.return_value = json.dumps({
+        fake_ddg_json = json.dumps({
             "Heading": "World Cup 2026",
             "AbstractText": "Schedule info ev-cd8f8217-1ab0-4308-aa2f-334bc35ec1aa:1:2",
             "AbstractURL": "https://example.org/wc2026",
             "RelatedTopics": [{"FirstURL": "https://example.org/teams", "Text": "Teams - Participating nations"}],
-        }).encode("utf-8")
-        with patch("urllib.request.urlopen", return_value=fake_ddg):
+        })
+        with patch.object(coding_websocket, "_http_get_open_web", return_value=fake_ddg_json):
             res = coding_websocket._execute_open_web_search({"query": "World Cup 2026 schedule"}, default_open_web=True)
         self.assertTrue(res["ok"])
         self.assertEqual(res["mode"], "open_web")
         self.assertGreaterEqual(res["count"], 2)
         self.assertEqual(res["results"][0]["url"], "https://example.org/wc2026")
         self.assertNotIn("ev-cd8f8217-1ab0-4308-aa2f-334bc35ec1aa", res["results"][0]["snippet"])
+
+        # Fallback when DuckDuckGo times out -> Wikipedia OpenSearch succeeds
+        def _fake_ddg_timeout(url, headers, timeout_s=3.5):
+            if "duckduckgo.com" in url:
+                raise TimeoutError("timed out")
+            if "wikipedia.org" in url:
+                return json.dumps(["Python", ["Python (programming language)"], ["High-level language"], ["https://en.wikipedia.org/wiki/Python_(programming_language)"]])
+            return "[]"
+
+        with patch.object(coding_websocket, "_http_get_open_web", side_effect=_fake_ddg_timeout):
+            fb_res = coding_websocket._execute_open_web_search({"query": "Python programming"}, default_open_web=True)
+        self.assertTrue(fb_res["ok"])
+        self.assertEqual(fb_res["count"], 1)
+        self.assertEqual(fb_res["results"][0]["url"], "https://en.wikipedia.org/wiki/Python_(programming_language)")
+
+        # Also verify real DuckDuckGo HTML parsing + uddg URL unwrapping
+        ddg_html = (
+            '<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.python.org%2F3%2F">'
+            'Python 3 Docs</a><a class="result__snippet">Official Python documentation</a></div>'
+        )
+        parsed_html = coding_websocket._parse_ddg_html_results(ddg_html)
+        self.assertEqual(len(parsed_html), 1)
+        self.assertEqual(parsed_html[0]["url"], "https://docs.python.org/3/")
+        self.assertEqual(parsed_html[0]["title"], "Python 3 Docs")
+        self.assertEqual(parsed_html[0]["snippet"], "Official Python documentation")
 
     def test_external_browser_blocks_ssrf_and_requires_domain_approval_while_verifier_stays_localhost(self):
         import tempfile
@@ -22125,6 +22148,1053 @@ class LocalOllamaLatencyOptimizationTests(unittest.TestCase):
             coding_provider.discover_local_providers(use_cache=True)
             coding_provider.discover_local_providers(use_cache=True)
         self.assertEqual(probe_calls["n"], 2)  # Only 1 uncached round (Ollama + LM Studio), 2nd call hit 10s cache
+
+    def test_select_local_slim_tools_includes_web_search_for_latest_version_query(self):
+        import coding_provider
+        import coding_websocket
+
+        slim = coding_provider.select_local_slim_tools(
+            coding_websocket.CODING_TOOLS,
+            raw_request="What is the latest Node.js LTS version?",
+        )
+        self.assertLessEqual(len(slim), 8)
+        names = [t["function"]["name"] for t in slim]
+        self.assertIn("web_search", names)
+
+    def test_external_web_query_with_attached_project_exposes_only_web_tools_and_caps_local_budget(self):
+        import tempfile
+        import coding_provider
+        import coding_websocket
+
+        self.assertTrue(coding_websocket._is_external_web_query("What is the latest Node.js LTS version?"))
+        self.assertFalse(coding_websocket._is_external_web_query("Check package.json in my project for latest Node version"))
+
+        # Verify local budget cap <= 6000 chars even with oversized system/context/tool messages
+        oversized_msgs = [
+            {"role": "system", "content": "S" * 4000},
+            {"role": "system", "content": "C" * 10000},
+            {"role": "user", "content": "U1 " * 1000},
+            {"role": "tool", "tool_call_id": "t1", "name": "read_file", "content": "T" * 12000},
+            {"role": "user", "content": "What is the latest Node.js LTS version?"},
+        ]
+        trimmed = coding_provider._trim_local_messages_and_results(oversized_msgs)
+        total_chars = sum(len(str(m.get("content") or "")) for m in trimmed)
+        self.assertLessEqual(total_chars, 6200)
+
+        # Verify handle_coding_payload with PROJECT_ATTACHED=True routes external web query ONLY to web_search + fetch_url
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sent = []
+            seen_tools = []
+
+            async def _send_json(p):
+                sent.append(p)
+
+            fake_prov = SimpleNamespace(id="local-ollama", type="ollama", base_url="http://127.0.0.1:11434/v1", model="qwen2.5-coder:3b")
+            fake_reg = SimpleNamespace(get_provider=lambda _i: fake_prov, get_active_provider=lambda: fake_prov)
+
+            def _fake_complete(reg, cfg, msgs, tools, *a, **kw):
+                seen_tools.append([t["function"]["name"] for t in (tools or [])])
+                return ({"role": "assistant", "content": "Node.js LTS is v26.15.1."}, fake_prov)
+
+            async def _run():
+                state = {"pending": {}, "completed": {}, "tasks": set()}
+                with patch.object(coding_websocket, "complete_coding_model", side_effect=_fake_complete), \
+                     patch.object(coding_websocket, "get_backend_project_state", return_value={"attached": True, "projectRoot": tmpdir}):
+                    await coding_websocket.handle_coding_payload(
+                        json.dumps({
+                            "type": "chat",
+                            "requestId": "req-ext-proj",
+                            "sessionId": "sess-ext-proj",
+                            "projectRoot": tmpdir,
+                            "messages": [{"role": "user", "content": "What is the latest Node.js LTS version?"}],
+                        }),
+                        _send_json,
+                        state,
+                        fake_reg,
+                        Path("."),
+                    )
+                    if state["tasks"]:
+                        await asyncio.gather(*list(state["tasks"]))
+
+            asyncio.run(_run())
+            self.assertEqual(len(seen_tools), 1)
+            self.assertEqual(set(seen_tools[0]), {"web_search", "fetch_url"})
+            self.assertNotIn("search_code", seen_tools[0])
+            self.assertNotIn("read_file", seen_tools[0])
+
+
+class AntigravityWorkflowAndWalkthroughTests(unittest.TestCase):
+    def test_complex_multi_file_task_triggers_plan_while_simple_queries_skip(self):
+        import coding_websocket
+
+        self.assertTrue(coding_websocket.is_complex_multi_file_task("Refactor the auth pipeline across multiple files and add tests"))
+        self.assertFalse(coding_websocket.is_complex_multi_file_task("What does server/src/index.py do?"))
+        self.assertFalse(coding_websocket.is_complex_multi_file_task("Fix typo only in README.md"))
+        self.assertFalse(coding_websocket.is_complex_multi_file_task("git status"))
+
+        plan_md = coding_websocket.build_structured_plan_preview(
+            "Refactor the auth pipeline across multiple files",
+            "C:/repo/demo",
+        )
+        self.assertIn("## Goal", plan_md)
+        self.assertIn("## Files to Change", plan_md)
+        self.assertIn("## Verification Plan", plan_md)
+        self.assertIn("Proceed", plan_md)
+
+    def test_walkthrough_and_narration_strip_evidence_uuids_and_include_verification(self):
+        import coding_websocket
+
+        narration = coding_websocket._format_round_activity_message(
+            [{"function": {"name": "read_file", "arguments": json.dumps({"path": "src/App.tsx"})}}],
+            "",
+        )
+        self.assertEqual(narration, "Analyzed src/App.tsx")
+
+        raw_reply = "Updated the auth handler. (Evidence ev-cd8f8217-1ab0-4308-aa2f-334bc35ec1aa:1:2)"
+        walkthrough = coding_websocket.format_antigravity_walkthrough(
+            raw_reply,
+            [{"path": "server/src/index.py", "additions": 4, "deletions": 1}],
+            [{"command": "python -m py_compile server/src/index.py", "exitCode": 0, "ok": True}],
+        )
+        self.assertIn("## Walkthrough", walkthrough)
+        self.assertIn("`server/src/index.py`", walkthrough)
+        self.assertIn("**PASS** (exit `0`)", walkthrough)
+        self.assertNotIn("ev-cd8f8217-1ab0-4308-aa2f-334bc35ec1aa", walkthrough)
+
+    def test_git_branch_switch_activates_command_resource_and_avoids_resource_not_active(self):
+        import tempfile
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sent = []
+            seen_tools = []
+            dispatched = []
+
+            async def _send_json(p):
+                sent.append(p)
+
+            fake_prov = SimpleNamespace(id="gemini-test", type="gemini", base_url="https://generativelanguage.googleapis.com/v1beta", model="gemini-3-flash-preview")
+            fake_reg = SimpleNamespace(get_provider=lambda _i: fake_prov, get_active_provider=lambda: fake_prov)
+            seen_msgs = []
+            call_n = {"n": 0}
+
+            def _fake_complete(reg, cfg, msgs, tools, *a, **kw):
+                call_n["n"] += 1
+                seen_tools.append([t["function"]["name"] for t in (tools or [])])
+                seen_msgs.append(list(msgs or []))
+                if call_n["n"] == 1:
+                    return ({
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "tc-git-1",
+                            "type": "function",
+                            "function": {
+                                "name": "execute_workspace_commands",
+                                "arguments": json.dumps({"command": "git switch sb-adm27"}),
+                            },
+                        }],
+                    }, fake_prov)
+                return ({"role": "assistant", "content": "Switched to branch sb-adm27."}, fake_prov)
+
+            async def _fake_dispatch(send_json, action, req_id, turn_id, sess_id, tc_id, name, args):
+                dispatched.append((name, args))
+
+            async def _fake_wait(state, req_id, tc_id, **kw):
+                return {"ok": True, "exitCode": 0, "stdout": "Switched to branch 'sb-adm27'"}
+
+            async def _run():
+                state = {"pending": {}, "completed": {}, "tasks": set()}
+                with patch.object(coding_websocket, "complete_coding_model", side_effect=_fake_complete), \
+                     patch.object(coding_websocket, "_dispatch_coding_tool", side_effect=_fake_dispatch), \
+                     patch.object(coding_websocket, "_wait_for_tool", side_effect=_fake_wait), \
+                     patch.object(coding_websocket, "get_backend_project_state", return_value={"attached": True, "projectRoot": tmpdir}):
+                    await coding_websocket.handle_coding_payload(
+                        json.dumps({
+                            "type": "chat",
+                            "requestId": "req-git-branch",
+                            "sessionId": "sess-git-branch",
+                            "projectRoot": tmpdir,
+                            "messages": [{"role": "user", "content": "switch the branch sb-adm27"}],
+                        }),
+                        _send_json,
+                        state,
+                        fake_reg,
+                        Path("."),
+                    )
+                    if state["tasks"]:
+                        await asyncio.gather(*list(state["tasks"]))
+
+            asyncio.run(_run())
+            self.assertTrue(coding_websocket._is_git_command_task("switch the branch sb-adm27"))
+            self.assertEqual(
+                coding_websocket._classify_coding_loop_mode("switch the branch sb-adm27", "QUESTION", False),
+                "RUN_COMMAND",
+            )
+            self.assertGreaterEqual(len(seen_tools), 1)
+            self.assertIn("execute_workspace_commands", seen_tools[0])
+            self.assertTrue(
+                any("Ran git switch sb-adm27" in str(e.get("message") or "") for e in sent),
+                f"Expected git command activity in sent={sent}",
+            )
+            if len(seen_msgs) >= 2:
+                tool_msgs = [m for m in seen_msgs[1] if m.get("role") == "tool"]
+                self.assertTrue(
+                    all("RESOURCE_NOT_ACTIVE" not in str(m.get("content") or "") for m in tool_msgs),
+                    f"Unexpected RESOURCE_NOT_ACTIVE in tool_msgs={tool_msgs}",
+                )
+            self.assertFalse(any(e.get("code") == "RESOURCE_NOT_ACTIVE" for e in sent))
+            done_ev = next((e for e in sent if e.get("type") == "done"), {})
+            self.assertEqual(done_ev.get("status"), "COMPLETED")
+
+    def test_git_command_runner_enables_stdin_pipe_and_blocks_dev_null_read(self):
+        import base64
+        import index as backend_index
+
+        self.assertTrue(backend_index._is_git_cli_command("git status"))
+        self.assertTrue(backend_index._is_git_cli_command("git switch sb-adm27"))
+        encoded_cmd = backend_index._build_encoded_powershell_command(
+            "git status",
+            working_dir=str(Path.cwd()),
+            input_format_none=False,
+        )
+        self.assertNotIn("-InputFormat None", encoded_cmd)
+        b64_part = encoded_cmd.split("-EncodedCommand ", 1)[1].strip()
+        decoded_ps = base64.b64decode(b64_part).decode("utf-16le")
+        self.assertIn("GIT_TERMINAL_PROMPT='0'", decoded_ps)
+        self.assertIn("GIT_PAGER='cat'", decoded_ps)
+
+        with self.assertRaises(backend_index.HTTPException) as ctx:
+            backend_index._read_coding_file("/dev/null", project_root=str(Path.cwd()))
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_finalization_messages_forbid_narrating_agent_task_json_fields(self):
+        import coding_websocket
+
+        msgs = coding_websocket._coding_finalization_messages(
+            [
+                {"role": "user", "content": "switch branch"},
+                {"role": "user", "content": 'Current authoritative AgentTaskState:\n{"taskId":"t-1","resultEvidenceIds":[]}'},
+            ],
+            proposal_required=False,
+            task_state={"taskId": "t-1", "status": "REPLANNING", "revision": 2, "knowledgeRevision": 1},
+        )
+        sys_msg = msgs[0]["content"]
+        self.assertIn("NEVER narrate, quote, or describe internal AgentTask / AgentTaskState JSON fields", sys_msg)
+        self.assertIn("knowledgeRevision", sys_msg)
+        self.assertIn("expectedInformationGain", sys_msg)
+        self.assertIn("switch branch", msgs[1]["content"])
+        self.assertNotIn("resultEvidenceIds", msgs[1]["content"])
+
+    def test_select_provider_for_task_keeps_active_gemini_over_small_local_qwen(self):
+        from types import SimpleNamespace
+        import coding_provider
+
+        gemini_p = SimpleNamespace(id="gem-1", type="gemini", model="gemini-3-flash-preview", enabled=True)
+        ollama_p = SimpleNamespace(id="oll-1", type="ollama", model="qwen2.5-coder:3b", base_url="http://127.0.0.1:11434/v1", enabled=True)
+
+        class FakeReg:
+            def get_active_provider(self):
+                return gemini_p
+
+            def get_eligible_providers(self):
+                return [ollama_p, gemini_p]
+
+        picked = coding_provider.select_provider_for_task(FakeReg(), loop_mode="RUN_COMMAND", complexity="high")
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked.id, "gem-1")
+        self.assertEqual(picked.model, "gemini-3-flash-preview")
+
+    def test_no_duplicate_git_log_or_blame_definitions(self):
+        src = (Path.cwd() / "server" / "src" / "coding_websocket.py").read_text(encoding="utf-8")
+        self.assertEqual(src.count("def _execute_git_log_tool("), 1)
+        self.assertEqual(src.count("def _execute_git_blame_tool("), 1)
+
+    def test_git_action_approval_transition_and_slim_git_tools(self):
+        import coding_websocket
+
+        slim_git = coding_websocket._select_slim_run_command_tools(coding_websocket.CODING_TOOLS, git_only=True)
+        names = {t["function"]["name"] for t in slim_git}
+        self.assertEqual(names, {"execute_workspace_commands", "git_status", "git_log"})
+
+        state = {
+            "pending_git_action_approval": {
+                "tool": "git_stage_commit",
+                "arguments": {"action": "commit", "message": "test commit"},
+            }
+        }
+        conv = []
+        consumed = coding_websocket._apply_pending_clarification_answer(state, "Approve", conv)
+        self.assertTrue(consumed)
+        self.assertNotIn("pending_git_action_approval", state)
+        self.assertEqual(state["approved_git_action"]["tool"], "git_stage_commit")
+
+    def test_resolve_semantic_task_skips_llm_for_run_command_fast_path(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import coding_websocket
+
+        gemini_p = SimpleNamespace(id="gem-1", type="gemini", model="gemini-3-flash-preview", enabled=True)
+
+        class FakeReg:
+            def get_active_provider(self):
+                return gemini_p
+
+            def get_provider(self, _pid):
+                return gemini_p
+
+        with patch.object(coding_websocket, "complete_coding_model", side_effect=AssertionError("LLM must not be called for RUN_COMMAND fast path")):
+            decision = asyncio.run(
+                coding_websocket._resolve_semantic_task_with_model(
+                    FakeReg(),
+                    None,
+                    [{"role": "user", "content": "switch the branch sb-adm27"}],
+                    {"projectAttached": True},
+                    "gem-1",
+                    "req-fast-1",
+                    "sess-fast-1",
+                )
+            )
+        self.assertTrue(decision.get("runCommandFastPath"))
+        self.assertEqual(decision.get("intent"), "RUN_COMMAND")
+        self.assertEqual(decision.get("operation"), "ROUTE_TO_CODE")
+
+    def test_enforce_run_command_strips_hallucinated_database_route_without_db_cues(self):
+        import coding_websocket
+
+        self.assertTrue(coding_websocket._is_git_branch_task("switch the project sb-adm26"))
+        fixed = coding_websocket._enforce_run_command_semantic_route(
+            {
+                "operation": "DATABASE_CONNECTION_STATUS",
+                "capability": "DATABASE_CONNECTION_STATUS",
+                "resources": ["DATABASE"],
+                "intent": "QUESTION",
+            },
+            [{"role": "user", "content": "switch the project foo-bar"}],
+            {"projectAttached": True},
+        )
+        self.assertEqual(fixed["operation"], "ROUTE_TO_CODE")
+        self.assertEqual(fixed["capability"], "ROUTE_TO_CODE")
+        self.assertNotIn("DATABASE", fixed["resources"])
+
+        with self.assertRaises(ValueError) as ctx:
+            coding_websocket._validate_tool_call({
+                "function": {
+                    "name": "execute_workspace_commands",
+                    "arguments": {"commands": ["switch the project sb-adm26"]},
+                }
+            })
+        self.assertIn("Natural-language command rejected", str(ctx.exception))
+
+    def test_no_duplicate_confine_git_rel_path_and_repo_browser_aliases_pruned(self):
+        import coding_websocket
+
+        src = (Path.cwd() / "server" / "src" / "coding_websocket.py").read_text(encoding="utf-8")
+        self.assertEqual(src.count("def _confine_git_rel_path("), 1)
+        tool_names = {t["function"]["name"] for t in coding_websocket.CODING_TOOLS}
+        for alias in ("repo_browser.list_directory", "repo_browser.read_file", "repo_browser.open_file"):
+            self.assertNotIn(alias, tool_names)
+        self.assertEqual(coding_websocket.resolve_tool_capability("repo_browser.list_directory"), "list_directory")
+        self.assertEqual(coding_websocket.resolve_tool_capability("repo_browser.read_file"), "read_file")
+        self.assertEqual(coding_websocket.resolve_tool_capability("repo_browser.open_file"), "read_file")
+
+    def test_git_branches_stash_and_conflict_resolution_both_strategy(self):
+        import subprocess
+        import tempfile
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True, capture_output=True)
+            f = repo / "app.txt"
+            f.write_text("line1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.txt"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "-c", "core.hooksPath=", "commit", "-m", "test(git): initial commit for temp repo"], cwd=repo, check=True, capture_output=True)
+
+            br = coding_websocket._execute_git_inspect_tool({"action": "branches"}, str(repo))
+            self.assertTrue(br["ok"])
+            self.assertIn("localBranches", br)
+            self.assertIn("remoteBranches", br)
+            self.assertTrue(len(br["localBranches"]) >= 1)
+
+            f.write_text("line1\nline2\n", encoding="utf-8")
+            st_push = coding_websocket._execute_git_mutate_tool({"action": "stash", "stashAction": "push", "message": "wip"}, str(repo), approved=True)
+            self.assertTrue(st_push["ok"])
+            st_list = coding_websocket._execute_git_mutate_tool({"action": "stash", "stashAction": "list"}, str(repo), approved=True)
+            self.assertTrue(st_list["ok"])
+            self.assertEqual(st_list["count"], 1)
+            st_pop = coding_websocket._execute_git_mutate_tool({"action": "stash", "stashAction": "pop"}, str(repo), approved=True)
+            self.assertTrue(st_pop["ok"])
+            self.assertIn("line2", f.read_text(encoding="utf-8"))
+
+            f.write_text("<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> other\n", encoding="utf-8")
+            res_both = coding_websocket._execute_git_resolve_conflict_tool("app.txt", "both", str(repo), approved=True)
+            self.assertTrue(res_both["ok"])
+            self.assertEqual(res_both["resolvedHunks"], 1)
+            self.assertEqual(f.read_text(encoding="utf-8"), "ours\ntheirs\n")
+
+    def test_strict_provider_fidelity_blocks_silent_local_ollama_fallback(self):
+        import os
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import coding_provider
+
+        gem = SimpleNamespace(id="gem-1", type="gemini", model="gemini-3-flash-preview", enabled=True)
+        with patch.dict(os.environ, {"CODING_ALLOW_LOCAL_FALLBACK": ""}, clear=False):
+            with patch.object(coding_provider, "_probe_local_ollama_fallback_model", return_value="qwen2.5-coder:3b"):
+                out = coding_provider._append_local_ollama_fallback_if_available([gem])
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0].id, "gem-1")
+
+    def test_compile_agent_task_context_strips_noisy_action_fields_and_overlapping_schemas_pruned(self):
+        import coding_websocket
+
+        tool_names = {t["function"]["name"] for t in coding_websocket.CODING_TOOLS}
+        self.assertNotIn("save_project_memory", tool_names)
+        self.assertNotIn("verify_browser_route", tool_names)
+
+        compiled = coding_websocket._compile_agent_task_context({
+            "taskId": "t-1",
+            "status": "VERIFICATION",
+            "goal": {"statement": "check status"},
+            "actions": [{
+                "actionId": "a-1",
+                "taskId": "t-1",
+                "tool": "git_status",
+                "target": ".",
+                "status": "SUCCESS",
+                "signature": "sig",
+                "fingerprint": "fp",
+                "knowledgeRevision": 2,
+                "expectedInformationGain": 0.9,
+                "resultEvidenceIds": ["ev-1"],
+            }],
+        })
+        act = compiled["actions"][0]
+        self.assertEqual(act["tool"], "git_status")
+        for noisy in ("signature", "fingerprint", "knowledgeRevision", "expectedInformationGain", "resultEvidenceIds"):
+            self.assertNotIn(noisy, act)
+
+    def test_round2_git_show_reflog_tag_and_resolve_conflict_stage_after_resolve(self):
+        import subprocess
+        import tempfile
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True, capture_output=True)
+            f = repo / "app.txt"
+            f.write_text("line1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.txt"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "-c", "core.hooksPath=", "commit", "-m", "test(git): initial commit"], cwd=repo, check=True, capture_output=True)
+
+            sh = coding_websocket._execute_git_inspect_tool({"action": "show", "ref": "HEAD"}, str(repo))
+            self.assertTrue(sh["ok"])
+            self.assertIn("line1", sh["output"])
+
+            rl = coding_websocket._execute_git_inspect_tool({"action": "reflog", "limit": 5}, str(repo))
+            self.assertTrue(rl["ok"])
+            self.assertGreaterEqual(rl["count"], 1)
+
+            tc = coding_websocket._execute_git_mutate_tool({"action": "tag", "tag": "v0.1.0", "message": "alpha"}, str(repo), approved=True)
+            self.assertTrue(tc["ok"])
+            tl = coding_websocket._execute_git_inspect_tool({"action": "tags"}, str(repo))
+            self.assertTrue(tl["ok"])
+            self.assertIn("v0.1.0", tl["tags"])
+
+            f.write_text("<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> feat\n", encoding="utf-8")
+            rc = coding_websocket._execute_git_resolve_conflict_tool("app.txt", "both", str(repo), approved=True, stage_after_resolve=True)
+            self.assertTrue(rc["ok"])
+            self.assertTrue(rc["staged"])
+            self.assertEqual(f.read_text(encoding="utf-8"), "left\nright\n")
+
+    def test_round2_select_relevant_tool_schemas_and_verify_in_browser_pruned(self):
+        import coding_websocket
+
+        names = {t["function"]["name"] for t in coding_websocket.CODING_TOOLS}
+        self.assertNotIn("verify_in_browser", names)
+        self.assertEqual(coding_websocket.resolve_tool_capability("verify_in_browser"), "browser_test_url")
+
+        slim = coding_websocket.select_relevant_tool_schemas(
+            coding_websocket.CODING_TOOLS,
+            mode="EDIT_AND_VERIFY",
+            prompt="fix the login button and check git status",
+        )
+        self.assertLessEqual(len(slim), 18)
+        self.assertGreaterEqual(len(slim), 6)
+        self.assertTrue(coding_websocket._should_skip_finalizer_for_direct_answer("Switched cleanly to branch main."))
+        self.assertFalse(coding_websocket._should_skip_finalizer_for_direct_answer("Switched", has_pending_tools=True))
+        self.assertFalse(coding_websocket._should_skip_finalizer_for_direct_answer('{"expectedInformationGain": 0.5}'))
+
+    def test_round3_structured_approval_card_commit_summary_and_worktrees(self):
+        import coding_websocket
+        import git_tools
+
+        card = coding_websocket._build_structured_approval_card("git_push", "push", "Approve push?", ["Approve", "Cancel"], risk="high")
+        self.assertEqual(card["tool"], "git_push")
+        self.assertEqual(card["risk"], "high")
+        self.assertEqual([o["id"] for o in card["options"]], ["approve", "cancel"])
+
+        summary = git_tools.generate_conventional_commit_summary(
+            "+++ b/server/src/git_tools.py\n+def hello():\n+    return 1\n-pass\n"
+        )
+        self.assertTrue(summary["ok"])
+        self.assertTrue(summary["header"].startswith("feat(server):"))
+        self.assertEqual(summary["added"], 2)
+        self.assertEqual(summary["removed"], 1)
+
+        wt = git_tools.list_git_worktrees(str(Path.cwd()), redact_fn=lambda s: s)
+        self.assertTrue(wt["ok"])
+        self.assertGreaterEqual(wt["count"], 1)
+
+    def test_round4_finalizer_skip_and_unified_approval_cards(self) -> None:
+        import asyncio
+        import coding_websocket
+
+        cw_src = (Path(__file__).resolve().parents[1] / "server" / "src" / "coding_websocket.py").read_text(encoding="utf-8")
+        # _should_skip_finalizer_for_direct_answer must be called in the finalization path, not just defined.
+        self.assertGreaterEqual(cw_src.count("_should_skip_finalizer_for_direct_answer("), 2)
+        self.assertTrue(coding_websocket._should_skip_finalizer_for_direct_answer("Switched branch cleanly.", has_pending_tools=False))
+        self.assertFalse(coding_websocket._should_skip_finalizer_for_direct_answer("Switched branch cleanly.", has_pending_tools=True))
+
+        # execute_workspace_commands emits structured approvalCard.
+        emitted: list[dict] = []
+
+        async def _capture(payload: dict) -> None:
+            emitted.append(payload)
+
+        asyncio.run(
+            coding_websocket._dispatch_coding_tool(
+                _capture,
+                {"actionId": "act-r4", "tool": "execute_workspace_commands", "status": "PENDING"},
+                "req-r4",
+                "turn-r4",
+                "sess-r4",
+                "tc-r4",
+                "execute_workspace_commands",
+                {"commands": ["git status"], "rationale": "check repo"},
+            )
+        )
+        cmd_msg = next(m for m in emitted if m.get("type") == "WORKSPACE_COMMAND_EXECUTION_REQUEST")
+        self.assertIn("approvalCard", cmd_msg)
+        self.assertEqual(cmd_msg["approvalCard"]["tool"], "execute_workspace_commands")
+        self.assertEqual(cmd_msg["approvalCard"]["action"], "run_command")
+        self.assertEqual([o["id"] for o in cmd_msg["approvalCard"]["options"]], ["approve", "cancel"])
+
+        # external_browser_action approval emission includes structured approvalCard in source.
+        self.assertIn('"external_browser_action",\n                                    "visit_domain",', cw_src)
+
+    def test_round4_git_patch_discard_rebase_and_endpoints_wired(self) -> None:
+        import subprocess
+        import tempfile
+        import git_tools
+
+        idx_src = (Path(__file__).resolve().parents[1] / "server" / "src" / "index.py").read_text(encoding="utf-8")
+        for route in (
+            "/api/coding/git/patch",
+            "/api/coding/git/tag",
+            "/api/coding/git/merge",
+            "/api/coding/git/cherry-pick",
+            "/api/coding/git/discard",
+            "/api/coding/git/rebase",
+        ):
+            self.assertIn(f'@app.post("{route}")', idx_src)
+        self.assertIn("from git_tools import list_git_worktrees as _gt_list_worktrees", idx_src)
+        self.assertIn("from git_tools import generate_conventional_commit_summary", idx_src)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git_base = ["git", "-c", "core.hooksPath=", "-C", str(repo)]
+            subprocess.run([*git_base, "init"], check=True, capture_output=True)
+            subprocess.run([*git_base, "config", "user.email", "test@example.com"], check=True, capture_output=True)
+            subprocess.run([*git_base, "config", "user.name", "Test User"], check=True, capture_output=True)
+            target = repo / "app.txt"
+            target.write_text("line1\nline2\n", encoding="utf-8")
+            subprocess.run([*git_base, "add", "app.txt"], check=True, capture_output=True)
+            subprocess.run([*git_base, "commit", "-m", "feat(core): initial commit"], check=True, capture_output=True)
+
+            # Discard rejects without confirm=True and rejects secret paths.
+            unconfirmed = git_tools.execute_git_discard_tool(
+                str(repo), "app.txt", is_blocked_relpath_fn=lambda _: False, redact_fn=lambda s: s, confirm=False
+            )
+            self.assertFalse(unconfirmed["ok"])
+            self.assertEqual(unconfirmed["code"], "CONFIRMATION_REQUIRED")
+
+            secret_res = git_tools.execute_git_discard_tool(
+                str(repo), ".env", is_blocked_relpath_fn=lambda _: False, redact_fn=lambda s: s, confirm=True
+            )
+            self.assertFalse(secret_res["ok"])
+            self.assertEqual(secret_res["code"], "GIT_SECRET_PATH_BLOCKED")
+
+            # Patch stage + discard flow.
+            target.write_text("line1\nline2-mod\n", encoding="utf-8")
+            diff_out = subprocess.run([*git_base, "diff", "--", "app.txt"], check=True, capture_output=True, text=True).stdout
+            patch_res = git_tools.stage_git_patch(str(repo), diff_out, redact_fn=lambda s: s)
+            self.assertTrue(patch_res["ok"], patch_res)
+            unstage_res = git_tools.stage_git_patch(str(repo), diff_out, unstage=True, redact_fn=lambda s: s)
+            self.assertTrue(unstage_res["ok"], unstage_res)
+            discard_res = git_tools.execute_git_discard_tool(
+                str(repo), "app.txt", is_blocked_relpath_fn=lambda _: False, redact_fn=lambda s: s, confirm=True
+            )
+            self.assertTrue(discard_res["ok"], discard_res)
+            self.assertEqual(target.read_text(encoding="utf-8"), "line1\nline2\n")
+
+            # Rebase status and safe unconfirmed rejection.
+            rb_status = git_tools.execute_git_rebase_tool(str(repo), "status", redact_fn=lambda s: s)
+            self.assertTrue(rb_status["ok"])
+            self.assertFalse(rb_status["rebaseInProgress"])
+            rb_no_confirm = git_tools.execute_git_rebase_tool(str(repo), "abort", redact_fn=lambda s: s, confirm=False)
+            self.assertFalse(rb_no_confirm["ok"])
+            self.assertEqual(rb_no_confirm["code"], "CONFIRMATION_REQUIRED")
+
+    def test_round6_modular_extraction_reexports_and_parity(self) -> None:
+        import coding_websocket
+        import finalization
+        import tool_schemas
+        import web_tools
+
+        self.assertIs(coding_websocket.CODING_TOOLS, tool_schemas.CODING_TOOLS)
+        self.assertGreaterEqual(len(tool_schemas.CODING_TOOLS), 40)
+        self.assertTrue(callable(finalization.should_skip_finalizer_for_direct_answer))
+        self.assertTrue(callable(finalization.build_structured_approval_card))
+        self.assertTrue(callable(finalization.format_antigravity_walkthrough))
+        self.assertTrue(callable(web_tools.is_external_web_query))
+        self.assertTrue(callable(web_tools.execute_fetch_url_tool))
+        self.assertTrue(callable(web_tools.execute_open_web_search))
+        self.assertTrue(coding_websocket._is_external_web_query("What is the latest Node.js LTS version?"))
+        self.assertTrue(coding_websocket._should_skip_finalizer_for_direct_answer("All checks passed cleanly."))
+
+    def test_chat_agent_git_tool_schema_full_parity_and_approval_gate(self) -> None:
+        import subprocess
+        import tempfile
+        import git_tools
+        import tool_schemas
+
+        by_name = {t["function"]["name"]: t["function"] for t in tool_schemas.CODING_TOOLS}
+        status_enum = set(by_name["git_status"]["parameters"]["properties"]["action"]["enum"])
+        self.assertTrue(
+            {"status", "diff", "branches", "submodules", "show", "reflog", "tags", "worktrees", "rebase_status"}.issubset(status_enum)
+        )
+        mutate_enum = set(by_name["git_stage_commit"]["parameters"]["properties"]["action"]["enum"])
+        self.assertTrue(
+            {
+                "commit", "stash", "checkout", "restore", "unstage",
+                "tag", "merge", "merge_abort", "cherry_pick",
+                "discard", "rebase_start", "rebase_continue", "rebase_abort", "patch",
+            }.issubset(mutate_enum)
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git_base = ["git", "-c", "core.hooksPath=", "-C", str(repo)]
+            subprocess.run([*git_base, "init"], check=True, capture_output=True)
+            subprocess.run([*git_base, "config", "user.email", "test@example.com"], check=True, capture_output=True)
+            subprocess.run([*git_base, "config", "user.name", "Test User"], check=True, capture_output=True)
+            f = repo / "sample.txt"
+            f.write_text("v1\n", encoding="utf-8")
+            subprocess.run([*git_base, "add", "sample.txt"], check=True, capture_output=True)
+            subprocess.run([*git_base, "commit", "-m", "feat(core): init"], check=True, capture_output=True)
+
+            wt = git_tools.execute_git_inspect_tool({"action": "worktrees"}, str(repo), redact_fn=lambda s: s)
+            self.assertTrue(wt["ok"])
+            rb = git_tools.execute_git_inspect_tool({"action": "rebase_status"}, str(repo), redact_fn=lambda s: s)
+            self.assertTrue(rb["ok"])
+            self.assertFalse(rb["rebaseInProgress"])
+
+            for gated_act in ("discard", "rebase_abort", "patch"):
+                res = git_tools.execute_git_mutate_tool({"action": gated_act, "path": "sample.txt"}, str(repo), approved=False, redact_fn=lambda s: s)
+                self.assertTrue(res["requiresApproval"], f"{gated_act} must require approval")
+
+    def test_antigravity_universal_toolset_works_for_hinglish_and_no_sb_hardcode(self) -> None:
+        import tool_schemas
+
+        ts_src = (Path(__file__).resolve().parents[1] / "server" / "src" / "tool_schemas.py").read_text(encoding="utf-8")
+        cw_src = (Path(__file__).resolve().parents[1] / "server" / "src" / "coding_websocket.py").read_text(encoding="utf-8")
+        self.assertNotIn("sb-[a-z]+\\d+", ts_src)
+        self.assertNotIn("sb-[a-z]+\\d+", cw_src)
+
+        # Pure Hinglish prompt with ZERO English Git keywords must still receive core Git tools.
+        hinglish_sel = [
+            t["function"]["name"]
+            for t in tool_schemas.select_relevant_tool_schemas(
+                tool_schemas.CODING_TOOLS,
+                mode="READ_ONLY",
+                prompt="ye naya wala sab wapas kar do",
+            )
+        ]
+        self.assertIn("git_status", hinglish_sel)
+        self.assertIn("git_stage_commit", hinglish_sel)
+        self.assertIn("web_search", hinglish_sel)
+        self.assertIn("fetch_url", hinglish_sel)
+        self.assertLessEqual(len(hinglish_sel), 16)
+
+    def test_stash_apply_normalization_readonly_list_and_cancel_approval_fix(self) -> None:
+        import subprocess
+        import tempfile
+        import coding_websocket
+        import git_tools
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git_base = ["git", "-c", "core.hooksPath=", "-C", str(repo)]
+            subprocess.run([*git_base, "init"], check=True, capture_output=True)
+            subprocess.run([*git_base, "config", "user.email", "test@example.com"], check=True, capture_output=True)
+            subprocess.run([*git_base, "config", "user.name", "Test User"], check=True, capture_output=True)
+            target = repo / "note.txt"
+            target.write_text("base\n", encoding="utf-8")
+            subprocess.run([*git_base, "add", "note.txt"], check=True, capture_output=True)
+            subprocess.run([*git_base, "commit", "-m", "feat(core): base"], check=True, capture_output=True)
+
+            target.write_text("stashed-change\n", encoding="utf-8")
+            push_res = git_tools.execute_git_mutate_tool(
+                {"action": "stash", "stashAction": "push", "message": "wip"},
+                str(repo),
+                approved=True,
+                redact_fn=lambda s: s,
+            )
+            self.assertTrue(push_res["ok"], push_res)
+            self.assertEqual(target.read_text(encoding="utf-8"), "base\n")
+
+            # Read-only stash list must work without approval.
+            list_res = git_tools.execute_git_mutate_tool(
+                {"action": "stash", "stashAction": "list"},
+                str(repo),
+                approved=False,
+                redact_fn=lambda s: s,
+            )
+            self.assertTrue(list_res["ok"], list_res)
+            self.assertEqual(list_res["count"], 1)
+
+            # Bare numeric stashRef ("0") must normalize safely to stash@{0} and apply.
+            apply_res = git_tools.execute_git_mutate_tool(
+                {"action": "stash", "stashRef": "0"},
+                str(repo),
+                approved=True,
+                redact_fn=lambda s: s,
+            )
+            self.assertTrue(apply_res["ok"], apply_res)
+            self.assertEqual(apply_res["stashAction"], "apply")
+            self.assertEqual(apply_res["stashRef"], "stash@{0}")
+            self.assertEqual(target.read_text(encoding="utf-8"), "stashed-change\n")
+
+        # Clicking Cancel on "Approve git_stage_commit (...)? -> Cancel" must NOT approve.
+        state: dict = {"pending_git_action_approval": {"tool": "git_stage_commit", "arguments": {"action": "stash", "stashAction": "apply"}}}
+        conv: list[dict] = []
+        consumed = coding_websocket._apply_pending_clarification_answer(
+            state,
+            "Approve git_stage_commit (stash apply)? -> Cancel",
+            conv,
+        )
+        self.assertTrue(consumed)
+        self.assertNotIn("approved_git_action", state)
+        self.assertIn("CANCELLED", conv[-1]["content"])
+
+        # Git/stash prompts must disable proposal_required so they never hit _set_proposal_evidence_limitation.
+        cw_src = (Path(__file__).resolve().parents[1] / "server" / "src" / "coding_websocket.py").read_text(encoding="utf-8")
+        self.assertTrue(coding_websocket._is_git_command_task("list my git stashes and apply stash@{0}"))
+        self.assertIn(
+            'if is_slash_plan or loop_mode == "RUN_COMMAND" or (is_project_attached and _is_git_command_task(raw_request)):',
+            cw_src,
+        )
+
+    def test_multiple_stashes_prompt_user_choice_and_resume_selected_ref(self) -> None:
+        import coding_websocket
+        import finalization
+
+        raw_stdout = (
+            "stash@{0}: WIP on main: abc123 first work\n"
+            "stash@{1}: WIP on main: def456 second work\n"
+        )
+        entries = finalization.extract_stash_entries_from_output(raw_stdout)
+        self.assertEqual(len(entries), 2)
+        self.assertTrue(finalization.should_prompt_stash_choice("list my stashes and apply", entries))
+        self.assertFalse(finalization.should_prompt_stash_choice("apply stash@{1}", entries))
+        self.assertFalse(finalization.should_prompt_stash_choice("list my stashes", entries[:1]))
+
+        state: dict = {
+            "pending_git_action_approval": {
+                "tool": "git_stage_commit",
+                "arguments": {"action": "stash", "stashAction": "apply"},
+                "stashChoice": True,
+            }
+        }
+        conv: list[dict] = []
+        consumed = coding_websocket._apply_pending_clarification_answer(
+            state,
+            "Multiple stashes found. Which stash would you like to apply? -> stash@{1}: WIP on main: def456 second work",
+            conv,
+        )
+        self.assertTrue(consumed)
+        self.assertEqual(
+            state["approved_git_action"],
+            {"tool": "git_stage_commit", "arguments": {"action": "stash", "stashAction": "apply", "stashRef": "stash@{1}"}},
+        )
+        self.assertIn("stash@{1}", conv[-1]["content"])
+
+        cancel_state: dict = {
+            "pending_git_action_approval": {
+                "tool": "git_stage_commit",
+                "arguments": {"action": "stash", "stashAction": "apply"},
+                "stashChoice": True,
+            }
+        }
+        cancel_conv: list[dict] = []
+        coding_websocket._apply_pending_clarification_answer(
+            cancel_state,
+            "Multiple stashes found. Which stash would you like to apply? -> Cancel",
+            cancel_conv,
+        )
+        self.assertNotIn("approved_git_action", cancel_state)
+        self.assertIn("CANCELLED", cancel_conv[-1]["content"])
+
+        # Duplicate stash@{0}/stash@{1} lines in stdout must be deduplicated.
+        dup_stdout = raw_stdout + raw_stdout
+        self.assertEqual(len(finalization.extract_stash_entries_from_output(dup_stdout)), 2)
+        self.assertEqual(
+            finalization.extract_selected_stash_apply_ref(
+                "Multiple stashes found. Which stash would you like to apply? -> stash@{0}: WIP on main: initia"
+            ),
+            "stash@{0}",
+        )
+        self.assertIsNone(
+            finalization.extract_selected_stash_apply_ref(
+                "Multiple stashes found. Which stash would you like to apply? -> Cancel"
+            )
+        )
+
+    def test_step1_single_loop_runtime_bypasses_regex_preclassifiers(self) -> None:
+        cw_src = (Path(__file__).resolve().parents[1] / "server" / "src" / "coding_websocket.py").read_text(encoding="utf-8")
+        self.assertIn("_single_loop_runtime = _single_loop_agent.is_single_loop_enabled()", cw_src)
+        self.assertIn(
+            "underspecified_file_creation = False if _single_loop_runtime else _is_underspecified_file_creation_request(request)",
+            cw_src,
+        )
+        self.assertIn("if (capability_question or _single_loop_runtime)", cw_src)
+        self.assertNotIn("def _is_chat_direct_request(", cw_src)
+        self.assertNotIn("_is_chat_direct_request(", cw_src)
+        self.assertIn("include_browser_verifier = bool(is_project_attached and not is_slash_plan)", cw_src)
+        self.assertIn("if include_browser_verifier and (_single_loop_runtime or not _should_exclude_preview_browser_tools(", cw_src)
+        self.assertIn("elif name == \"start_local_preview_server\":\n                        is_browser_test_turn = True", cw_src)
+
+    def test_round7_single_loop_agent_helpers_and_midturn_guard(self) -> None:
+        import single_loop_agent
+
+        self.assertTrue(single_loop_agent.is_single_loop_enabled())
+        # Non-DB attached-project prompts in ANY language skip the extra router.
+        self.assertTrue(single_loop_agent.should_skip_extra_router("fix login bug", project_attached=True, has_db_cue=False))
+        self.assertTrue(single_loop_agent.should_skip_extra_router("pura project ka readme bana do", project_attached=True, has_db_cue=False))
+        self.assertTrue(single_loop_agent.should_skip_extra_router("stash apply karo", project_attached=True, has_db_cue=False))
+        # DB cues or unattached turns do NOT skip.
+        self.assertFalse(single_loop_agent.should_skip_extra_router("show users table", project_attached=True, has_db_cue=True))
+        self.assertFalse(single_loop_agent.should_skip_extra_router("hello", project_attached=False, has_db_cue=False))
+
+        # Live phase status formatting never leaks raw ev-<uuid>.
+        ev_id = "ev-12345678-1234-1234-1234-123456789abc"
+        self.assertEqual(single_loop_agent.format_live_phase_status("analyzing"), "Analyzing request...")
+        self.assertEqual(single_loop_agent.format_live_phase_status("tool", "git_status"), "Running git_status...")
+        self.assertEqual(single_loop_agent.format_live_phase_status("writing"), "Writing response...")
+        self.assertNotIn(ev_id, single_loop_agent.format_live_phase_status("waiting", f"gemini {ev_id}"))
+
+        cw_src = (Path(__file__).resolve().parents[1] / "server" / "src" / "coding_websocket.py").read_text(encoding="utf-8")
+        self.assertIn("_single_loop_agent.should_skip_extra_router(", cw_src)
+        self.assertIn("_single_loop_agent.format_live_phase_status(", cw_src)
+
+    def test_update_steps_tool_schema_and_checklist_wiring(self) -> None:
+        import tool_schemas
+
+        names = [t["function"]["name"] for t in tool_schemas.CODING_TOOLS]
+        self.assertIn("update_steps", names)
+        sel = [t["function"]["name"] for t in tool_schemas.select_relevant_tool_schemas(tool_schemas.CODING_TOOLS, mode="EDIT_AND_VERIFY", prompt="task banao")]
+        self.assertIn("update_steps", sel)
+        self.assertLessEqual(len(sel), 19)
+
+        cw_src = (Path(__file__).resolve().parents[1] / "server" / "src" / "coding_websocket.py").read_text(encoding="utf-8")
+        self.assertIn('elif name == "update_steps":', cw_src)
+        self.assertIn("await _emit_checklist_update(send_json, request_id, norm_steps)", cw_src)
+        self.assertIn("if consecutive_no_progress >= 3 and round_number > 0:", cw_src)
+
+    def test_browser_failure_grounding_prevents_hallucinated_landing_page_and_unlocks_repair(self) -> None:
+        import coding_websocket
+
+        hallucinated = (
+            "The provided screenshot shows a clean, modern, and well-structured landing page "
+            "for an 'AI-Powered Coding Agent'."
+        )
+        bt_failure = {
+            "ok": False,
+            "verified": False,
+            "data": {
+                "url": "http://127.0.0.1:8080/",
+                "ok": False,
+                "title": "Database Exception – yii\\db\\Exception",
+                "consoleErrors": ["Failed to load resource: 500"],
+                "httpErrors": [{
+                    "method": "GET",
+                    "url": "http://127.0.0.1:8080/",
+                    "status": 500,
+                    "responseBodySnippet": "<!doctype html><html lang=\"en\"><head><style>body{}</style></head></html>",
+                }],
+                "textExcerpt": "SQLSTATE[HY000] [2002] No connection could be made because the target machine actively refused it",
+            },
+        }
+        grounded = coding_websocket._ground_browser_test_summary(hallucinated, bt_failure, [])
+        self.assertNotIn("AI-Powered Coding Agent", grounded)
+        self.assertNotIn("<!doctype html>", grounded)
+        self.assertIn("Status:** Failed", grounded)
+        self.assertIn("Database Exception", grounded)
+        self.assertIn("SQLSTATE[HY000] [2002]", grounded)
+        self.assertIn("HTTP Errors:** 1", grounded)
+
+        diagnosis = (
+            "The app failed with HTTP 500 (`SQLSTATE[HY000] [2002]`: connection refused). "
+            "MySQL/XAMPP appears to be stopped. Please allow starting MySQL or check `config/db.php`."
+        )
+        preserved = coding_websocket._ground_browser_test_summary(diagnosis, bt_failure, [])
+        self.assertIn("MySQL/XAMPP appears to be stopped", preserved)
+        self.assertIn("Grounded Browser Evidence:", preserved)
+        self.assertIn("Status:** Failed | **Console Errors:** 1 | **HTTP Errors:** 1", preserved)
+
+        self.assertTrue(coding_websocket._should_unlock_browser_code_repair(bt_failure["data"]))
+        self.assertTrue(
+            coding_websocket._should_unlock_browser_code_repair({
+                "ok": True,
+                "title": "Database Exception",
+                "textExcerpt": "SQLSTATE[HY000] [2002] connection refused",
+            })
+        )
+        cw_src = (Path(__file__).resolve().parents[1] / "server" / "src" / "coding_websocket.py").read_text(encoding="utf-8")
+        self.assertIn("elif (is_browser_test_turn or has_called_browser_test_url) and _should_unlock_browser_code_repair(bt_data) and browser_heal_cycles < 3:", cw_src)
+        self.assertIn("if last_browser_test_result is not None:", cw_src)
+        self.assertIn("Authoritative DOM facts captured at the same moment:", cw_src)
+        self.assertIn("stopped local service/environment error", cw_src)
+
+    def test_protected_dep_browser_failure_proposes_options_and_preserves_inspected_files(self) -> None:
+        import coding_websocket
+
+        self.assertTrue(coding_websocket._is_protected_dependency_path("vendor/pkg/src/Model.php"))
+        self.assertTrue(coding_websocket._is_protected_dependency_path("node_modules/some-lib/index.js"))
+        self.assertFalse(coding_websocket._is_protected_dependency_path("controllers/SiteController.php"))
+
+        bt_vendor_err = {
+            "ok": False,
+            "verified": False,
+            "data": {
+                "url": "http://127.0.0.1:8080/site/login",
+                "ok": False,
+                "title": "yii\\base\\ErrorException",
+                "consoleErrors": ["Failed to load resource: 500"],
+                "httpErrors": [{"method": "GET", "url": "http://127.0.0.1:8080/site/login", "status": 500}],
+                "textExcerpt": "Optional parameter declared before required parameter in vendor/pkg/src/Model.php line 42",
+            },
+        }
+        grounded = coding_websocket._ground_browser_test_summary(
+            "",
+            bt_vendor_err,
+            [],
+            inspected_files=["vendor/pkg/src/Model.php"],
+        )
+        self.assertIn("Source Files Inspected:", grounded)
+        self.assertIn("vendor/pkg/src/Model.php", grounded)
+        self.assertIn("Protected Third-Party Dependency Detected", grounded)
+        self.assertIn("1. Apply a minimal local compatibility fix", grounded)
+        self.assertIn("2. Inspect app-level callers", grounded)
+        self.assertIn("3. Explicitly approve patching", grounded)
+        self.assertIn("4. Skip / handle manually", grounded)
+
+        cw_src = (Path(__file__).resolve().parents[1] / "server" / "src" / "coding_websocket.py").read_text(encoding="utf-8")
+        self.assertIn("If the failing file is inside a protected third-party directory", cw_src)
+        self.assertIn("inspected_files=_inspected_paths", cw_src)
+
+    def test_incomplete_checklist_steps_finalized_on_turn_exit(self) -> None:
+        import coding_websocket
+
+        steps = [
+            {"id": "bt-1", "title": "Inspect live page in browser", "status": "done"},
+            {"id": "diag-2", "title": "Parallel source diagnosis", "status": "done"},
+            {"id": "fix-3", "title": "Propose minimal code fix", "status": "running"},
+            {"id": "reverify-4", "title": "Re-verify in browser", "status": "pending"},
+        ]
+        closed = coding_websocket._finalize_checklist_steps_on_exit(steps)
+        by_id = {s["id"]: s["status"] for s in closed}
+        self.assertEqual(by_id["bt-1"], "done")
+        self.assertEqual(by_id["diag-2"], "done")
+        self.assertEqual(by_id["fix-3"], "failed")
+        self.assertEqual(by_id["reverify-4"], "skipped")
+        self.assertTrue(all(s["status"] not in ("running", "pending") for s in closed))
+
+        cw_src = (Path(__file__).resolve().parents[1] / "server" / "src" / "coding_websocket.py").read_text(encoding="utf-8")
+        self.assertIn("_finalize_checklist_steps_on_exit(_active_steps)", cw_src)
+
+    def test_dynamic_idle_timeouts_env_configurable_and_stop_event_intact(self) -> None:
+        import os
+        import browser_verifier
+
+        old_idle = os.environ.get("AI_BROWSER_IDLE_TIMEOUT_S")
+        old_act = os.environ.get("AI_BROWSER_ACTION_TIMEOUT_MS")
+        try:
+            os.environ["AI_BROWSER_IDLE_TIMEOUT_S"] = "240"
+            os.environ["AI_BROWSER_ACTION_TIMEOUT_MS"] = "35000"
+            self.assertEqual(browser_verifier._env_float("AI_BROWSER_IDLE_TIMEOUT_S", 120.0, 5.0), 240.0)
+            self.assertEqual(browser_verifier._env_int("AI_BROWSER_ACTION_TIMEOUT_MS", 15000, 1000), 35000)
+        finally:
+            if old_idle is None:
+                os.environ.pop("AI_BROWSER_IDLE_TIMEOUT_S", None)
+            else:
+                os.environ["AI_BROWSER_IDLE_TIMEOUT_S"] = old_idle
+            if old_act is None:
+                os.environ.pop("AI_BROWSER_ACTION_TIMEOUT_MS", None)
+            else:
+                os.environ["AI_BROWSER_ACTION_TIMEOUT_MS"] = old_act
+
+        # Progressing task must not time out; true idle stall must time out.
+        self.assertFalse(browser_verifier._is_idle_timed_out(100.0, 219.9, 120.0))
+        self.assertTrue(browser_verifier._is_idle_timed_out(100.0, 220.0, 120.0))
+        self.assertFalse(browser_verifier._is_idle_timed_out(100.0, 999.0, 0.0))
+
+        bv_src = (Path(__file__).resolve().parents[1] / "server" / "src" / "browser_verifier.py").read_text(encoding="utf-8")
+        self.assertNotIn("min(60.0, float(overall_timeout_s", bv_src)
+        self.assertNotIn("min(20000, int(action_timeout_ms", bv_src)
+        self.assertIn("if ev.is_set():", bv_src)
+        self.assertIn("_is_idle_timed_out(last_progress_ts, time.monotonic(), idle_timeout_s)", bv_src)
+
+        cw_src = (Path(__file__).resolve().parents[1] / "server" / "src" / "coding_websocket.py").read_text(encoding="utf-8")
+        self.assertIn("round_number < max(11, max_coding_rounds - 2)", cw_src)
+        self.assertNotIn("timeout=160.0", cw_src)
+        self.assertNotIn("after 160s", cw_src)
+        self.assertIn('os.getenv("AI_BROWSER_WATCHDOG_TIMEOUT_S")', cw_src)
+        self.assertIn("if _watchdog_timeout_s > 0", cw_src)
+        self.assertIn("request_browser_subagent_stop(subagent_run_id)", cw_src)
+
+    def test_coding_provider_attempt_timeout_dynamic_and_no_25s_cap(self) -> None:
+        import os
+        import coding_provider
+
+        old_val = os.environ.get("AI_CODING_MODEL_TIMEOUT_S")
+        try:
+            os.environ.pop("AI_CODING_MODEL_TIMEOUT_S", None)
+            self.assertGreaterEqual(coding_provider._CODING_ATTEMPT_TIMEOUT_SECONDS, 120.0)
+            self.assertGreaterEqual(coding_provider._resolve_coding_attempt_timeout_seconds(), 120.0)
+
+            os.environ["AI_CODING_MODEL_TIMEOUT_S"] = "300"
+            self.assertEqual(coding_provider._resolve_coding_attempt_timeout_seconds(), 300.0)
+            self.assertEqual(coding_provider._resolve_openai_attempt_timeout(object()), 300.0)
+
+            os.environ["AI_CODING_MODEL_TIMEOUT_S"] = "invalid"
+            self.assertGreaterEqual(coding_provider._resolve_coding_attempt_timeout_seconds(), 120.0)
+        finally:
+            if old_val is None:
+                os.environ.pop("AI_CODING_MODEL_TIMEOUT_S", None)
+            else:
+                os.environ["AI_CODING_MODEL_TIMEOUT_S"] = old_val
+
+        cp_src = (Path(__file__).resolve().parents[1] / "server" / "src" / "coding_provider.py").read_text(encoding="utf-8")
+        self.assertNotIn("min(float(MODEL_REQUEST_TIMEOUT_SECONDS), 25.0)", cp_src)
+        self.assertIn("def _httpx_post_cancellable(", cp_src)
 
 
 if __name__ == "__main__":

@@ -207,6 +207,13 @@ process.env.AI_CODING_AUTH_TOKEN = codingAuthToken;
 
 let inFlightSupervisorBootstrap = null;
 
+function envTimeoutMs(name, fallback, minValue = 500) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= minValue ? Math.floor(parsed) : fallback;
+}
+
 async function ensureWindowsSupervisorBootstrap() {
   if (process.platform !== 'win32') return;
 
@@ -217,7 +224,7 @@ async function ensureWindowsSupervisorBootstrap() {
   const bootstrapPromise = (async () => {
     const { queryNativeSupervisorStatus, sendNativeSupervisorRequest, NATIVE_SUPERVISOR_EXECUTABLE } = require('./coding-pipeline/windowsSandboxProviderAdapter.cjs');
     const debugSupervisorBootstrap = process.env.AI_CODING_DEBUG_SUPERVISOR === '1';
-    const overallTimeoutMs = 10000;
+    const overallTimeoutMs = envTimeoutMs('AI_STARTUP_PROBE_TIMEOUT_MS', 15000, 1000);
     const startTime = Date.now();
     const remainingMs = () => Math.max(0, overallTimeoutMs - (Date.now() - startTime));
 
@@ -1507,8 +1514,8 @@ async function executeWorkspaceCommandsPipeline({
       isolationVerification.grant.executionKind = effectiveKind;
       isolationVerification.grant.serviceId = serviceId;
     }
-    const startupTimeout = 15000;
-    const taskTimeout = 120000;
+    const startupTimeout = envTimeoutMs('AI_IPC_STARTUP_TIMEOUT_MS', 15000, 1000);
+    const taskTimeout = envTimeoutMs('AI_IPC_TASK_TIMEOUT_MS', 120000, 1000);
     const commandTimeout = effectiveKind === 'PERSISTENT_SERVICE' ? startupTimeout : taskTimeout;
     const terminalGrantDigest = isolationVerification.grant?.approvedSnapshotDigest || crypto.createHash('sha256').update(`terminal-grant:${sessionId || 'developer-session'}:${root}:${shellCommand}`).digest('hex');
 
@@ -4622,7 +4629,7 @@ app.whenReady().then(async () => {
           route: inspectRoute = '/',
           host: inspectHost = '127.0.0.1',
           expectedStatus: inspectExpectedStatus = 200,
-          timeoutMs = 5000,
+          timeoutMs = envTimeoutMs('AI_ELECTRON_CMD_TIMEOUT_MS', 15000, 1000),
           clickSelector: clickSel = '',
           fillSelector: fillSel = '',
           fillValue: fillVal = '',

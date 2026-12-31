@@ -9,12 +9,19 @@ const https = require('node:https');
 const path = require('node:path');
 const fs = require('node:fs/promises');
 
+function envTimeoutMs(name, fallback, minValue = 500) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= minValue ? Math.floor(parsed) : fallback;
+}
+
 class BrowserVerifier {
   constructor() {
     this._evidenceRecords = new Map(); // taskId -> Array of evidence objects
   }
 
-  async verifyEndpoint({ port, route = '/', host = '127.0.0.1', expectedStatus = 200, timeoutMs = 3000 }) {
+  async verifyEndpoint({ port, route = '/', host = '127.0.0.1', expectedStatus = 200, timeoutMs = envTimeoutMs('AI_ELECTRON_BROWSER_TIMEOUT_MS', 5000, 500) }) {
     const started = Date.now();
     const cleanRoute = route.startsWith('/') ? route : `/${route}`;
 
@@ -113,7 +120,7 @@ class BrowserVerifier {
     route = '/',
     host = '127.0.0.1',
     expectedStatus = 200,
-    timeoutMs = 5000,
+    timeoutMs = envTimeoutMs('AI_ELECTRON_BROWSER_TIMEOUT_MS', 15000, 500),
     browserAvailable = undefined,
     clickSelector = '',
     fillSelector = '',

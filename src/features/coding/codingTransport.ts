@@ -231,11 +231,21 @@ export interface ClarificationCardQuestion {
   isMultiSelect?: boolean;
 }
 
+export interface StructuredApprovalCardPayload {
+  approvalId: string;
+  tool: string;
+  action: string;
+  risk: string;
+  question: string;
+  options: Array<{ id: string; label: string }>;
+}
+
 export interface ClarificationCardsEventPayload {
   type: 'clarification_cards';
   requestId?: string;
   sessionId?: string;
   toolCallId?: string;
+  approvalCard?: StructuredApprovalCardPayload;
   questions: ClarificationCardQuestion[];
 }
 
@@ -1816,6 +1826,17 @@ export class CodingAgentTransport {
         ? message.executionId || message.requestId || ''
         : message.requestId || '',
     );
+    if (message.type === 'conversations_updated') {
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('coding:conversations-updated', {
+          detail: {
+            updatedIds: Array.isArray(message.updatedIds) ? message.updatedIds : [],
+            deletedIds: Array.isArray(message.deletedIds) ? message.deletedIds : [],
+          },
+        }));
+      }
+      return;
+    }
     const request = this.requests.get(requestId);
     if (!request) {
       if (message.type === 'tool_call' && socket.readyState === WebSocket.OPEN) {
@@ -1833,7 +1854,22 @@ export class CodingAgentTransport {
       return;
     }
     this.resetIdleDeadline(request);
-    if (message.type === 'heartbeat' || message.type === 'progress' || message.type === 'approval_waiting' || message.type === 'status') {
+    if (message.type === 'heartbeat') {
+      return;
+    }
+    if (message.type === 'status' || message.type === 'progress' || message.type === 'approval_waiting') {
+      const rawLabel = typeof message.message === 'string'
+        ? message.message
+        : (typeof message.label === 'string' ? message.label : '');
+      const label = rawLabel.trim() || (message.type === 'approval_waiting' ? 'Waiting for approval...' : '');
+      if (label) {
+        request.handlers.onWaitStatus?.({
+          type: 'wait_status',
+          requestId,
+          label,
+          startedAt: typeof message.startedAt === 'number' ? message.startedAt : Date.now(),
+        });
+      }
       return;
     }
     if (message.type === 'wait_status') {
@@ -2504,11 +2540,19 @@ export class CodingAgentTransport {
             detectedUrls: Array.isArray(dataObj.detectedUrls) ? dataObj.detectedUrls.map((u) => String(u)) : undefined,
           });
           if (!ok) {
+            const rawErrMsg = String((resObj.error as Record<string, unknown> | undefined)?.message || (resObj.error as string) || 'Execution error');
+            const ntHint = exitCode === -1073741515
+              ? ' (0xC0000135 STATUS_DLL_NOT_FOUND — required DLL missing or unreadable inside AppContainer sandbox)'
+              : exitCode === -1073741502
+                ? ' (0xC0000142 STATUS_DLL_INIT_FAILED — DLL initialization failed inside AppContainer sandbox)'
+                : exitCode === -1073741701
+                  ? ' (0xC000007B STATUS_INVALID_IMAGE_FORMAT — incompatible architecture DLL)'
+                  : '';
             request.handlers.onActivity({
               id: `message:${requestId}:${request.activityCount++}`,
               executionId: requestId,
               phase: 'unverified',
-              message: `Supervisor execution finished with exitCode: ${exitCode}. Error: ${String((resObj.error as Record<string, unknown> | undefined)?.message || (resObj.error as string) || 'Execution error')}`,
+              message: `Supervisor execution finished with exitCode: ${exitCode}${ntHint}. Error: ${rawErrMsg}`,
             });
           }
         }

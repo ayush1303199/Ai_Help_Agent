@@ -81,8 +81,8 @@ export function WorkspaceProblemsPanel({
   }
 
   return (
-    <div className="h-full flex flex-col min-h-0 bg-[#0d0f12] text-slate-200">
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-slate-800/80 bg-[#12151b] shrink-0">
+    <div className="h-full flex flex-col min-h-0 bg-[#08080a] text-slate-200">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-slate-800/80 bg-[#101012] shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           {onBackToTools && (
             <button
@@ -154,7 +154,7 @@ export function WorkspaceProblemsPanel({
             key={`${problem.filePath}:${problem.line}:${problem.column}:${idx}`}
             type="button"
             onClick={() => onOpenProblemFile(problem.filePath)}
-            className="w-full text-left rounded-lg border border-slate-800/80 bg-[#12161f] hover:border-sky-500/50 hover:bg-[#171c27] px-3 py-2 transition-colors"
+            className="w-full text-left rounded-lg border border-slate-800/80 bg-[#101012] hover:border-sky-500/50 hover:bg-[#18181b] px-3 py-2 transition-colors"
           >
             <div className="flex items-center justify-between gap-2 text-[11px]">
               <div className="flex items-center gap-2 min-w-0">

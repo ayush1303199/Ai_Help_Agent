@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import socket
+import sqlite3
 import subprocess
 import sys
 import hmac
@@ -15,6 +16,7 @@ import logging
 import threading
 import time
 import uuid
+import zlib
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import queue
@@ -49,9 +51,15 @@ from backend_config import (
     MAX_MODEL_INPUT_CHARS, MAX_MODEL_MESSAGE_CHARS, MAX_MODEL_SYSTEM_CHARS, MAX_PDF_MB,
     MAX_TOKENS, PORT, PROVIDER_RETRY_ATTEMPTS, PROVIDER_RETRY_MAX_SECONDS,
     CODING_WS_PORT, MEETING_TRANSCRIPTION_PROMPT, STT_TRANSCRIPTION_PROMPT, SERVICES, WS_PORT,
+    env_timeout_seconds,
 )
+
+_SUBPROCESS_TIMEOUT_S = env_timeout_seconds("AI_SUBPROCESS_TIMEOUT_S", 120.0, 1.0)
+_GIT_TIMEOUT_S = env_timeout_seconds("AI_GIT_TIMEOUT_S", 60.0, 1.0)
+_LOCK_TIMEOUT_S = env_timeout_seconds("AI_LOCK_TIMEOUT_S", 45.0, 1.0)
 from coding_websocket import (
     _GLOBAL_PROJECT_STATE_CACHE as GLOBAL_PROJECT_STATE_CACHE,
+    broadcast_conversations_updated,
     run_coding_websocket_server,
     register_coding_mutation_capability,
     assess_finding_objective_relevance,
@@ -712,16 +720,6 @@ def is_tool_compatibility_error(error: Exception) -> bool:
         "tools are not supported",
         "unsupported tool",
     ))
-
-
-def is_invalid_tool_call_error(error: Exception) -> bool:
-    """Identify a model-emitted tool that was not present in the request schema."""
-    detail = str(getattr(error, "detail", "") or error).lower()
-    return (
-        "tool_use_failed" in detail
-        or "tool call validation failed" in detail
-        or "not in request.tools" in detail
-    )
 
 
 def provider_tool_compatibility(
@@ -2587,7 +2585,7 @@ async def get_coding_git_status_endpoint(request: Request, projectRoot: str = ""
         raise HTTPException(status_code=400, detail="projectRoot is required.")
     from coding_websocket import _execute_git_inspect_tool
     act = str(action or "status").strip().lower()
-    if act not in {"status", "diff", "branches"}:
+    if act not in {"status", "diff", "branches", "submodules", "show", "reflog", "tags"}:
         act = "status"
     return _execute_git_inspect_tool({"action": act, "target": target}, projectRoot.strip())
 
@@ -2605,8 +2603,40 @@ async def post_coding_git_stash_endpoint(payload: Dict[str, Any], request: Reque
         {
             "action": "stash",
             "stashAction": payload.get("stashAction") or "push",
+            "stashRef": payload.get("stashRef") or "",
             "message": payload.get("message") or "",
         },
+        project_root,
+        approved=True,
+    )
+
+
+@app.post("/api/coding/git/fetch")
+async def post_coding_git_fetch_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    project_root = str(payload.get("projectRoot") or "").strip()
+    if not project_root:
+        raise HTTPException(status_code=400, detail="projectRoot is required.")
+    from coding_websocket import _execute_git_remote_sync_tool
+    return _execute_git_remote_sync_tool(
+        "fetch",
+        {"remote": payload.get("remote") or "origin", "branch": payload.get("branch") or ""},
+        project_root,
+        approved=True,
+    )
+
+
+@app.post("/api/coding/git/restore")
+async def post_coding_git_restore_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    project_root = str(payload.get("projectRoot") or "").strip()
+    if not project_root:
+        raise HTTPException(status_code=400, detail="projectRoot is required.")
+    if payload.get("confirm") is not True:
+        raise HTTPException(status_code=400, detail="Explicit confirmation (confirm: true) is required before unstaging files.")
+    from coding_websocket import _execute_git_mutate_tool
+    return _execute_git_mutate_tool(
+        {"action": "restore", "paths": payload.get("paths") or []},
         project_root,
         approved=True,
     )
@@ -2626,6 +2656,8 @@ async def post_coding_git_checkout_endpoint(payload: Dict[str, Any], request: Re
             "action": "checkout",
             "branch": payload.get("branch") or "",
             "create": bool(payload.get("create", False)),
+            "stashAndSwitch": bool(payload.get("stashAndSwitch", False)),
+            "fetchFirst": bool(payload.get("fetchFirst", False)),
         },
         project_root,
         approved=True,
@@ -2686,6 +2718,117 @@ async def post_coding_git_resolve_conflict_endpoint(payload: Dict[str, Any], req
         str(payload.get("strategy") or "ours"),
         project_root,
         approved=True,
+        stage_after_resolve=bool(payload.get("stageAfterResolve", False)),
+    )
+
+
+@app.post("/api/coding/git/patch")
+async def post_coding_git_patch_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    project_root = str(payload.get("projectRoot") or "").strip()
+    if not project_root:
+        raise HTTPException(status_code=400, detail="projectRoot is required.")
+    if payload.get("confirm") is not True:
+        raise HTTPException(status_code=400, detail="Explicit confirmation (confirm: true) is required before staging a patch.")
+    from git_tools import stage_git_patch
+    from coding_websocket import SecretProtector
+    return stage_git_patch(
+        project_root,
+        str(payload.get("patch") or ""),
+        unstage=bool(payload.get("unstage", False)),
+        redact_fn=SecretProtector.redact_text,
+    )
+
+
+@app.post("/api/coding/git/tag")
+async def post_coding_git_tag_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    project_root = str(payload.get("projectRoot") or "").strip()
+    if not project_root:
+        raise HTTPException(status_code=400, detail="projectRoot is required.")
+    if payload.get("confirm") is not True:
+        raise HTTPException(status_code=400, detail="Explicit confirmation (confirm: true) is required before creating a tag.")
+    from coding_websocket import _execute_git_mutate_tool
+    return _execute_git_mutate_tool(
+        {
+            "action": "tag",
+            "tag": payload.get("tag") or payload.get("name") or "",
+            "message": payload.get("message") or "",
+        },
+        project_root,
+        approved=True,
+    )
+
+
+@app.post("/api/coding/git/merge")
+async def post_coding_git_merge_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    project_root = str(payload.get("projectRoot") or "").strip()
+    if not project_root:
+        raise HTTPException(status_code=400, detail="projectRoot is required.")
+    if payload.get("confirm") is not True:
+        raise HTTPException(status_code=400, detail="Explicit confirmation (confirm: true) is required before merging.")
+    from coding_websocket import _execute_git_mutate_tool
+    act = "merge_abort" if bool(payload.get("abort", False)) else "merge"
+    return _execute_git_mutate_tool(
+        {"action": act, "branch": payload.get("branch") or ""},
+        project_root,
+        approved=True,
+    )
+
+
+@app.post("/api/coding/git/cherry-pick")
+async def post_coding_git_cherry_pick_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    project_root = str(payload.get("projectRoot") or "").strip()
+    if not project_root:
+        raise HTTPException(status_code=400, detail="projectRoot is required.")
+    if payload.get("confirm") is not True:
+        raise HTTPException(status_code=400, detail="Explicit confirmation (confirm: true) is required before cherry-picking.")
+    from coding_websocket import _execute_git_mutate_tool
+    return _execute_git_mutate_tool(
+        {"action": "cherry_pick", "ref": payload.get("ref") or payload.get("commit") or ""},
+        project_root,
+        approved=True,
+    )
+
+
+@app.post("/api/coding/git/discard")
+async def post_coding_git_discard_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    project_root = str(payload.get("projectRoot") or "").strip()
+    if not project_root:
+        raise HTTPException(status_code=400, detail="projectRoot is required.")
+    if payload.get("confirm") is not True:
+        raise HTTPException(status_code=400, detail="Explicit confirmation (confirm: true) is required before discarding changes.")
+    from git_tools import execute_git_discard_tool
+    from coding_websocket import _is_blocked_relpath, SecretProtector
+    return execute_git_discard_tool(
+        project_root,
+        str(payload.get("path") or ""),
+        is_blocked_relpath_fn=_is_blocked_relpath,
+        redact_fn=SecretProtector.redact_text,
+        confirm=True,
+    )
+
+
+@app.post("/api/coding/git/rebase")
+async def post_coding_git_rebase_endpoint(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
+    require_loopback(request)
+    project_root = str(payload.get("projectRoot") or "").strip()
+    if not project_root:
+        raise HTTPException(status_code=400, detail="projectRoot is required.")
+    act = str(payload.get("action") or "status").strip().lower()
+    if act != "status" and payload.get("confirm") is not True:
+        raise HTTPException(status_code=400, detail=f"Explicit confirmation (confirm: true) is required before rebase {act}.")
+    from git_tools import execute_git_rebase_tool
+    from coding_websocket import SecretProtector
+    return execute_git_rebase_tool(
+        project_root,
+        act,
+        onto=str(payload.get("onto") or payload.get("branch") or ""),
+        redact_fn=SecretProtector.redact_text,
+        confirm=(act == "status" or payload.get("confirm") is True),
     )
 
 
@@ -2745,7 +2888,7 @@ async def install_semantic_embeddings_endpoint(payload: Dict[str, Any], request:
             [sys.executable, "-m", "pip", "install", "-r", str(req_file)],
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=_SUBPROCESS_TIMEOUT_S,
             check=False,
         )
         if hasattr(UNIVERSAL_INDEX, "refresh_backend"):
@@ -2971,7 +3114,7 @@ async def file_diagnostics_endpoint(payload: Dict[str, Any], request: Request) -
                     [node_bin, "--check", tmp_f],
                     capture_output=True,
                     text=True,
-                    timeout=5,
+                    timeout=_SUBPROCESS_TIMEOUT_S,
                 )
                 if proc.returncode != 0:
                     err_txt = (proc.stderr or proc.stdout or "").strip()
@@ -3006,7 +3149,7 @@ async def file_diagnostics_endpoint(payload: Dict[str, Any], request: Request) -
                     [php_bin, "-l", tmp_f],
                     capture_output=True,
                     text=True,
-                    timeout=5,
+                    timeout=_SUBPROCESS_TIMEOUT_S,
                 )
                 if proc.returncode != 0:
                     err_txt = (proc.stderr or proc.stdout or "").strip()
@@ -4365,6 +4508,9 @@ def _read_coding_file(
     end_line: Optional[int] = None,
     external_path_approved: bool = False,
 ) -> Dict[str, Any]:
+    raw_path = str(path or "").strip()
+    if raw_path == "/dev" or raw_path.startswith("/dev/"):
+        raise HTTPException(status_code=400, detail=f"POSIX virtual device path cannot be read: {raw_path}")
     root = _resolve_coding_project_root(project_root).resolve()
     external_target = _resolve_external_path_if_approved(path, root, external_path_approved=external_path_approved)
     if external_target is not None:
@@ -5048,6 +5194,94 @@ def _unwrap_powershell_command_wrapper(command: str) -> str:
     return inner.strip()
 
 
+def _is_git_cli_command(command: str) -> bool:
+    cmd = str(command or "").strip()
+    if not cmd:
+        return False
+    return bool(re.match(r"^(?:&?\s*[\"']?(?:[a-zA-Z]:\\[^\"']+\\)?git(?:\.exe)?[\"']?)(?:\s|$)", cmd, re.I)) or bool(
+        re.search(r"(?:^|[;&|]\s*)git(?:\.exe)?(?:\s|$)", cmd, re.I)
+    )
+
+
+def _try_execute_confined_git_command(cmd: str, effective_dir: str, root_str: str) -> Optional[Dict[str, Any]]:
+    """Run pure git CLI commands confined to workspaceRoot without AppContainer /dev/null DACL failure."""
+    raw = str(cmd or "").strip()
+    if not raw or re.search(r"[|&;><\r\n$`%]", raw):
+        return None
+    try:
+        import shlex
+        tokens = shlex.split(raw, posix=(os.name != "nt"))
+    except Exception:
+        return None
+    if not tokens:
+        return None
+    exe_name = os.path.basename(tokens[0].strip('"').strip("'")).lower()
+    if exe_name not in {"git", "git.exe"}:
+        return None
+    sub_idx = 1
+    while sub_idx < len(tokens) and tokens[sub_idx].startswith("-"):
+        if tokens[sub_idx] in {"-C", "-c", "--git-dir", "--work-tree"}:
+            sub_idx += 2
+        else:
+            sub_idx += 1
+    if sub_idx >= len(tokens):
+        return None
+    subcmd = tokens[sub_idx].lower()
+    if subcmd == "submodule":
+        next_tok = tokens[sub_idx + 1].lower() if (sub_idx + 1) < len(tokens) else "status"
+        if next_tok != "status":
+            return None
+    allowed_git_subcmds = {
+        "status", "branch", "checkout", "switch", "log", "diff", "show",
+        "rev-parse", "fetch", "pull", "push", "stash", "add", "commit",
+        "merge", "rebase", "reset", "restore", "tag", "remote", "submodule",
+    }
+    if subcmd not in allowed_git_subcmds:
+        return None
+    eff = Path(effective_dir).resolve()
+    root_p = Path(root_str).resolve()
+    if eff != root_p and root_p not in eff.parents:
+        return None
+    git_env = dict(os.environ)
+    git_env["GIT_TERMINAL_PROMPT"] = "0"
+    git_env["GIT_PAGER"] = "cat"
+    git_env["GCM_INTERACTIVE"] = "never"
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(eff)] + [t.strip('"').strip("'") for t in tokens[1:]],
+            cwd=str(eff),
+            env=git_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=_SUBPROCESS_TIMEOUT_S,
+            shell=False,
+        )
+        return {
+            "ok": proc.returncode == 0,
+            "exitCode": proc.returncode,
+            "actualExitCode": proc.returncode,
+            "stdout": proc.stdout or "",
+            "stderr": proc.stderr or "",
+            "workerPid": None,
+            "isolationStatus": "CONFINED_GIT_TOOL",
+            "processIsolationGate": "ALLOWED",
+            "hostFallback": "ZERO",
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "exitCode": -1,
+            "actualExitCode": -1,
+            "stdout": "",
+            "stderr": "Git command timed out after 30s.",
+            "workerPid": None,
+            "isolationStatus": "CONFINED_GIT_TOOL",
+            "processIsolationGate": "ALLOWED",
+            "hostFallback": "ZERO",
+        }
+
+
 def _build_encoded_powershell_command(
     command: str,
     *,
@@ -5075,8 +5309,13 @@ def _build_encoded_powershell_command(
             )
     else:
         cd_prefix = path_prefix
-    input_fmt = "-InputFormat None " if input_format_none else ""
-    ps_script = f"$ProgressPreference = 'SilentlyContinue'; $InformationPreference = 'SilentlyContinue'; {cd_prefix}{normalized_cmd}"
+    is_git_cmd = _is_git_cli_command(command)
+    git_env_prefix = (
+        "$env:GIT_TERMINAL_PROMPT='0'; $env:GIT_PAGER='cat'; $env:GCM_INTERACTIVE='never'; "
+        if is_git_cmd else ""
+    )
+    input_fmt = "-InputFormat None " if (input_format_none and not is_git_cmd) else ""
+    ps_script = f"$ProgressPreference = 'SilentlyContinue'; $InformationPreference = 'SilentlyContinue'; {git_env_prefix}{cd_prefix}{normalized_cmd}"
     ps_b64 = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
     return f"powershell.exe -NoLogo -NoProfile -NonInteractive {input_fmt}-ExecutionPolicy Bypass -EncodedCommand {ps_b64}"
 
@@ -5686,7 +5925,7 @@ def execute_isolated_command_sync(payload: dict) -> dict:
         acquire_reason = "timeout"
         _lock_backoff = (0.5, 1.0)
         for _lock_try in range(len(_lock_backoff) + 1):
-            acquired = _SUPERVISOR_PIPE_LOCK.acquire(timeout=15.0)
+            acquired = _SUPERVISOR_PIPE_LOCK.acquire(timeout=_LOCK_TIMEOUT_S)
             if acquired:
                 acquire_reason = "ok"
                 break
@@ -5823,12 +6062,14 @@ def execute_isolated_command_sync(payload: dict) -> dict:
             f"Set-Location AGYWS:\\; "
             if escaped_dir else _tc_path_prefix_sync
         )
+        is_git_cmd = _is_git_cli_command(command)
+        use_stdin_pipe = bool(payload.get("createStdinPipe")) or bool(payload.get("usePty")) or execution_kind == "PERSISTENT_SERVICE" or is_git_cmd
         if not bool(payload.get("directBinary")) and not re.match(r"^(?:powershell(?:\.exe)?|cmd(?:\.exe)?)\s", command, re.I):
             shell_cmd = _build_encoded_powershell_command(
                 command,
                 working_dir=effective_dir,
                 path_prefix=_tc_path_prefix_sync,
-                input_format_none=not (bool(payload.get("createStdinPipe")) or bool(payload.get("usePty")) or execution_kind == "PERSISTENT_SERVICE"),
+                input_format_none=not use_stdin_pipe,
             )
 
         cmd_digest = hashlib.sha256(shell_cmd.encode("utf-8")).hexdigest()
@@ -5923,7 +6164,7 @@ def execute_isolated_command_sync(payload: dict) -> dict:
             "executionKind": execution_kind,
             "timeoutMs": timeout_ms,
             "launchContainedProcess": True,
-            "createStdinPipe": bool(payload.get("createStdinPipe") or use_pty or execution_kind == "PERSISTENT_SERVICE"),
+            "createStdinPipe": use_stdin_pipe,
             "usePty": use_pty,
             "allowLoopbackDb": bool(payload.get("allowLoopbackDb")),
             "reuseSessionSandbox": bool(payload.get("reuseSessionSandbox")),
@@ -6051,9 +6292,9 @@ def write_isolated_worker_stdin(
 
     _acquire_with_reason = getattr(_SUPERVISOR_PIPE_LOCK, "acquire_with_reason", None)
     if callable(_acquire_with_reason):
-        acquired, _ = _acquire_with_reason(timeout=15.0)
+        acquired, _ = _acquire_with_reason(timeout=_LOCK_TIMEOUT_S)
     else:
-        acquired = _SUPERVISOR_PIPE_LOCK.acquire(timeout=15.0)
+        acquired = _SUPERVISOR_PIPE_LOCK.acquire(timeout=_LOCK_TIMEOUT_S)
     if not acquired:
         raise RuntimeError("Supervisor pipe busy while writing worker stdin.")
 
@@ -6118,9 +6359,9 @@ def resize_isolated_worker_pty(
 
     _acquire_with_reason = getattr(_SUPERVISOR_PIPE_LOCK, "acquire_with_reason", None)
     if callable(_acquire_with_reason):
-        acquired, _ = _acquire_with_reason(timeout=10.0)
+        acquired, _ = _acquire_with_reason(timeout=_LOCK_TIMEOUT_S)
     else:
-        acquired = _SUPERVISOR_PIPE_LOCK.acquire(timeout=10.0)
+        acquired = _SUPERVISOR_PIPE_LOCK.acquire(timeout=_LOCK_TIMEOUT_S)
     if not acquired:
         raise RuntimeError("Supervisor pipe busy while resizing worker PTY.")
 
@@ -6168,9 +6409,9 @@ def resize_isolated_worker_pty(
         return {"ok": False, "warmed": False}
     _acquire_with_reason = getattr(_SUPERVISOR_PIPE_LOCK, "acquire_with_reason", None)
     if callable(_acquire_with_reason):
-        acquired, _ = _acquire_with_reason(timeout=5.0)
+        acquired, _ = _acquire_with_reason(timeout=_LOCK_TIMEOUT_S)
     else:
-        acquired = _SUPERVISOR_PIPE_LOCK.acquire(timeout=5.0)
+        acquired = _SUPERVISOR_PIPE_LOCK.acquire(timeout=_LOCK_TIMEOUT_S)
     if not acquired:
         return {"ok": False, "warmed": False, "code": "SUPERVISOR_BUSY"}
     pipe_handle = None
@@ -6217,9 +6458,9 @@ def grant_external_readonly_path_via_supervisor(workspace_root: str, path: str) 
         return {"ok": False, "code": "SUPERVISOR_UNAVAILABLE", "error": "Windows supervisor requires win32."}
     _acquire_with_reason = getattr(_SUPERVISOR_PIPE_LOCK, "acquire_with_reason", None)
     if callable(_acquire_with_reason):
-        acquired, _ = _acquire_with_reason(timeout=15.0)
+        acquired, _ = _acquire_with_reason(timeout=_LOCK_TIMEOUT_S)
     else:
-        acquired = _SUPERVISOR_PIPE_LOCK.acquire(timeout=15.0)
+        acquired = _SUPERVISOR_PIPE_LOCK.acquire(timeout=_LOCK_TIMEOUT_S)
     if not acquired:
         return {"ok": False, "code": "SUPERVISOR_BUSY", "error": "Supervisor pipe busy while granting read-only ACL."}
     pipe_handle = None
@@ -7045,7 +7286,7 @@ def prewarm_warm_shell_async(
 
     def _bg_prewarm() -> None:
         session_lock = _get_warm_session_lock(session_key)
-        acquired = session_lock.acquire(timeout=45.0)
+        acquired = session_lock.acquire(timeout=_LOCK_TIMEOUT_S)
         if not acquired:
             with _WARM_SHELL_LOCK:
                 _WARM_SHELL_STATES[session_key] = {
@@ -7187,10 +7428,10 @@ def execute_warm_shell_command(
         in_flight_prewarm = _WARM_SHELL_PREWARM_EVENTS.get(session_key)
 
     if in_flight_prewarm is not None and not in_flight_prewarm.is_set():
-        in_flight_prewarm.wait(timeout=25.0)
+        in_flight_prewarm.wait(timeout=_LOCK_TIMEOUT_S)
 
     session_lock = _get_warm_session_lock(session_key)
-    acquired = session_lock.acquire(timeout=25.0)
+    acquired = session_lock.acquire(timeout=_LOCK_TIMEOUT_S)
     if not acquired:
         return {
             "ok": False,
@@ -7754,7 +7995,7 @@ async def terminal_websocket_endpoint(websocket: WebSocket) -> None:
         with _WARM_SHELL_LOCK:
             ev = _WARM_SHELL_PREWARM_EVENTS.get(session_key)
         if ev is not None and not ev.is_set():
-            ev.wait(timeout=45.0)
+            ev.wait(timeout=_LOCK_TIMEOUT_S)
         with _WARM_SHELL_LOCK:
             sess = _WARM_SHELL_SESSIONS.get(session_key)
             st = _WARM_SHELL_STATES.get(session_key, {})
@@ -8995,7 +9236,7 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                             cwd=effective_dir,
                             capture_output=True,
                             text=True,
-                            timeout=120,
+                            timeout=_SUBPROCESS_TIMEOUT_S,
                             shell=False,
                         )
                         res = {
@@ -9026,48 +9267,60 @@ def execute_coding_tool_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
                         timeout_ms=120000,
                     )
                 else:
-                    _tc_dirs = list(_disc_tc.get("resolvedDirs") or [])
-                    direct_bin_cmd = None
-                    if (
-                        os.path.normcase(effective_dir) == os.path.normcase(root_str)
-                        and not re.search(r"[|&;><\r\n$`%]", cmd or "")
-                    ):
-                        _cmd_stripped = (cmd or "").strip()
-                        _first_sp = _cmd_stripped.find(" ")
-                        _bin_tok = (_cmd_stripped[:_first_sp] if _first_sp > 0 else _cmd_stripped).strip().strip('"').strip("'")
-                        _bin_rest = (_cmd_stripped[_first_sp + 1:].strip() if _first_sp > 0 else "")
-                        _bin_low = _bin_tok.lower()
-                        _bin_key = _bin_low if _bin_low.endswith(".exe") else f"{_bin_low}.exe"
-                        _resolved_exe = ((_disc_tc.get("binaries") or {}).get(_bin_key) or "").strip()
-                        if _resolved_exe and _resolved_exe.lower().endswith(".exe") and os.path.isfile(_resolved_exe):
-                            direct_bin_cmd = f'"{_resolved_exe}" {_bin_rest}'.strip() if _bin_rest else f'"{_resolved_exe}"'
+                    is_git_cmd = _is_git_cli_command(cmd)
+                    confined_git_res = (
+                        _try_execute_confined_git_command(cmd, effective_dir, root_str)
+                        if (is_git_cmd and not is_synthetic_test)
+                        else None
+                    )
+                    if confined_git_res is not None:
+                        res = confined_git_res
+                    else:
+                        _tc_dirs = list(_disc_tc.get("resolvedDirs") or [])
+                        direct_bin_cmd = None
+                        if (
+                            not is_git_cmd
+                            and os.path.normcase(effective_dir) == os.path.normcase(root_str)
+                            and not re.search(r"[|&;><\r\n$`%]", cmd or "")
+                        ):
+                            _cmd_stripped = (cmd or "").strip()
+                            _first_sp = _cmd_stripped.find(" ")
+                            _bin_tok = (_cmd_stripped[:_first_sp] if _first_sp > 0 else _cmd_stripped).strip().strip('"').strip("'")
+                            _bin_rest = (_cmd_stripped[_first_sp + 1:].strip() if _first_sp > 0 else "")
+                            _bin_low = _bin_tok.lower()
+                            _bin_key = _bin_low if _bin_low.endswith(".exe") else f"{_bin_low}.exe"
+                            _resolved_exe = ((_disc_tc.get("binaries") or {}).get(_bin_key) or "").strip()
+                            if _resolved_exe and _resolved_exe.lower().endswith(".exe") and os.path.isfile(_resolved_exe):
+                                direct_bin_cmd = f'"{_resolved_exe}" {_bin_rest}'.strip() if _bin_rest else f'"{_resolved_exe}"'
 
-                    shell_cmd = direct_bin_cmd or cmd
-                    if not direct_bin_cmd and not re.match(r"^(?:powershell(?:\.exe)?|cmd(?:\.exe)?)\s", cmd, re.I):
-                        shell_cmd = _build_encoded_powershell_command(
-                            cmd,
-                            working_dir=effective_dir,
-                            path_prefix=_tc_path_prefix,
-                            input_format_none=not (bool(args.get("createStdinPipe") or payload.get("createStdinPipe")) or effective_kind == "PERSISTENT_SERVICE"),
-                        )
-                    cmd_payload = {
-                        "command": shell_cmd,
-                        "workspaceRoot": root_str,
-                        "cwd": req_cwd,
-                        "approvedSnapshotDigest": args.get("approvedSnapshotDigest") or payload.get("approvedSnapshotDigest") or hashlib.sha256(f"terminal:{root_str}:{shell_cmd}".encode("utf-8")).hexdigest(),
-                        "planDigest": hashlib.sha256(shell_cmd.encode("utf-8")).hexdigest(),
-                        "sessionId": str(args.get("sessionId") or payload.get("sessionId") or "browser-session"),
-                        "runId": str(uuid.uuid4()),
-                        "taskId": f"tool-cmd-{int(time.time() * 1000)}",
-                        "executionKind": effective_kind,
-                        "timeoutMs": 15000 if is_server else 120000,
-                        "isSyntheticTest": is_synthetic_test,
-                        "allowLoopbackDb": bool(re.search(r"(?:migrate/|\b(?:prisma|alembic|knex|typeorm|yii)\b)", cmd, re.I)),
-                        "reuseSessionSandbox": not is_synthetic_test,
-                        "toolchainPathDirs": _tc_dirs,
-                        "directBinary": bool(direct_bin_cmd),
-                    }
-                    res = execute_isolated_command_sync(cmd_payload)
+                        use_stdin_pipe = bool(args.get("createStdinPipe") or payload.get("createStdinPipe")) or effective_kind == "PERSISTENT_SERVICE" or is_git_cmd
+                        shell_cmd = direct_bin_cmd or cmd
+                        if not direct_bin_cmd and not re.match(r"^(?:powershell(?:\.exe)?|cmd(?:\.exe)?)\s", cmd, re.I):
+                            shell_cmd = _build_encoded_powershell_command(
+                                cmd,
+                                working_dir=effective_dir,
+                                path_prefix=_tc_path_prefix,
+                                input_format_none=not use_stdin_pipe,
+                            )
+                        cmd_payload = {
+                            "command": shell_cmd,
+                            "workspaceRoot": root_str,
+                            "cwd": req_cwd,
+                            "approvedSnapshotDigest": args.get("approvedSnapshotDigest") or payload.get("approvedSnapshotDigest") or hashlib.sha256(f"terminal:{root_str}:{shell_cmd}".encode("utf-8")).hexdigest(),
+                            "planDigest": hashlib.sha256(shell_cmd.encode("utf-8")).hexdigest(),
+                            "sessionId": str(args.get("sessionId") or payload.get("sessionId") or "browser-session"),
+                            "runId": str(uuid.uuid4()),
+                            "taskId": f"tool-cmd-{int(time.time() * 1000)}",
+                            "executionKind": effective_kind,
+                            "timeoutMs": 15000 if is_server else 120000,
+                            "isSyntheticTest": is_synthetic_test,
+                            "allowLoopbackDb": bool(re.search(r"(?:migrate/|\b(?:prisma|alembic|knex|typeorm|yii)\b)", cmd, re.I)),
+                            "reuseSessionSandbox": not is_synthetic_test,
+                            "createStdinPipe": use_stdin_pipe,
+                            "toolchainPathDirs": _tc_dirs,
+                            "directBinary": bool(direct_bin_cmd),
+                        }
+                        res = execute_isolated_command_sync(cmd_payload)
                 has_exit_code = res.get("actualExitCode") is not None or res.get("exitCode") is not None
                 if not res.get("ok") and not has_exit_code and not res.get("workerPid"):
                     return {
@@ -9586,7 +9839,7 @@ def test_coding_mcp_server_endpoint(request: Request, payload: Dict[str, Any]) -
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            with urllib.request.urlopen(req, timeout=_SUBPROCESS_TIMEOUT_S) as resp:
                 raw_resp = resp.read(65536).decode("utf-8", errors="replace")
                 parsed = json.loads(raw_resp) if raw_resp.strip().startswith("{") else {}
                 tools = ((parsed.get("result") or {}).get("tools") or []) if isinstance(parsed, dict) else []
@@ -9614,7 +9867,7 @@ def test_coding_mcp_server_endpoint(request: Request, payload: Dict[str, Any]) -
             "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "ai-help-agent", "version": "1.0"}},
         }) + "\n"
         list_msg = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n"
-        out, err = proc.communicate(input=init_msg + list_msg, timeout=8)
+        out, err = proc.communicate(input=init_msg + list_msg, timeout=_SUBPROCESS_TIMEOUT_S)
         tools_count = 0
         for line in (out or "").splitlines():
             line_s = line.strip()
@@ -9649,7 +9902,7 @@ def _is_git_repository(root: Path) -> bool:
             cwd=str(root),
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=_SUBPROCESS_TIMEOUT_S,
         )
         if res.returncode != 0 or not res.stdout.strip():
             return False
@@ -9660,39 +9913,25 @@ def _is_git_repository(root: Path) -> bool:
 
 def _list_git_worktrees(root: Path) -> List[Dict[str, Any]]:
     try:
-        res = subprocess.run(
-            ["git", "worktree", "list", "--porcelain"],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if res.returncode != 0:
+        from git_tools import list_git_worktrees as _gt_list_worktrees
+        raw_res = _gt_list_worktrees(str(root), redact_fn=lambda s: str(s))
+        if not raw_res.get("ok"):
             return []
         entries: List[Dict[str, Any]] = []
-        current: Dict[str, Any] = {}
-        for raw_line in res.stdout.splitlines():
-            line = raw_line.strip()
-            if not line:
-                if current.get("worktreePath"):
-                    entries.append(current)
-                current = {}
-                continue
-            if line.startswith("worktree "):
-                wt_raw = line[len("worktree "):].strip()
-                current["worktreePath"] = str(Path(wt_raw).resolve())
-            elif line.startswith("HEAD "):
-                current["head"] = line[len("HEAD "):].strip()
-            elif line.startswith("branch "):
-                ref = line[len("branch "):].strip()
-                current["branch"] = ref.replace("refs/heads/", "", 1)
-            elif line == "bare":
-                current["isBare"] = True
-        if current.get("worktreePath"):
-            entries.append(current)
         main_resolved = str(root.resolve()).casefold()
-        for item in entries:
-            item["isMain"] = item["worktreePath"].casefold() == main_resolved
+        for item in raw_res.get("worktrees") or []:
+            wt_raw = str(item.get("worktree") or "").strip()
+            if not wt_raw:
+                continue
+            entry: Dict[str, Any] = {"worktreePath": str(Path(wt_raw).resolve())}
+            if item.get("HEAD"):
+                entry["head"] = str(item["HEAD"]).strip()
+            if item.get("branch"):
+                entry["branch"] = str(item["branch"]).replace("refs/heads/", "", 1).strip()
+            if "bare" in item:
+                entry["isBare"] = True
+            entry["isMain"] = entry["worktreePath"].casefold() == main_resolved
+            entries.append(entry)
         return entries
     except Exception:
         return []
@@ -9737,7 +9976,7 @@ def get_coding_git_diff_endpoint(
             cwd=str(target_root),
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=_SUBPROCESS_TIMEOUT_S,
         )
         if br.returncode == 0 and br.stdout.strip():
             branch = br.stdout.strip()
@@ -9754,7 +9993,7 @@ def get_coding_git_diff_endpoint(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=8,
+            timeout=_SUBPROCESS_TIMEOUT_S,
         )
         if st.returncode == 0:
             for raw_line in st.stdout.splitlines():
@@ -9787,7 +10026,7 @@ def get_coding_git_diff_endpoint(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=10,
+            timeout=_SUBPROCESS_TIMEOUT_S,
         )
         if df.returncode == 0 and df.stdout:
             raw_diff = df.stdout[:180_000]
@@ -9879,7 +10118,7 @@ def create_coding_worktree_endpoint(request: Request, payload: Dict[str, Any]) -
         cwd=str(root),
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=_GIT_TIMEOUT_S,
     )
     if res.returncode != 0:
         raise HTTPException(
@@ -9918,7 +10157,7 @@ def remove_coding_worktree_endpoint(request: Request, payload: Dict[str, Any]) -
         cwd=str(root),
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=_GIT_TIMEOUT_S,
     )
     if res.returncode != 0:
         raise HTTPException(
@@ -9932,7 +10171,7 @@ def remove_coding_worktree_endpoint(request: Request, payload: Dict[str, Any]) -
             cwd=str(root),
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=_GIT_TIMEOUT_S,
         )
     return {"ok": True, "removed": True}
 
@@ -9983,18 +10222,20 @@ def generate_coding_git_commit_message_endpoint(request: Request, payload: Dict[
     if not _is_git_repository(root):
         raise HTTPException(status_code=400, detail="Project is not a Git repository.")
 
-    st = subprocess.run(["git", "status", "--short"], cwd=str(root), capture_output=True, text=True, timeout=10)
+    st = subprocess.run(["git", "status", "--short"], cwd=str(root), capture_output=True, text=True, timeout=_GIT_TIMEOUT_S)
     status_lines = [l for l in (st.stdout or "").splitlines() if l.strip()]
     if not status_lines:
         return {"ok": True, "message": "chore: update workspace", "source": "heuristic"}
 
-    diff_stat = subprocess.run(["git", "diff", "--stat"], cwd=str(root), capture_output=True, text=True, timeout=10)
-    diff_raw = subprocess.run(["git", "diff", "--no-color"], cwd=str(root), capture_output=True, text=True, timeout=10)
+    diff_stat = subprocess.run(["git", "diff", "--stat"], cwd=str(root), capture_output=True, text=True, timeout=_GIT_TIMEOUT_S)
+    diff_raw = subprocess.run(["git", "diff", "--no-color"], cwd=str(root), capture_output=True, text=True, timeout=_GIT_TIMEOUT_S)
     snippet = (
         f"Status:\n{st.stdout[:1200]}\nStat:\n{diff_stat.stdout[:1200]}\nDiff:\n{diff_raw.stdout[:3600]}"
     )[:6000]
 
-    heuristic_msg = _heuristic_commit_message(status_lines)
+    from git_tools import generate_conventional_commit_summary
+    _gt_summary = generate_conventional_commit_summary(diff_raw.stdout or "")
+    heuristic_msg = str(_gt_summary.get("header") or "").strip() if _gt_summary.get("ok") else _heuristic_commit_message(status_lines)
     try:
         from coding_provider import complete_coding_model
         msg_obj, _ = complete_coding_model(
@@ -10039,7 +10280,7 @@ def commit_coding_git_endpoint(request: Request, payload: Dict[str, Any]) -> Dic
     stage_all = payload.get("stageAll", True) is not False
     skipped_sensitive: List[str] = []
     if stage_all:
-        st = subprocess.run(["git", "status", "--porcelain"], cwd=str(root), capture_output=True, text=True, timeout=10)
+        st = subprocess.run(["git", "status", "--porcelain"], cwd=str(root), capture_output=True, text=True, timeout=_GIT_TIMEOUT_S)
         safe_paths: List[str] = []
         for line in (st.stdout or "").splitlines():
             if not line.strip() or len(line) < 4:
@@ -10060,7 +10301,7 @@ def commit_coding_git_endpoint(request: Request, payload: Dict[str, Any]) -> Dic
                 cwd=str(root),
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=_GIT_TIMEOUT_S,
             )
             if add_res.returncode != 0:
                 raise HTTPException(
@@ -10078,7 +10319,7 @@ def commit_coding_git_endpoint(request: Request, payload: Dict[str, Any]) -> Dic
         cwd=str(root),
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=_GIT_TIMEOUT_S,
     )
     if commit_res.returncode != 0:
         err_detail = (commit_res.stderr or commit_res.stdout).strip()[:300]
@@ -10123,14 +10364,14 @@ def merge_coding_worktree_endpoint(request: Request, payload: Dict[str, Any]) ->
 
     squash = bool(payload.get("squash", False))
     merge_cmd = ["git", "merge", "--squash", branch] if squash else ["git", "merge", "--no-edit", branch]
-    merge_res = subprocess.run(merge_cmd, cwd=str(root), capture_output=True, text=True, timeout=30)
+    merge_res = subprocess.run(merge_cmd, cwd=str(root), capture_output=True, text=True, timeout=_GIT_TIMEOUT_S)
     if merge_res.returncode != 0:
         conflict_res = subprocess.run(
             ["git", "diff", "--name-only", "--diff-filter=U"],
             cwd=str(root),
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=_GIT_TIMEOUT_S,
         )
         conflicts = [c.strip() for c in (conflict_res.stdout or "").splitlines() if c.strip()]
         if squash:
@@ -10153,7 +10394,7 @@ def merge_coding_worktree_endpoint(request: Request, payload: Dict[str, Any]) ->
             cwd=str(root),
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=_GIT_TIMEOUT_S,
         )
         if sq_commit.returncode != 0 and "nothing to commit" not in (sq_commit.stdout or "").lower():
             raise HTTPException(
@@ -10177,7 +10418,7 @@ def merge_coding_worktree_endpoint(request: Request, payload: Dict[str, Any]) ->
             cwd=str(root),
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=_GIT_TIMEOUT_S,
         )
         if rm_res.returncode == 0:
             removed_wt = True
@@ -10276,6 +10517,503 @@ def delete_coding_memory_endpoint(
     deleted = UNIVERSAL_MEMORY.delete_scratchpad_entry(project_root=root, key=key)
     entries = UNIVERSAL_MEMORY.read_scratchpad_entries(project_root=root, limit=50)
     return {"ok": True, "deleted": deleted, "entries": entries, "projectRoot": root}
+
+
+_CODING_CONVERSATIONS_LOCK = threading.RLock()
+_MAX_SHARED_CODING_CONVERSATIONS = 100
+
+
+def _coding_conversations_store_path() -> Path:
+    base_dir = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / ".local" / "share"))
+    return base_dir / "Ai_Help_Agent" / "coding_conversations.json"
+
+
+def _coding_conversations_db_path() -> Path:
+    base_dir = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / ".local" / "share"))
+    return base_dir / "Ai_Help_Agent" / "coding_conversations.db"
+
+
+def _open_conversations_db() -> sqlite3.Connection:
+    db_path = _coding_conversations_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS conversations (
+            id TEXT PRIMARY KEY,
+            title TEXT,
+            project_root TEXT,
+            updated_at TEXT NOT NULL,
+            message_count INTEGER NOT NULL DEFAULT 0,
+            payload_zlib BLOB NOT NULL,
+            uncompressed_bytes INTEGER NOT NULL DEFAULT 0,
+            compressed_bytes INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_conversations_updated_at ON conversations(updated_at DESC)")
+    conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS conversations_fts USING fts5(id UNINDEXED, title, body)")
+    return conn
+
+
+def _extract_conversation_fts_body(item: Dict[str, Any]) -> str:
+    messages = item.get("messages") if isinstance(item.get("messages"), list) else []
+    parts = [
+        str(m.get("content") or "").strip()
+        for m in messages
+        if isinstance(m, dict) and isinstance(m.get("content"), str) and m.get("content").strip()
+    ]
+    return "\n".join(parts)
+
+
+def _sync_conversation_fts_row(conn: sqlite3.Connection, item: Dict[str, Any]) -> None:
+    conv_id = str(item["id"]).strip()
+    title = str(item.get("title") or "").strip()
+    body = _extract_conversation_fts_body(item)
+    conn.execute("DELETE FROM conversations_fts WHERE id = ?", (conv_id,))
+    conn.execute(
+        "INSERT INTO conversations_fts (id, title, body) VALUES (?, ?, ?)",
+        (conv_id, title, body),
+    )
+
+
+def _ensure_conversations_fts_backfilled(conn: sqlite3.Connection) -> None:
+    conv_row = conn.execute("SELECT COUNT(*) FROM conversations").fetchone()
+    fts_row = conn.execute("SELECT COUNT(*) FROM conversations_fts").fetchone()
+    conv_count = int(conv_row[0] or 0) if conv_row else 0
+    fts_count = int(fts_row[0] or 0) if fts_row else 0
+    if conv_count == 0 or fts_count >= conv_count:
+        return
+    rows = conn.execute("SELECT payload_zlib FROM conversations").fetchall()
+    with conn:
+        for (blob,) in rows:
+            item = _decompress_conversation_blob(blob)
+            if item is not None:
+                _sync_conversation_fts_row(conn, item)
+
+
+def _compress_conversation_row(item: Dict[str, Any]) -> Tuple[str, str, Optional[str], str, int, bytes, int, int]:
+    conv_id = str(item["id"]).strip()
+    title = str(item.get("title") or "").strip()
+    project_root_raw = item.get("projectRoot")
+    project_root = str(project_root_raw).strip() if isinstance(project_root_raw, str) and project_root_raw.strip() else None
+    updated_at = str(item.get("updatedAt") or "").strip()
+    messages = item.get("messages") if isinstance(item.get("messages"), list) else []
+    raw_bytes = json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    compressed = zlib.compress(raw_bytes, level=6)
+    return (
+        conv_id,
+        title,
+        project_root,
+        updated_at,
+        len(messages),
+        compressed,
+        len(raw_bytes),
+        len(compressed),
+    )
+
+
+def _decompress_conversation_blob(blob: bytes) -> Optional[Dict[str, Any]]:
+    try:
+        raw = zlib.decompress(blob).decode("utf-8")
+        parsed = json.loads(raw)
+        return parsed if _is_valid_shared_conversation(parsed) else None
+    except Exception as err:
+        _logger.warning("Failed to decompress coding conversation blob: %s", err)
+        return None
+
+
+def _ensure_conversations_db_migrated(conn: sqlite3.Connection) -> None:
+    row = conn.execute("SELECT COUNT(*) FROM conversations").fetchone()
+    if row and int(row[0]) > 0:
+        return
+    json_path = _coding_conversations_store_path()
+    if not json_path.is_file():
+        return
+    try:
+        raw = json.loads(json_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            return
+        migrated = _merge_shared_conversations([], raw)
+        if not migrated:
+            return
+        with conn:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO conversations (
+                    id, title, project_root, updated_at, message_count,
+                    payload_zlib, uncompressed_bytes, compressed_bytes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [_compress_conversation_row(item) for item in migrated],
+            )
+            for item in migrated:
+                _sync_conversation_fts_row(conn, item)
+    except Exception as err:
+        _logger.warning("Failed to migrate coding_conversations.json to SQLite: %s", err)
+
+
+def _db_load_all_conversations(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT payload_zlib FROM conversations ORDER BY updated_at DESC LIMIT ?",
+        (_MAX_SHARED_CODING_CONVERSATIONS,),
+    ).fetchall()
+    items: List[Dict[str, Any]] = []
+    for (blob,) in rows:
+        item = _decompress_conversation_blob(blob)
+        if item is not None:
+            items.append(item)
+    return sorted(
+        items,
+        key=lambda item: _parse_iso_timestamp_ms(item.get("updatedAt")),
+        reverse=True,
+    )[:_MAX_SHARED_CODING_CONVERSATIONS]
+
+
+def _db_load_conversation_summaries(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT id, title, project_root, updated_at, message_count, uncompressed_bytes, compressed_bytes
+        FROM conversations
+        ORDER BY updated_at DESC
+        LIMIT ?
+        """,
+        (_MAX_SHARED_CODING_CONVERSATIONS,),
+    ).fetchall()
+    return [
+        {
+            "id": conv_id,
+            "title": title or "",
+            "projectRoot": project_root,
+            "updatedAt": updated_at,
+            "messageCount": int(msg_count or 0),
+            "uncompressedBytes": int(uncomp or 0),
+            "compressedBytes": int(comp or 0),
+        }
+        for (conv_id, title, project_root, updated_at, msg_count, uncomp, comp) in rows
+    ]
+
+
+def _db_upsert_delta_conversations(
+    conn: sqlite3.Connection,
+    incoming: List[Dict[str, Any]],
+    deleted_ids: Set[str],
+) -> None:
+    valid_incoming = [item for item in incoming if _is_valid_shared_conversation(item)]
+    with conn:
+        for del_id in deleted_ids:
+            if del_id:
+                conn.execute("DELETE FROM conversations WHERE id = ?", (del_id,))
+                conn.execute("DELETE FROM conversations_fts WHERE id = ?", (del_id,))
+        for candidate in valid_incoming:
+            conv_id = str(candidate["id"]).strip()
+            if not conv_id or conv_id in deleted_ids:
+                continue
+            existing_row = conn.execute(
+                "SELECT updated_at, message_count, project_root FROM conversations WHERE id = ?",
+                (conv_id,),
+            ).fetchone()
+            if existing_row is not None:
+                curr_updated_at, curr_msg_count, curr_project_root = existing_row
+                cand_ts = _parse_iso_timestamp_ms(candidate.get("updatedAt"))
+                curr_ts = _parse_iso_timestamp_ms(curr_updated_at)
+                preserved_root = candidate.get("projectRoot") or curr_project_root or None
+                cand_len = len(candidate.get("messages") or [])
+                if cand_ts < curr_ts:
+                    if not curr_project_root and preserved_root:
+                        blob_row = conn.execute(
+                            "SELECT payload_zlib FROM conversations WHERE id = ?",
+                            (conv_id,),
+                        ).fetchone()
+                        existing_item = _decompress_conversation_blob(blob_row[0]) if blob_row else None
+                        if existing_item is not None:
+                            updated_existing = {**existing_item, "projectRoot": preserved_root}
+                            conn.execute(
+                                """
+                                INSERT OR REPLACE INTO conversations (
+                                    id, title, project_root, updated_at, message_count,
+                                    payload_zlib, uncompressed_bytes, compressed_bytes
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                _compress_conversation_row(updated_existing),
+                            )
+                    continue
+                if cand_ts == curr_ts and cand_len < int(curr_msg_count or 0):
+                    continue
+                candidate = {**candidate, "projectRoot": preserved_root}
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO conversations (
+                    id, title, project_root, updated_at, message_count,
+                    payload_zlib, uncompressed_bytes, compressed_bytes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                _compress_conversation_row(candidate),
+            )
+            _sync_conversation_fts_row(conn, candidate)
+
+
+def _db_storage_stats(conn: sqlite3.Connection) -> Dict[str, Any]:
+    row = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(uncompressed_bytes), 0), COALESCE(SUM(compressed_bytes), 0) FROM conversations"
+    ).fetchone()
+    count = int(row[0] or 0) if row else 0
+    uncomp = int(row[1] or 0) if row else 0
+    comp = int(row[2] or 0) if row else 0
+    ratio = round(uncomp / comp, 2) if comp > 0 else 1.0
+    return {
+        "count": count,
+        "uncompressedBytes": uncomp,
+        "compressedBytes": comp,
+        "compressionRatio": ratio,
+        "engine": "sqlite+zlib",
+    }
+
+
+def _parse_iso_timestamp_ms(value: Any) -> float:
+    if not isinstance(value, str) or not value.strip():
+        return 0.0
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = f"{raw[:-1]}+00:00"
+    try:
+        return datetime.fromisoformat(raw).timestamp() * 1000.0
+    except ValueError:
+        return 0.0
+
+
+def _is_valid_shared_conversation(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    conv_id = item.get("id")
+    updated_at = item.get("updatedAt")
+    messages = item.get("messages")
+    if not isinstance(conv_id, str) or not conv_id.strip():
+        return False
+    if not isinstance(updated_at, str) or not updated_at.strip():
+        return False
+    if not isinstance(messages, list):
+        return False
+    return all(
+        isinstance(m, dict)
+        and m.get("role") in ("user", "assistant")
+        and isinstance(m.get("content"), str)
+        for m in messages
+    )
+
+
+def _merge_shared_conversations(
+    existing: List[Dict[str, Any]],
+    incoming: List[Dict[str, Any]],
+    deleted_ids: Optional[Set[str]] = None,
+) -> List[Dict[str, Any]]:
+    removed = {str(item).strip() for item in (deleted_ids or set()) if str(item).strip()}
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for candidate in [*existing, *incoming]:
+        if not _is_valid_shared_conversation(candidate):
+            continue
+        conv_id = str(candidate["id"]).strip()
+        if conv_id in removed:
+            continue
+        current = by_id.get(conv_id)
+        if current is None:
+            by_id[conv_id] = candidate
+            continue
+        cand_ts = _parse_iso_timestamp_ms(candidate.get("updatedAt"))
+        curr_ts = _parse_iso_timestamp_ms(current.get("updatedAt"))
+        preserved_root = candidate.get("projectRoot") or current.get("projectRoot") or None
+        if cand_ts > curr_ts:
+            by_id[conv_id] = {**candidate, "projectRoot": preserved_root}
+        elif cand_ts == curr_ts:
+            cand_len = len(candidate.get("messages") or [])
+            curr_len = len(current.get("messages") or [])
+            if cand_len >= curr_len:
+                by_id[conv_id] = {**candidate, "projectRoot": preserved_root}
+            elif not current.get("projectRoot") and preserved_root:
+                by_id[conv_id] = {**current, "projectRoot": preserved_root}
+        elif not current.get("projectRoot") and preserved_root:
+            by_id[conv_id] = {**current, "projectRoot": preserved_root}
+    merged = sorted(
+        by_id.values(),
+        key=lambda item: _parse_iso_timestamp_ms(item.get("updatedAt")),
+        reverse=True,
+    )
+    return merged[:_MAX_SHARED_CODING_CONVERSATIONS]
+
+
+def _load_coding_conversations_file() -> List[Dict[str, Any]]:
+    path = _coding_conversations_store_path()
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            return []
+        return _merge_shared_conversations([], raw)
+    except Exception as err:
+        _logger.warning("Failed to load shared coding conversations: %s", err)
+        return []
+
+
+def _save_coding_conversations_file(items: List[Dict[str, Any]]) -> None:
+    path = _coding_conversations_store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".json.tmp")
+    payload = json.dumps(items[:_MAX_SHARED_CODING_CONVERSATIONS], ensure_ascii=False)
+    tmp_path.write_text(payload, encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+@app.get("/api/coding/conversations")
+def get_coding_conversations_endpoint(summary: int = 0) -> Dict[str, Any]:
+    with _CODING_CONVERSATIONS_LOCK:
+        conn = _open_conversations_db()
+        try:
+            _ensure_conversations_db_migrated(conn)
+            stats = _db_storage_stats(conn)
+            if int(summary or 0) == 1:
+                items = _db_load_conversation_summaries(conn)
+                return {
+                    "ok": True,
+                    "conversations": items,
+                    "summaryOnly": True,
+                    **stats,
+                }
+            conversations = _db_load_all_conversations(conn)
+        finally:
+            conn.close()
+    return {
+        "ok": True,
+        "conversations": conversations,
+        "summaryOnly": False,
+        **stats,
+    }
+
+
+@app.get("/api/coding/conversations/search")
+def search_coding_conversations_endpoint(q: str = "", limit: int = 25) -> Dict[str, Any]:
+    query = str(q or "").strip()
+    safe_limit = max(1, min(100, int(limit or 25)))
+    if not query:
+        return {"ok": True, "query": "", "results": [], "count": 0}
+    with _CODING_CONVERSATIONS_LOCK:
+        conn = _open_conversations_db()
+        try:
+            _ensure_conversations_db_migrated(conn)
+            _ensure_conversations_fts_backfilled(conn)
+            rows = []
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT c.id, c.title, c.project_root, c.updated_at, c.message_count,
+                           snippet(conversations_fts, 2, '[', ']', '…', 16) AS match_snippet
+                    FROM conversations_fts
+                    JOIN conversations c ON c.id = conversations_fts.id
+                    WHERE conversations_fts MATCH ?
+                    ORDER BY c.updated_at DESC
+                    LIMIT ?
+                    """,
+                    (query, safe_limit),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                like_pat = f"%{query}%"
+                rows = conn.execute(
+                    """
+                    SELECT c.id, c.title, c.project_root, c.updated_at, c.message_count,
+                           substr(f.body, 1, 140) AS match_snippet
+                    FROM conversations c
+                    LEFT JOIN conversations_fts f ON f.id = c.id
+                    WHERE c.title LIKE ? OR COALESCE(f.body, '') LIKE ?
+                    ORDER BY c.updated_at DESC
+                    LIMIT ?
+                    """,
+                    (like_pat, like_pat, safe_limit),
+                ).fetchall()
+        finally:
+            conn.close()
+    results = [
+        {
+            "id": conv_id,
+            "title": title or "",
+            "projectRoot": project_root,
+            "updatedAt": updated_at,
+            "messageCount": int(msg_count or 0),
+            "snippet": str(match_snippet or "").strip(),
+        }
+        for (conv_id, title, project_root, updated_at, msg_count, match_snippet) in rows
+    ]
+    return {"ok": True, "query": query, "results": results, "count": len(results)}
+
+
+@app.get("/api/coding/conversations/{conv_id}")
+def get_coding_conversation_by_id_endpoint(conv_id: str) -> Dict[str, Any]:
+    target_id = str(conv_id or "").strip()
+    if not target_id:
+        raise HTTPException(status_code=400, detail="Conversation id is required.")
+    with _CODING_CONVERSATIONS_LOCK:
+        conn = _open_conversations_db()
+        try:
+            _ensure_conversations_db_migrated(conn)
+            row = conn.execute(
+                "SELECT payload_zlib FROM conversations WHERE id = ?",
+                (target_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    item = _decompress_conversation_blob(row[0])
+    if item is None:
+        raise HTTPException(status_code=500, detail="Stored conversation could not be decompressed.")
+    return {"ok": True, "conversation": item}
+
+
+@app.post("/api/coding/conversations")
+@app.put("/api/coding/conversations")
+def sync_coding_conversations_endpoint(payload: Dict[str, Any], summary: int = 0) -> Dict[str, Any]:
+    body = payload if isinstance(payload, dict) else {}
+    incoming_raw = body.get("conversations")
+    incoming = incoming_raw if isinstance(incoming_raw, list) else []
+    deleted_raw = body.get("deletedIds")
+    deleted_ids = {
+        str(item).strip()
+        for item in (deleted_raw if isinstance(deleted_raw, list) else [])
+        if isinstance(item, str) and item.strip()
+    }
+    source_client_id = str(body.get("sourceClientId") or "").strip() or None
+    return_full_raw = body.get("returnFull")
+    return_full = (int(summary or 0) != 1) if return_full_raw is None else bool(return_full_raw)
+    with _CODING_CONVERSATIONS_LOCK:
+        conn = _open_conversations_db()
+        try:
+            _ensure_conversations_db_migrated(conn)
+            _db_upsert_delta_conversations(conn, incoming, deleted_ids)
+            stats = _db_storage_stats(conn)
+            conversations = _db_load_all_conversations(conn) if return_full else None
+        finally:
+            conn.close()
+    updated_ids = [
+        str(item.get("id") or "").strip()
+        for item in incoming
+        if isinstance(item, dict) and str(item.get("id") or "").strip()
+    ]
+    broadcast_conversations_updated(updated_ids, list(deleted_ids), source_client_id=source_client_id)
+    if not return_full:
+        return {
+            "ok": True,
+            "summaryOnly": True,
+            "updatedIds": updated_ids,
+            "deletedIds": list(deleted_ids),
+            **stats,
+        }
+    return {
+        "ok": True,
+        "summaryOnly": False,
+        "conversations": conversations,
+        **stats,
+    }
 
 
 @app.get("/api/coding/rules")
@@ -10535,7 +11273,8 @@ def get_coding_diagnostics_endpoint(request: Request, projectRoot: str = "", fil
     if not root_str or not Path(root_str).is_dir():
         return {"ok": True, "problems": [], "source": "none"}
 
-    cached = WORKSPACE_DIAGNOSTICS_CACHE.get_file_diagnostics(root_str, rel) if rel else None
+    _get_diag = getattr(WORKSPACE_DIAGNOSTICS_CACHE, "get_file_diagnostics", None)
+    cached = _get_diag(root_str, rel) if (rel and callable(_get_diag)) else None
     if isinstance(cached, list) and len(cached) > 0:
         return {
             "ok": True,

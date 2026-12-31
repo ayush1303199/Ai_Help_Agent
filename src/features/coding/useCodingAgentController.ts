@@ -55,12 +55,15 @@ import {
   extractProjectName,
   extractCodingPreference,
   evictGlobalProjectCache,
+  fetchSharedConversationById,
+  fetchSharedCodingConversations,
   getGlobalProjectCacheEntry,
   getProjectCacheKey,
   inFlightMetaByKey,
   formatAntigravityTaskTitle,
   isCachedDirectoryEntry,
   isGlobalProjectCacheFresh,
+  mergeCodingConversationStates,
   moveSavedCodingProject,
   projectRunKey,
   readCodingConversationStates,
@@ -72,6 +75,7 @@ import {
   runProjectMetaSingleFlight,
   sameProjectRoot,
   seedSavedCodingProjectsFromConversations,
+  syncSharedCodingConversations,
   UNASSIGNED_PROJECT_KEY,
   updateGlobalProjectCacheEntry,
   upsertCodingConversationState,
@@ -107,14 +111,23 @@ export interface CodingInboxTaskItem {
   isLiveRun: boolean;
 }
 
-function summarizeDiffFileChanges(file: DeveloperDiffFile): { path: string; additions: number; deletions: number } {
+const MAX_HISTORY_DIFF_PREVIEW_CHARS = 8000;
+
+function summarizeDiffFileChanges(file: DeveloperDiffFile): { path: string; additions: number; deletions: number; diffPreview?: string } {
   let additions = 0;
   let deletions = 0;
   for (const line of file.lines) {
     if (line.startsWith('+') && !line.startsWith('+++')) additions += 1;
     else if (line.startsWith('-') && !line.startsWith('---')) deletions += 1;
   }
-  return { path: file.path, additions, deletions };
+  const rawPreview = file.lines.length > 0 ? file.lines.join('\n').trim() : '';
+  const diffPreview = rawPreview ? rawPreview.slice(0, MAX_HISTORY_DIFF_PREVIEW_CHARS) : undefined;
+  return {
+    path: file.path,
+    additions,
+    deletions,
+    ...(diffPreview ? { diffPreview } : {}),
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -260,7 +273,7 @@ export interface CodingMessage {
   createdAt?: string;
   feedback?: 'up' | 'down' | null;
   performanceEvidence?: Record<string, unknown> | null;
-  changedFiles?: Array<{ path: string; additions: number; deletions: number }>;
+  changedFiles?: Array<{ path: string; additions: number; deletions: number; diffPreview?: string }>;
   attachments?: CodingImageAttachment[];
   thought?: string;
   thoughtDurationMs?: number;
@@ -768,6 +781,10 @@ export function useCodingAgentController({
   const [globalErrorMessage, setGlobalErrorMessage] = useState('');
   const [globalStatusMessage, setGlobalStatusMessage] = useState('');
   const [conversationStates, setConversationStates] = useState<CodingConversationState[]>(readCodingConversationStates);
+  const remoteConversationsHydratedRef = useRef(false);
+  const dirtyConversationIdsRef = useRef<Set<string>>(new Set());
+  const pendingDeletedConversationIdsRef = useRef<Set<string>>(new Set());
+  const conversationsSyncTimerRef = useRef<number | null>(null);
   const [isGitRepoByRoot, setIsGitRepoByRoot] = useState<Record<string, boolean>>({});
   const [savedProjects, setSavedProjects] = useState<SavedCodingProject[]>(() => (
     seedSavedCodingProjectsFromConversations(readSavedCodingProjects(), readCodingConversationStates())
@@ -800,18 +817,27 @@ export function useCodingAgentController({
   focusedRunKeyRef.current = focusedRunKey;
 
   const [runsByProject, setRunsByProject] = useState<Record<string, ProjectRunEntry>>(() => ({
-    [UNASSIGNED_PROJECT_KEY]: createEmptyRunEntry('', savedConversation, initialConversationIdRef.current),
+    [UNASSIGNED_PROJECT_KEY]: createEmptyRunEntry(savedConversation?.projectRoot || '', savedConversation, initialConversationIdRef.current),
   }));
   const runsByProjectRef = useRef<Record<string, ProjectRunEntry>>(runsByProject);
   const conversationStatesRef = useRef<CodingConversationState[]>(conversationStates);
   conversationStatesRef.current = conversationStates;
   const lastSavedRunSignatureRef = useRef<Map<string, string>>(new Map());
 
-  const findLatestConversationForRoot = useCallback((root: string): CodingConversationState | undefined => (
-    conversationStatesRef.current
+  const findLatestConversationForRoot = useCallback((root: string): CodingConversationState | undefined => {
+    const initialId = initialConversationIdRef.current;
+    if (initialId) {
+      const savedActive = conversationStatesRef.current.find(
+        (session) => session.id === initialId && session.messages.length > 0,
+      );
+      if (savedActive && (!savedActive.projectRoot || sameProjectRoot(savedActive.projectRoot, root))) {
+        return savedActive;
+      }
+    }
+    return conversationStatesRef.current
       .filter((session) => sameProjectRoot(session.projectRoot, root) && session.messages.length > 0)
-      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))[0]
-  ), []);
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))[0];
+  }, []);
 
   const getOrCreateRunEntry = useCallback((targetKey: string, rootHint?: string): ProjectRunEntry => {
     const existing = runsByProjectRef.current[targetKey];
@@ -912,7 +938,7 @@ export function useCodingAgentController({
       const nextList = existingList.map((item, i) => (i === idx ? updatedItem : item));
       return { ...prev, [entryKey]: nextList };
     });
-  }, []);
+  }, [updateRun]);
 
   const clearAgentTerminalEntries = useCallback(() => {
     const key = focusedRunKeyRef.current || UNASSIGNED_PROJECT_KEY;
@@ -1323,7 +1349,10 @@ export function useCodingAgentController({
       try {
         const stateResult = await fetchProjectStateSingleFlight(projectRootRef.current || readStoredProjectRoot());
         if (!stateResult.ok) {
-          throw new Error(`Project authorization refresh failed: HTTP ${stateResult.status}`);
+          if (projectRootRef.current) {
+            throw new Error(`Project authorization refresh failed: HTTP ${stateResult.status}`);
+          }
+          return;
         }
         const state = isRecord(stateResult.payload) ? stateResult.payload : {};
         if (!active) return;
@@ -1337,10 +1366,11 @@ export function useCodingAgentController({
           if (sameProjectRoot(readStoredProjectRoot(), previousRoot)) {
             persistStoredProjectRoot(null);
           }
-          onError('The active workspace is no longer attached to this browser session. Re-authorize it in the trusted desktop app.');
+          onError('');
+          onStatus('No project attached — chatting in general AI mode.');
         }
       } catch (error) {
-        if (active) {
+        if (active && projectRootRef.current) {
           onError(error instanceof Error ? error.message : String(error));
         }
       }
@@ -1504,6 +1534,8 @@ export function useCodingAgentController({
       window.removeEventListener('focus', handleRecheck);
       document.removeEventListener('visibilitychange', handleRecheck);
     };
+    // Initial project mount sync should only re-run when error handler or saved root changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [onError, savedConversation?.projectRoot]);
 
   useEffect(() => {
@@ -1511,17 +1543,213 @@ export function useCodingAgentController({
   }, [onError, preferences]);
 
   useEffect(() => {
+    if (activeRun.messages.length === 0 && conversationId !== initialConversationIdRef.current) {
+      return;
+    }
     try {
       writeAppState('coding-active-session-v1', conversationId);
     } catch {
       onError('The active Coding conversation could not be saved because browser storage is unavailable.');
     }
-  }, [conversationId, onError]);
+  }, [activeRun.messages.length, conversationId, onError]);
+
+  const pullAndMergeSharedConversations = useCallback(async (isInitialMount = false) => {
+    const remote = await fetchSharedCodingConversations(runtimeConfig.services.http.baseUrl, codingFetch);
+    if (remote === null) return;
+    const remoteById = new Map(remote.map((item) => [item.id, item]));
+    const merged = mergeCodingConversationStates(
+      conversationStatesRef.current,
+      remote,
+      pendingDeletedConversationIdsRef.current,
+    );
+    const hasLocalChanges = merged.some((item) => {
+      const remoteItem = remoteById.get(item.id);
+      if (!remoteItem) return true;
+      const localTime = Date.parse(item.updatedAt) || 0;
+      const remoteTime = Date.parse(remoteItem.updatedAt) || 0;
+      if (localTime > remoteTime) return true;
+      return localTime === remoteTime && item.messages.length > remoteItem.messages.length;
+    });
+    const listChanged = merged.length !== conversationStatesRef.current.length
+      || merged.some((item, idx) => {
+        const current = conversationStatesRef.current[idx];
+        return !current
+          || current.id !== item.id
+          || current.updatedAt !== item.updatedAt
+          || current.messages.length !== item.messages.length
+          || current.title !== item.title;
+      });
+    if (listChanged || isInitialMount) {
+      writeCodingConversationStates(merged);
+      setConversationStates(merged);
+      setSavedProjects((prev) => seedSavedCodingProjectsFromConversations(prev, merged));
+    }
+    if (isInitialMount) {
+      const activeKey = focusedRunKeyRef.current;
+      const activeEntry = runsByProjectRef.current[activeKey];
+      if (!activeEntry || (activeEntry.messages.length === 0 && !activeEntry.streaming)) {
+        const currentRoot = projectRootRef.current;
+        const matched = merged.find((item) => item.id === initialConversationIdRef.current && item.messages.length > 0)
+          || (currentRoot
+            ? merged.find((item) => sameProjectRoot(item.projectRoot, currentRoot) && item.messages.length > 0)
+            : undefined);
+        if (matched) {
+          updateRun(activeKey, (curr) => (
+            curr.messages.length > 0 || curr.streaming
+              ? curr
+              : {
+                ...curr,
+                conversationId: matched.id,
+                projectRoot: matched.projectRoot || curr.projectRoot,
+                messages: matched.messages.map((message) => ({ ...message, streaming: false })),
+                appliedPatchLog: matched.appliedPatchLog || curr.appliedPatchLog,
+                lastProvider: matched.lastUsedProvider || curr.lastProvider,
+              }
+          ), matched.projectRoot || currentRoot || undefined);
+        }
+      }
+    }
+    remoteConversationsHydratedRef.current = true;
+    if (hasLocalChanges || pendingDeletedConversationIdsRef.current.size > 0) {
+      const deletedIds = Array.from(pendingDeletedConversationIdsRef.current);
+      pendingDeletedConversationIdsRef.current.clear();
+      void syncSharedCodingConversations(runtimeConfig.services.http.baseUrl, merged, {
+        deletedIds,
+        fetchImpl: codingFetch,
+      });
+    }
+  }, [updateRun]);
+
+  useEffect(() => {
+    void pullAndMergeSharedConversations(true);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void pullAndMergeSharedConversations(false);
+      }
+    };
+    let wsSyncTimer: number | null = null;
+    const onRemoteConversationsUpdated = () => {
+      const activeEntry = runsByProjectRef.current[focusedRunKeyRef.current];
+      if (activeEntry?.streaming) return;
+      if (wsSyncTimer !== null) window.clearTimeout(wsSyncTimer);
+      wsSyncTimer = window.setTimeout(() => {
+        wsSyncTimer = null;
+        void pullAndMergeSharedConversations(false);
+      }, 150);
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    window.addEventListener('coding:conversations-updated', onRemoteConversationsUpdated);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      window.removeEventListener('coding:conversations-updated', onRemoteConversationsUpdated);
+      if (wsSyncTimer !== null) window.clearTimeout(wsSyncTimer);
+    };
+  }, [pullAndMergeSharedConversations]);
+
+  useEffect(() => {
+    const flushPendingSync = () => {
+      if (!remoteConversationsHydratedRef.current) return;
+      if (conversationsSyncTimerRef.current !== null) {
+        window.clearTimeout(conversationsSyncTimerRef.current);
+        conversationsSyncTimerRef.current = null;
+      }
+      const deletedIds = Array.from(pendingDeletedConversationIdsRef.current);
+      const dirtyIds = Array.from(dirtyConversationIdsRef.current);
+      if (dirtyIds.length === 0 && deletedIds.length === 0) return;
+      const dirtySet = new Set(dirtyIds);
+      const delta = conversationStatesRef.current.filter((item) => dirtySet.has(item.id));
+      pendingDeletedConversationIdsRef.current.clear();
+      dirtyConversationIdsRef.current.clear();
+      const baseUrl = runtimeConfig.services.http.baseUrl.replace(/\/+$/, '');
+      const payload = JSON.stringify({
+        conversations: delta,
+        deletedIds,
+      });
+      try {
+        void fetch(`${baseUrl}/api/coding/conversations`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+          keepalive: true,
+        });
+      } catch {
+        // Ignore teardown network errors
+      }
+    };
+    window.addEventListener('beforeunload', flushPendingSync);
+    window.addEventListener('pagehide', flushPendingSync);
+    return () => {
+      window.removeEventListener('beforeunload', flushPendingSync);
+      window.removeEventListener('pagehide', flushPendingSync);
+    };
+  }, []);
+
+  const bootRestoredActiveRef = useRef(false);
+  useEffect(() => {
+    if (bootRestoredActiveRef.current) return;
+    if (!projectRoot) return;
+    const savedId = (() => {
+      try { return localStorage.getItem('coding-active-session-v1') || initialConversationIdRef.current; } catch { return initialConversationIdRef.current; }
+    })();
+    if (!savedId) return;
+    const targetKey = projectRunKey(projectRoot);
+    const currentEntry = runsByProjectRef.current[targetKey];
+    if (currentEntry && (currentEntry.messages.length > 0 || currentEntry.streaming)) {
+      bootRestoredActiveRef.current = true;
+      return;
+    }
+    const matched = conversationStatesRef.current.find((item) => item.id === savedId && item.messages.length > 0);
+    if (!matched) return;
+    bootRestoredActiveRef.current = true;
+    updateRun(targetKey, (curr) => (
+      curr.messages.length > 0 || curr.streaming
+        ? curr
+        : {
+          ...curr,
+          conversationId: matched.id,
+          projectRoot: matched.projectRoot || curr.projectRoot,
+          messages: matched.messages.map((message) => ({ ...message, streaming: false })),
+          appliedPatchLog: matched.appliedPatchLog || curr.appliedPatchLog,
+          lastProvider: matched.lastUsedProvider || curr.lastProvider,
+        }
+    ), projectRoot);
+  }, [conversationStates, projectRoot, updateRun]);
 
   useEffect(() => {
     if (!writeCodingConversationStates(conversationStates)) {
       onError('Coding session context could not be saved because browser storage is full or unavailable.');
     }
+    if (!remoteConversationsHydratedRef.current) return;
+    if (conversationsSyncTimerRef.current !== null) {
+      window.clearTimeout(conversationsSyncTimerRef.current);
+    }
+    conversationsSyncTimerRef.current = window.setTimeout(() => {
+      conversationsSyncTimerRef.current = null;
+      const deletedIds = Array.from(pendingDeletedConversationIdsRef.current);
+      const dirtyIds = Array.from(dirtyConversationIdsRef.current);
+      if (dirtyIds.length === 0 && deletedIds.length === 0) return;
+      const dirtySet = new Set(dirtyIds);
+      const delta = conversationStatesRef.current.filter((item) => dirtySet.has(item.id));
+      pendingDeletedConversationIdsRef.current.clear();
+      dirtyConversationIdsRef.current.clear();
+      void syncSharedCodingConversations(runtimeConfig.services.http.baseUrl, delta, {
+        deletedIds,
+        fetchImpl: codingFetch,
+      }).then((result) => {
+        if (result === null) {
+          for (const id of dirtyIds) dirtyConversationIdsRef.current.add(id);
+          for (const id of deletedIds) pendingDeletedConversationIdsRef.current.add(id);
+        }
+      });
+    }, 400);
+    return () => {
+      if (conversationsSyncTimerRef.current !== null) {
+        window.clearTimeout(conversationsSyncTimerRef.current);
+        conversationsSyncTimerRef.current = null;
+      }
+    };
   }, [conversationStates, onError]);
 
   useEffect(() => {
@@ -1599,23 +1827,27 @@ export function useCodingAgentController({
     for (const entry of Object.values(runsByProject)) {
       if (entry.messages.length === 0 && entry.appliedPatchLog.length === 0) continue;
       const lastMsg = entry.messages[entry.messages.length - 1];
-      const signature = `${entry.projectRoot}|${entry.messages.length}|${lastMsg?.content?.length || 0}|${lastMsg?.content?.slice(-24) || ''}|${entry.appliedPatchLog.length}|${entry.proposal?.runtime?.taskState || ''}|${entry.lastProvider?.id || ''}`;
+      const existingState = conversationStatesRef.current.find((item) => item.id === entry.conversationId);
+      const resolvedEntryRoot = entry.projectRoot || existingState?.projectRoot || null;
+      const signature = `${resolvedEntryRoot || ''}|${entry.messages.length}|${lastMsg?.content?.length || 0}|${lastMsg?.content?.slice(-24) || ''}|${entry.appliedPatchLog.length}|${entry.proposal?.runtime?.taskState || ''}|${entry.lastProvider?.id || ''}`;
       if (lastSavedRunSignatureRef.current.get(entry.conversationId) === signature) continue;
       lastSavedRunSignatureRef.current.set(entry.conversationId, signature);
       toPersist.push({
         id: entry.conversationId,
-        messages: entry.messages.map(({ role, content, changedFiles }) => ({
+        messages: entry.messages.map(({ role, content, changedFiles, createdAt, feedback }) => ({
           role,
           content,
+          ...(createdAt ? { createdAt } : {}),
+          ...(feedback ? { feedback } : {}),
           ...(changedFiles && changedFiles.length > 0 ? { changedFiles } : {}),
         })),
         updatedAt: new Date().toISOString(),
-        projectRoot: entry.projectRoot || null,
+        projectRoot: resolvedEntryRoot,
         pendingPlan: entry.proposal?.runtime ? { ...entry.proposal.runtime } : null,
         appliedPatchLog: entry.appliedPatchLog,
         providerNeutralSummary: compactCodingConversation({
           messages: entry.messages.map(({ role, content }) => ({ role, content })),
-          projectRoot: entry.projectRoot || null,
+          projectRoot: resolvedEntryRoot,
           pendingPlan: entry.proposal?.runtime ? { ...entry.proposal.runtime } : null,
           appliedPatchLog: entry.appliedPatchLog,
         }).summary,
@@ -1623,6 +1855,9 @@ export function useCodingAgentController({
       });
     }
     if (toPersist.length === 0) return;
+    for (const item of toPersist) {
+      dirtyConversationIdsRef.current.add(item.id);
+    }
     setConversationStates((previous) => {
       let next = previous;
       for (const item of toPersist) {
@@ -3208,9 +3443,29 @@ export function useCodingAgentController({
                   .map((file) => file.sourcePath || file.path))];
                 const unexpected = readPaths.filter((itemPath) => !sources.has(itemPath));
                 if (unexpected.length) throw new Error(`The proposal references files that were not read: ${unexpected.join(', ')}`);
-                if (files.some((file) => file.operation !== 'delete_directory'
-                  && !validateUnifiedFile(file.lines, sources.get(file.sourcePath || file.path) || ''))) {
-                  throw new Error('The proposed diff does not match the inspected file contents.');
+                const mismatchedFiles = files.filter((file) => file.operation !== 'delete_directory'
+                  && !validateUnifiedFile(file.lines, sources.get(file.sourcePath || file.path) || ''));
+                if (mismatchedFiles.length > 0) {
+                  if (repairContext && window.electronAPI && currentProposal?.id) {
+                    await window.electronAPI.cancelDeveloperVerificationRepairChain(currentProposal.id);
+                  }
+                  const mismatchNames = mismatchedFiles.map((f) => f.path).join(', ');
+                  await transport.markTurn(turnId, 'blocked', 'proposal_diff_mismatch_fallback', result.filesRead.length);
+                  updateTargetRun((curr) => ({
+                    ...curr,
+                    messages: curr.messages.map((message) => message.requestId === requestId
+                      ? {
+                        ...message,
+                        content: [
+                          `The proposed diff for \`${mismatchNames}\` did not match the inspected file contents on disk (so nothing was applied or written).`,
+                          '',
+                          createUnvalidatedSuggestion(result.content),
+                        ].join('\n'),
+                        streaming: false,
+                      }
+                      : message),
+                  }));
+                  return;
                 }
                 const latestFiles = await Promise.all(readPaths.map(async (itemPath) => {
                   if (window.electronAPI) {
@@ -3350,7 +3605,7 @@ export function useCodingAgentController({
                     ? 'failed'
                     : 'blocked';
                 const nextActionReason = result.agentTaskState?.nextAction?.reason?.trim();
-                const incompleteDetail = terminalState === 'blocked'
+                const incompleteDetail = terminalState === 'blocked' && taskStatus !== 'AWAITING_USER'
                   ? `\n\nTask remains incomplete${nextActionReason ? `: ${nextActionReason}` : '. Required evidence or input is still missing.'}`
                   : '';
                 await transport.markTurn(turnId, terminalState, taskStatus || 'task_state_unverified', result.filesRead.length);
@@ -4279,7 +4534,13 @@ export function useCodingAgentController({
           verification?: { status?: string; checks?: Array<{ check?: string; ok?: boolean; exitCode?: number | null; output?: string }> };
         };
         if (!response.ok || !data.ok) {
-          throw new Error(data.detail || `Apply proposal failed (HTTP ${response.status}).`);
+          const detail = data.detail || `Apply proposal failed (HTTP ${response.status}).`;
+          if (/no trusted desktop broker/i.test(detail)) {
+            setBusy(false);
+            onStatus('Preview only (Web) · Open the Desktop App to apply changes.');
+            return;
+          }
+          throw new Error(detail);
         }
         const appliedChangedFiles = proposal.files.map(summarizeDiffFileChanges);
         setAppliedPatchLog((previous) => [...previous, {
@@ -5009,15 +5270,37 @@ export function useCodingAgentController({
       });
     }
     setProjectCandidates([]);
-    if (targetRun) {
-      setConversationStates((previous) => [{
+    if (targetRun && targetRun.messages.length > 0) {
+      const archivedRoot = targetRun.projectRoot || projectRootRef.current || null;
+      const archivedItem: CodingConversationState = {
         id: targetRun.conversationId,
-        messages: targetRun.messages.map(({ role, content }) => ({ role, content })),
+        messages: targetRun.messages.map(({ role, content, changedFiles, createdAt, feedback }) => ({
+          role,
+          content,
+          ...(createdAt ? { createdAt } : {}),
+          ...(feedback ? { feedback } : {}),
+          ...(changedFiles && changedFiles.length > 0 ? { changedFiles } : {}),
+        })),
         updatedAt: new Date().toISOString(),
-        projectRoot: projectRootRef.current,
+        projectRoot: archivedRoot,
         pendingPlan: targetRun.proposal?.runtime ? { ...targetRun.proposal.runtime } : null,
         appliedPatchLog: targetRun.appliedPatchLog,
-      }, ...previous.filter((session) => session.id !== targetRun.conversationId)].slice(0, runtimeConfig.codingSession.maxSessions));
+        lastUsedProvider: targetRun.lastProvider,
+      };
+      dirtyConversationIdsRef.current.add(targetRun.conversationId);
+      setConversationStates((previous) => {
+        const next = upsertCodingConversationState(previous, archivedItem);
+        writeCodingConversationStates(next);
+        return next;
+      });
+      lastSavedRunSignatureRef.current.delete(targetRun.conversationId);
+    }
+    const nextConversationId = crypto.randomUUID();
+    initialConversationIdRef.current = nextConversationId;
+    try {
+      writeAppState('coding-active-session-v1', nextConversationId);
+    } catch {
+      // Ignore storage errors
     }
     updateRun(targetKey, (curr) => ({
       ...curr,
@@ -5025,12 +5308,12 @@ export function useCodingAgentController({
       workflowCanResume: false,
       providerRecovery: null,
       clarificationAction: null,
-    clarificationCards: null,
+      clarificationCards: null,
       messages: [],
       input: '',
       activeRunId: null,
       activity: [],
-      conversationId: crypto.randomUUID(),
+      conversationId: nextConversationId,
       proposal: null,
       streamingDiffMap: {},
       streamingDiffPreview: null,
@@ -5063,12 +5346,12 @@ export function useCodingAgentController({
     } catch {
       // keep existing conversation intact if backend unavailable
     }
-  }, [messages]);
+  }, [messages, setMessages]);
 
   const restoreCheckpointTurn = useCallback((turnIndex: number) => {
     const keepCount = Math.max(0, Math.min(messages.length, Number(turnIndex) || 0));
     setMessages((previous) => previous.slice(0, keepCount));
-  }, [messages.length]);
+  }, [messages.length, setMessages]);
 
   const undoToMessage = useCallback(async (messageIndex: number, promptContent: string) => {
     if (busy || streaming) return;
@@ -5093,7 +5376,7 @@ export function useCodingAgentController({
     } catch {
       // Keep local rewind intact if backend is temporarily unreachable
     }
-  }, [busy, conversationId, messages, projectRoot, streaming]);
+  }, [busy, conversationId, messages, projectRoot, setClarificationAction, setInput, setMessages, setPendingPermissionPrompt, setTeamworkState, streaming]);
 
   const rateMessage = useCallback(async (messageIndex: number, rating: 'up' | 'down') => {
     const target = messages[messageIndex];
@@ -5115,7 +5398,7 @@ export function useCodingAgentController({
     } catch {
       // Keep local feedback state intact if backend is temporarily unreachable
     }
-  }, [conversationId, messages, projectRoot]);
+  }, [conversationId, messages, projectRoot, setMessages]);
 
   const cancelRunByProjectKey = useCallback((targetRunKey: string) => {
     const targetRun = runsByProjectRef.current[targetRunKey];
@@ -5264,8 +5547,26 @@ export function useCodingAgentController({
   const renameConversation = (targetId: string, nextTitle: string) => {
     const trimmed = nextTitle.trim().slice(0, 60);
     if (!trimmed) return;
+    const updatedAt = new Date().toISOString();
+    dirtyConversationIdsRef.current.add(targetId);
     setConversationStates((previous) => {
-      const next = previous.map((session) => (session.id === targetId ? { ...session, title: trimmed } : session));
+      const next = previous.map((session) => (
+        session.id === targetId ? { ...session, title: trimmed, updatedAt } : session
+      ));
+      writeCodingConversationStates(next);
+      return next;
+    });
+  };
+
+  const moveConversationToProject = (targetId: string, targetRoot: string) => {
+    const trimmedRoot = targetRoot.trim();
+    if (!targetId || !trimmedRoot) return;
+    const updatedAt = new Date().toISOString();
+    dirtyConversationIdsRef.current.add(targetId);
+    setConversationStates((previous) => {
+      const next = previous.map((session) => (
+        session.id === targetId ? { ...session, projectRoot: trimmedRoot, updatedAt } : session
+      ));
       writeCodingConversationStates(next);
       return next;
     });
@@ -5277,6 +5578,15 @@ export function useCodingAgentController({
         onError(error instanceof Error ? error.message : String(error));
       });
     }
+    pendingDeletedConversationIdsRef.current.add(targetId);
+    void syncSharedCodingConversations(runtimeConfig.services.http.baseUrl, [], {
+      deletedIds: [targetId],
+      fetchImpl: codingFetch,
+    }).then((result) => {
+      if (result !== null) {
+        pendingDeletedConversationIdsRef.current.delete(targetId);
+      }
+    });
     setConversationStates((previous) => previous.filter((session) => session.id !== targetId));
     if (targetId !== conversationId) return;
     setProjectCandidates([]);
@@ -5319,7 +5629,35 @@ export function useCodingAgentController({
       }
       const resolvedRoot = nextProjectRoot || projectRootRef.current;
       const targetKey = projectRunKey(resolvedRoot);
-      const restored = session.messages.map((message) => ({ ...message, streaming: false }));
+      const restoredId = session.id.replace(/^coding-/, '').split('-turn-')[0] || crypto.randomUUID();
+      let sourceMessages = session.messages;
+      let sourcePatchLog = conversationState?.appliedPatchLog || session.appliedPatchLog || [];
+      let sourceProvider = conversationState?.lastUsedProvider || session.lastUsedProvider || null;
+      if (sourceMessages.length === 0) {
+        const hydrated = await fetchSharedConversationById(
+          runtimeConfig.services.http.baseUrl,
+          restoredId,
+          codingFetch,
+        );
+        if (hydrated && hydrated.messages.length > 0) {
+          sourceMessages = hydrated.messages;
+          sourcePatchLog = hydrated.appliedPatchLog || sourcePatchLog;
+          sourceProvider = hydrated.lastUsedProvider || sourceProvider;
+          setConversationStates((previous) => {
+            const next = mergeCodingConversationStates(previous, [hydrated], pendingDeletedConversationIdsRef.current);
+            writeCodingConversationStates(next);
+            return next;
+          });
+        }
+      }
+      const restored = sourceMessages.map((message) => ({ ...message, streaming: false }));
+      initialConversationIdRef.current = restoredId;
+      bootRestoredActiveRef.current = true;
+      try {
+        writeAppState('coding-active-session-v1', restoredId);
+      } catch {
+        // Ignore storage errors
+      }
       updateRun(targetKey, (curr) => ({
         ...curr,
         workflowContinuation: null,
@@ -5328,9 +5666,9 @@ export function useCodingAgentController({
         workflowCanResume: false,
         providerRecovery: null,
         messages: restored,
-        conversationId: session.id.replace(/^coding-/, '').split('-turn-')[0] || crypto.randomUUID(),
-        appliedPatchLog: conversationState?.appliedPatchLog || session.appliedPatchLog || [],
-        lastProvider: conversationState?.lastUsedProvider || session.lastUsedProvider || null,
+        conversationId: restoredId,
+        appliedPatchLog: sourcePatchLog,
+        lastProvider: sourceProvider,
         input: '',
       }), resolvedRoot || undefined);
     } finally {
@@ -5393,6 +5731,38 @@ export function useCodingAgentController({
         const attached = await attachProjectByPath(targetRoot);
         if (!attached) return;
       }
+      if (targetRun && targetRun.messages.length > 0) {
+        const archivedRoot = targetRun.projectRoot || rootToUse || null;
+        const archivedItem: CodingConversationState = {
+          id: targetRun.conversationId,
+          messages: targetRun.messages.map(({ role, content, changedFiles, createdAt, feedback }) => ({
+            role,
+            content,
+            ...(createdAt ? { createdAt } : {}),
+            ...(feedback ? { feedback } : {}),
+            ...(changedFiles && changedFiles.length > 0 ? { changedFiles } : {}),
+          })),
+          updatedAt: new Date().toISOString(),
+          projectRoot: archivedRoot,
+          pendingPlan: targetRun.proposal?.runtime ? { ...targetRun.proposal.runtime } : null,
+          appliedPatchLog: targetRun.appliedPatchLog,
+          lastUsedProvider: targetRun.lastProvider,
+        };
+        dirtyConversationIdsRef.current.add(targetRun.conversationId);
+        setConversationStates((previous) => {
+          const next = upsertCodingConversationState(previous, archivedItem);
+          writeCodingConversationStates(next);
+          return next;
+        });
+        lastSavedRunSignatureRef.current.delete(targetRun.conversationId);
+      }
+      const nextConversationId = crypto.randomUUID();
+      initialConversationIdRef.current = nextConversationId;
+      try {
+        writeAppState('coding-active-session-v1', nextConversationId);
+      } catch {
+        // Ignore storage errors
+      }
       updateRun(targetKey, (curr) => ({
         ...curr,
         workflowContinuation: null,
@@ -5401,12 +5771,12 @@ export function useCodingAgentController({
         workflowCanResume: false,
         providerRecovery: null,
         clarificationAction: null,
-    clarificationCards: null,
+        clarificationCards: null,
         messages: [],
         input: '',
         activeRunId: null,
         activity: [],
-        conversationId: crypto.randomUUID(),
+        conversationId: nextConversationId,
         proposal: null,
         streamingDiffMap: {},
         streamingDiffPreview: null,
@@ -5768,7 +6138,11 @@ export function useCodingAgentController({
       if (!hasContent) continue;
       const matchedConv = conversationStates.find((c) => c.id === run.conversationId);
       const firstUserMsg = run.messages.find((m) => m.role === 'user')?.content || '';
-      const title = matchedConv?.title || (firstUserMsg ? formatAntigravityTaskTitle(firstUserMsg) : 'Active Coding Task');
+      const rawConvTitle = (matchedConv?.title || '').trim();
+      const hasRealTitle = Boolean(rawConvTitle) && !/^(new|active)?\s*coding task$/i.test(rawConvTitle);
+      const title = hasRealTitle
+        ? rawConvTitle
+        : (firstUserMsg ? formatAntigravityTaskTitle(firstUserMsg) : 'Active Coding Task');
       const changedFiles = run.proposal?.files?.length
         ? run.proposal.files.map(summarizeDiffFileChanges)
         : ([...run.messages].reverse().find((m) => Array.isArray(m.changedFiles) && m.changedFiles.length > 0)?.changedFiles || []);
@@ -5808,13 +6182,16 @@ export function useCodingAgentController({
         (acc, item) => ({ additions: acc.additions + (item.additions || 0), deletions: acc.deletions + (item.deletions || 0) }),
         { additions: 0, deletions: 0 },
       );
+      const firstConvUserMsg = conv.messages.find((m) => m.role === 'user')?.content || '';
+      const rawStoredTitle = (conv.title || '').trim();
+      const hasRealStoredTitle = Boolean(rawStoredTitle) && !/^(new|active)?\s*coding task$/i.test(rawStoredTitle);
       byConversationId.set(conv.id, {
         id: conv.id,
         conversationId: conv.id,
         runKey: root ? projectRunKey(root) : UNASSIGNED_PROJECT_KEY,
         projectRoot: root,
         projectName: projectNameFor(root),
-        title: conv.title || 'Coding Task',
+        title: hasRealStoredTitle ? rawStoredTitle : (firstConvUserMsg ? formatAntigravityTaskTitle(firstConvUserMsg) : 'Coding Task'),
         status: conv.lifecycleStatus || 'completed',
         worktreePath: conv.worktreePath,
         worktreeBranch: conv.worktreeBranch,
@@ -5852,7 +6229,9 @@ export function useCodingAgentController({
     if (existingConv) {
       restoreHistory(existingConv);
     }
-  }, [restoreHistory, switchProject]);
+    // restoreHistory and switchProject are recreated per render and read latest refs internally.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const respondToBrowserApproval = useCallback((decision: BrowserApprovalDecision, note?: string) => {
     const key = focusedRunKeyRef.current;
@@ -5868,7 +6247,7 @@ export function useCodingAgentController({
         approvalWaitStartedAt: (curr.pendingPermissionPrompt || curr.proposal?.state === 'awaiting_approval') ? Date.now() : null,
       };
     });
-  }, [sandboxPermissionPreset, updateRun]);
+  }, [updateRun]);
 
   const dismissedExternalPathRunIdsRef = useRef<Set<string>>(new Set());
 
@@ -5940,6 +6319,8 @@ export function useCodingAgentController({
       }));
       break;
     }
+    // Only re-scan terminal entries on activity/project/entry changes, not every streamed token.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agentTerminalEntriesByProject, activeRun.activity, focusedRunKey, activeRun.projectRoot, updateRun]);
 
   const isRunWaitingForApproval = Boolean(
@@ -6027,6 +6408,8 @@ export function useCodingAgentController({
           : null,
       }));
     }
+    // sendMessage is defined below and read inside the async click handler.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [updateRun]);
 
   const stopActiveBrowserSubagent = useCallback(async (runId?: string) => {
@@ -6146,6 +6529,7 @@ export function useCodingAgentController({
       onStartNewConversationInProject: (targetRoot?: string) => { void startNewConversationInProject(targetRoot); },
       onRestoreConversation: restoreHistory, onDeleteConversation: deleteConversation,
       onRenameConversation: renameConversation,
+      onMoveConversationToProject: moveConversationToProject,
       isGitRepo: Boolean(projectRoot && isGitRepoByRoot[projectRunKey(projectRoot)]),
       executionMode: activeRun.executionMode,
       worktreePath: activeRun.worktreePath,

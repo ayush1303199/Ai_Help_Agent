@@ -48,7 +48,7 @@ export function WorkspaceArtifactsPanel({
       <div className="flex h-full flex-col items-center justify-center p-6 text-center text-xs text-slate-400">
         <p className="font-medium text-slate-300">No Artifacts Yet</p>
         <p className="mt-1 max-w-xs text-[11px] text-slate-500">
-          Use <code className="rounded bg-slate-800 px-1 py-0.5 text-sky-300">/plan</code> to generate an Implementation Plan, or apply edits to generate a Walkthrough.
+          Use <code className="rounded bg-slate-800 px-1.5 py-0.5.5 text-sky-300">/plan</code> to generate an Implementation Plan, or apply edits to generate a Walkthrough.
         </p>
       </div>
     );
@@ -57,8 +57,8 @@ export function WorkspaceArtifactsPanel({
   const lines = activeArtifact.content.split(/\r?\n/);
 
   return (
-    <div className="flex h-full flex-col bg-[#0f131a] text-slate-200">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-[#12161f] px-3 py-2 shrink-0">
+    <div className="flex h-full flex-col bg-[#08080a] text-slate-200">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-[#101012] px-3 py-2 shrink-0">
         <div className="flex flex-wrap items-center gap-1.5 min-w-0">
           {artifacts.map((artifact) => {
             const isSelected = artifact.id === activeArtifact.id;
@@ -149,7 +149,7 @@ export function WorkspaceArtifactsPanel({
                     setCommentLine(isCommenting ? null : lineNum);
                     setCommentDraft('');
                   }}
-                  className="shrink-0 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[9px] text-slate-400 opacity-0 transition-opacity hover:border-sky-400/60 hover:text-sky-200 group-hover:opacity-100"
+                  className="shrink-0 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-400 opacity-0 transition-opacity hover:border-sky-400/60 hover:text-sky-200 group-hover:opacity-100"
                 >
                   Comment
                 </button>
@@ -227,7 +227,7 @@ function renderInlineMarkdown(text: string): React.ReactNode[] {
       );
     }
     if (part.startsWith('`') && part.endsWith('`') && part.length >= 2) {
-      return <code key={idx} className="rounded bg-slate-800/90 px-1 py-0.5 font-mono text-[11px] text-sky-200">{part.slice(1, -1)}</code>;
+      return <code key={idx} className="rounded bg-slate-800/90 px-1.5 py-0.5.5 font-mono text-[11px] text-sky-200">{part.slice(1, -1)}</code>;
     }
     if (part.startsWith('**') && part.endsWith('**') && part.length >= 4) {
       return <strong key={idx} className="font-semibold text-slate-100">{part.slice(2, -2)}</strong>;
@@ -252,7 +252,7 @@ function renderStructuredMarkdown(markdown: string): React.ReactNode[] {
       }
       nodes.push(
         <div key={`code-${i}`} className="rounded-md border border-slate-800 bg-slate-950/90 p-2.5 font-mono text-[11px] text-slate-200 overflow-x-auto">
-          {lang && <div className="mb-1 text-[9px] uppercase tracking-wider text-slate-500">{lang}</div>}
+          {lang && <div className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">{lang}</div>}
           <pre className="whitespace-pre-wrap break-words">{codeLines.join('\n')}</pre>
         </div>,
       );

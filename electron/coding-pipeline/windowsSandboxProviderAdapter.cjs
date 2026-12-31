@@ -14,6 +14,13 @@ const {
 const { createResultEnvelope, evaluateResultEnvelope } = require('./executionEvidenceContract.cjs');
 const { createSandboxResourceLifecycle } = require('./sandboxResourceLifecycle.cjs');
 
+function envTimeoutMs(name, fallback, minValue = 500) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= minValue ? Math.floor(parsed) : fallback;
+}
+
 const NATIVE_SUPERVISOR_PIPE = '\\\\.\\pipe\\ai-help-agent-supervisor';
 const NATIVE_SUPERVISOR_EXECUTABLE = (() => {
   const devPath = path.resolve(__dirname, '../../native/windows-supervisor/AiHelpAgentSupervisor.exe');
@@ -100,7 +107,7 @@ function getBackendConfig() {
   return { port, baseUrl, authToken };
 }
 
-async function queryBackendSupervisorStatus(timeoutMs = 1500) {
+async function queryBackendSupervisorStatus(timeoutMs = envTimeoutMs('AI_SANDBOX_STARTUP_TIMEOUT_MS', 5000, 500)) {
   const { baseUrl } = getBackendConfig();
   const url = `${baseUrl}/api/coding/supervisor/status`;
   try {
@@ -541,13 +548,13 @@ async function executeWithSupervisor({
   taskId,
   sessionId,
   command,
-  timeoutMs = 60000,
+  timeoutMs = envTimeoutMs('AI_SANDBOX_TIMEOUT_MS', 120000, 1000),
   isCancelled,
   signal,
   isSyntheticTest = false,
   executionKind = 'TRANSIENT_TASK',
   serviceId = null,
-  startupTimeoutMs = 15000,
+  startupTimeoutMs = envTimeoutMs('AI_SANDBOX_STARTUP_TIMEOUT_MS', 15000, 1000),
 }) {
   if (supervisor?.isBackendProxy) {
     if (!runId || typeof runId !== 'string' || !runId.trim()) {
@@ -1262,7 +1269,7 @@ async function queryNativeSupervisorStatus(options = {}) {
   try {
     const scRes = spawnSync('sc.exe', ['query', 'AiHelpAgentSupervisor'], {
       windowsHide: true,
-      timeout: 1500,
+      timeout: envTimeoutMs('AI_SANDBOX_STARTUP_TIMEOUT_MS', 5000, 500),
       encoding: 'utf8',
     });
     const stdout = typeof scRes.stdout === 'string' ? scRes.stdout : '';
@@ -1834,7 +1841,7 @@ function queryWindowsOperatingSystemIdentity() {
       '-NoProfile',
       '-Command',
       "Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion' | Select-Object ProductName, EditionID, DisplayVersion, CurrentBuild, CurrentBuildNumber, UBR, InstallationType | ConvertTo-Json -Compress",
-    ], { windowsHide: true, timeout: 10000, encoding: 'utf8' });
+    ], { windowsHide: true, timeout: envTimeoutMs('AI_SANDBOX_TIMEOUT_MS', 15000, 1000), encoding: 'utf8' });
     if (res.status === 0 && res.stdout) {
       regInfo = JSON.parse(res.stdout);
       inspectionSucceeded = true;

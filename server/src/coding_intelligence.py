@@ -33,6 +33,31 @@ from typing import Callable, Dict, List, Any, Optional, Set, Tuple
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+try:
+    from backend_config import env_timeout_seconds as _env_timeout_seconds
+except Exception:
+    def _env_timeout_seconds(name: str, default: float, min_value: float = 0.0) -> float:
+        raw = str(os.getenv(name) or "").strip()
+        if not raw:
+            return float(default)
+        try:
+            parsed = float(raw)
+        except ValueError:
+            return float(default)
+        return float(default) if parsed < min_value else parsed
+
+
+def _db_connect_timeout() -> int:
+    return max(1, int(_env_timeout_seconds("AI_DB_CONNECT_TIMEOUT_S", 5.0, 1.0)))
+
+
+def _db_read_timeout() -> int:
+    return max(1, int(_env_timeout_seconds("AI_DB_READ_TIMEOUT_S", 30.0, 1.0)))
+
+
+def _db_write_timeout() -> int:
+    return max(1, int(_env_timeout_seconds("AI_DB_WRITE_TIMEOUT_S", 15.0, 1.0)))
+
 _WINDOWS_RESERVED_DEVICE_NAMES: Set[str] = {
     "con", "prn", "aux", "nul",
     *(f"com{i}" for i in range(1, 10)),
@@ -457,7 +482,7 @@ class SemanticVectorIndex:
 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
                     fut = pool.submit(_init_model)
-                    self._fastembed_model = fut.result(timeout=8.0)
+                    self._fastembed_model = fut.result(timeout=_env_timeout_seconds("AI_EMBED_INIT_TIMEOUT_S", 30.0, 1.0))
                 self._embedding_mode = "neural"
                 self._fallback_reason = None
             except Exception as exc:
@@ -5352,7 +5377,7 @@ class ConfigurationSymbolResolver:
                         user=str(target_user or "root"),
                         password=str(target_pw),
                         database=str(target_db),
-                        connect_timeout=2,
+                        connect_timeout=_db_connect_timeout(),
                     )
                     cur = conn.cursor()
                     cur.execute("SELECT DATABASE(), @@hostname, @@port;")
@@ -5698,9 +5723,9 @@ class DatabaseIntelligenceEngine:
             user=str(cls._config_value(config, "username") or credentials.get("username") or uri_config.get("username") or ""),
             password=str(credentials.get("password") or config.get("password") or uri_config.get("password") or ""),
             database=cls._config_value(config, "database") or uri_config.get("database") or None,
-            connect_timeout=3,
-            read_timeout=10,
-            write_timeout=5,
+            connect_timeout=_db_connect_timeout(),
+            read_timeout=_db_read_timeout(),
+            write_timeout=_db_write_timeout(),
             autocommit=False,
         )
 
@@ -5711,7 +5736,7 @@ class DatabaseIntelligenceEngine:
         credentials = ConfigurationSymbolResolver.get_credential(project_root)
         connection_uri = credentials.get("connection_uri") or config.get("connection_uri")
         if connection_uri:
-            return psycopg.connect(connection_uri, connect_timeout=3)
+            return psycopg.connect(connection_uri, connect_timeout=_db_connect_timeout())
         database_name = cls._config_value(config, "database")
         if not database_name:
             raise ValueError("A PostgreSQL database name was not discovered.")
@@ -5721,7 +5746,7 @@ class DatabaseIntelligenceEngine:
             dbname=str(database_name),
             user=str(cls._config_value(config, "username") or credentials.get("username") or ""),
             password=str(credentials.get("password") or config.get("password") or ""),
-            connect_timeout=3,
+            connect_timeout=_db_connect_timeout(),
         )
 
     @classmethod
@@ -6620,7 +6645,7 @@ class DatabaseIntelligenceEngine:
                         user=str(target_user) if target_user else None,
                         password=str(target_pw),
                         database=str(target_db) if target_db else None,
-                        connect_timeout=2,
+                        connect_timeout=_db_connect_timeout(),
                     )
                     cur = conn.cursor()
                     cur.execute("SELECT 1;")
@@ -7886,9 +7911,9 @@ class DatabaseIntelligenceEngine:
                     user=str(username),
                     password=str(password or ""),
                     database=str(db_name),
-                    connect_timeout=3,
-                    read_timeout=10,
-                    write_timeout=5,
+                    connect_timeout=_db_connect_timeout(),
+                    read_timeout=_db_read_timeout(),
+                    write_timeout=_db_write_timeout(),
                     autocommit=False,
                     init_command="SET SESSION TRANSACTION READ ONLY",
                 )
@@ -7949,14 +7974,14 @@ class DatabaseIntelligenceEngine:
                 started_at = time.perf_counter()
                 connection = psycopg.connect(
                     connection_uri,
-                    connect_timeout=3,
+                    connect_timeout=_db_connect_timeout(),
                 ) if connection_uri else psycopg.connect(
                     host=str(host),
                     port=int(port),
                     dbname=str(db_name),
                     user=str(username),
                     password=str(password or ""),
-                    connect_timeout=3,
+                    connect_timeout=_db_connect_timeout(),
                 )
                 try:
                     cursor = connection.cursor()
@@ -8173,9 +8198,9 @@ class DatabaseIntelligenceEngine:
                     user=str(username),
                     password=str(password or ""),
                     database=str(db_name),
-                    connect_timeout=3,
-                    read_timeout=10,
-                    write_timeout=5,
+                    connect_timeout=_db_connect_timeout(),
+                    read_timeout=_db_read_timeout(),
+                    write_timeout=_db_write_timeout(),
                     autocommit=False,
                 )
                 try:
@@ -8244,14 +8269,14 @@ class DatabaseIntelligenceEngine:
                 started_at = time.perf_counter()
                 connection = psycopg.connect(
                     connection_uri,
-                    connect_timeout=3,
+                    connect_timeout=_db_connect_timeout(),
                 ) if connection_uri else psycopg.connect(
                     host=str(host),
                     port=int(port),
                     dbname=str(db_name),
                     user=str(username),
                     password=str(password or ""),
-                    connect_timeout=3,
+                    connect_timeout=_db_connect_timeout(),
                 )
                 try:
                     cursor = connection.cursor()
@@ -9521,9 +9546,16 @@ class DatabaseSessionManager:
                 "capability": capability,
                 "error": "DB_ENGINE_UNKNOWN",
                 "failureClassification": "DB_ENGINE_UNKNOWN",
+                "retryable": False,
+                "hint": (
+                    "Do NOT retry live DB discovery, session resolution, or list_tables in a loop. "
+                    "Fall back to read-only source code inspection via `search_code`, `find_files`, and `read_file`."
+                ),
                 "content": (
                     "Database configuration has not resolved an engine. Resolve the active project "
-                    "configuration and verify a project-bound target before running database operations."
+                    "configuration and verify a project-bound target before running database operations. "
+                    "Do NOT retry live DB discovery or list_tables in a loop — fall back to read-only "
+                    "source code inspection via search_code / read_file."
                 ),
                 "executionStatus": "DB_ENGINE_UNKNOWN",
                 "evidenceQuality": "UNVERIFIED",
@@ -13845,6 +13877,11 @@ def _get_cached_rg_files(
         return cached[1]
 
     cmd = [rg_bin, "--no-ignore", "--files"]
+    if not skip_vendor and any(
+        seg in ("vendor", "node_modules")
+        for seg in str(scan_root).replace("\\", "/").lower().split("/")
+    ):
+        cmd.append("--follow")
     aihelpignore_file = scan_root / ".aihelpignore"
     if aihelpignore_file.is_file():
         cmd.extend(["--ignore-file", str(aihelpignore_file)])
@@ -13909,7 +13946,7 @@ def _rg_search_project_code(
     case_sensitive: bool = False,
     includes: Optional[List[str]] = None,
     max_matches: int = 40,
-    max_file_bytes: int = 512 * 1024,
+    max_file_bytes: int = 4 * 1024 * 1024,
     time_budget_s: float = 8.0,
 ) -> Optional[Dict[str, Any]]:
     import json
@@ -13983,6 +14020,17 @@ def _rg_search_project_code(
             pass_excludes.append("!**/vendor/**")
 
         base_args = [rg_bin, "--no-ignore"]
+        _is_targeted_dep_scan = any(
+            seg in ("vendor", "node_modules")
+            for seg in (rel_prefix or "").replace("\\", "/").lower().split("/")
+            if seg
+        ) or any(
+            seg in ("vendor", "node_modules")
+            for seg in (path_filter_norm or "").replace("\\", "/").lower().split("/")
+            if seg
+        )
+        if _is_targeted_dep_scan:
+            base_args.append("--follow")
         aihelpignore_file = scan_root / ".aihelpignore"
         if aihelpignore_file.is_file():
             base_args.extend(["--ignore-file", str(aihelpignore_file)])
@@ -14051,7 +14099,7 @@ def _rg_search_project_code(
             "--json",
             "--no-heading",
             "--max-count", "3",
-            "--max-filesize", str(max(1024, int(max_file_bytes or 524288))),
+            "--max-filesize", str(max(1024, int(max_file_bytes or 4 * 1024 * 1024))),
             "--case-sensitive" if case_sensitive else "--smart-case",
         ]
         if not is_regex:
@@ -14128,7 +14176,7 @@ def fast_search_project_code(
     includes: Optional[List[str]] = None,
     additional_roots: Optional[List[str]] = None,
     max_matches: int = 80,
-    max_file_bytes: int = 512 * 1024,
+    max_file_bytes: int = 4 * 1024 * 1024,
     time_budget_s: float = 8.0,
 ) -> Dict[str, Any]:
     """Fast, bounded path + content search across project files (including vendor/ & additionalRoots, skipping generated caches)."""

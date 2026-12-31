@@ -87,7 +87,7 @@
     "modelRequestTimeoutSeconds": 60,
     "modelCatalogTimeoutSeconds": 15,
     "sttRequestTimeoutSeconds": 60,
-    "codingCompletionTokens": 1024,
+    "codingCompletionTokens": 8192,
     "codingContextBudgetTokens": 48000,
     "codingContextFallbackBudgetTokens": 12000,
     "codingProviderInputLimitTokens": 0,

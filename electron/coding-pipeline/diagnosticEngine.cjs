@@ -15,6 +15,13 @@
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 
+function envTimeoutMs(name, fallback, minValue = 500) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= minValue ? Math.floor(parsed) : fallback;
+}
+
 let cachedPythonBin;
 function resolvePythonBin() {
   if (cachedPythonBin !== undefined) return cachedPythonBin;
@@ -22,7 +29,7 @@ function resolvePythonBin() {
   for (const bin of candidates) {
     try {
       const args = bin === 'py' ? ['-3', '-c', 'import sys;print(sys.version_info[0])'] : ['-c', 'import sys;print(sys.version_info[0])'];
-      execFileSync(bin, args, { timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'] });
+      execFileSync(bin, args, { timeout: envTimeoutMs('AI_DIAGNOSTIC_TIMEOUT_MS', 5000, 500), stdio: ['ignore', 'pipe', 'ignore'] });
       cachedPythonBin = bin;
       return cachedPythonBin;
     } catch {
@@ -50,7 +57,7 @@ function checkPythonAstSyntax(content, filePath) {
     const raw = execFileSync(bin, args, {
       input: String(content || ''),
       encoding: 'utf8',
-      timeout: 1500,
+      timeout: envTimeoutMs('AI_DIAGNOSTIC_TIMEOUT_MS', 5000, 500),
       stdio: ['pipe', 'pipe', 'ignore'],
     });
     const parsed = JSON.parse(String(raw || '[]').trim() || '[]');
@@ -68,7 +75,7 @@ function resolvePhpBin() {
     : ['php'];
   for (const bin of candidates) {
     try {
-      execFileSync(bin, ['-v'], { timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'] });
+      execFileSync(bin, ['-v'], { timeout: envTimeoutMs('AI_DIAGNOSTIC_TIMEOUT_MS', 5000, 500), stdio: ['ignore', 'pipe', 'ignore'] });
       cachedPhpBin = bin;
       return cachedPhpBin;
     } catch {
@@ -86,7 +93,7 @@ function checkPhpSyntax(content) {
     execFileSync(bin, ['-l'], {
       input: String(content || ''),
       encoding: 'utf8',
-      timeout: 1500,
+      timeout: envTimeoutMs('AI_DIAGNOSTIC_TIMEOUT_MS', 5000, 500),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     return [];

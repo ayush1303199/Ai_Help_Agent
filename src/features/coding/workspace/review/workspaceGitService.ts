@@ -58,6 +58,18 @@ export function calculateDiffStats(lines: string[]): { additions: number; deleti
   return { additions, deletions };
 }
 
+const inFlightGitDiffByKey = new Map<string, Promise<Response>>();
+
+function fetchGitDiffDeduped(url: string): Promise<Response> {
+  const existing = inFlightGitDiffByKey.get(url);
+  if (existing) return existing.then((res) => res.clone());
+  const req = codingFetch(url).finally(() => {
+    inFlightGitDiffByKey.delete(url);
+  });
+  inFlightGitDiffByKey.set(url, req);
+  return req.then((res) => res.clone());
+}
+
 /**
  * Inspects project working tree changes:
  * 1. Queries window.electronAPI.inspectDeveloperGit('diff')
@@ -106,7 +118,8 @@ export async function inspectWorkspaceDiff(options: GitServiceOptions = {}): Pro
       } else {
         const params = new URLSearchParams({ projectRoot: String(options.projectRoot) });
         if (options.worktreePath) params.set('worktreePath', options.worktreePath);
-        const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git-diff?${params.toString()}`);
+        const diffUrl = `${runtimeConfig.services.http.baseUrl}/api/coding/git-diff?${params.toString()}`;
+        const res = await fetchGitDiffDeduped(diffUrl);
         if (res.ok) {
           const data = (await res.json()) as {
             ok?: boolean;
@@ -131,6 +144,17 @@ export async function inspectWorkspaceDiff(options: GitServiceOptions = {}): Pro
         }
       }
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return {
+          source: 'empty',
+          rawDiff: '',
+          files: [],
+          summary: { totalAdditions: 0, totalDeletions: 0, filesCount: 0 },
+          error: null,
+          statusMessage: 'Git diff refresh superseded.',
+          isGitRepo: detectedIsGitRepo,
+        };
+      }
       error = err instanceof Error ? err.message : String(err);
       // Git inspection was blocked or failed
     }

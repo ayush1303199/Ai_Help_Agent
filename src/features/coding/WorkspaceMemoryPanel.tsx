@@ -118,8 +118,8 @@ export function WorkspaceMemoryPanel({
   const hasChanges = content !== savedContent;
 
   return (
-    <div data-testid="project-memory-panel" className="flex h-full min-h-0 flex-col bg-[#0a0c10] text-slate-200">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-[#0f1117] px-3 py-2 shrink-0">
+    <div data-testid="project-memory-panel" className="flex h-full min-h-0 flex-col bg-[#08080a] text-slate-200">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-[#08080a] px-3 py-2 shrink-0">
         <div className="min-w-0">
           <p className="text-xs font-semibold text-slate-100">.agents/memory.md</p>
           <p className="text-[10px] text-slate-400">
@@ -185,7 +185,7 @@ export function WorkspaceMemoryPanel({
               }
             }}
             placeholder="# Project Memory&#10;&#10;## Commands & Ports&#10;- Dev port: 5000"
-            className="h-full w-full resize-none rounded-lg border border-slate-800 bg-[#0d1017] p-3 font-mono text-xs text-slate-100 outline-none focus:border-sky-500/60"
+            className="h-full w-full resize-none rounded-lg border border-slate-800 bg-[#08080a] p-3 font-mono text-xs text-slate-100 outline-none focus:border-sky-500/60"
           />
         )}
       </div>

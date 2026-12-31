@@ -162,7 +162,7 @@ export function ProjectMemoryScratchpadSection({ projectRoot }: ProjectMemoryScr
                   className="flex items-start justify-between gap-2 border-b border-slate-800/60 pb-1 last:border-b-0 last:pb-0 text-[11px]"
                 >
                   <div className="min-w-0">
-                    <span className="mr-1.5 rounded bg-sky-500/15 px-1 py-0.5 text-[9px] uppercase text-sky-300">
+                    <span className="mr-1.5 rounded bg-sky-500/15 px-1.5 py-0.5.5 text-[10px] uppercase text-sky-300">
                       {entry.category}
                     </span>
                     <span className="font-mono text-slate-200">{entry.key}:</span>{' '}

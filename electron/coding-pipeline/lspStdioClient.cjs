@@ -1,5 +1,12 @@
 'use strict';
 
+function envTimeoutMs(name, fallback, minValue = 500) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= minValue ? Math.floor(parsed) : fallback;
+}
+
 /**
  * Real JSON-RPC 2.0 Stdio Language Server Protocol (LSP) Client.
  *
@@ -46,7 +53,7 @@ function resolveServerBinary(projectRoot, ext) {
     if (available === undefined) {
       try {
         const probe = process.platform === 'win32' ? 'where.exe' : 'which';
-        execFileSync(probe, [cmd], { timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'] });
+        execFileSync(probe, [cmd], { timeout: envTimeoutMs('AI_LSP_TIMEOUT_MS', 5000, 500), stdio: ['ignore', 'pipe', 'ignore'] });
         available = true;
       } catch {
         available = false;
@@ -149,7 +156,7 @@ class LspStdioConnection {
     }
   }
 
-  request(method, params, timeoutMs = 2500) {
+  request(method, params, timeoutMs = envTimeoutMs('AI_LSP_TIMEOUT_MS', 10000, 500)) {
     if (this.closed) return Promise.reject(new Error('LSP connection closed.'));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {

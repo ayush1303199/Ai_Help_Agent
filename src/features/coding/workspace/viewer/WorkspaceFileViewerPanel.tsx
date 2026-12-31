@@ -125,6 +125,8 @@ export function WorkspaceFileViewerPanel({
       window.clearTimeout(fimTimerRef.current);
       fimTimerRef.current = null;
     }
+    // Reset editor draft only when the active file path changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab?.path]);
 
   useEffect(() => {
@@ -554,11 +556,16 @@ export function WorkspaceFileViewerPanel({
   }
 
   return (
-    <div className="flex flex-col h-full w-full min-h-0 bg-[#0c0d12] text-slate-200 select-text overflow-hidden rounded-lg border border-slate-800">
+    <div className="flex flex-col h-full w-full min-h-0 bg-[#08080a] text-slate-200 select-text overflow-hidden rounded-lg border border-slate-800">
       {/* 1. File Tabs Bar */}
-      <div className="flex items-center justify-between border-b border-slate-800/80 bg-[#12151b] px-2 py-1 shrink-0 overflow-x-auto select-none gap-1">
+      <div className="flex items-center justify-between border-b border-slate-800/80 bg-[#101012] px-2 py-1 shrink-0 overflow-x-auto select-none gap-1">
         <div className="flex items-center gap-1 min-w-0 overflow-x-auto">
-          {openTabs.map((tab) => {
+          {openTabs
+            .filter((tab, idx, arr) => {
+              const norm = tab.path.replace(/\\/g, '/').toLowerCase();
+              return arr.findIndex((t) => t.path.replace(/\\/g, '/').toLowerCase() === norm) === idx;
+            })
+            .map((tab) => {
             const isActive = tab.path === activeTab.path;
             return (
               <div
@@ -610,13 +617,13 @@ export function WorkspaceFileViewerPanel({
       </div>
 
       {/* 2. File Status and Action Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/60 bg-[#0f1117] px-3 py-1.5 shrink-0 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/60 bg-[#08080a] px-3 py-1.5 shrink-0 text-xs">
         <div className="flex items-center gap-2 min-w-0">
           <span className="font-mono text-[11px] text-slate-300 truncate" title={activeTab.path}>
             {activeTab.path}
           </span>
           <span
-            className={`rounded border px-1.5 py-0.2 text-[9px] font-mono font-semibold uppercase tracking-wider ${
+            className={`rounded border px-1.5 py-0.5 text-[10px] font-mono font-semibold uppercase tracking-wider ${
               editableDraft
                 ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
                 : 'bg-sky-500/10 border-sky-500/30 text-sky-300'
@@ -626,7 +633,7 @@ export function WorkspaceFileViewerPanel({
           </span>
           {saveBadge && (
             <span
-              className={`rounded border px-1.5 py-0.2 text-[9px] font-mono ${
+              className={`rounded border px-1.5 py-0.5 text-[10px] font-mono ${
                 saveBadge.ok
                   ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
                   : 'border-amber-500/40 bg-amber-500/15 text-amber-200'
@@ -810,7 +817,7 @@ export function WorkspaceFileViewerPanel({
       {inlineEditOpen && (
         <form
           onSubmit={(event) => void handleSubmitInlineEdit(event)}
-          className="flex flex-wrap items-center gap-2 border-b border-sky-500/30 bg-[#111723] px-3 py-2 text-xs shrink-0"
+          className="flex flex-wrap items-center gap-2 border-b border-sky-500/30 bg-[#101012] px-3 py-2 text-xs shrink-0"
         >
           <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-300 shrink-0">
             Ctrl+K{inlineSelection?.selectedText ? ` L${inlineSelection.startLine}-${inlineSelection.endLine}` : ''}
@@ -844,7 +851,7 @@ export function WorkspaceFileViewerPanel({
       {renameOpen && (
         <form
           onSubmit={(event) => void handleSubmitRenameSymbol(event)}
-          className="flex flex-wrap items-center gap-2 border-b border-violet-500/30 bg-[#131122] px-3 py-2 text-xs shrink-0"
+          className="flex flex-wrap items-center gap-2 border-b border-violet-500/30 bg-[#101012] px-3 py-2 text-xs shrink-0"
         >
           <span className="rounded bg-violet-500/20 px-1.5 py-0.5 font-mono text-[10px] text-violet-200 shrink-0">
             F2 Rename
@@ -994,7 +1001,7 @@ export function WorkspaceFileViewerPanel({
                         `Accept inline hunk ${hunk.header} in ${activeTab.path}`,
                       );
                     }}
-                    className="rounded bg-emerald-600/80 px-1.5 py-0.2 text-white hover:bg-emerald-500 disabled:opacity-40"
+                    className="rounded bg-emerald-600/80 px-1.5 py-0.5 text-white hover:bg-emerald-500 disabled:opacity-40"
                   >
                     ✓ Accept Hunk
                   </button>
@@ -1008,7 +1015,7 @@ export function WorkspaceFileViewerPanel({
                         setDismissedHunkKeys((prev) => ({ ...prev, [hunkKey]: true }));
                       }
                     }}
-                    className="rounded border border-rose-500/40 px-1.5 py-0.2 text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
+                    className="rounded border border-rose-500/40 px-1.5 py-0.5 text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
                   >
                     ✕ Reject Hunk
                   </button>
@@ -1081,7 +1088,7 @@ export function WorkspaceFileViewerPanel({
       )}
 
       {/* 3. File Body / Viewer Area */}
-      <div className="flex-1 overflow-auto bg-[#0a0c10] font-mono text-xs p-2 min-h-0 relative">
+      <div className="flex-1 overflow-auto bg-[#08080a] font-mono text-xs p-2 min-h-0 relative">
         {/* Loading state */}
         {activeTab.loading && (
           <div className="flex items-center justify-center h-32 text-xs text-sky-400 gap-2">
@@ -1215,10 +1222,10 @@ export function WorkspaceFileViewerPanel({
         {activeFileProblems.length > 0 && !activeTab.loading && !activeTab.error && !activeTab.isBinary && (
           <div
             data-testid="file-diagnostics-strip"
-            className="shrink-0 border-t border-slate-800 bg-[#0d111a] px-3 py-1.5 text-[11px] flex items-center justify-between gap-2"
+            className="shrink-0 border-t border-slate-800 bg-[#08080a] px-3 py-1.5 text-[11px] flex items-center justify-between gap-2"
           >
             <div className="min-w-0 flex items-center gap-2 truncate">
-              <span className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-semibold ${activeFileProblems[0].severity === 'warning' ? 'bg-amber-500/20 text-amber-300' : 'bg-rose-500/20 text-rose-300'}`}>
+              <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${activeFileProblems[0].severity === 'warning' ? 'bg-amber-500/20 text-amber-300' : 'bg-rose-500/20 text-rose-300'}`}>
                 {activeFileProblems.length} {activeFileProblems[0].severity === 'warning' ? 'warn' : 'err'}
               </span>
               <span className="font-mono text-slate-400 shrink-0">L{activeFileProblems[0].line}</span>

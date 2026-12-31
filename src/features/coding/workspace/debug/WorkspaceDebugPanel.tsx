@@ -41,7 +41,7 @@ export function WorkspaceDebugPanel({
   };
 
   return (
-    <div className="flex flex-col h-full min-h-0 bg-[#0b0e14] text-slate-200 p-3 space-y-3 overflow-y-auto">
+    <div className="flex flex-col h-full min-h-0 bg-[#08080a] text-slate-200 p-3 space-y-3 overflow-y-auto">
       <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2">
         <div>
           <h3 className="text-xs font-semibold text-amber-300">DAP Debugger &amp; Breakpoint Inspector</h3>

@@ -532,8 +532,8 @@ export function WorkspaceBrowserPanel({
   }, [googlePageStart, googleSearchReloadKey, isWebGoogleSearch, searchQuery]);
 
   return (
-    <div className="relative flex h-full w-full flex-1 min-h-0 min-w-0 flex-col overflow-hidden bg-[#0c0e14] font-sans text-slate-200">
-      <div className="relative z-30 flex shrink-0 items-center gap-1.5 border-b border-slate-800 bg-[#12151d] px-3 py-2">
+    <div className="relative flex h-full w-full flex-1 min-h-0 min-w-0 flex-col overflow-hidden bg-[#08080a] font-sans text-slate-200">
+      <div className="relative z-30 flex shrink-0 items-center gap-1.5 border-b border-slate-800 bg-[#101012] px-3 py-2">
         <button
           type="button"
           onClick={handleBack}
@@ -566,7 +566,7 @@ export function WorkspaceBrowserPanel({
 
         <div ref={addressContainerRef} className="relative min-w-0 flex-1">
           <form onSubmit={handleAddressSubmit} className="flex w-full items-center">
-            <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-slate-800 bg-[#1a1e27] px-2.5 py-1 text-xs transition-colors focus-within:border-sky-500/60 focus-within:bg-[#1e2330]">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-slate-800 bg-[#18181b] px-2.5 py-1 text-xs transition-colors focus-within:border-sky-500/60 focus-within:bg-[#202024]">
               <span className="select-none text-[11px] text-emerald-400" aria-hidden="true">🔒</span>
               <input
                 ref={addressInputRef}
@@ -588,7 +588,7 @@ export function WorkspaceBrowserPanel({
             <button
               type="button"
               onClick={() => navigateTo(inputUrl.trim(), inputUrl.trim())}
-              className="absolute left-0 right-0 top-full z-50 mt-1.5 flex items-center gap-2.5 rounded-xl border border-slate-700/80 bg-[#1a1e28] px-3 py-2 text-left text-xs shadow-2xl transition-colors hover:bg-[#252b38]"
+              className="absolute left-0 right-0 top-full z-50 mt-1.5 flex items-center gap-2.5 rounded-xl border border-slate-700/80 bg-[#18181b] px-3 py-2 text-left text-xs shadow-2xl transition-colors hover:bg-[#222226]"
             >
               <span className="text-slate-400" aria-hidden="true">🔍</span>
               <span className="min-w-0 flex-1 truncate font-medium text-slate-100">
@@ -777,7 +777,7 @@ export function WorkspaceBrowserPanel({
             </div>
           )}
           {loadError && (
-            <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#0c0e14] p-6 text-center">
+            <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#08080a] p-6 text-center">
               <div className="max-w-md">
                 <h3 className="text-sm font-semibold text-slate-100">Page couldn&apos;t be loaded</h3>
                 <p className="mt-2 break-words text-xs text-slate-400">{loadError}</p>

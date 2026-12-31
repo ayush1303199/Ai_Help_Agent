@@ -192,7 +192,7 @@ export function McpServersSettingsTab() {
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-semibold text-slate-100">{srv.name}</span>
                     <span
-                      className={`rounded-full px-1.5 py-0.2 text-[9px] font-semibold uppercase ${
+                      className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
                         srv.enabled
                           ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
                           : 'bg-slate-800 text-slate-400 border border-slate-700'
@@ -202,7 +202,7 @@ export function McpServersSettingsTab() {
                     </span>
                     {probe && (
                       <span
-                        className={`rounded px-1.5 py-0.2 text-[9px] font-mono ${
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-mono ${
                           probe.ok ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/15 text-rose-300'
                         }`}
                       >

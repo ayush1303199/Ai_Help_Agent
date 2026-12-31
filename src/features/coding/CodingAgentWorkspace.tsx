@@ -1,5 +1,5 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Copy, Folder, FolderPlus, Globe, GripVertical, ListFilter, Loader2, MoreVertical, Paperclip, Pencil, Plus, Search, ShieldCheck, Terminal, ThumbsDown, ThumbsUp, Trash2, Undo2, X } from 'lucide-react';
+import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronRight, Copy, Folder, FolderPlus, Globe, GripVertical, ListFilter, Loader2, Maximize2, Minimize2, MoreVertical, Paperclip, Pencil, Plug, Plus, Search, ShieldCheck, Terminal, ThumbsDown, ThumbsUp, Trash2, Undo2, X } from 'lucide-react';
 import { runtimeConfig } from '../../config/runtimeConfig';
 import {
   extractProjectName,
@@ -9,8 +9,10 @@ import {
   normalizeProjectRoot,
   runProjectMetaSingleFlight,
   sameProjectRoot,
+  searchSharedConversations,
   updateGlobalProjectCacheEntry,
   type CodingConversationState,
+  type CodingConversationSummary,
   type CodingImageAttachment,
   type CodingPatchRecord,
   type CodingPreference,
@@ -19,33 +21,64 @@ import {
 } from './codingSessionStore';
 import { codingFetch, type AgentTerminalEntry, type BrowserApprovalDecision, type BrowserApprovalRequestEvent, type BrowserSubagentFrameEvent, type BrowserSubagentStatusEvent, type ChecklistStepItem, type CodingActivity, type CodingActivityMessage, type CodingProviderRecovery, type TeamworkIntegrityMode, type WaitStatusEvent } from './codingTransport';
 import type { DeveloperDiffFile } from './codingDiff';
-import { TeamworkProgressPanel, type TeamworkRunUiState } from './TeamworkProgressPanel';
-import { SwarmBoardPanel } from './SwarmBoardPanel';
+import type { TeamworkRunUiState } from './TeamworkProgressPanel';
 import type { ClarificationCardsEventPayload, SwarmBoardEventPayload } from './codingTransport';
 import { InlineProposalActionCard } from './InlineProposalActionCard';
 import type { CodingExecutionSettings } from './codingExecutionSettings';
 import { evictProjectFileTreeCache, ProjectFileTreeExplorer, prewarmWorkspaceFileTrees } from './ProjectFileTreeExplorer';
 import { openProjectInExplorer } from './workspaceProjectApi';
-import { WorkspaceTerminalPanel } from './WorkspaceTerminalPanel';
 import { TaskActivityPanel } from './TaskActivityPanel';
 import { ClarificationActionCard } from './ClarificationActionCard';
 import { CodingWorkspaceLayout } from './workspace/layout/CodingWorkspaceLayout';
 import { WorkspaceDock } from './workspace/layout/WorkspaceDock';
 import { useWorkspaceLayout } from './workspace/layout/useWorkspaceLayout';
+import { ChatTurnMinimapRail, type ChatTurnMarker, type ChatTurnStatus } from './workspace/chat/ChatTurnMinimapRail';
+import { QueuedMessagesBar, type QueuedChatMessage } from './workspace/chat/QueuedMessagesBar';
 import { useWorkspaceFileViewer } from './workspace/viewer/useWorkspaceFileViewer';
-import { WorkspaceFileViewerPanel } from './workspace/viewer/WorkspaceFileViewerPanel';
-import { WorkspaceReviewDiffPanel } from './workspace/review/WorkspaceReviewDiffPanel';
-import { WorkspaceBrowserPreviewPanel } from './workspace/browser/WorkspaceBrowserPreviewPanel';
-import { WorkspaceProblemsPanel } from './workspace/problems/WorkspaceProblemsPanel';
-import { CodingAgentInbox } from './CodingAgentInbox';
 import type { CodingInboxTaskItem } from './useCodingAgentController';
-import { WorkspaceDebugPanel } from './workspace/debug/WorkspaceDebugPanel';
-import { WorkspaceMemoryPanel } from './WorkspaceMemoryPanel';
 import {
   WorkspaceArtifactsPanel,
   type CodingArtifact,
   type InlineReviewComment,
 } from './workspace/artifacts/WorkspaceArtifactsPanel';
+
+const TeamworkProgressPanel = lazy(() =>
+  import('./TeamworkProgressPanel').then((mod) => ({ default: mod.TeamworkProgressPanel })),
+);
+const SwarmBoardPanel = lazy(() =>
+  import('./SwarmBoardPanel').then((mod) => ({ default: mod.SwarmBoardPanel })),
+);
+const WorkspaceBrowserPreviewPanel = lazy(() =>
+  import('./workspace/browser/WorkspaceBrowserPreviewPanel').then((mod) => ({ default: mod.WorkspaceBrowserPreviewPanel })),
+);
+const CodingAgentInbox = lazy(() =>
+  import('./CodingAgentInbox').then((mod) => ({ default: mod.CodingAgentInbox })),
+);
+
+const WorkspaceTerminalPanel = lazy(() =>
+  import('./WorkspaceTerminalPanel').then((mod) => ({ default: mod.WorkspaceTerminalPanel })),
+);
+const WorkspaceFileViewerPanel = lazy(() =>
+  import('./workspace/viewer/WorkspaceFileViewerPanel').then((mod) => ({ default: mod.WorkspaceFileViewerPanel })),
+);
+const WorkspaceReviewDiffPanel = lazy(() =>
+  import('./workspace/review/WorkspaceReviewDiffPanel').then((mod) => ({ default: mod.WorkspaceReviewDiffPanel })),
+);
+const WorkspaceProblemsPanel = lazy(() =>
+  import('./workspace/problems/WorkspaceProblemsPanel').then((mod) => ({ default: mod.WorkspaceProblemsPanel })),
+);
+const WorkspaceDebugPanel = lazy(() =>
+  import('./workspace/debug/WorkspaceDebugPanel').then((mod) => ({ default: mod.WorkspaceDebugPanel })),
+);
+const WorkspaceMemoryPanel = lazy(() =>
+  import('./WorkspaceMemoryPanel').then((mod) => ({ default: mod.WorkspaceMemoryPanel })),
+);
+
+const DOCK_PANEL_FALLBACK = (
+  <div className="flex h-full min-h-[120px] w-full items-center justify-center bg-[#08080a] text-[11px] text-slate-400">
+    Loading panel...
+  </div>
+);
 
 type WorkspaceResolution = 'UPDATE_AND_INTEGRATE' | 'REPLACE_TARGETS' | 'KEEP_AND_SCAFFOLD';
 
@@ -94,6 +127,12 @@ function codingActivityLabel(item: CodingActivity): string {
     if (item.action.tool === 'delegate_subagent') return 'Specialist delegation';
     if (item.action.tool === 'save_memory') return 'Saved project memory';
     if (item.action.tool === 'read_memory') return 'Read project memory';
+    if (item.action.tool === 'git_status') return 'Checked Git status';
+    if (item.action.tool === 'git_log') return 'Checked Git log';
+    if (item.action.tool === 'git_blame') return 'Checked Git blame';
+    if (item.action.tool === 'git_stage_commit') return 'Ran Git action';
+    if (item.action.tool === 'git_pull') return 'Pulled from remote';
+    if (item.action.tool === 'git_push') return 'Pushed to remote';
   }
   switch (item.activityType) {
     case 'SEARCHING':
@@ -434,7 +473,7 @@ function InlineCommandPanelCard({
                 window.setTimeout(() => setCopiedOutput(false), 1500);
               }}
               title="Copy output"
-              className="absolute right-1.5 top-1.5 z-10 inline-flex items-center gap-1 rounded border border-slate-700/80 bg-slate-900/90 px-1.5 py-0.5 text-[9px] text-slate-300 opacity-0 transition-opacity group-hover/cmdbox:opacity-100 hover:border-slate-500 hover:text-white cursor-pointer"
+              className="absolute right-1.5 top-1.5 z-10 inline-flex items-center gap-1 rounded border border-slate-700/80 bg-slate-900/90 px-1.5 py-0.5 text-[10px] text-slate-300 opacity-0 transition-opacity group-hover/cmdbox:opacity-100 hover:border-slate-500 hover:text-white cursor-pointer"
             >
               {copiedOutput ? <Check className="h-2.5 w-2.5 text-emerald-400" /> : <Copy className="h-2.5 w-2.5" />}
               <span>{copiedOutput ? 'Copied' : 'Copy'}</span>
@@ -462,7 +501,7 @@ function InlineCommandPanelCard({
           </div>
         ) : isSkipped ? (
           <p data-testid="timeline-skipped-search-note" className="mt-1.5 inline-flex items-center gap-1.5 text-[10px] text-amber-300/90">
-            <span className="rounded border border-amber-500/35 bg-amber-950/40 px-1.5 py-0.5 font-mono text-[9px] font-semibold">
+            <span className="rounded border border-amber-500/35 bg-amber-950/40 px-1.5 py-0.5 font-mono text-[10px] font-semibold">
               Skipped · use search_code
             </span>
           </p>
@@ -621,13 +660,15 @@ function CodingActivityEntry({
                 : rawActivityLabel;
   const formattedTarget = isCommandTool
     ? ''
-    : item.action.tool === 'start_local_preview_server' && (!targetFile || targetFile === 'start_local_preview_server')
-      ? ''
-      : item.action.tool === 'browser_test_url' && (!targetFile || targetFile === 'browser_test_url')
-        ? '· browser_test_url'
-        : isSearchTool && targetFile
-          ? `"${targetFile.replace(/^"+|"+$/g, '')}"`
-          : targetFile;
+    : isListTool && (!targetFile || targetFile === '.' || targetFile === './' || targetFile === '.\\')
+      ? (projectName || 'project root')
+      : (!targetFile || targetFile === item.action.tool || targetFile === actionVerb || targetFile === rawActivityLabel)
+        ? ''
+        : item.action.tool === 'browser_test_url' && (!targetFile || targetFile === 'browser_test_url')
+          ? '· browser_test_url'
+          : isSearchTool && targetFile
+            ? `"${targetFile.replace(/^"+|"+$/g, '')}"`
+            : targetFile;
 
   return (
     <div
@@ -674,7 +715,7 @@ function CodingActivityEntry({
             {actionVerb}
           </span>
           {extBadge && (
-            <span className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-wider ${getExtBadgeClass(extBadge)}`}>
+            <span className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-wider ${getExtBadgeClass(extBadge)}`}>
               {extBadge}
             </span>
           )}
@@ -694,17 +735,17 @@ function CodingActivityEntry({
             </span>
           )}
           {isSearchTool && result?.isRegex && (
-            <span className="rounded border border-violet-500/30 bg-violet-950/40 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-violet-300">
+            <span className="rounded border border-violet-500/30 bg-violet-950/40 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-300">
               REGEX
             </span>
           )}
           {isSearchTool && result?.caseSensitive && (
-            <span className="rounded border border-amber-500/30 bg-amber-950/40 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-amber-300" title="Case sensitive">
+            <span className="rounded border border-amber-500/30 bg-amber-950/40 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300" title="Case sensitive">
               Aa
             </span>
           )}
           {isSearchTool && result?.includes && result.includes.length > 0 && (
-            <span className="rounded border border-cyan-500/30 bg-cyan-950/40 px-1.5 py-0.5 font-mono text-[9px] text-cyan-200">
+            <span className="rounded border border-cyan-500/30 bg-cyan-950/40 px-1.5 py-0.5 font-mono text-[10px] text-cyan-200">
               {result.includes.join(', ')}
             </span>
           )}
@@ -893,7 +934,7 @@ function CodingActivityEntry({
                         alt={shot.label}
                         className="h-14 w-20 object-cover object-top"
                       />
-                      <div className="px-1 py-0.5 text-[9px] text-slate-300 truncate max-w-[80px]">{shot.label}</div>
+                      <div className="px-1.5 py-0.5.5 text-[10px] text-slate-300 truncate max-w-[80px]">{shot.label}</div>
                     </button>
                   );
                 })}
@@ -915,7 +956,7 @@ function CodingActivityEntry({
                           e.stopPropagation();
                           setSelectedReplayIndex((i) => (i !== null && i > 0 ? i - 1 : i));
                         }}
-                        className="rounded border border-slate-700 px-1.5 py-0.5 text-[9px] hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                        className="rounded border border-slate-700 px-1.5 py-0.5 text-[10px] hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
                       >
                         Prev
                       </button>
@@ -926,7 +967,7 @@ function CodingActivityEntry({
                           e.stopPropagation();
                           setSelectedReplayIndex((i) => (i !== null && i < (result.checkpointScreenshots?.length || 1) - 1 ? i + 1 : i));
                         }}
-                        className="rounded border border-slate-700 px-1.5 py-0.5 text-[9px] hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                        className="rounded border border-slate-700 px-1.5 py-0.5 text-[10px] hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
                       >
                         Next
                       </button>
@@ -936,7 +977,7 @@ function CodingActivityEntry({
                           e.stopPropagation();
                           setSelectedReplayIndex(null);
                         }}
-                        className="rounded border border-slate-700 px-1.5 py-0.5 text-[9px] hover:bg-slate-800 cursor-pointer"
+                        className="rounded border border-slate-700 px-1.5 py-0.5 text-[10px] hover:bg-slate-800 cursor-pointer"
                       >
                         ×
                       </button>
@@ -1046,9 +1087,12 @@ function CodingActivityTimeline({
 
   useEffect(() => {
     if (!isTurnActive) return undefined;
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    const tick = () => {
+      if (document.visibilityState === 'visible') setNowMs(Date.now());
+    };
+    const timer = window.setInterval(tick, isRunning ? 1000 : 30000);
     return () => window.clearInterval(timer);
-  }, [isTurnActive]);
+  }, [isRunning, isTurnActive]);
 
   const narrationItems = activity.filter(isCodingNarration).filter((item) => !isBoilerplateNarration(item));
   const seenCommandKeys = new Set<string>();
@@ -1194,7 +1238,7 @@ interface CodingMessage {
   requestId?: string;
   createdAt?: string;
   feedback?: 'up' | 'down' | null;
-  changedFiles?: Array<{ path: string; additions: number; deletions: number }>;
+  changedFiles?: Array<{ path: string; additions: number; deletions: number; diffPreview?: string }>;
   attachments?: CodingImageAttachment[];
   thought?: string;
   thoughtDurationMs?: number;
@@ -1216,6 +1260,7 @@ interface DiffFile {
 
 interface Proposal {
   id?: string;
+  requestId?: string;
   proposalDigest?: string;
   debugTrace?: { stage?: string; verificationStatus?: string; timestamp?: string; sessionId?: string | null } | null;
   browserBroker?: boolean;
@@ -1419,6 +1464,7 @@ interface CodingAgentWorkspaceProps {
   onRestoreConversation: (session: CodingConversationState) => void;
   onRequestDeleteConversation: (id: string) => void;
   onRenameConversation?: (id: string, nextTitle: string) => void;
+  onMoveConversationToProject?: (id: string, targetRoot: string) => void;
   isGitRepo?: boolean;
   executionMode?: 'local' | 'worktree';
   sandboxPermissionPreset?: 'ask_every_time' | 'request_review' | 'auto_readonly';
@@ -1479,7 +1525,7 @@ function renderTextWithFileRefs(
             type="button"
             onClick={() => onOpenFileAtLine(ref.path, ref.line)}
             title={`Open ${ref.path}${ref.line ? ` at line ${ref.line}` : ''}`}
-            className="inline cursor-pointer rounded bg-slate-800/70 px-1 py-0.5 font-mono text-sky-300 underline decoration-sky-500/40 underline-offset-2 hover:bg-slate-700/80 hover:text-sky-200"
+            className="inline cursor-pointer rounded bg-slate-800/70 px-1.5 py-0.5.5 font-mono text-sky-300 underline decoration-sky-500/40 underline-offset-2 hover:bg-slate-700/80 hover:text-sky-200"
           >
             {seg}
           </button>
@@ -1515,13 +1561,13 @@ function renderInlineMarkdown(text: string, onOpenFileAtLine?: (filePath: string
             type="button"
             onClick={() => onOpenFileAtLine(ref.path, ref.line)}
             title={`Open ${ref.path}${ref.line ? ` at line ${ref.line}` : ''}`}
-            className="inline cursor-pointer rounded bg-slate-800 px-1 py-0.5 font-mono text-sky-300 underline decoration-sky-500/40 underline-offset-2 hover:bg-slate-700 hover:text-sky-200"
+            className="inline cursor-pointer rounded bg-slate-800 px-1.5 py-0.5.5 font-mono text-sky-300 underline decoration-sky-500/40 underline-offset-2 hover:bg-slate-700 hover:text-sky-200"
           >
             {inner}
           </button>
         );
       }
-      return <code key={index} className="rounded bg-slate-800 px-1 py-0.5 text-sky-200">{inner}</code>;
+      return <code key={index} className="rounded bg-slate-800 px-1.5 py-0.5.5 text-sky-200">{inner}</code>;
     }
     if (part.startsWith('*') && part.endsWith('*') && depth < 3) {
       return <em key={index}>{renderInlineMarkdown(part.slice(1, -1), onOpenFileAtLine, depth + 1)}</em>;
@@ -1745,6 +1791,7 @@ export function CodingAgentWorkspace({
   onRestoreConversation,
   onRequestDeleteConversation,
   onRenameConversation,
+  onMoveConversationToProject,
   isGitRepo = false,
   executionMode = 'local',
   worktreePath,
@@ -1869,6 +1916,90 @@ export function CodingAgentWorkspace({
   const fileViewer = useWorkspaceFileViewer(projectRoot);
   const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const [activeTurnMessageIndex, setActiveTurnMessageIndex] = useState<number | null>(null);
+  const userTurnMarkers = useMemo<ChatTurnMarker[]>(() => {
+    const markers: ChatTurnMarker[] = [];
+    for (let i = 0; i < messages.length; i += 1) {
+      const msg = messages[i];
+      if (msg.role !== 'user') continue;
+      let nextAssistant: CodingMessage | null = null;
+      for (let j = i + 1; j < messages.length; j += 1) {
+        if (messages[j].role === 'user') break;
+        if (messages[j].role === 'assistant') {
+          nextAssistant = messages[j];
+        }
+      }
+      const replyText = String(nextAssistant?.content || '');
+      let status: ChatTurnStatus = 'completed';
+      if (!nextAssistant) {
+        status = streaming ? 'running' : 'incomplete';
+      } else if (nextAssistant.streaming) {
+        status = 'running';
+      } else if (
+        /(?:could not complete this request|saved as incomplete|provider request failed|\*\*Status:\*\*\s*Failed|Status:\s*Failed|timed out|request was cancelled)/i.test(replyText)
+        || (i === messages.length - 2 && (workflowCanResume || providerRecovery?.state === 'WAITING_FOR_PROVIDER'))
+      ) {
+        status = 'incomplete';
+      } else if (nextAssistant.changedFiles && nextAssistant.changedFiles.length > 0) {
+        status = 'edited';
+      }
+      markers.push({
+        messageIndex: i,
+        label: typeof msg.content === 'string' ? msg.content : '',
+        status,
+        durationMs: nextAssistant?.turnDurationMs,
+        changedFilesCount: nextAssistant?.changedFiles?.length || 0,
+        replyLength: replyText.length,
+        createdAt: msg.createdAt,
+      });
+    }
+    return markers;
+  }, [messages, streaming, workflowCanResume, providerRecovery?.state]);
+  const handleContinueFromTurn = useCallback(
+    (turn: ChatTurnMarker) => {
+      const isLastTurn =
+        userTurnMarkers.length > 0 &&
+        userTurnMarkers[userTurnMarkers.length - 1].messageIndex === turn.messageIndex;
+      if (isLastTurn && providerRecovery?.state === 'WAITING_FOR_PROVIDER' && onResumeProviderTask) {
+        onResumeProviderTask();
+        return;
+      }
+      if (isLastTurn && workflowCanResume && onContinueWorkflow) {
+        onContinueWorkflow();
+        return;
+      }
+      const compactPrompt = String(turn.label || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+      const continueDraft = compactPrompt
+        ? `Continue from my previous incomplete task: "${compactPrompt}" — check what is already done and finish the remaining steps.`
+        : 'Continue from my previous incomplete task — check what is already done and finish the remaining steps.';
+      onInputChange(continueDraft);
+      window.setTimeout(() => {
+        chatInputRef.current?.focus();
+      }, 40);
+    },
+    [
+      userTurnMarkers,
+      providerRecovery?.state,
+      onResumeProviderTask,
+      workflowCanResume,
+      onContinueWorkflow,
+      onInputChange,
+    ],
+  );
+  const handleJumpToMessage = useCallback(
+    (messageIndex: number) => {
+      userScrolledUpRef.current = true;
+      setActiveTurnMessageIndex(messageIndex);
+      const existing = chatScrollRef.current?.querySelector(`[data-message-index="${messageIndex}"]`);
+      if (existing) {
+        existing.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return;
+      }
+      setShowAllMessages(true);
+      setPendingScrollMessageIndex(messageIndex);
+    },
+    [],
+  );
   const userScrolledUpRef = useRef(false);
   const handleChatScroll = useCallback(() => {
     const el = chatScrollRef.current;
@@ -1987,6 +2118,13 @@ export function CodingAgentWorkspace({
     );
   }, [activity, browserSubagentStatus]);
 
+  const fileViewerOpenFileRef = useRef(fileViewer.openFile);
+  fileViewerOpenFileRef.current = fileViewer.openFile;
+  const setDockCollapsedRef = useRef(workspaceLayout.setIsCollapsed);
+  setDockCollapsedRef.current = workspaceLayout.setIsCollapsed;
+  const setDockActiveTabRef = useRef(workspaceLayout.setActiveTab);
+  setDockActiveTabRef.current = workspaceLayout.setActiveTab;
+
   const handleOpenFileAtLine = useCallback(async (
     targetFilePath: string,
     targetLineNum?: number,
@@ -1994,11 +2132,11 @@ export function CodingAgentWorkspace({
     options?: { preserveBrowserDock?: boolean },
   ) => {
     setViewerTargetLine(typeof targetLineNum === 'number' && targetLineNum > 0 ? targetLineNum : null);
-    await fileViewer.openFile(targetFilePath, forceReload ? { forceReload: true } : undefined);
+    await fileViewerOpenFileRef.current(targetFilePath, forceReload ? { forceReload: true } : undefined);
     if (options?.preserveBrowserDock) return;
-    workspaceLayout.setIsCollapsed(false);
-    workspaceLayout.setActiveTab('viewer');
-  }, [fileViewer, workspaceLayout]);
+    setDockCollapsedRef.current(false);
+    setDockActiveTabRef.current('viewer');
+  }, []);
 
   const autoOpenedActivityIdsRef = useRef<Set<string>>(new Set());
   const refreshedEditActivityIdsRef = useRef<Set<string>>(new Set());
@@ -2048,13 +2186,20 @@ export function CodingAgentWorkspace({
 
   useEffect(() => {
     if (!projectRoot) return;
-    const targetFile = streamingDiffPreview?.files?.[0]?.path || proposal?.files?.[0]?.path;
+    // Wait until the diff proposal is finalized (never fetch mid-stream truncated paths)
+    // and never call read-file for brand-new create operations that don't exist on disk yet.
+    if (streamingDiffPreview && !proposal) return;
+    const targetEntry = proposal?.files?.[0];
+    const targetFile = targetEntry?.path;
     if (!targetFile) return;
-    const key = `${proposal?.id || 'stream'}:${targetFile}`;
+    const isNewFile = targetEntry.operation === 'create'
+      || targetEntry.lines.some((line) => /^@@ -0,0 \+/.test(line));
+    if (isNewFile) return;
+    const key = `${proposal?.id || 'proposal'}:${targetFile}`;
     if (autoOpenedProposalKeyRef.current === key) return;
     autoOpenedProposalKeyRef.current = key;
     void handleOpenFileAtLine(targetFile);
-  }, [handleOpenFileAtLine, projectRoot, proposal?.files, proposal?.id, streamingDiffPreview?.files]);
+  }, [handleOpenFileAtLine, projectRoot, proposal, streamingDiffPreview]);
 
   useEffect(() => {
     if (!projectRoot) return;
@@ -2799,6 +2944,10 @@ export function CodingAgentWorkspace({
     }
   }, [composerAttachments.length, docAttachments.length]);
 
+  const [queuedMessages, setQueuedMessages] = useState<QueuedChatMessage[]>([]);
+  const dispatchingQueueRef = useRef(false);
+  const sendNowIdRef = useRef<string | null>(null);
+  const pendingQueuedSendRef = useRef<QueuedChatMessage | null>(null);
   const handleSendWithComments = useCallback(() => {
     if (!input.trim() && composerAttachments.length === 0 && docAttachments.length === 0) return;
     const outgoingAttachments = composerAttachments.length > 0 ? [...composerAttachments] : undefined;
@@ -2813,18 +2962,35 @@ export function CodingAgentWorkspace({
       setDocAttachments([]);
       setAttachmentError(null);
     }
+    const reviewPrefix = reviewComments.length > 0
+      ? `[REVIEW COMMENTS]\n${reviewComments.map((c) => `- [${c.targetLabel}${c.lineNumber ? `:${c.lineNumber}` : ''}] ${c.comment}`).join('\n')}\n\n`
+      : '';
+    const finalText = `${reviewPrefix}${input.trim()}`;
     if (reviewComments.length > 0) {
-      const notes = reviewComments
-        .map((c) => `- [${c.targetLabel}${c.lineNumber ? `:${c.lineNumber}` : ''}] ${c.comment}`)
-        .join('\n');
-      onInputChange(`[REVIEW COMMENTS]\n${notes}\n\n${input.trim()}`);
       setReviewComments([]);
       setReviewCommentsOpen(false);
+    }
+    if (busy || streaming) {
+      setQueuedMessages((prev) => [
+        ...prev,
+        {
+          id: `queued-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          text: finalText,
+          attachments: outgoingAttachments,
+          docs: outgoingDocs,
+          createdAt: Date.now(),
+        },
+      ]);
+      onInputChange('');
+      return;
+    }
+    if (reviewPrefix) {
+      onInputChange(finalText);
       window.requestAnimationFrame(() => onSendMessage(outgoingAttachments, outgoingDocs));
       return;
     }
     onSendMessage(outgoingAttachments, outgoingDocs);
-  }, [composerAttachments, docAttachments, input, onInputChange, onSendMessage, reviewComments]);
+  }, [busy, composerAttachments, docAttachments, input, onInputChange, onSendMessage, reviewComments, streaming]);
 
   const handleProceedPlan = useCallback((artifact: CodingArtifact) => {
     const commentBlock = reviewComments.length > 0
@@ -3001,7 +3167,104 @@ export function CodingAgentWorkspace({
     proposal && (proposal.state === 'awaiting_approval' || proposal.lifecycleState === 'WAITING_FOR_APPROVAL'),
   );
   const proposalNeedsDecision = Boolean(proposal && ['awaiting_approval', 'approved', 'applying', 'verifying'].includes(proposal.state || ''));
+  useEffect(() => {
+    const pending = pendingQueuedSendRef.current;
+    if (pending) {
+      if (busy || streaming) return;
+      if (input === pending.text) {
+        pendingQueuedSendRef.current = null;
+        onSendMessage(pending.attachments, pending.docs);
+        window.setTimeout(() => {
+          dispatchingQueueRef.current = false;
+        }, 200);
+      }
+      return;
+    }
+    if (busy || streaming || proposalNeedsDecision || dispatchingQueueRef.current) return;
+    if (queuedMessages.length === 0) return;
+    const targetId = sendNowIdRef.current;
+    sendNowIdRef.current = null;
+    const nextItem = targetId
+      ? (queuedMessages.find((q) => q.id === targetId) || queuedMessages[0])
+      : queuedMessages[0];
+    if (!nextItem) return;
+    dispatchingQueueRef.current = true;
+    pendingQueuedSendRef.current = nextItem;
+    setQueuedMessages((prev) => prev.filter((q) => q.id !== nextItem.id));
+    if (input === nextItem.text) {
+      pendingQueuedSendRef.current = null;
+      onSendMessage(nextItem.attachments, nextItem.docs);
+      window.setTimeout(() => {
+        dispatchingQueueRef.current = false;
+      }, 200);
+    } else {
+      onInputChange(nextItem.text);
+    }
+  }, [busy, streaming, proposalNeedsDecision, queuedMessages, input, onInputChange, onSendMessage]);
+
+  const handleQueueSendNow = useCallback((id: string) => {
+    setQueuedMessages((prev) => {
+      const idx = prev.findIndex((q) => q.id === id);
+      if (idx <= 0) return prev;
+      const picked = prev[idx];
+      return [picked, ...prev.slice(0, idx), ...prev.slice(idx + 1)];
+    });
+    sendNowIdRef.current = id;
+    if (busy || streaming) {
+      onCancelRequest();
+    }
+  }, [busy, streaming, onCancelRequest]);
+
+  const handleQueueEdit = useCallback((id: string) => {
+    const item = queuedMessages.find((q) => q.id === id);
+    if (!item) return;
+    setQueuedMessages((prev) => prev.filter((q) => q.id !== id));
+    onInputChange(item.text);
+    if (item.attachments && item.attachments.length > 0) {
+      setComposerAttachments((prev) => [...prev, ...item.attachments!]);
+    }
+    window.setTimeout(() => chatInputRef.current?.focus(), 20);
+  }, [queuedMessages, onInputChange]);
+
+  const handleQueueDelete = useCallback((id: string) => {
+    setQueuedMessages((prev) => prev.filter((q) => q.id !== id));
+  }, []);
   const [showAllMessages, setShowAllMessages] = useState(false);
+  useEffect(() => {
+    const container = chatScrollRef.current;
+    if (!container || userTurnMarkers.length < 2 || typeof IntersectionObserver === 'undefined') {
+      return;
+    }
+    const visibleSet = new Set<number>();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const rawIdx = entry.target.getAttribute('data-message-index');
+          const idx = rawIdx !== null ? Number(rawIdx) : Number.NaN;
+          if (!Number.isFinite(idx)) continue;
+          if (entry.isIntersecting) {
+            visibleSet.add(idx);
+          } else {
+            visibleSet.delete(idx);
+          }
+        }
+        if (visibleSet.size > 0) {
+          const topVisible = Math.min(...visibleSet);
+          setActiveTurnMessageIndex(topVisible);
+        }
+      },
+      {
+        root: container,
+        rootMargin: '-10% 0px -65% 0px',
+        threshold: 0,
+      },
+    );
+    for (const marker of userTurnMarkers) {
+      const node = container.querySelector(`[data-message-index="${marker.messageIndex}"]`);
+      if (node) observer.observe(node);
+    }
+    return () => observer.disconnect();
+  }, [userTurnMarkers, showAllMessages]);
   const [dismissedError, setDismissedError] = useState('');
   const [dismissedStatus, setDismissedStatus] = useState('');
   const [dismissedDesktopNotice, setDismissedDesktopNotice] = useState(false);
@@ -3010,10 +3273,28 @@ export function CodingAgentWorkspace({
   const [confirmRemoveProject, setConfirmRemoveProject] = useState(false);
   const projectMenuRef = useRef<HTMLDivElement | null>(null);
   const [conversationSearch, setConversationSearch] = useState('');
+  const [ftsSearchResults, setFtsSearchResults] = useState<CodingConversationSummary[]>([]);
+  const ftsSearchSeqRef = useRef(0);
+  useEffect(() => {
+    const query = conversationSearch.trim();
+    if (!query) {
+      ftsSearchSeqRef.current += 1;
+      setFtsSearchResults([]);
+      return undefined;
+    }
+    const seq = ftsSearchSeqRef.current + 1;
+    ftsSearchSeqRef.current = seq;
+    const timer = window.setTimeout(() => {
+      void searchSharedConversations(runtimeConfig.services.http.baseUrl, query, codingFetch).then((results) => {
+        if (ftsSearchSeqRef.current !== seq || results === null) return;
+        setFtsSearchResults(results);
+      });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [conversationSearch]);
   const [projectFilterOpen, setProjectFilterOpen] = useState(false);
   const [projectFilterQuery, setProjectFilterQuery] = useState('');
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
-  const [expandedTaskIds, setExpandedTaskIds] = useState<Record<string, boolean>>({});
   const [showAllTasksByProject, setShowAllTasksByProject] = useState<Record<string, boolean>>({});
   const [renamingTaskId, setRenamingTaskId] = useState<string | null>(null);
   const [renameTaskDraft, setRenameTaskDraft] = useState<string>('');
@@ -3055,10 +3336,75 @@ export function CodingAgentWorkspace({
   const [headerSwitcherOpen, setHeaderSwitcherOpen] = useState(false);
   const headerSwitcherRef = useRef<HTMLDivElement | null>(null);
   const chatHeaderRef = useRef<HTMLElement | null>(null);
-  const [isNarrowHeader, setIsNarrowHeader] = useState(false);
-  const [headerActionsOpen, setHeaderActionsOpen] = useState(false);
-  const headerActionsRef = useRef<HTMLDivElement | null>(null);
   const [usingBrowserPopoverOpen, setUsingBrowserPopoverOpen] = useState(false);
+  const [permissionMenuOpen, setPermissionMenuOpen] = useState(false);
+  const [addContextMenuOpen, setAddContextMenuOpen] = useState(false);
+  const addContextMenuRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!addContextMenuOpen) return;
+    const onOutside = (ev: MouseEvent) => {
+      if (addContextMenuRef.current && !addContextMenuRef.current.contains(ev.target as Node)) {
+        setAddContextMenuOpen(false);
+      }
+    };
+    const onEsc = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setAddContextMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onOutside);
+    window.addEventListener('keydown', onEsc);
+    return () => {
+      window.removeEventListener('mousedown', onOutside);
+      window.removeEventListener('keydown', onEsc);
+    };
+  }, [addContextMenuOpen]);
+  const [composerExpanded, setComposerExpanded] = useState(false);
+  const [composerFocused, setComposerFocused] = useState(false);
+  const composerShrinkTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    const el = chatInputRef.current;
+    if (!el) return;
+    if (composerShrinkTimerRef.current !== null) {
+      window.clearTimeout(composerShrinkTimerRef.current);
+      composerShrinkTimerRef.current = null;
+    }
+    if (!input.trim()) {
+      setComposerExpanded(false);
+      el.style.height = '52px';
+      return;
+    }
+    if (composerExpanded) {
+      el.style.height = '45vh';
+      return;
+    }
+    el.style.height = 'auto';
+    const fullHeight = Math.min(220, Math.max(52, el.scrollHeight));
+    el.style.height = `${fullHeight}px`;
+    if (!composerFocused && fullHeight > 88) {
+      composerShrinkTimerRef.current = window.setTimeout(() => {
+        if (chatInputRef.current && !composerExpanded) {
+          chatInputRef.current.style.height = '76px';
+        }
+        composerShrinkTimerRef.current = null;
+      }, 2500);
+    }
+    return () => {
+      if (composerShrinkTimerRef.current !== null) {
+        window.clearTimeout(composerShrinkTimerRef.current);
+        composerShrinkTimerRef.current = null;
+      }
+    };
+  }, [input, composerExpanded, composerFocused]);
+  const permissionMenuRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!permissionMenuOpen) return;
+    const onOutside = (ev: MouseEvent) => {
+      if (permissionMenuRef.current && !permissionMenuRef.current.contains(ev.target as Node)) {
+        setPermissionMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onOutside);
+    return () => window.removeEventListener('mousedown', onOutside);
+  }, [permissionMenuOpen]);
   const [checkpointsPopoverOpen, setCheckpointsPopoverOpen] = useState(false);
   const [checkpointItems, setCheckpointItems] = useState<Array<{ checkpointId: string; label: string; fileCount: number; affectedPaths: string[] }>>([]);
   const [checkpointPreview, setCheckpointPreview] = useState<{
@@ -3138,11 +3484,27 @@ export function CodingAgentWorkspace({
     conflicts?: Array<{ path: string; status: string; hasMarkers?: boolean }>;
     hasConflicts?: boolean;
     branches?: string[];
+    rebaseInProgress?: boolean;
     error?: string;
   } | null>(null);
   const [gitCommitMessage, setGitCommitMessage] = useState('');
   const [gitNewBranch, setGitNewBranch] = useState('');
-  const [gitConfirmAction, setGitConfirmAction] = useState<'commit' | 'stash' | 'checkout' | 'pull' | 'push' | null>(null);
+  const [gitTagName, setGitTagName] = useState('');
+  const [gitMergeBranch, setGitMergeBranch] = useState('');
+  const [gitCherryPickRef, setGitCherryPickRef] = useState('');
+  const [gitDiscardTarget, setGitDiscardTarget] = useState<string | null>(null);
+  const [gitDiffOpen, setGitDiffOpen] = useState(false);
+  const [gitDiffHunks, setGitDiffHunks] = useState<Array<{ header: string; patch: string }>>([]);
+  const [gitStashesOpen, setGitStashesOpen] = useState(false);
+  const [gitStashes, setGitStashes] = useState<string[]>([]);
+  const [gitWorktreesOpen, setGitWorktreesOpen] = useState(false);
+  const [gitWorktrees, setGitWorktrees] = useState<Array<{ worktreePath: string; branch?: string; isMain?: boolean }>>([]);
+  const [gitNewWorktreeBranch, setGitNewWorktreeBranch] = useState('');
+  const [gitRemoveWorktreeTarget, setGitRemoveWorktreeTarget] = useState<string | null>(null);
+  const [artifactPanelOpen, setArtifactPanelOpen] = useState(false);
+  const [gitConfirmAction, setGitConfirmAction] = useState<
+    'commit' | 'stash' | 'checkout' | 'pull' | 'push' | 'tag' | 'merge' | 'cherry-pick' | 'rebase-continue' | 'rebase-abort' | null
+  >(null);
   const [gitNotice, setGitNotice] = useState<string | null>(null);
   const [gitBusy, setGitBusy] = useState(false);
   const [testsPopoverOpen, setTestsPopoverOpen] = useState(false);
@@ -3225,12 +3587,18 @@ export function CodingAgentWorkspace({
     if (!projectRoot) return;
     setGitBusy(true);
     try {
-      const [statusRes, branchRes] = await Promise.all([
+      const [statusRes, branchRes, rebaseRes] = await Promise.all([
         codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/status?projectRoot=${encodeURIComponent(projectRoot)}&action=status`),
         codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/status?projectRoot=${encodeURIComponent(projectRoot)}&action=branches`),
+        codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/rebase`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ projectRoot, action: 'status' }),
+        }).catch(() => null),
       ]);
       const statusJson = await statusRes.json();
       const branchJson = await branchRes.json();
+      const rebaseJson = rebaseRes ? await rebaseRes.json().catch(() => null) : null;
       const d = statusJson?.data || statusJson;
       const bd = branchJson?.data || branchJson;
       const entries = Array.isArray(d?.entries) ? d.entries : (Array.isArray(d?.files) ? d.files : []);
@@ -3242,6 +3610,7 @@ export function CodingAgentWorkspace({
         conflicts: Array.isArray(d?.conflicts) ? d.conflicts : [],
         hasConflicts: Boolean(d?.hasConflicts),
         branches: Array.isArray(bd?.branches) ? bd.branches : [],
+        rebaseInProgress: Boolean(rebaseJson?.rebaseInProgress),
         error: statusJson?.error || undefined,
       });
     } catch {
@@ -3250,6 +3619,14 @@ export function CodingAgentWorkspace({
       setGitBusy(false);
     }
   }, [projectRoot]);
+
+  useEffect(() => {
+    if (!projectRoot) {
+      setGitStatusData(null);
+      return;
+    }
+    void refreshGitStatus();
+  }, [projectRoot, refreshGitStatus]);
 
   useEffect(() => {
     void refreshProviderHealth();
@@ -3311,7 +3688,7 @@ export function CodingAgentWorkspace({
   const renderToolsSkillsPopover = () => (
     <div
       data-testid="tools-skills-popover"
-      className="absolute bottom-full left-0 right-0 sm:left-auto sm:right-0 z-40 mb-1.5 w-full sm:w-[min(22rem,100%)] max-w-full rounded-xl border border-slate-700 bg-[#10131c] p-2.5 text-[11px] shadow-2xl space-y-2"
+      className="absolute bottom-full left-0 right-0 sm:left-auto sm:right-0 z-40 mb-1.5 w-full sm:w-[min(22rem,100%)] max-w-full rounded-xl border border-slate-700 bg-[#101012] p-2.5 text-[11px] shadow-2xl space-y-2"
     >
       <div className="flex items-center justify-between border-b border-slate-800 pb-1">
         <span className="font-semibold text-slate-200">Tools, Skills & MCP</span>
@@ -3358,14 +3735,14 @@ export function CodingAgentWorkspace({
                       setInstallingSemantic(false);
                     }
                   }}
-                  className="rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 text-[9px] text-sky-300 hover:bg-sky-500/20 disabled:opacity-50 cursor-pointer"
+                  className="rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-300 hover:bg-sky-500/20 disabled:opacity-50 cursor-pointer"
                 >
                   {installingSemantic ? 'Installing...' : 'Enable Neural'}
                 </button>
               )}
             </div>
           </div>
-          {semanticInstallNotice && <div className="rounded bg-sky-500/10 px-2 py-1 text-[9px] text-sky-300">{semanticInstallNotice}</div>}
+          {semanticInstallNotice && <div className="rounded bg-sky-500/10 px-2 py-1 text-[10px] text-sky-300">{semanticInstallNotice}</div>}
           <div className="flex items-center justify-between rounded border border-slate-800 bg-slate-950/60 px-2 py-1">
             <span className="text-slate-400">Image Gen</span>
             <span className={capabilitiesStatus.imageGenReady ? 'text-emerald-300' : 'text-slate-400'}>
@@ -3377,11 +3754,11 @@ export function CodingAgentWorkspace({
               <span>MCP Servers ({mcpServersList.length || capabilitiesStatus.mcpCount || 0})</span>
               <span>Skills ({capabilitiesStatus.skillCount ?? 0})</span>
             </div>
-            {mcpNotice && <div className="rounded bg-slate-800/80 px-1.5 py-0.5 text-[9px] text-sky-300">{mcpNotice}</div>}
+            {mcpNotice && <div className="rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-sky-300">{mcpNotice}</div>}
             <div className="space-y-1 max-h-28 overflow-y-auto">
               {mcpServersList.map((m) => (
                 <div key={`mcp-mgr:${m.name}`} className="flex items-center justify-between gap-1 rounded border border-slate-800/80 bg-slate-900/60 px-1.5 py-1">
-                  <span className="truncate font-mono text-[9px] text-sky-300">
+                  <span className="truncate font-mono text-[10px] text-sky-300">
                     {m.name} ({m.transport || 'stdio'})
                   </span>
                   <div className="flex items-center gap-1 shrink-0">
@@ -3401,7 +3778,7 @@ export function CodingAgentWorkspace({
                           setMcpNotice(`${m.name}: Test failed`);
                         }
                       }}
-                      className="rounded border border-slate-700 px-1 py-0.5 text-[9px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+                      className="rounded border border-slate-700 px-1.5 py-0.5.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
                     >
                       Test
                     </button>
@@ -3424,7 +3801,7 @@ export function CodingAgentWorkspace({
                             await refreshMcpServers();
                             setMcpNotice(`${m.name}: ${m.enabled === false ? 'enabled' : 'disabled'}`);
                           }}
-                          className="rounded border border-slate-700 px-1 py-0.5 text-[9px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+                          className="rounded border border-slate-700 px-1.5 py-0.5.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
                         >
                           {m.enabled === false ? 'Enable' : 'Disable'}
                         </button>
@@ -3437,7 +3814,7 @@ export function CodingAgentWorkspace({
                             await refreshMcpServers();
                             setMcpNotice(`Removed ${m.name}`);
                           }}
-                          className="rounded border border-rose-500/40 px-1 py-0.5 text-[9px] text-rose-300 hover:bg-rose-500/10 cursor-pointer"
+                          className="rounded border border-rose-500/40 px-1.5 py-0.5.5 text-[10px] text-rose-300 hover:bg-rose-500/10 cursor-pointer"
                         >
                           Remove
                         </button>
@@ -3454,12 +3831,12 @@ export function CodingAgentWorkspace({
                   value={mcpAddName}
                   onChange={(e) => setMcpAddName(e.target.value)}
                   placeholder="Server name"
-                  className="w-1/2 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[9px] text-slate-200"
+                  className="w-1/2 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-200"
                 />
                 <select
                   value={mcpAddTransport}
                   onChange={(e) => setMcpAddTransport(e.target.value === 'http' ? 'http' : 'stdio')}
-                  className="w-1/2 rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-[9px] text-slate-200"
+                  className="w-1/2 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5.5 text-[10px] text-slate-200"
                 >
                   <option value="stdio">stdio</option>
                   <option value="http">http</option>
@@ -3472,14 +3849,14 @@ export function CodingAgentWorkspace({
                     value={mcpAddCommand}
                     onChange={(e) => setMcpAddCommand(e.target.value)}
                     placeholder="command (e.g. npx)"
-                    className="w-1/2 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[9px] text-slate-200"
+                    className="w-1/2 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-200"
                   />
                   <input
                     type="text"
                     value={mcpAddArgs}
                     onChange={(e) => setMcpAddArgs(e.target.value)}
                     placeholder="args"
-                    className="w-1/2 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[9px] text-slate-200"
+                    className="w-1/2 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-200"
                   />
                 </div>
               ) : (
@@ -3488,7 +3865,7 @@ export function CodingAgentWorkspace({
                   value={mcpAddUrl}
                   onChange={(e) => setMcpAddUrl(e.target.value)}
                   placeholder="http://127.0.0.1:8080/mcp"
-                  className="w-full rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[9px] text-slate-200"
+                  className="w-full rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-200"
                 />
               )}
               <button
@@ -3516,41 +3893,25 @@ export function CodingAgentWorkspace({
                     setMcpNotice(json?.error || json?.detail || 'Failed to save MCP server');
                   }
                 }}
-                className="w-full rounded bg-sky-600/80 px-2 py-0.5 text-[9px] font-semibold text-white hover:bg-sky-500 cursor-pointer"
+                className="w-full rounded bg-sky-600/80 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-sky-500 cursor-pointer"
               >
                 Add MCP Server
               </button>
             </div>
             {(capabilitiesStatus.skills || []).slice(0, 4).map((s) => (
-              <div key={`sk:${s.name}`} className="truncate font-mono text-[9px] text-emerald-300">Skill: {s.name}</div>
+              <div key={`sk:${s.name}`} className="truncate font-mono text-[10px] text-emerald-300">Skill: {s.name}</div>
             ))}
           </div>
         </div>
       )}
     </div>
   );
-  useEffect(() => {
-    const el = chatHeaderRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return undefined;
-    const ro = new ResizeObserver((entries) => {
-      const width = entries[0]?.contentRect?.width ?? el.clientWidth;
-      setIsNarrowHeader(width > 0 && width < 440);
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-  useEffect(() => {
-    if (!headerActionsOpen) return undefined;
-    const closeOutside = (event: MouseEvent) => {
-      if (headerActionsRef.current && !headerActionsRef.current.contains(event.target as Node)) {
-        setHeaderActionsOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', closeOutside);
-    return () => document.removeEventListener('mousedown', closeOutside);
-  }, [headerActionsOpen]);
   const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
   const [quickSwitcherQuery, setQuickSwitcherQuery] = useState('');
+  const [quickSwitcherConvResults, setQuickSwitcherConvResults] = useState<CodingConversationSummary[]>([]);
+  const [quickSwitcherFileResults, setQuickSwitcherFileResults] = useState<Array<{ path: string; line: number; text: string }>>([]);
+  const quickSwitcherFtsSeqRef = useRef(0);
+  const quickSwitcherFileSeqRef = useRef(0);
   const [quickSwitcherIndex, setQuickSwitcherIndex] = useState(0);
   const quickSwitcherInputRef = useRef<HTMLInputElement | null>(null);
   const addProjectInputRef = useRef<HTMLInputElement | null>(null);
@@ -3682,8 +4043,57 @@ export function CodingAgentWorkspace({
   useEffect(() => {
     if (quickSwitcherOpen) {
       window.requestAnimationFrame(() => quickSwitcherInputRef.current?.focus());
+    } else {
+      quickSwitcherFtsSeqRef.current += 1;
+      quickSwitcherFileSeqRef.current += 1;
+      setQuickSwitcherConvResults([]);
+      setQuickSwitcherFileResults([]);
     }
   }, [quickSwitcherOpen]);
+  useEffect(() => {
+    if (!quickSwitcherOpen) return undefined;
+    const query = quickSwitcherQuery.trim();
+    if (!query) {
+      quickSwitcherFtsSeqRef.current += 1;
+      quickSwitcherFileSeqRef.current += 1;
+      setQuickSwitcherConvResults([]);
+      setQuickSwitcherFileResults([]);
+      return undefined;
+    }
+    const seq = quickSwitcherFtsSeqRef.current + 1;
+    quickSwitcherFtsSeqRef.current = seq;
+    const fileSeq = quickSwitcherFileSeqRef.current + 1;
+    quickSwitcherFileSeqRef.current = fileSeq;
+    const timer = window.setTimeout(() => {
+      void searchSharedConversations(runtimeConfig.services.http.baseUrl, query, codingFetch).then((results) => {
+        if (quickSwitcherFtsSeqRef.current !== seq || results === null) return;
+        setQuickSwitcherConvResults(results.slice(0, 8));
+      });
+      if (projectRoot && query.length >= 2) {
+        const searchFiles = window.electronAPI?.searchDeveloperCode
+          ? window.electronAPI.searchDeveloperCode(query, '.')
+          : codingFetch(
+              `${runtimeConfig.services.http.baseUrl}/api/coding/search-code?query=${encodeURIComponent(query)}&scope=.&projectRoot=${encodeURIComponent(projectRoot)}`,
+            ).then((res) => (res.ok ? res.json() : null));
+        void searchFiles
+          .then((payload: { results?: Array<{ path?: string; line?: number; text?: string }> } | null) => {
+            if (quickSwitcherFileSeqRef.current !== fileSeq || !payload?.results) return;
+            setQuickSwitcherFileResults(
+              payload.results
+                .filter((item): item is { path: string; line?: number; text?: string } => Boolean(item && typeof item.path === 'string'))
+                .slice(0, 8)
+                .map((item) => ({ path: item.path, line: Number(item.line || 1), text: String(item.text || '') })),
+            );
+          })
+          .catch(() => {
+            if (quickSwitcherFileSeqRef.current === fileSeq) setQuickSwitcherFileResults([]);
+          });
+      } else {
+        setQuickSwitcherFileResults([]);
+      }
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [projectRoot, quickSwitcherOpen, quickSwitcherQuery]);
   useEffect(() => {
     if (addProjectModalOpen) {
       window.requestAnimationFrame(() => addProjectInputRef.current?.focus());
@@ -3754,7 +4164,35 @@ export function CodingAgentWorkspace({
     return () => window.clearTimeout(timer);
   }, [statusMessage]);
   const [copyError, setCopyError] = useState('');
+  const menuFeedbackTimerRef = useRef<number | null>(null);
+  const scheduleMenuFeedbackReset = useCallback((reset: () => void, delayMs: number) => {
+    if (menuFeedbackTimerRef.current !== null) {
+      window.clearTimeout(menuFeedbackTimerRef.current);
+    }
+    menuFeedbackTimerRef.current = window.setTimeout(() => {
+      menuFeedbackTimerRef.current = null;
+      reset();
+    }, delayMs);
+  }, []);
+  useEffect(() => () => {
+    if (menuFeedbackTimerRef.current !== null) {
+      window.clearTimeout(menuFeedbackTimerRef.current);
+      menuFeedbackTimerRef.current = null;
+    }
+  }, []);
   const [feedbackAckIndex, setFeedbackAckIndex] = useState<number | null>(null);
+  const [expandedHistoryDiffKey, setExpandedHistoryDiffKey] = useState<string | null>(null);
+  useEffect(() => {
+    if (!awaitingProposalApproval || busy) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.altKey && event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        event.preventDefault();
+        onApproveProposal();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [awaitingProposalApproval, busy, onApproveProposal]);
   const [nowTick, setNowTick] = useState(() => Date.now());
   useEffect(() => {
     const timer = window.setInterval(() => setNowTick(Date.now()), 30_000);
@@ -3996,7 +4434,7 @@ export function CodingAgentWorkspace({
       workspaceLayout.setIsCollapsed(false);
       workspaceLayout.setActiveTab('browser');
     }
-  }, [browserSubagentStatus?.phase, browserSubagentStatus?.runId]);
+  }, [browserSubagentStatus?.phase, browserSubagentStatus?.runId, workspaceLayout]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || workspaceLayout.isCollapsed || !showProjectBar) return;
@@ -4218,7 +4656,7 @@ export function CodingAgentWorkspace({
                   type="button"
                   data-testid="sidebar-inbox-button"
                   onClick={() => setInboxOpen((prev) => !prev)}
-                  className={`flex items-center justify-between gap-2 rounded-[var(--radius-md)] border px-2.5 py-2 text-xs font-semibold transition-colors ${
+                  className={`ui-button justify-between border font-semibold transition-colors cursor-pointer ${
                     inboxOpen
                       ? 'border-sky-400/60 bg-sky-500/20 text-sky-100'
                       : 'border-slate-700/80 bg-slate-900/70 text-slate-200 hover:border-sky-500/40 hover:bg-slate-800'
@@ -4228,7 +4666,7 @@ export function CodingAgentWorkspace({
                   {inboxUnreadCount > 0 && (
                     <span
                       data-testid="sidebar-inbox-badge"
-                      className="rounded-full bg-amber-500 px-1.5 py-0.2 text-[10px] font-bold text-slate-950"
+                      className="ui-badge bg-amber-500 font-bold text-slate-950"
                     >
                       {inboxUnreadCount}
                     </span>
@@ -4238,12 +4676,22 @@ export function CodingAgentWorkspace({
                   type="button"
                   onClick={() => {
                     setInboxOpen(false);
-                    onClearMessages();
+                    if (projectRoot && onStartNewConversationInProject) {
+                      onStartNewConversationInProject(projectRoot);
+                    } else {
+                      onClearMessages();
+                    }
                   }}
                   disabled={busy || streaming || proposalNeedsDecision}
                   aria-label="New Conversation"
-                  title={proposalNeedsDecision ? 'Finish the pending proposal before starting a new conversation.' : 'Start new conversation'}
-                  className="flex flex-1 items-center justify-center gap-2 rounded-[var(--radius-md)] bg-sky-500 px-3 py-2 text-xs font-semibold text-slate-950 shadow-[var(--shadow-sm)] transition-colors hover:bg-sky-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300 disabled:cursor-not-allowed disabled:opacity-40"
+                  title={
+                    proposalNeedsDecision
+                      ? 'Finish the pending proposal before starting a new conversation.'
+                      : projectRoot
+                        ? `Start new conversation in ${projectRoot.split(/[\\/]/).filter(Boolean).pop() || 'selected project'}`
+                        : 'Start new conversation'
+                  }
+                  className="ui-button flex-1 bg-sky-500 font-semibold text-slate-950 shadow-[var(--shadow-sm)] transition-colors hover:bg-sky-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <span className="text-sm font-bold">+</span>
                   <span>New conversation</span>
@@ -4547,7 +4995,7 @@ export function CodingAgentWorkspace({
                                 return parentDir ? (
                                   <span
                                     title={project.root}
-                                    className="shrink-0 rounded bg-slate-800/80 px-1 py-0 text-[9px] font-medium text-slate-400"
+                                    className="shrink-0 rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-400"
                                   >
                                     {parentDir}
                                   </span>
@@ -4568,7 +5016,7 @@ export function CodingAgentWorkspace({
                                   role="status"
                                   aria-label={`Attaching ${project.name}`}
                                   title={`Attaching ${project.name}`}
-                                  className="inline-flex items-center px-1 py-0.5 text-sky-300"
+                                  className="inline-flex items-center px-1.5 py-0.5.5 text-sky-300"
                                 >
                                   <Loader2 className="h-3 w-3 animate-spin" />
                                 </span>
@@ -4579,7 +5027,7 @@ export function CodingAgentWorkspace({
                                       role="status"
                                       aria-label="Needs approval"
                                       title="Command or proposal awaiting approval"
-                                      className="inline-flex items-center px-1 py-0.5"
+                                      className="inline-flex items-center px-1.5 py-0.5.5"
                                     >
                                       <span className="h-2 w-2 rounded-full bg-amber-400 animate-pulse" />
                                     </span>
@@ -4589,7 +5037,7 @@ export function CodingAgentWorkspace({
                                       role="status"
                                       aria-label="AI task running"
                                       title="AI task running"
-                                      className="inline-flex items-center px-1 py-0.5 text-emerald-400"
+                                      className="inline-flex items-center px-1.5 py-0.5.5 text-emerald-400"
                                     >
                                       <Loader2 className="h-3 w-3 animate-spin" />
                                     </span>
@@ -4598,7 +5046,7 @@ export function CodingAgentWorkspace({
                                     <span
                                       aria-label="Viewing workspace"
                                       title={brokerStatus === 'ready' ? 'Viewing & synchronized with trusted broker' : 'Currently viewing workspace'}
-                                      className="inline-flex items-center px-1 py-0.5"
+                                      className="inline-flex items-center px-1.5 py-0.5.5"
                                     >
                                       <span className={`h-2 w-2 rounded-full ${brokerStatus === 'ready' ? 'bg-emerald-400' : 'bg-sky-400'}`} />
                                     </span>
@@ -4697,21 +5145,42 @@ export function CodingAgentWorkspace({
                                     aria-label={`Project actions for ${project.name}`}
                                     className="absolute right-0 top-full z-30 mt-1 w-52 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-elevated)] p-1 shadow-[var(--shadow-md)]"
                                   >
+                                    {onStartNewConversationInProject && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          role="menuitem"
+                                          disabled={busy || streaming || !canEnableSavedProject}
+                                          onClick={() => {
+                                            setOpenProjectMenuRoot(null);
+                                            setConfirmRemoveProject(false);
+                                            setShowAllMessages(false);
+                                            setExpandedProjects((prev) => ({ ...prev, [projectKey]: true }));
+                                            onStartNewConversationInProject(project.root);
+                                          }}
+                                          className="flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[11px] font-medium text-sky-300 transition-colors hover:bg-slate-800 hover:text-sky-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-40 cursor-pointer"
+                                        >
+                                          <Plus className="h-3.5 w-3.5 shrink-0" />
+                                          <span>New Conversation</span>
+                                        </button>
+                                        <div className="my-1 border-t border-[var(--color-border)]" />
+                                      </>
+                                    )}
                                     <button
                                       type="button"
                                       role="menuitem"
                                       onClick={() => {
                                         if (!navigator.clipboard?.writeText) {
                                           setCopyError('Copy failed. Clipboard access is unavailable.');
-                                          window.setTimeout(() => setCopyError(''), 2200);
+                                          scheduleMenuFeedbackReset(() => setCopyError(''), 2200);
                                           return;
                                         }
                                         void navigator.clipboard.writeText(project.name).then(() => {
                                           setCopiedProjectName(true);
-                                          window.setTimeout(() => setCopiedProjectName(false), 1500);
+                                          scheduleMenuFeedbackReset(() => setCopiedProjectName(false), 1500);
                                         }).catch(() => {
                                           setCopyError('Copy failed. Clipboard access was denied by the browser.');
-                                          window.setTimeout(() => setCopyError(''), 2200);
+                                          scheduleMenuFeedbackReset(() => setCopyError(''), 2200);
                                         });
                                       }}
                                       className="flex w-full items-center justify-between rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[11px] text-slate-200 transition-colors hover:bg-slate-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
@@ -4724,15 +5193,15 @@ export function CodingAgentWorkspace({
                                       onClick={() => {
                                         if (!navigator.clipboard?.writeText) {
                                           setCopyError('Copy failed. Clipboard access is unavailable.');
-                                          window.setTimeout(() => setCopyError(''), 2200);
+                                          scheduleMenuFeedbackReset(() => setCopyError(''), 2200);
                                           return;
                                         }
                                         void navigator.clipboard.writeText(project.root).then(() => {
                                           setCopiedProjectPath(true);
-                                          window.setTimeout(() => setCopiedProjectPath(false), 1500);
+                                          scheduleMenuFeedbackReset(() => setCopiedProjectPath(false), 1500);
                                         }).catch(() => {
                                           setCopyError('Copy failed. Clipboard access was denied by the browser.');
-                                          window.setTimeout(() => setCopyError(''), 2200);
+                                          scheduleMenuFeedbackReset(() => setCopyError(''), 2200);
                                         });
                                       }}
                                       className="flex w-full items-center justify-between rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[11px] text-slate-200 transition-colors hover:bg-slate-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
@@ -4757,11 +5226,11 @@ export function CodingAgentWorkspace({
                                         ).then((result) => {
                                           if (!result?.shown) {
                                             setCopyError(result?.error || 'Could not open project folder in File Explorer.');
-                                            window.setTimeout(() => setCopyError(''), 2500);
+                                            scheduleMenuFeedbackReset(() => setCopyError(''), 2500);
                                           }
                                         }).catch(() => {
                                           setCopyError('Could not open project folder in File Explorer.');
-                                          window.setTimeout(() => setCopyError(''), 2500);
+                                          scheduleMenuFeedbackReset(() => setCopyError(''), 2500);
                                         });
                                         setOpenProjectMenuRoot(null);
                                       }}
@@ -4837,48 +5306,47 @@ export function CodingAgentWorkspace({
                                   <>
                                     {visibleTasks.map((conversation) => {
                                       const firstUserMessage = conversation.messages.find((message) => message.role === 'user')?.content || 'New Coding Task';
-                                      const taskTitle = conversation.title?.trim() || formatAntigravityTaskTitle(firstUserMessage);
+                                      const rawTitle = conversation.title?.trim() || '';
+                                      const taskTitle = rawTitle && !/^(new|active)?\s*coding task$/i.test(rawTitle)
+                                        ? rawTitle
+                                        : formatAntigravityTaskTitle(firstUserMessage);
                                       const isCurrent = conversation.id === activeConversationId;
-                                      const isTaskExpanded = expandedTaskIds[conversation.id] ?? isCurrent;
                                       const isRenaming = renamingTaskId === conversation.id;
-                                      const turnItems: Array<{ msgIndex: number; label: string; additions: number; deletions: number; hasChanges: boolean }> = [];
-                                      for (let mIdx = 0; mIdx < conversation.messages.length; mIdx += 1) {
-                                        const msg = conversation.messages[mIdx];
-                                        if (msg.role !== 'user') continue;
-                                        const nextAssistant = conversation.messages[mIdx + 1]?.role === 'assistant'
-                                          ? conversation.messages[mIdx + 1]
-                                          : null;
-                                        const cf = nextAssistant?.changedFiles || [];
-                                        const additions = cf.reduce((sum, f) => sum + (f.additions || 0), 0);
-                                        const deletions = cf.reduce((sum, f) => sum + (f.deletions || 0), 0);
-                                        turnItems.push({
-                                          msgIndex: mIdx,
-                                          label: formatAntigravityTaskTitle(msg.content),
-                                          additions,
-                                          deletions,
-                                          hasChanges: cf.length > 0,
-                                        });
-                                      }
+                                      const userTurnCount = conversation.messages.reduce(
+                                        (count, msg) => (msg.role === 'user' ? count + 1 : count),
+                                        0,
+                                      );
+                                      const lastMsg = conversation.messages[conversation.messages.length - 1];
+                                      const isConvIncomplete = Boolean(
+                                        lastMsg &&
+                                        !(isCurrent && streaming) &&
+                                        (
+                                          lastMsg.role === 'user' ||
+                                          /(?:could not complete this request|saved as incomplete|provider request failed|\*\*Status:\*\*\s*Failed|Status:\s*Failed|timed out|request was cancelled)/i.test(
+                                            String(lastMsg.content || ''),
+                                          )
+                                        ),
+                                      );
                                       return (
-                                        <div key={conversation.id} className="space-y-0.5">
+                                        <div key={conversation.id}>
                                           <div
-                                            className={`group/conv flex items-center gap-1 rounded-[var(--radius-sm)] px-1.5 py-1 transition-colors ${
+                                            className={`group/conv flex items-center gap-1.5 rounded-[var(--radius-sm)] px-2 py-1 transition-colors ${
                                               isCurrent
                                                 ? 'border border-[var(--color-border)] bg-[var(--color-surface-elevated)] text-white'
                                                 : 'text-slate-300 hover:bg-slate-800/60 hover:text-white'
                                             }`}
                                           >
-                                            <button
-                                              type="button"
-                                              aria-label={isTaskExpanded ? 'Collapse task turns' : 'Expand task turns'}
-                                              onClick={(e) => {
-                                                e.stopPropagation();
-                                                setExpandedTaskIds((prev) => ({ ...prev, [conversation.id]: !isTaskExpanded }));
-                                              }}
-                                              className="shrink-0 rounded p-0.5 text-[var(--color-muted)] hover:text-slate-200"
-                                            >
-                                              {isTaskExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-                                            </button>
+                                            <span
+                                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                                isConvIncomplete
+                                                  ? 'bg-amber-400'
+                                                  : isCurrent
+                                                    ? 'bg-sky-400'
+                                                    : 'bg-slate-600'
+                                              }`}
+                                              title={isConvIncomplete ? 'Incomplete task — open to resume' : undefined}
+                                              aria-hidden="true"
+                                            />
                                             {isRenaming ? (
                                               <input
                                                 type="text"
@@ -4921,15 +5389,23 @@ export function CodingAgentWorkspace({
                                                 disabled={!canEnableSavedProject || busy || streaming}
                                                 title={
                                                   canEnableSavedProject
-                                                    ? `${taskTitle} — ${firstUserMessage}`
+                                                    ? `${taskTitle} (${userTurnCount} turn${userTurnCount === 1 ? '' : 's'}) — navigate turns using the chat minimap rail`
                                                     : 'Not authorized by the desktop app. Open it in the desktop app.'
                                                 }
-                                                className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
+                                                className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
                                               >
                                                 <span className="block truncate text-[11px] font-medium">
                                                   {taskTitle}
                                                 </span>
                                               </button>
+                                            )}
+                                            {!isRenaming && userTurnCount > 1 && (
+                                              <span
+                                                className="shrink-0 rounded bg-slate-800/90 px-1.5 py-0.5 text-[10px] tabular-nums text-slate-400"
+                                                title={`${userTurnCount} turns in this conversation`}
+                                              >
+                                                {userTurnCount}
+                                              </span>
                                             )}
                                             <span className="shrink-0 text-[10px] tabular-nums text-[var(--color-muted)]">
                                               {formatRelativeTime(conversation.updatedAt)}
@@ -4944,7 +5420,7 @@ export function CodingAgentWorkspace({
                                                 }}
                                                 aria-label="Rename task"
                                                 title="Rename task"
-                                                className="shrink-0 rounded p-0.5 text-slate-400 opacity-0 transition-opacity hover:bg-slate-700/60 hover:text-white group-hover/conv:opacity-100 focus-visible:opacity-100"
+                                                className="shrink-0 rounded p-0.5 text-slate-400 opacity-0 transition-opacity hover:bg-slate-700/60 hover:text-white group-hover/conv:opacity-100 focus-visible:opacity-100 cursor-pointer"
                                               >
                                                 <Pencil className="h-2.5 w-2.5" />
                                               </button>
@@ -4955,41 +5431,11 @@ export function CodingAgentWorkspace({
                                               disabled={busy || streaming}
                                               aria-label="Delete Coding conversation"
                                               title="Delete conversation"
-                                              className="shrink-0 rounded p-0.5 text-rose-300/80 opacity-0 transition-opacity hover:bg-rose-500/15 hover:text-rose-200 group-hover/conv:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 disabled:opacity-30"
+                                              className="shrink-0 rounded p-0.5 text-rose-300/80 opacity-0 transition-opacity hover:bg-rose-500/15 hover:text-rose-200 group-hover/conv:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 disabled:opacity-30 cursor-pointer"
                                             >
                                               <Trash2 className="h-3 w-3" />
                                             </button>
                                           </div>
-                                          {isTaskExpanded && turnItems.length > 0 && (
-                                            <div className="ml-3 space-y-0.5 border-l border-slate-800 pl-2">
-                                              {turnItems.map((turn) => (
-                                                <button
-                                                  key={`${conversation.id}:turn:${turn.msgIndex}`}
-                                                  type="button"
-                                                  onClick={() => {
-                                                    if (!isAuthorizedForBrowser) return;
-                                                    if (!isCurrent) {
-                                                      onRestoreConversation(conversation);
-                                                    }
-                                                    setPendingScrollMessageIndex(turn.msgIndex);
-                                                  }}
-                                                  disabled={!canEnableSavedProject || busy || streaming}
-                                                  className="flex w-full items-center justify-between gap-1.5 rounded px-1.5 py-0.5 text-left text-[10px] text-slate-400 hover:bg-slate-800/50 hover:text-slate-200 disabled:opacity-40"
-                                                >
-                                                  <span className="flex min-w-0 items-center gap-1.5">
-                                                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${turn.hasChanges ? 'bg-emerald-400' : 'bg-slate-600'}`} />
-                                                    <span className="truncate">{turn.label}</span>
-                                                  </span>
-                                                  {turn.hasChanges && (
-                                                    <span className="shrink-0 font-mono text-[9px]">
-                                                      <span className="text-emerald-400">+{turn.additions}</span>{' '}
-                                                      <span className="text-rose-400">-{turn.deletions}</span>
-                                                    </span>
-                                                  )}
-                                                </button>
-                                              ))}
-                                            </div>
-                                          )}
                                         </div>
                                       );
                                     })}
@@ -5046,6 +5492,47 @@ export function CodingAgentWorkspace({
                         className="mb-1.5 w-full rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-1 text-[11px] text-[var(--color-text)] outline-none focus:border-sky-400"
                       />
                     )}
+                    {conversationSearch.trim() && ftsSearchResults.length > 0 && (
+                      <div data-testid="fts5-search-results" className="mb-2 space-y-1 rounded-[var(--radius-sm)] border border-sky-500/30 bg-[#101012] p-1.5">
+                        <div className="px-1 text-[10px] font-medium uppercase tracking-wider text-sky-300/90">
+                          Search Matches ({ftsSearchResults.length})
+                        </div>
+                        {ftsSearchResults.map((match) => {
+                          const existing = conversations.find((c) => c.id === match.id);
+                          const isCurrent = match.id === activeConversationId;
+                          return (
+                            <button
+                              key={`fts:${match.id}`}
+                              type="button"
+                              onClick={() => {
+                                setShowAllMessages(false);
+                                onRestoreConversation(existing || {
+                                  id: match.id,
+                                  title: match.title,
+                                  projectRoot: match.projectRoot,
+                                  updatedAt: match.updatedAt,
+                                  messages: [],
+                                });
+                              }}
+                              disabled={busy || streaming}
+                              className={`w-full rounded-[var(--radius-sm)] px-2 py-1.5 text-left transition-colors disabled:opacity-40 cursor-pointer ${
+                                isCurrent ? 'bg-sky-500/15 border border-sky-500/30' : 'hover:bg-slate-800/80'
+                              }`}
+                            >
+                              <span className="block truncate text-xs font-medium text-slate-200">{match.title || 'Conversation'}</span>
+                              <span className="mt-0.5 block text-[10px] text-[var(--color-muted)]">
+                                {formatRelativeTime(match.updatedAt)} · {match.messageCount} messages
+                              </span>
+                              {match.snippet && (
+                                <span className="mt-0.5 block truncate font-mono text-[10px] text-sky-200/80">
+                                  {match.snippet}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                     {olderConversationStates
                       .filter((c) => !c.projectRoot)
                       .filter((conversation) => {
@@ -5065,9 +5552,39 @@ export function CodingAgentWorkspace({
                               className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-40"
                               title={firstUserMessage}
                             >
-                              <span className="block truncate text-xs font-medium text-slate-200">{conversation.title?.trim() || formatAntigravityTaskTitle(firstUserMessage)}</span>
+                              <span className="block truncate text-xs font-medium text-slate-200">
+                                {(() => {
+                                  const rawOtherTitle = conversation.title?.trim() || '';
+                                  return rawOtherTitle && !/^(new|active)?\s*coding task$/i.test(rawOtherTitle)
+                                    ? rawOtherTitle
+                                    : formatAntigravityTaskTitle(firstUserMessage);
+                                })()}
+                              </span>
                               <span className="mt-0.5 block text-[10px] text-[var(--color-muted)]">{formatRelativeTime(conversation.updatedAt)} · {conversation.messages.length} messages</span>
                             </button>
+                            {savedProjects.length > 0 && onMoveConversationToProject && (
+                              <div className="relative shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                                <select
+                                  aria-label="Move conversation to project"
+                                  value=""
+                                  disabled={busy || streaming}
+                                  onChange={(event) => {
+                                    const targetRoot = event.target.value;
+                                    if (!targetRoot) return;
+                                    onMoveConversationToProject(conversation.id, targetRoot);
+                                    event.target.value = '';
+                                  }}
+                                  className="h-6 max-w-[100px] cursor-pointer rounded border border-slate-700/80 bg-[#101012] px-1.5 text-[10px] text-slate-300 outline-none hover:border-sky-500/60 hover:text-sky-200 disabled:opacity-40"
+                                >
+                                  <option value="">Move to...</option>
+                                  {savedProjects.map((project) => (
+                                    <option key={project.root} value={project.root}>
+                                      {project.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
                             <button
                               type="button"
                               onClick={() => onRequestDeleteConversation(conversation.id)}
@@ -5088,23 +5605,23 @@ export function CodingAgentWorkspace({
           </div>
         }
         chatArea={
-          <div className="flex flex-col flex-1 min-h-0 h-full overflow-hidden rounded-none border-0 p-0 m-0 bg-[#0c0e14]">
+          <div className="flex flex-col flex-1 min-h-0 h-full overflow-hidden rounded-none border-0 p-0 m-0 bg-[#08080a]">
             {/* Slim Antigravity Header Bar */}
-            <header ref={chatHeaderRef} className="relative z-30 flex h-11 items-center justify-between gap-2 border-b border-slate-800/70 bg-[#0f1117] px-3 select-none shrink-0">
-              <div className="flex flex-1 items-center gap-2 min-w-0">
+            <header ref={chatHeaderRef} className="relative z-30 flex min-h-11 flex-wrap items-center justify-between gap-2 border-b border-slate-800/70 bg-[#08080a] px-3 py-1 select-none shrink-0">
+              <div className="flex flex-1 flex-wrap items-center gap-2 min-w-0">
                 <button
                   type="button"
                   onClick={() => setShowProjectBar((prev) => !prev)}
                   title={showProjectBar ? 'Hide Project Sidebar' : 'Show Project Sidebar'}
                   aria-label="Toggle Project Sidebar"
                   aria-expanded={showProjectBar}
-                  className={`shrink-0 flex items-center justify-center rounded-lg border p-1.5 transition-colors cursor-pointer ${
+                  className={`ui-button-sm w-7 px-0 shrink-0 border transition-colors cursor-pointer ${
                     showProjectBar
                       ? 'border-sky-500/50 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
-                      : 'border-slate-700 bg-slate-800 text-slate-400 hover:border-slate-600 hover:text-slate-200'
+                      : 'border-slate-700/80 bg-[#101012] text-slate-400 hover:bg-slate-800 hover:text-slate-200'
                   }`}
                 >
-                  <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                     <rect width="18" height="18" x="3" y="3" rx="2" />
                     <path d="M9 3v18" />
                   </svg>
@@ -5117,12 +5634,23 @@ export function CodingAgentWorkspace({
                     aria-expanded={headerSwitcherOpen}
                     title={projectRoot ? `${projectRoot} — Click to switch project (Ctrl+Shift+K)` : 'Switch project (Ctrl+Shift+K)'}
                     onClick={() => setHeaderSwitcherOpen((open) => !open)}
-                    className={`flex max-w-[180px] items-center gap-1.5 rounded-md border px-2 py-1 text-xs font-semibold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                    className={`ui-button-sm relative max-w-[180px] border font-semibold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
                       headerSwitcherOpen
                         ? 'border-sky-400 bg-slate-800 text-white'
                         : 'border-slate-700/80 bg-slate-800/60 text-slate-100 hover:border-sky-500/60 hover:bg-slate-800'
                     }`}
                   >
+                    {projectStatus && projectStatus !== 'NO_PROJECT' && (
+                      <span
+                        title={projectStatus}
+                        aria-label={projectStatus}
+                        className={`pointer-events-none absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full ring-2 ring-[#08080a] ${
+                          projectStatus === 'PROJECT_ATTACHED'
+                            ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.75)]'
+                            : 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.65)]'
+                        }`}
+                      />
+                    )}
                     {attachingProjectRoot ? (
                       <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
                     ) : (
@@ -5137,11 +5665,11 @@ export function CodingAgentWorkspace({
                     <div
                       role="listbox"
                       aria-label="Switch workspace project"
-                      className="absolute left-0 top-full z-50 mt-1.5 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#10131c] p-1.5 shadow-2xl"
+                      className="absolute left-0 top-full z-50 mt-1.5 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#101012] p-1.5 shadow-2xl"
                     >
                       <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                         <span>Switch Project ({effectiveProjects.length})</span>
-                        <span className="font-mono text-[9px] text-slate-500">Ctrl+Shift+K</span>
+                        <span className="font-mono text-[10px] text-slate-500">Ctrl+Shift+K</span>
                       </div>
                       <div className="max-h-60 overflow-y-auto space-y-0.5 py-0.5">
                         {effectiveProjects.length === 0 ? (
@@ -5192,18 +5720,18 @@ export function CodingAgentWorkspace({
                                 </div>
                                 <div className="flex shrink-0 items-center gap-1">
                                   {rowNeedsApproval && (
-                                    <span className="rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-amber-300">
+                                    <span className="rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
                                       Needs Approval
                                     </span>
                                   )}
                                   {rowRunning && (
-                                    <span className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-300">
+                                    <span className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
                                       <Loader2 className="h-2.5 w-2.5 animate-spin" />
                                       <span>Running</span>
                                     </span>
                                   )}
                                   {isActive && (
-                                    <span className="rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 text-[9px] font-semibold text-sky-300">
+                                    <span className="rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
                                       Viewing
                                     </span>
                                   )}
@@ -5245,24 +5773,40 @@ export function CodingAgentWorkspace({
                     </div>
                   )}
                 </div>
-                {messages.length > 0 && (
-                  <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
-                    <span className="shrink-0 select-none text-xs text-slate-500" aria-hidden="true">/</span>
-                    <span className="min-w-0 truncate text-xs text-slate-400 font-normal" title={messages[0]?.content}>
-                      {messages[0]?.content.slice(0, 24) || 'Conversation'}
-                    </span>
-                  </div>
-                )}
-                {!isNarrowHeader && projectStatus && projectStatus !== 'NO_PROJECT' && (
-                  <span className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-mono font-semibold uppercase tracking-wider ${
-                    projectStatus === 'PROJECT_ATTACHED'
-                      ? 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                      : 'border border-amber-500/40 bg-amber-500/10 text-amber-300'
-                  }`}>
-                    {projectStatus}
-                  </span>
-                )}
                 {projectRoot && path && path !== '.' && <span className="hidden xl:inline shrink-0 text-[11px] text-slate-500">· Scope: {path}</span>}
+                {(() => {
+                  const failoverEvt = [...activity]
+                    .reverse()
+                    .find((ev) => String((ev as { phase?: string }).phase || '').toLowerCase() === 'provider_failover') as { phase?: string; message?: string } | undefined;
+                  if (!failoverEvt) return null;
+                  const note = String(failoverEvt.message || 'Fallback active').trim();
+                  return (
+                    <span
+                      data-testid="provider-fallback-badge"
+                      title={note}
+                      className="inline-flex min-w-0 max-w-[140px] shrink items-center gap-1 whitespace-nowrap rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-mono text-amber-300"
+                    >
+                      <span className="truncate">{note}</span>
+                    </span>
+                  );
+                })()}
+                {(() => {
+                  const latestArtifact = [...messages]
+                    .reverse()
+                    .find((m) => m.role === 'assistant' && /(?:^|\n)##\s+(?:Implementation Plan|Walkthrough|Goal)\b/i.test(String(m.content || '')));
+                  if (!latestArtifact) return null;
+                  const label = /##\s+Walkthrough\b/i.test(latestArtifact.content) ? 'Walkthrough' : 'Plan';
+                  return (
+                    <button
+                      type="button"
+                      data-testid="artifact-review-toggle"
+                      onClick={() => setArtifactPanelOpen((prev) => !prev)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded border border-violet-500/40 bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-200 hover:bg-violet-500/25 cursor-pointer"
+                    >
+                      Review {label}
+                    </button>
+                  );
+                })()}
                 {worktreePath && worktreeBranch && (
                   <span
                     data-testid="active-worktree-badge"
@@ -5278,7 +5822,7 @@ export function CodingAgentWorkspace({
                           setMergeError(null);
                           setMergeModalOpen(true);
                         }}
-                        className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
+                        className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
                       >
                         Merge to Main
                       </button>
@@ -5288,131 +5832,18 @@ export function CodingAgentWorkspace({
                         type="button"
                         disabled={busy || streaming}
                         onClick={onRemoveWorktree}
-                        className="rounded border border-violet-400/40 bg-violet-950/60 px-1.5 py-0.5 text-[9px] font-semibold text-violet-100 hover:border-rose-400/60 hover:text-rose-200 disabled:opacity-40"
+                        className="rounded border border-violet-400/40 bg-violet-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-violet-100 hover:border-rose-400/60 hover:text-rose-200 disabled:opacity-40"
                       >
                         Remove Worktree
                       </button>
                     )}
                   </span>
                 )}
-              </div>
-
-              <div className="flex shrink-0 items-center gap-1">
-                {messages.length > 0 && (isNarrowHeader ? (
-                  <div ref={headerActionsRef} className="relative">
-                    <button
-                      type="button"
-                      data-testid="conversation-actions-menu-btn"
-                      aria-label="Conversation actions"
-                      aria-expanded={headerActionsOpen}
-                      onClick={() => setHeaderActionsOpen((open) => !open)}
-                      className="rounded border border-slate-700/80 px-2 py-0.5 text-xs text-slate-300 hover:border-sky-500/60 hover:text-sky-200 cursor-pointer"
-                    >
-                      ⋯
-                    </button>
-                    {headerActionsOpen && (
-                      <div className="absolute right-0 top-full z-50 mt-1 flex w-28 flex-col gap-1 rounded-lg border border-slate-700 bg-[#10131c] p-1 shadow-xl">
-                        <button
-                          type="button"
-                          onClick={() => { setHeaderActionsOpen(false); onClearMessages(); }}
-                          disabled={busy || streaming || proposalNeedsDecision}
-                          className="rounded px-2 py-1 text-left text-[11px] text-slate-200 hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
-                        >
-                          New
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => { setHeaderActionsOpen(false); void copyMessages(messages, 'coding-all'); }}
-                          className="rounded px-2 py-1 text-left text-[11px] text-slate-200 hover:bg-slate-800 cursor-pointer"
-                        >
-                          {copiedItem === 'coding-all' ? 'Copied' : 'Copy'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => { setHeaderActionsOpen(false); onRequestDeleteConversation(activeConversationId); }}
-                          disabled={busy || streaming || proposalNeedsDecision}
-                          className="rounded px-2 py-1 text-left text-[11px] text-rose-300 hover:bg-rose-950/60 disabled:opacity-40 cursor-pointer"
-                        >
-                          Delete
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      aria-label="New Coding conversation"
-                      onClick={onClearMessages}
-                      disabled={busy || streaming || proposalNeedsDecision}
-                      title={proposalNeedsDecision ? 'Finish the pending proposal before starting a new conversation.' : 'Start a new Coding conversation'}
-                      className="whitespace-nowrap rounded border border-slate-700/80 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-sky-500/60 hover:text-sky-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-40"
-                    >
-                      New
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => { void copyMessages(messages, 'coding-all'); }}
-                      title="Copy full conversation as Markdown"
-                      className="whitespace-nowrap rounded border border-slate-700/80 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-sky-500/60 hover:text-sky-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
-                    >
-                      {copiedItem === 'coding-all' ? 'Copied' : 'Copy'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onRequestDeleteConversation(activeConversationId)}
-                      disabled={busy || streaming || proposalNeedsDecision}
-                      className="whitespace-nowrap rounded border border-rose-500/40 px-1.5 py-0.5 text-[10px] text-rose-300 hover:border-rose-400/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 disabled:opacity-40"
-                      title={proposalNeedsDecision ? 'Finish the pending proposal before deleting this conversation.' : 'Delete this conversation'}
-                    >
-                      Delete
-                    </button>
-                  </>
-                ))}
-                <button
-                  type="button"
-                  onClick={toggleCollapse}
-                  aria-expanded={!workspaceLayout.isCollapsed}
-                  title={workspaceLayout.isCollapsed ? 'Show Workspace Dock (Ctrl+B)' : 'Collapse Workspace Dock (Ctrl+B)'}
-                  className={`flex items-center justify-center rounded-lg border p-1.5 transition-colors ${
-                    !workspaceLayout.isCollapsed
-                      ? 'border-sky-500/50 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
-                      : 'border-slate-700 bg-slate-800 text-slate-400 hover:border-slate-600 hover:text-slate-200'
-                  }`}
-                >
-                  <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <rect width="18" height="18" x="3" y="3" rx="2" />
-                    <path d="M15 3v18" />
-                  </svg>
-                </button>
-              </div>
-            </header>
-
-            {inboxOpen ? (
-              <CodingAgentInbox
-                tasks={inboxTasks}
-                onSelectTask={(task, opts) => {
-                  onFocusInboxTask?.(task);
-                  setInboxOpen(false);
-                  if (opts?.openReview) {
-                    workspaceLayout.setIsCollapsed(false);
-                    workspaceLayout.setActiveTab('review');
-                  }
-                }}
-                onStopTask={(runKey) => {
-                  onCancelRunByProjectKey?.(runKey);
-                }}
-                onClose={() => setInboxOpen(false)}
-              />
-            ) : (
-              <>
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/60 bg-[#0d1017] px-3 py-1.5 shrink-0">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          {messages.length > 0 && <p className="text-[11px] text-[var(--color-muted)]">{messages.length} messages</p>}
+          {messages.length > 0 && <p className="shrink-0 whitespace-nowrap text-[11px] text-[var(--color-muted)]">{messages.length} messages</p>}
           {contextBudget && contextBudget.maxTokens !== null && contextBudget.usagePercent !== null ? (
             <div
               title={contextBudget.matchedRules.map((r) => `${r.source} (${r.matchReason})`).join(', ') || 'Estimated coding context window usage'}
-              className="flex items-center gap-1.5 rounded-full border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-0.5 text-[10px] font-mono text-[var(--color-muted)]"
+              className="hidden lg:inline-flex ui-badge shrink-0 whitespace-nowrap border border-[var(--color-border)] bg-[var(--color-surface)] font-mono text-[var(--color-muted)]"
             >
               <span className="h-1.5 w-10 overflow-hidden rounded-full bg-slate-800">
                 <span
@@ -5428,7 +5859,7 @@ export function CodingAgentWorkspace({
           ) : (
             <div
               title="Context budget limit unavailable"
-              className="flex items-center gap-1.5 rounded-full border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-0.5 text-[10px] font-mono text-[var(--color-muted)]"
+              className="ui-badge border border-[var(--color-border)] bg-[var(--color-surface)] font-mono text-[var(--color-muted)]"
             >
               <span>
                 {contextBudget ? `${contextBudget.estimatedTokens.toLocaleString()} / —` : 'Tokens: —'}
@@ -5445,7 +5876,7 @@ export function CodingAgentWorkspace({
                 setProviderHealthPopoverOpen(next);
                 if (next) void refreshProviderHealth();
               }}
-              className="flex items-center gap-1 rounded-full border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-0.5 text-[10px] font-mono text-[var(--color-muted)] hover:text-slate-200 cursor-pointer"
+              className="ui-badge shrink-0 whitespace-nowrap border border-[var(--color-border)] bg-[var(--color-surface)] font-mono text-[var(--color-muted)] hover:text-slate-200 cursor-pointer"
             >
               <span className="truncate max-w-[110px]">{providerHealth?.activeModel || 'No Model'}</span>
               {(providerHealth?.cooldowns?.length || 0) > 0 && (
@@ -5463,7 +5894,7 @@ export function CodingAgentWorkspace({
             {providerHealthPopoverOpen && (
               <div
                 data-testid="provider-health-popover"
-                className="absolute right-0 top-full z-40 mt-1.5 w-64 rounded-xl border border-slate-700 bg-[#10131c] p-2.5 text-[10px] shadow-2xl space-y-1.5"
+                className="absolute right-0 top-full z-40 mt-1.5 w-64 rounded-xl border border-slate-700 bg-[#101012] p-2.5 text-[10px] shadow-2xl space-y-1.5"
               >
                 <div className="flex items-center justify-between border-b border-slate-800 pb-1">
                   <span className="font-semibold text-slate-200">Quota & Token HUD</span>
@@ -5521,39 +5952,54 @@ export function CodingAgentWorkspace({
                         setLocalScanNotice('Local discovery failed.');
                       }
                     }}
-                    className="w-full rounded border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[9px] text-sky-300 hover:bg-sky-500/20 cursor-pointer"
+                    className="w-full rounded border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[10px] text-sky-300 hover:bg-sky-500/20 cursor-pointer"
                   >
                     Scan Local LLMs (Ollama / LM Studio)
                   </button>
-                  {localScanNotice && <div className="text-[9px] text-slate-400">{localScanNotice}</div>}
-                  {localProviders.map((lp) => (
-                    <div key={`lp:${lp.id}`} className="flex items-center justify-between gap-1 rounded border border-slate-800 bg-slate-900/60 px-1.5 py-1">
-                      <span className="truncate font-mono text-[9px] text-emerald-300">{lp.name}: {lp.defaultModel}</span>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/settings/providers`, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({
-                              id: lp.id,
-                              type: lp.type,
-                              name: lp.name,
-                              baseUrl: lp.baseUrl,
-                              model: lp.defaultModel,
-                              enabled: true,
-                              setActive: true,
-                            }),
-                          });
-                          setLocalScanNotice(res.ok ? `Added ${lp.name} (${lp.defaultModel})` : 'Failed to add local provider.');
-                          void refreshProviderHealth();
-                        }}
-                        className="shrink-0 rounded bg-emerald-600/80 px-1.5 py-0.5 text-[9px] text-white hover:bg-emerald-500 cursor-pointer"
-                      >
-                        Add
-                      </button>
-                    </div>
-                  ))}
+                  {localScanNotice && <div className="text-[10px] text-slate-400">{localScanNotice}</div>}
+                  {localProviders.map((lp) => {
+                    const modelList = Array.isArray(lp.models) && lp.models.length > 0 ? lp.models : [lp.defaultModel];
+                    return (
+                      <div key={`lp:${lp.id}`} className="space-y-1 rounded border border-slate-800 bg-slate-900/60 p-1.5">
+                        <div className="truncate text-[10px] font-medium text-emerald-300">{lp.name}</div>
+                        {modelList.map((modelName) => {
+                          const isCurrentModel = providerHealth?.activeModel === modelName;
+                          return (
+                            <div key={`lp:${lp.id}:${modelName}`} className="flex items-center justify-between gap-1">
+                              <span className="truncate font-mono text-[10px] text-slate-300" title={modelName}>{modelName}</span>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/settings/providers`, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({
+                                      id: lp.id,
+                                      type: lp.type,
+                                      name: lp.name,
+                                      baseUrl: lp.baseUrl,
+                                      model: modelName,
+                                      enabled: true,
+                                      setActive: true,
+                                    }),
+                                  });
+                                  setLocalScanNotice(res.ok ? `Switched to ${lp.name} (${modelName})` : `Failed to switch to ${modelName}.`);
+                                  void refreshProviderHealth();
+                                }}
+                                className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] cursor-pointer ${
+                                  isCurrentModel
+                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                    : 'bg-emerald-600/80 text-white hover:bg-emerald-500'
+                                }`}
+                              >
+                                {isCurrentModel ? 'Active' : 'Use'}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -5572,7 +6018,7 @@ export function CodingAgentWorkspace({
               type="button"
               onClick={onSelectProject}
               disabled={busy || streaming}
-              className="rounded-[var(--radius-sm)] border border-sky-500/50 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-200 hover:bg-sky-500/20 disabled:opacity-40"
+              className="ui-button-sm border border-sky-500/50 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20 disabled:opacity-40 cursor-pointer"
             >
               Select a project folder
             </button>
@@ -5583,7 +6029,7 @@ export function CodingAgentWorkspace({
               onClick={onCompactConversation}
               disabled={busy || streaming}
               title="Compact older messages to save context tokens (/compact)"
-              className="rounded-[var(--radius-sm)] border border-[var(--color-border)] px-2 py-0.5 text-[10px] text-slate-300 hover:border-sky-500/50 hover:text-sky-200 disabled:opacity-40"
+              className="ui-button-sm border border-[var(--color-border)] text-slate-300 hover:border-sky-500/50 hover:text-sky-200 disabled:opacity-40 cursor-pointer"
             >
               Compact
             </button>
@@ -5602,8 +6048,48 @@ export function CodingAgentWorkspace({
           {checkpointNotice && (
             <span role="status" className="text-[10px] text-emerald-300">{checkpointNotice}</span>
           )}
-        </div>
-      </div>
+              </div>
+
+              <div className="relative z-10 flex shrink-0 items-center gap-1 bg-[#08080a] pl-2">
+                <button
+                  type="button"
+                  onClick={toggleCollapse}
+                  aria-expanded={!workspaceLayout.isCollapsed}
+                  title={workspaceLayout.isCollapsed ? 'Show Workspace Dock (Ctrl+B)' : 'Collapse Workspace Dock (Ctrl+B)'}
+                  className={`ui-button-sm w-7 px-0 border transition-colors cursor-pointer ${
+                    !workspaceLayout.isCollapsed
+                      ? 'border-sky-500/50 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
+                      : 'border-slate-700 bg-slate-800 text-slate-400 hover:border-slate-600 hover:text-slate-200'
+                  }`}
+                >
+                  <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <rect width="18" height="18" x="3" y="3" rx="2" />
+                    <path d="M15 3v18" />
+                  </svg>
+                </button>
+              </div>
+            </header>
+
+            {inboxOpen ? (
+              <Suspense fallback={DOCK_PANEL_FALLBACK}>
+                <CodingAgentInbox
+                  tasks={inboxTasks}
+                  onSelectTask={(task, opts) => {
+                    onFocusInboxTask?.(task);
+                    setInboxOpen(false);
+                    if (opts?.openReview) {
+                      workspaceLayout.setIsCollapsed(false);
+                      workspaceLayout.setActiveTab('review');
+                    }
+                  }}
+                  onStopTask={(runKey) => {
+                    onCancelRunByProjectKey?.(runKey);
+                  }}
+                  onClose={() => setInboxOpen(false)}
+                />
+              </Suspense>
+            ) : (
+              <>
       {copyError && <p role="status" className="mx-3 mt-2 text-[11px] text-rose-300">{copyError}</p>}
       {errorMessage
         && errorMessage !== dismissedError
@@ -5638,7 +6124,24 @@ export function CodingAgentWorkspace({
         </div>
       )}
 
-      <div ref={chatScrollRef} onScroll={handleChatScroll} className="flex-1 overflow-y-auto px-4 py-4">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        <ChatTurnMinimapRail
+          turns={userTurnMarkers}
+          activeMessageIndex={activeTurnMessageIndex}
+          onJumpToMessage={handleJumpToMessage}
+          onContinueFromTurn={handleContinueFromTurn}
+          onRestoreCheckpointTurn={onRestoreCheckpointTurn}
+          storageKey={activeConversationId || projectRoot || ''}
+          conversationTitle={
+            conversations.find((c) => c.id === activeConversationId)?.title?.trim() ||
+            undefined
+          }
+          canDirectResumeLatest={Boolean(
+            (providerRecovery?.state === 'WAITING_FOR_PROVIDER' && onResumeProviderTask)
+            || (workflowCanResume && onContinueWorkflow),
+          )}
+        />
+        <div ref={chatScrollRef} onScroll={handleChatScroll} className="flex-1 overflow-y-auto px-4 py-4">
         <div className="mx-auto w-full max-w-3xl space-y-6">
         {messages.length === 0 && (
           <p className="rounded-[var(--radius-md)] border border-dashed border-[var(--color-border)] p-5 text-center text-sm text-[var(--color-muted)]">
@@ -5665,7 +6168,7 @@ export function CodingAgentWorkspace({
                 data-message-index={messageIndex}
                 className="group ml-auto flex max-w-[82%] flex-col items-end gap-1"
               >
-                <article className="w-fit max-w-full rounded-lg border border-slate-700/70 bg-[#1a1f2b] px-3.5 py-1.5 text-sm text-slate-100">
+                <article className="w-fit max-w-full rounded-lg border border-slate-700/70 bg-[#18181b] px-3.5 py-1.5 text-sm text-slate-100">
                   {message.attachments && message.attachments.length > 0 && (
                     <div className="mb-1.5 flex flex-wrap gap-1.5">
                       {message.attachments.map((att) => {
@@ -5795,7 +6298,7 @@ export function CodingAgentWorkspace({
                 ) : (
                   <div className="flex items-center gap-2">
                     <span className="relative inline-flex h-5 w-5 shrink-0 items-center justify-center">
-                      <span aria-hidden="true" className="grid h-5 w-5 place-items-center rounded-full border border-sky-400/30 bg-sky-400/10 text-[9px] font-bold text-sky-200">AI</span>
+                      <span aria-hidden="true" className="grid h-5 w-5 place-items-center rounded-full border border-sky-400/30 bg-sky-400/10 text-[10px] font-bold text-sky-200">AI</span>
                       <span aria-hidden="true" className="agent-thinking-ring" />
                       <span role="status" aria-live="polite" className="sr-only">Coding Agent is working</span>
                     </span>
@@ -5821,7 +6324,7 @@ export function CodingAgentWorkspace({
                 <details
                   data-testid="workflow-checklist-card"
                   open={workflowChecklist.some((s) => s.status === 'running' || s.status === 'pending')}
-                  className="rounded-lg border border-slate-800/90 bg-[#121620] px-2.5 py-1.5 text-[11px] text-slate-300"
+                  className="rounded-lg border border-slate-800/90 bg-[#101012] px-2.5 py-1.5 text-[11px] text-slate-300"
                 >
                   <summary className="flex cursor-pointer select-none items-center justify-between gap-2 font-medium text-slate-200 outline-none focus:outline-none focus-visible:outline-none">
                     <span>
@@ -5860,7 +6363,7 @@ export function CodingAgentWorkspace({
                               }`}
                             />
                             <span className="font-medium">{worker.workerLabel}</span>
-                            <span className="font-mono text-[9px] opacity-80">
+                            <span className="font-mono text-[10px] opacity-80">
                               {typeof worker.elapsedMs === 'number' && worker.elapsedMs > 0
                                 ? `${(worker.elapsedMs / 1000).toFixed(1)}s`
                                 : worker.status}
@@ -5886,7 +6389,7 @@ export function CodingAgentWorkspace({
                           />
                           <span className="truncate">{step.title}</span>
                           {step.workerLabel && (
-                            <span className="shrink-0 rounded bg-slate-800 px-1 py-0.2 text-[9px] text-slate-400">
+                            <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5.2 text-[10px] text-slate-400">
                               {step.workerLabel}
                             </span>
                           )}
@@ -5998,19 +6501,64 @@ export function CodingAgentWorkspace({
                   className="rounded-lg border border-slate-800/90 bg-slate-950/70 px-3 py-2 text-[11px]"
                 >
                   <p className="mb-1.5 font-semibold uppercase tracking-wider text-slate-400">
-                    Files Changed ({message.changedFiles.length})
+                    {proposal && awaitingProposalApproval && (!message.requestId || !proposal.requestId || message.requestId === proposal.requestId)
+                      ? `Proposed (${message.changedFiles.length})`
+                      : `Files Changed (${message.changedFiles.length})`}
                   </p>
                   <ul className="space-y-1">
-                    {message.changedFiles.map((file) => (
-                      <li key={file.path} className="flex items-center justify-between gap-2 font-mono text-slate-200">
-                        <span className="truncate">{file.path}</span>
-                        <span className="shrink-0 tabular-nums">
-                          <span className="text-emerald-400">+{file.additions}</span>
-                          {' / '}
-                          <span className="text-rose-400">-{file.deletions}</span>
-                        </span>
-                      </li>
-                    ))}
+                    {message.changedFiles.map((file) => {
+                      const diffKey = `${message.requestId || messageIndex}:${file.path}`;
+                      const isExpanded = expandedHistoryDiffKey === diffKey;
+                      const hasDiffPreview = Boolean(file.diffPreview && file.diffPreview.trim().length > 0);
+                      return (
+                        <li key={file.path} className="space-y-1">
+                          <div className="flex items-center justify-between gap-2 rounded px-1.5 py-1 font-mono text-slate-200 transition-colors hover:bg-slate-900/90">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (projectRoot) {
+                                  void handleOpenFileAtLine(file.path);
+                                } else if (hasDiffPreview) {
+                                  setExpandedHistoryDiffKey((prev) => (prev === diffKey ? null : diffKey));
+                                }
+                              }}
+                              title={projectRoot ? `Open ${file.path} in File Viewer` : (hasDiffPreview ? 'Toggle saved diff preview' : file.path)}
+                              className="min-w-0 flex-1 truncate text-left hover:text-sky-300 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-400"
+                            >
+                              {file.path}
+                            </button>
+                            <div className="flex shrink-0 items-center gap-2">
+                              {hasDiffPreview && (
+                                <button
+                                  type="button"
+                                  data-testid="toggle-history-diff-preview"
+                                  aria-expanded={isExpanded}
+                                  onClick={() => {
+                                    setExpandedHistoryDiffKey((prev) => (prev === diffKey ? null : diffKey));
+                                  }}
+                                  className="rounded border border-slate-700/80 bg-slate-900/90 px-1.5 py-0.5 font-sans text-[10px] font-medium text-slate-300 transition-colors hover:border-sky-500/60 hover:text-sky-200 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-400"
+                                >
+                                  {isExpanded ? 'Hide diff' : 'Diff'}
+                                </button>
+                              )}
+                              <span className="tabular-nums">
+                                <span className="text-emerald-400">+{file.additions}</span>
+                                {' / '}
+                                <span className="text-rose-400">-{file.deletions}</span>
+                              </span>
+                            </div>
+                          </div>
+                          {hasDiffPreview && isExpanded && (
+                            <pre
+                              data-testid="history-diff-preview"
+                              className="max-h-60 overflow-auto rounded-md border border-slate-800/90 bg-[#08080a] px-2.5 py-2 font-mono text-[10px] leading-relaxed text-slate-300 whitespace-pre"
+                            >
+                              {file.diffPreview}
+                            </pre>
+                          )}
+                        </li>
+                      );
+                    })}
                   </ul>
                 </div>
               )}
@@ -6076,7 +6624,7 @@ export function CodingAgentWorkspace({
                   {feedbackAckIndex === messageIndex && message.feedback && (
                     <div
                       role="status"
-                      className="rounded border border-slate-800/80 bg-[#141720] px-2.5 py-1.5 text-[11px] text-slate-300"
+                      className="rounded border border-slate-800/80 bg-[#101012] px-2.5 py-1.5 text-[11px] text-slate-300"
                     >
                       Thanks for your feedback!
                     </div>
@@ -6091,13 +6639,37 @@ export function CodingAgentWorkspace({
                   onChoose={onChooseWorkspaceResolution}
                 />
               )}
-              {clarificationCards && clarificationCards.questions.length > 0 && (!clarificationCards.requestId || clarificationCards.requestId === message.requestId) && (
+              {clarificationCards && (clarificationCards.questions.length > 0 || Boolean((clarificationCards as { approvalCard?: unknown }).approvalCard)) && (!clarificationCards.requestId || clarificationCards.requestId === message.requestId) && (() => {
+                const structuredCard = (clarificationCards as {
+                  approvalCard?: {
+                    approvalId?: string;
+                    tool?: string;
+                    action?: string;
+                    risk?: string;
+                    question?: string;
+                    options?: Array<{ id: string; label: string }>;
+                  };
+                }).approvalCard;
+                return (
                 <section
                   data-testid="clarification-cards"
                   className="mt-2.5 rounded-xl border border-amber-500/40 bg-amber-500/5 p-2.5 text-[11px] space-y-2"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-amber-200">Clarification Required</span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-semibold text-amber-200">
+                        {structuredCard ? 'Approval Required' : 'Clarification Required'}
+                      </span>
+                      {structuredCard?.risk && (
+                        <span className={`rounded px-1.5 py-0.5 text-[10px] font-mono uppercase ${
+                          structuredCard.risk === 'high'
+                            ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                            : 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
+                        }`}>
+                          {structuredCard.risk}
+                        </span>
+                      )}
+                    </div>
                     {onDismissClarificationCards && (
                       <button
                         type="button"
@@ -6108,7 +6680,25 @@ export function CodingAgentWorkspace({
                       </button>
                     )}
                   </div>
-                  {clarificationCards.questions.map((q, qIdx) => (
+                  {structuredCard && Array.isArray(structuredCard.options) && structuredCard.options.length > 0 ? (
+                    <div className="space-y-1.5">
+                      <p className="text-[11px] font-medium text-slate-100">{structuredCard.question}</p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {structuredCard.options.map((opt, oIdx) => (
+                          <button
+                            key={`ac-${structuredCard.approvalId || 'card'}-${opt.id || oIdx}`}
+                            type="button"
+                            disabled={busy || streaming}
+                            onClick={() => onSubmitClarificationCards?.(`${structuredCard.question} -> ${opt.label}`)}
+                            className="rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[10px] font-medium text-sky-100 hover:bg-sky-500/20 disabled:opacity-40 cursor-pointer"
+                          >
+                            {oIdx + 1}. {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                  clarificationCards.questions.map((q, qIdx) => (
                     <div key={`cq-${qIdx}`} className="space-y-1.5">
                       <p className="text-[11px] font-medium text-slate-100">{q.question}</p>
                       <div className="flex flex-wrap gap-1.5">
@@ -6125,24 +6715,26 @@ export function CodingAgentWorkspace({
                         ))}
                       </div>
                     </div>
-                  ))}
-                  <p className="text-[9px] text-slate-400">Select an option above or type a custom response in the composer below.</p>
+                  ))
+                  )}
+                  <p className="text-[10px] text-slate-400">Select an option above or type a custom response in the composer below.</p>
                 </section>
-              )}
+                );
+              })()}
             </article>
           );
         })}
         {visibleMessages.length > 0 && visibleMessages[visibleMessages.length - 1].role !== 'assistant' && (activity.length > 0 || busy || streaming) && (
           <article className="w-full py-1 space-y-2">
             <div className="flex items-center gap-2">
-              <span aria-hidden="true" className="grid h-5 w-5 place-items-center rounded-full border border-sky-400/30 bg-sky-400/10 text-[9px] font-bold text-sky-200">AI</span>
+              <span aria-hidden="true" className="grid h-5 w-5 place-items-center rounded-full border border-sky-400/30 bg-sky-400/10 text-[10px] font-bold text-sky-200">AI</span>
               <p className="text-xs font-semibold text-slate-300">Coding Agent</p>
             </div>
             {workflowChecklist.length > 0 && (
               <details
                 data-testid="workflow-checklist-card"
                 open={workflowChecklist.some((s) => s.status === 'running' || s.status === 'pending')}
-                className="rounded-lg border border-slate-800/90 bg-[#121620] px-2.5 py-1.5 text-[11px] text-slate-300"
+                className="rounded-lg border border-slate-800/90 bg-[#101012] px-2.5 py-1.5 text-[11px] text-slate-300"
               >
                 <summary className="flex cursor-pointer select-none items-center justify-between gap-2 font-medium text-slate-200 outline-none focus:outline-none focus-visible:outline-none">
                   <span>
@@ -6169,7 +6761,7 @@ export function CodingAgentWorkspace({
                         />
                         <span className="truncate">{step.title}</span>
                         {step.workerLabel && (
-                          <span className="shrink-0 rounded bg-slate-800 px-1 py-0.2 text-[9px] text-slate-400">
+                          <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5.2 text-[10px] text-slate-400">
                             {step.workerLabel}
                           </span>
                         )}
@@ -6209,78 +6801,199 @@ export function CodingAgentWorkspace({
           </button>
         )}
       {teamworkState && (
-        <TeamworkProgressPanel
-          teamworkState={teamworkState}
-          onApprove={(runId, integrityMode) => onApproveTeamwork?.(runId, integrityMode)}
-          onCancel={(runId) => onCancelTeamwork?.(runId)}
-          onDismiss={() => onDismissTeamwork?.()}
-        />
+        <Suspense fallback={DOCK_PANEL_FALLBACK}>
+          <TeamworkProgressPanel
+            teamworkState={teamworkState}
+            onApprove={(runId, integrityMode) => onApproveTeamwork?.(runId, integrityMode)}
+            onCancel={(runId) => onCancelTeamwork?.(runId)}
+            onDismiss={() => onDismissTeamwork?.()}
+          />
+        </Suspense>
       )}
       {swarmBoardState && (
-        <SwarmBoardPanel
-          swarmBoardState={swarmBoardState}
-          onDismiss={() => onDismissSwarmBoard?.()}
-        />
+        <Suspense fallback={DOCK_PANEL_FALLBACK}>
+          <SwarmBoardPanel
+            swarmBoardState={swarmBoardState}
+            onDismiss={() => onDismissSwarmBoard?.()}
+          />
+        </Suspense>
       )}
-      {proposal && <article className="rounded-xl border border-sky-500/20 bg-slate-950/60 p-4">
-        <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-500">Coding Agent</p>
-        <p className="mb-3 text-sm leading-relaxed text-slate-100">
-          {proposal.state === 'completed' || proposal.state === 'applied'
-            ? 'Applied to workspace.'
-            : proposal.state === 'undone' || proposal.state === 'reverted'
-              ? 'Reverted workspace changes.'
-              : 'Here is the proposed change for review. Nothing is written until you approve it.'}
-        </p>
-        {proposal.handoffPlan && <section role="status" className="mb-3 rounded-md border border-amber-500/30 bg-amber-500/5 p-2 text-[11px] text-amber-100">
+      {proposal && <article className="rounded-xl border border-slate-800/90 bg-slate-950/70 p-3">
+        {proposal.handoffPlan && <section role="status" className="mb-2.5 rounded-md border border-amber-500/30 bg-amber-500/5 p-2 text-[11px] text-amber-100">
           <p className="font-semibold">Request plan remains handed off; this proposal's approval and verification do not complete its work items.</p>
           <ol className="mt-1 list-inside list-decimal">
             {proposal.handoffPlan.workItems.map((item) => <li key={item.id}>{item.id} · {item.status} · {item.objective}</li>)}
           </ol>
         </section>}
-        <section className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3">
-        <InlineProposalActionCard
-          files={proposal.files}
-          state={proposal.state}
-          busy={busy}
-          deleteConfirmationRequired={Boolean(proposal.workflowApproval?.deleteConfirmationRequired || proposal.deleteConfirmationRequired)}
-          deleteConfirmed={deleteConfirmed}
-          onDeleteConfirmationChange={onDeleteConfirmationChange}
-          onApprove={onApproveProposal}
-          onApply={onApplyProposal}
-          onReject={onRejectProposal}
-          onUndo={onUndoProposal}
-          onOpenInViewer={(fp) => { void handleOpenFileAtLine(fp); }}
-          trace={proposal.debugTrace}
-        />
-        {proposal.state === 'awaiting_approval' && proposal.attemptNumber === 1 && <label className="mb-3 flex cursor-pointer items-start gap-2 rounded-md border border-sky-500/30 bg-sky-500/5 p-2 text-[11px] text-sky-100">
-          <input
-            type="checkbox"
-            checked={autoRepairChoice}
-            onChange={(event) => onAutoRepairChange(event.target.checked)}
-            disabled={busy}
-            className="mt-0.5 accent-sky-400"
-          />
-          <span><strong>Auto mode:</strong> after approval, apply and verify this change, then automatically prepare and apply up to 3 repairs for the same approved files and operations. Test/build configuration changes and deletions still require manual approval.</span>
-        </label>}
-        {proposal.autoRepairEnabled && <p role="status" className="mb-3 rounded-md border border-sky-500/30 bg-sky-500/5 p-2 text-[11px] text-sky-100">Auto mode enabled for this approved scope · up to 3 repair attempts · no automatic deletions.</p>}
-        {proposal.autoRepairBlockedReason && <p role="status" className="mb-3 rounded-md border border-amber-500/30 bg-amber-500/5 p-2 text-[11px] text-amber-100">{proposal.autoRepairBlockedReason}</p>}
-        <div className="mb-3 flex items-start justify-between gap-3">
-          <div>
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-amber-200">Proposed change · {proposal.state === 'cancelled' ? 'rejected' : proposal.lifecycleState || proposal.state || 'pending'}</p>
-            {proposal.browserBroker && proposal.proposalDigest && <p className="mt-1 break-all font-mono text-[10px] text-slate-400">Broker proposal digest: {proposal.proposalDigest}</p>}
-            {proposal.attemptLabel && <p className="mt-1 text-[11px] text-amber-100">{proposal.attemptLabel}</p>}
-            <p className="mt-1 text-[11px] text-slate-400">Reviewed files: {proposal.searchedFiles.join(', ')}</p>
-            {proposal.runtime && <p className="mt-1 text-[10px] text-emerald-300">Pipeline: {proposal.runtime.phase || proposal.runtime.taskState || 'proposal'} · plan v{proposal.runtime.planVersion || 1}</p>}
+        {proposal.state === 'awaiting_approval' ? (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="font-semibold uppercase tracking-wider text-slate-300">
+                Proposed ({proposal.files.length}) · Awaiting Approval
+              </span>
+              {proposal.attemptLabel && <span className="text-amber-200">{proposal.attemptLabel}</span>}
+            </div>
+            {(proposal.workflowApproval?.deleteConfirmationRequired || proposal.deleteConfirmationRequired) && (
+              <label className="flex cursor-pointer items-start gap-2 rounded-md border border-rose-500/30 bg-rose-500/5 p-2 text-[11px] text-rose-100">
+                <input
+                  type="checkbox"
+                  checked={deleteConfirmed}
+                  onChange={(event) => onDeleteConfirmationChange(event.target.checked)}
+                  disabled={busy}
+                  className="mt-0.5 accent-rose-400"
+                />
+                <span>Confirm the listed deletion targets in this proposal before applying.</span>
+              </label>
+            )}
+            <div className="space-y-1">
+              {proposal.files.map((file) => {
+                const fileKey = `proposal:${file.operation}:${file.sourcePath || ''}:${file.path}`;
+                const isExpanded = expandedHistoryDiffKey === fileKey;
+                const opBadgeClass = file.operation === 'create'
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                  : file.operation.startsWith('delete')
+                    ? 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+                    : 'border-sky-500/40 bg-sky-500/10 text-sky-300';
+                let additions = 0;
+                let deletions = 0;
+                for (const line of file.lines) {
+                  if (line.startsWith('+') && !line.startsWith('+++')) additions += 1;
+                  else if (line.startsWith('-') && !line.startsWith('---')) deletions += 1;
+                }
+                return (
+                  <div key={fileKey} className="space-y-1">
+                    <div className="flex items-center justify-between gap-2 rounded-md border border-slate-800 bg-[#08080a] px-2.5 py-1.5 text-[11px] transition-colors hover:border-slate-700">
+                      <button
+                        type="button"
+                        aria-expanded={isExpanded}
+                        onClick={() => {
+                          setExpandedHistoryDiffKey((prev) => (prev === fileKey ? null : fileKey));
+                        }}
+                        title="Click to toggle inline diff preview"
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      >
+                        <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${opBadgeClass}`}>
+                          {file.operation.replace('_', ' ')}
+                        </span>
+                        <span className="truncate font-mono text-slate-200 hover:text-sky-200" title={file.path}>{file.path}</span>
+                      </button>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span className="font-mono text-[10px] tabular-nums">
+                          <span className="text-emerald-400">+{additions}</span>
+                          {' / '}
+                          <span className="text-rose-400">-{deletions}</span>
+                        </span>
+                        {file.operation !== 'delete_directory' && (
+                          <button
+                            type="button"
+                            onClick={() => { void handleOpenFileAtLine(file.path); }}
+                            className="shrink-0 whitespace-nowrap rounded border border-slate-700 px-2 py-0.5 text-[10px] text-sky-300 transition-colors hover:border-sky-400/60 hover:bg-sky-500/10"
+                          >
+                            Open in Viewer
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {isExpanded && (
+                      <div className="overflow-hidden rounded-md border border-slate-800 bg-[#08080a]">
+                        {file.operation === 'delete_directory' ? (
+                          <p className="px-2.5 py-2 text-[11px] text-rose-200">
+                            The directory and its contents will be removed after confirmation.
+                          </p>
+                        ) : (
+                          <pre className="max-h-72 overflow-auto p-2 font-mono text-[10px] leading-relaxed">
+                            {file.lines.map((line, lineIdx) => (
+                              <span
+                                key={`${file.path}-l-${lineIdx}`}
+                                className={`flex gap-2 px-1 ${
+                                  line.startsWith('+') && !line.startsWith('+++')
+                                    ? 'bg-emerald-500/10 text-emerald-200'
+                                    : line.startsWith('-') && !line.startsWith('---')
+                                      ? 'bg-rose-500/10 text-rose-200'
+                                      : 'text-slate-400'
+                                }`}
+                              >
+                                <span className="w-7 shrink-0 select-none text-right text-[9px] text-slate-600">{lineIdx + 1}</span>
+                                <span className="min-w-0 flex-1 whitespace-pre">{line || ' '}</span>
+                              </span>
+                            ))}
+                          </pre>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            {proposal.attemptNumber === 1 && (
+              <label className="flex cursor-pointer items-start gap-2 rounded-md border border-sky-500/25 bg-sky-500/5 px-2.5 py-1.5 text-[10px] text-sky-100">
+                <input
+                  type="checkbox"
+                  checked={autoRepairChoice}
+                  onChange={(event) => onAutoRepairChange(event.target.checked)}
+                  disabled={busy}
+                  className="mt-0.5 accent-sky-400"
+                />
+                <span><strong>Auto repair:</strong> after approval, auto-prepare up to 3 repairs for the same approved files.</span>
+              </label>
+            )}
+            {proposal.searchedFiles.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1 text-[10px] text-slate-500">
+                <span className="mr-0.5">Reviewed:</span>
+                {proposal.searchedFiles.slice(0, 5).map((reviewedPath) => (
+                  <button
+                    key={reviewedPath}
+                    type="button"
+                    onClick={() => { void handleOpenFileAtLine(reviewedPath); }}
+                    title={`Open ${reviewedPath}`}
+                    className="max-w-[200px] truncate rounded border border-slate-800/90 bg-slate-900/70 px-1.5 py-0.5 font-mono text-[10px] text-slate-400 transition-colors hover:border-sky-500/50 hover:text-sky-200"
+                  >
+                    {reviewedPath}
+                  </button>
+                ))}
+                {proposal.searchedFiles.length > 5 && (
+                  <span className="text-slate-500" title={proposal.searchedFiles.slice(5).join(', ')}>
+                    +{proposal.searchedFiles.length - 5} more
+                  </span>
+                )}
+              </div>
+            )}
           </div>
-          {proposal.reviewFlags && proposal.reviewFlags.length > 0 && <div className="mt-3 rounded-md border border-rose-500/40 bg-rose-500/10 p-2 text-[11px] text-rose-100">
-            <p className="font-semibold">Extra review required for sensitive project configuration</p>
-            <p className="mt-1">{proposal.reviewFlags.map((flag) => flag.replace(/-/g, ' ')).join(' · ')}</p>
-          </div>}
-        </div>
-        {proposal.runtime?.metrics && <div className="mt-3 grid grid-cols-2 gap-2 rounded-md border border-slate-700 bg-slate-950 p-2 text-[10px] text-slate-400 sm:grid-cols-4">
+        ) : (
+          <section className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3">
+            <p className="mb-2 text-xs leading-relaxed text-slate-100">
+              {proposal.state === 'completed' || proposal.state === 'applied'
+                ? 'Applied to workspace.'
+                : proposal.state === 'undone' || proposal.state === 'reverted'
+                  ? 'Reverted workspace changes.'
+                  : 'Proposal details'}
+            </p>
+            <InlineProposalActionCard
+              files={proposal.files}
+              state={proposal.state}
+              busy={busy}
+              deleteConfirmationRequired={Boolean(proposal.workflowApproval?.deleteConfirmationRequired || proposal.deleteConfirmationRequired)}
+              deleteConfirmed={deleteConfirmed}
+              onDeleteConfirmationChange={onDeleteConfirmationChange}
+              onApprove={onApproveProposal}
+              onApply={onApplyProposal}
+              onReject={onRejectProposal}
+              onUndo={onUndoProposal}
+              onOpenInViewer={(fp) => { void handleOpenFileAtLine(fp); }}
+              trace={proposal.debugTrace}
+            />
+          </section>
+        )}
+        {proposal.autoRepairEnabled && <p role="status" className="mt-2 rounded-md border border-sky-500/30 bg-sky-500/5 p-2 text-[11px] text-sky-100">Auto mode enabled for this approved scope · up to 3 repair attempts · no automatic deletions.</p>}
+        {proposal.autoRepairBlockedReason && <p role="status" className="mt-2 rounded-md border border-amber-500/30 bg-amber-500/5 p-2 text-[11px] text-amber-100">{proposal.autoRepairBlockedReason}</p>}
+        {proposal.reviewFlags && proposal.reviewFlags.length > 0 && <div className="mt-2 rounded-md border border-rose-500/40 bg-rose-500/10 p-2 text-[11px] text-rose-100">
+          <p className="font-semibold">Extra review required for sensitive project configuration</p>
+          <p className="mt-1">{proposal.reviewFlags.map((flag) => flag.replace(/-/g, ' ')).join(' · ')}</p>
+        </div>}
+        {proposal.runtime?.metrics && proposal.state !== 'awaiting_approval' && <div className="mt-2 grid grid-cols-2 gap-2 rounded-md border border-slate-700 bg-slate-950 p-2 text-[10px] text-slate-400 sm:grid-cols-4">
           <span>Files read: {proposal.runtime.metrics.filesRead || 0}</span><span>Files changed: {proposal.runtime.metrics.filesChanged || 0}</span><span>Checks: {proposal.runtime.metrics.verificationRuns || 0}</span><span>Confidence: {proposal.runtime.metrics.confidence || 'LOW'}</span>
         </div>}
-        {proposal.evidence?.some((item) => ['POLICY_GATE', 'VERIFICATION', 'DIAGNOSIS'].includes(item.kind)) && <div className="mt-3 rounded-md border border-slate-700 bg-slate-950 p-2 text-[10px] text-slate-400">
+        {proposal.evidence?.some((item) => ['POLICY_GATE', 'VERIFICATION', 'DIAGNOSIS'].includes(item.kind)) && <div className="mt-2 rounded-md border border-slate-700 bg-slate-950 p-2 text-[10px] text-slate-400">
           {proposal.evidence.some((item) => item.kind === 'POLICY_GATE') && <>
             <p className="mb-1 font-semibold text-slate-300">Mutation policy evidence</p>
             {proposal.evidence.filter((item) => item.kind === 'POLICY_GATE').map((item, index) => <p key={`${item.operation || 'mutation'}-${index}`} className={item.decision === 'BLOCK' ? 'text-rose-300' : undefined}>{item.decision || 'ALLOW'} · {item.operation || 'mutation'} · {item.paths?.join(', ') || 'target unavailable'}{item.reason ? ` · ${item.reason}` : ''}</p>)}
@@ -6300,18 +7013,18 @@ export function CodingAgentWorkspace({
             </div>)}
           </>}
         </div>}
-        {proposal.verification && <div className={`mt-3 rounded-md border p-2 text-[11px] ${proposal.verification.status === 'PASS' ? 'border-emerald-500/30 text-emerald-200' : 'border-rose-500/30 text-rose-200'}`}><p>Verification: {proposal.verification.status || 'UNKNOWN'}</p>{proposal.verification.reason && <p className="mt-1 text-slate-400">{proposal.verification.reason}</p>}{proposal.fileState && <p className="mt-1">{proposal.fileState}</p>}{proposal.verification.attempts?.filter((attempt) => !attempt.ok).map((attempt, attemptIndex) => <p key={`${attempt.check || 'check'}-${attemptIndex}`} className="mt-1 text-rose-200">{attempt.check || 'check'}: {attempt.classification || 'failed'}{attempt.extracted?.file ? ` · ${attempt.extracted.file}${attempt.extracted.line ? `:${attempt.extracted.line}` : ''}` : ''}{attempt.extracted?.message ? ` · ${attempt.extracted.message}` : ''}</p>)}</div>}
+        {proposal.verification && <div className={`mt-2 rounded-md border p-2 text-[11px] ${proposal.verification.status === 'PASS' ? 'border-emerald-500/30 text-emerald-200' : 'border-rose-500/30 text-rose-200'}`}><p>Verification: {proposal.verification.status || 'UNKNOWN'}</p>{proposal.verification.reason && <p className="mt-1 text-slate-400">{proposal.verification.reason}</p>}{proposal.fileState && <p className="mt-1">{proposal.fileState}</p>}{proposal.verification.attempts?.filter((attempt) => !attempt.ok).map((attempt, attemptIndex) => <p key={`${attempt.check || 'check'}-${attemptIndex}`} className="mt-1 text-rose-200">{attempt.check || 'check'}: {attempt.classification || 'failed'}{attempt.extracted?.file ? ` · ${attempt.extracted.file}${attempt.extracted.line ? `:${attempt.extracted.line}` : ''}` : ''}{attempt.extracted?.message ? ` · ${attempt.extracted.message}` : ''}</p>)}</div>}
         {proposal.error && <p className="mt-2 text-[11px] text-rose-300">{proposal.error}</p>}
-        {proposal.state === 'failed' && proposal.verification?.status === 'CODE_FAILURE' && proposal.repairAvailable && <div className="mt-3 flex items-center justify-between gap-3 rounded-md border border-amber-500/30 bg-amber-500/5 p-2">
+        {proposal.state === 'failed' && proposal.verification?.status === 'CODE_FAILURE' && proposal.repairAvailable && <div className="mt-2 flex items-center justify-between gap-3 rounded-md border border-amber-500/30 bg-amber-500/5 p-2">
           <p className="text-[11px] text-amber-100">The failed change was rolled back. The agent can inspect the verification diagnostics and prepare a repair for separate approval ({proposal.attemptLabel || 'next attempt'}).</p>
           <div className="flex shrink-0 gap-2">
             <button onClick={onRequestRepair} disabled={busy || streaming} className="rounded-md bg-amber-400 px-2.5 py-1.5 text-[11px] font-medium text-slate-950 disabled:opacity-40">Propose repair</button>
             <button onClick={onCancelRepair} disabled={busy || streaming} className="rounded-md border border-slate-600 px-2 py-1.5 text-[11px] text-slate-300 disabled:opacity-40">Cancel chain</button>
           </div>
         </div>}
-        </section>
       </article>}
         </div>
+      </div>
       </div>
 
       {providerRecovery?.state === 'WAITING_FOR_PROVIDER' && <div className="mx-auto mt-3 w-full max-w-3xl px-4">
@@ -6354,14 +7067,24 @@ export function CodingAgentWorkspace({
             data-testid="sticky-review-bar"
             className="mx-auto mb-1 flex w-full max-w-3xl flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-1.5 text-xs shadow-lg"
           >
-            <div className="flex items-center gap-2 font-mono text-[11px]">
+            <button
+              type="button"
+              onClick={() => {
+                if (!firstPath) return;
+                workspaceLayout.setIsCollapsed(false);
+                workspaceLayout.setActiveTab('review');
+              }}
+              title={firstPath ? 'Open Review & Diff dock' : undefined}
+              className="flex flex-wrap items-center gap-2 font-mono text-[11px] hover:text-sky-200 disabled:cursor-default"
+              disabled={!firstPath}
+            >
               <span className="font-sans font-medium text-slate-200">
-                {reviewFiles.length} {reviewFiles.length === 1 ? 'file' : 'files'} changed
+                {reviewFiles.length} {reviewFiles.length === 1 ? 'file' : 'files'} {awaitingProposalApproval ? 'proposed' : 'changed'}
               </span>
               <span className="text-emerald-400">+{totalAdded}</span>
               <span className="text-rose-400">-{totalDeleted}</span>
-            </div>
-            <div className="flex items-center gap-1.5">
+            </button>
+            <div className="flex shrink-0 items-center gap-1.5">
               {firstPath && (
                 <button
                   type="button"
@@ -6369,7 +7092,7 @@ export function CodingAgentWorkspace({
                     workspaceLayout.setIsCollapsed(false);
                     workspaceLayout.setActiveTab('review');
                   }}
-                  className="rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-sky-400/60 hover:text-sky-200"
+                  className="whitespace-nowrap rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-sky-400/60 hover:text-sky-200"
                 >
                   Review
                 </button>
@@ -6380,7 +7103,8 @@ export function CodingAgentWorkspace({
                     type="button"
                     disabled={busy}
                     onClick={onApproveProposal}
-                    className="rounded border border-emerald-500/50 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-40"
+                    title="Apply changes (Alt+Enter)"
+                    className="whitespace-nowrap rounded border border-emerald-500/50 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-40"
                   >
                     Apply Changes
                   </button>
@@ -6388,7 +7112,7 @@ export function CodingAgentWorkspace({
                     type="button"
                     disabled={busy}
                     onClick={onRejectProposal}
-                    className="rounded border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+                    className="whitespace-nowrap rounded border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
                   >
                     Reject
                   </button>
@@ -6399,7 +7123,7 @@ export function CodingAgentWorkspace({
                   type="button"
                   disabled={busy}
                   onClick={onUndoProposal}
-                  className="rounded border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
+                  className="whitespace-nowrap rounded border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
                 >
                   Undo / Revert
                 </button>
@@ -6538,7 +7262,7 @@ export function CodingAgentWorkspace({
           aria-modal="true"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
         >
-          <div className="w-full max-w-md rounded-xl border border-slate-700 bg-[#111622] p-4 text-slate-100 shadow-2xl space-y-3">
+          <div className="w-full max-w-md rounded-xl border border-slate-700 bg-[#101012] p-4 text-slate-100 shadow-2xl space-y-3">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold">Merge Worktree to Main</h3>
               <button
@@ -6631,7 +7355,7 @@ export function CodingAgentWorkspace({
           {usingBrowserPopoverOpen && (
             <div
               data-testid="using-browser-popover"
-              className="absolute bottom-full left-0 z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#10131c] p-2.5 text-[11px] shadow-2xl space-y-2"
+              className="absolute bottom-full left-0 z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#101012] p-2.5 text-[11px] shadow-2xl space-y-2"
             >
               <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-1.5">
                 <span className="font-semibold text-slate-200">Browser Tester &amp; Background Tasks</span>
@@ -6680,7 +7404,7 @@ export function CodingAgentWorkspace({
                         workspaceLayout.setIsCollapsed(false);
                         workspaceLayout.setActiveTab('browser');
                       }}
-                      className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[9px] text-sky-200 hover:bg-sky-500/25 cursor-pointer"
+                      className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-200 hover:bg-sky-500/25 cursor-pointer"
                     >
                       Open
                     </button>
@@ -6691,7 +7415,7 @@ export function CodingAgentWorkspace({
                           setUsingBrowserPopoverOpen(false);
                           void onStopBrowserSubagent(browserSubagentStatus.runId);
                         }}
-                        className="rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 text-[9px] text-rose-200 hover:bg-rose-500/25 cursor-pointer"
+                        className="rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-200 hover:bg-rose-500/25 cursor-pointer"
                       >
                         Stop
                       </button>
@@ -6703,6 +7427,12 @@ export function CodingAgentWorkspace({
           )}
         </div>
       )}
+      <QueuedMessagesBar
+        items={queuedMessages}
+        onSendNow={handleQueueSendNow}
+        onEdit={handleQueueEdit}
+        onDelete={handleQueueDelete}
+      />
       {projectRoot && (
         <div className="relative mx-auto mb-1 flex w-full max-w-3xl flex-wrap items-center justify-end gap-1.5">
           <button
@@ -6728,11 +7458,11 @@ export function CodingAgentWorkspace({
                 }
               }
             }}
-            className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-[#111520] px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+            className="ui-button-sm border border-slate-700/80 bg-[#101012] text-slate-300 hover:bg-slate-800 cursor-pointer"
           >
             Tools / Skills
             {capabilitiesStatus?.diagnosticsStatus && (capabilitiesStatus.diagnosticsStatus.errorCount || 0) > 0 && (
-              <span className="rounded bg-rose-500/20 px-1 text-[9px] text-rose-300">
+              <span className="ui-badge h-4 min-h-4 px-1.5 bg-rose-500/20 text-rose-300">
                 {capabilitiesStatus.diagnosticsStatus.errorCount}E
               </span>
             )}
@@ -6757,7 +7487,7 @@ export function CodingAgentWorkspace({
                 }
               }
             }}
-            className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-[#111520] px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+            className="ui-button-sm border border-slate-700/80 bg-[#101012] text-slate-300 hover:bg-slate-800 cursor-pointer"
           >
             Checkpoints
           </button>
@@ -6788,11 +7518,11 @@ export function CodingAgentWorkspace({
                 }
               }
             }}
-            className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-[#111520] px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+            className="ui-button-sm border border-slate-700/80 bg-[#101012] text-slate-300 hover:bg-slate-800 cursor-pointer"
           >
             Schedules
             {scheduleInboxUnread > 0 && (
-              <span className="rounded bg-sky-500/20 px-1 text-[9px] text-sky-300">{scheduleInboxUnread}</span>
+              <span className="ui-badge h-4 min-h-4 px-1.5 bg-sky-500/20 text-sky-300">{scheduleInboxUnread}</span>
             )}
           </button>
           <button
@@ -6809,11 +7539,13 @@ export function CodingAgentWorkspace({
               setGitNotice(null);
               if (next) void refreshGitStatus();
             }}
-            className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-[#111520] px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+            className="ui-button-sm border border-slate-700/80 bg-[#101012] text-slate-300 hover:bg-slate-800 cursor-pointer"
           >
-            Git
+            <span>
+              {gitStatusData?.ok && gitStatusData.branch ? `Git · ${gitStatusData.branch}` : 'Git'}
+            </span>
             {typeof gitStatusData?.dirtyCount === 'number' && gitStatusData.dirtyCount > 0 && (
-              <span className="rounded bg-amber-500/20 px-1 text-[9px] text-amber-300">{gitStatusData.dirtyCount}</span>
+              <span className="ui-badge h-4 min-h-4 px-1.5 bg-amber-500/20 text-amber-300">{gitStatusData.dirtyCount}</span>
             )}
           </button>
           {latestParsedTests && (
@@ -6827,12 +7559,12 @@ export function CodingAgentWorkspace({
                 setSchedulesPopoverOpen(false);
                 setToolsSkillsPopoverOpen(false);
               }}
-              className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-[#111520] px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+              className="ui-button-sm border border-slate-700/80 bg-[#101012] text-slate-300 hover:bg-slate-800 cursor-pointer"
             >
               Tests
               <span
                 data-testid="tests-summary-badge"
-                className={`rounded px-1 text-[9px] ${latestParsedTests.failed > 0 ? 'bg-rose-500/20 text-rose-300' : 'bg-emerald-500/20 text-emerald-300'}`}
+                className={`ui-badge h-4 min-h-4 px-1.5 ${latestParsedTests.failed > 0 ? 'bg-rose-500/20 text-rose-300' : 'bg-emerald-500/20 text-emerald-300'}`}
               >
                 {latestParsedTests.passed}P/{latestParsedTests.failed}F
               </span>
@@ -6851,7 +7583,7 @@ export function CodingAgentWorkspace({
               setReplaceConfirm(false);
               setFindNotice(null);
             }}
-            className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-[#111520] px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+            className="ui-button-sm border border-slate-700/80 bg-[#101012] text-slate-300 hover:bg-slate-800 cursor-pointer"
           >
             Find
           </button>
@@ -6859,14 +7591,14 @@ export function CodingAgentWorkspace({
             type="button"
             data-testid="export-report-btn"
             onClick={handleExportSessionReport}
-            className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-[#111520] px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+            className="ui-button-sm border border-slate-700/80 bg-[#101012] text-slate-300 hover:bg-slate-800 cursor-pointer"
           >
             Export Report
           </button>
           {findReplaceOpen && (
             <div
               data-testid="find-replace-popover"
-              className="absolute bottom-full right-0 z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#10131c] p-2.5 text-[11px] shadow-2xl space-y-2"
+              className="absolute bottom-full right-0 z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#101012] p-2.5 text-[11px] shadow-2xl space-y-2"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-slate-200">Find &amp; Replace</span>
@@ -6879,7 +7611,7 @@ export function CodingAgentWorkspace({
                     value={findQuery}
                     onChange={(e) => { setFindQuery(e.target.value); setReplaceConfirm(false); }}
                     placeholder="Search workspace..."
-                    className="flex-1 rounded border border-slate-700 bg-[#0b0e16] px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-sky-500"
+                    className="flex-1 rounded border border-slate-700 bg-[#08080a] px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-sky-500"
                   />
                   <button
                     type="button"
@@ -6903,14 +7635,14 @@ export function CodingAgentWorkspace({
                   value={replaceQuery}
                   onChange={(e) => { setReplaceQuery(e.target.value); setReplaceConfirm(false); }}
                   placeholder="Replace with..."
-                  className="w-full rounded border border-slate-700 bg-[#0b0e16] px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-sky-500"
+                  className="w-full rounded border border-slate-700 bg-[#08080a] px-2 py-1 text-[11px] text-slate-100 outline-none focus:border-sky-500"
                 />
                 <input
                   type="text"
                   value={findInclude}
                   onChange={(e) => setFindInclude(e.target.value)}
                   placeholder="Include globs (e.g. *.ts, *.py)"
-                  className="w-full rounded border border-slate-700 bg-[#0b0e16] px-2 py-1 text-[10px] text-slate-300 outline-none focus:border-sky-500"
+                  className="w-full rounded border border-slate-700 bg-[#08080a] px-2 py-1 text-[10px] text-slate-300 outline-none focus:border-sky-500"
                 />
                 <div className="flex items-center gap-1.5">
                   <button
@@ -7028,7 +7760,7 @@ export function CodingAgentWorkspace({
           {gitPopoverOpen && (
             <div
               data-testid="git-popover"
-              className="absolute bottom-full right-0 z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#10131c] p-2.5 text-[11px] shadow-2xl space-y-2"
+              className="absolute bottom-full right-0 z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#101012] p-2.5 text-[11px] shadow-2xl space-y-2"
             >
               <div className="flex items-center justify-between border-b border-slate-800 pb-1">
                 <span className="font-semibold text-slate-200">Git ({gitStatusData?.branch || 'HEAD'})</span>
@@ -7039,20 +7771,166 @@ export function CodingAgentWorkspace({
               {gitStatusData?.error && <div className="text-[10px] text-rose-300">{gitStatusData.error}</div>}
               {gitStatusData && !gitStatusData.error && (
                 <div className="space-y-1.5 text-[10px]">
-                  <div className="text-slate-400">
-                    Changed files: <span className="font-mono text-slate-200">{gitStatusData.dirtyCount ?? 0}</span>
+                  {gitStatusData.rebaseInProgress && (
+                    <div
+                      data-testid="git-rebase-banner"
+                      className="flex items-center justify-between gap-1 rounded border border-amber-500/50 bg-amber-500/15 px-2 py-1 text-[10px] text-amber-200"
+                    >
+                      <span className="font-semibold">Rebase in progress</span>
+                      <div className="flex gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setGitConfirmAction('rebase-continue')}
+                          className="rounded border border-emerald-500/40 px-1.5 py-0.5 text-[10px] text-emerald-200 hover:bg-emerald-500/15 cursor-pointer"
+                        >
+                          Continue
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setGitConfirmAction('rebase-abort')}
+                          className="rounded border border-rose-500/40 px-1.5 py-0.5 text-[10px] text-rose-200 hover:bg-rose-500/15 cursor-pointer"
+                        >
+                          Abort
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between text-slate-400">
+                    <span>Changed files: <span className="font-mono text-slate-200">{gitStatusData.dirtyCount ?? 0}</span></span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const nextOpen = !gitDiffOpen;
+                        setGitDiffOpen(nextOpen);
+                        if (!nextOpen || !projectRoot) return;
+                        try {
+                          const dr = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/status?projectRoot=${encodeURIComponent(projectRoot)}&action=diff`);
+                          const dj = await dr.json();
+                          const raw = String(dj?.diff || dj?.data?.diff || '');
+                          const hunks: Array<{ header: string; patch: string }> = [];
+                          const chunks = raw.split(/^diff --git /m).filter(Boolean);
+                          for (const ch of chunks) {
+                            const fullChunk = `diff --git ${ch}`;
+                            const lines = fullChunk.split('\n');
+                            const hdrIdx = lines.findIndex((ln) => ln.startsWith('@@'));
+                            if (hdrIdx === -1) continue;
+                            const fileHeader = lines.slice(0, hdrIdx).join('\n');
+                            let curStart = hdrIdx;
+                            for (let i = hdrIdx + 1; i <= lines.length; i += 1) {
+                              if (i === lines.length || lines[i].startsWith('@@')) {
+                                const hunkBody = lines.slice(curStart, i).join('\n');
+                                hunks.push({
+                                  header: `${lines[0].replace(/^diff --git /, '')} ${lines[curStart]}`,
+                                  patch: `${fileHeader}\n${hunkBody}\n`,
+                                });
+                                curStart = i;
+                              }
+                            }
+                          }
+                          setGitDiffHunks(hunks.slice(0, 12));
+                        } catch {
+                          setGitDiffHunks([]);
+                        }
+                      }}
+                      className="rounded border border-slate-700 px-1.5 py-0.5 text-[10px] text-sky-300 hover:bg-slate-800 cursor-pointer"
+                    >
+                      {gitDiffOpen ? 'Hide Hunks' : 'Diff Hunks'}
+                    </button>
                   </div>
-                  <div className="max-h-24 overflow-y-auto space-y-0.5 rounded border border-slate-800 bg-slate-950/60 p-1.5 font-mono text-[9px]">
+                  <div className="max-h-28 overflow-y-auto space-y-0.5 rounded border border-slate-800 bg-slate-950/60 p-1.5 font-mono text-[10px]">
                     {(gitStatusData.files || []).length === 0 ? (
                       <div className="text-slate-500">Working tree clean</div>
                     ) : (
                       (gitStatusData.files || []).slice(0, 20).map((f) => (
-                        <div key={`gitf:${f.path}`} className="truncate text-slate-300">
-                          <span className="text-amber-300">{f.status}</span> {f.path}
+                        <div key={`gitf:${f.path}`} className="flex items-center justify-between gap-1 text-slate-300">
+                          <span className="truncate"><span className="text-amber-300">{f.status}</span> {f.path}</span>
+                          {gitDiscardTarget === f.path ? (
+                            <div className="flex shrink-0 gap-1">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const dr = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/discard`, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ projectRoot, path: f.path, confirm: true }),
+                                  });
+                                  const dj = await dr.json();
+                                  setGitDiscardTarget(null);
+                                  setGitNotice(dj?.ok ? `Discarded ${f.path}` : (dj?.error || dj?.detail || 'Discard failed'));
+                                  await refreshGitStatus();
+                                }}
+                                className="rounded bg-rose-600 px-1 text-[8px] text-white cursor-pointer"
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setGitDiscardTarget(null)}
+                                className="rounded border border-slate-700 px-1 text-[8px] text-slate-300 cursor-pointer"
+                              >
+                                No
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setGitDiscardTarget(f.path)}
+                              className="shrink-0 rounded border border-rose-500/30 px-1 text-[8px] text-rose-300 hover:bg-rose-500/10 cursor-pointer"
+                            >
+                              Discard
+                            </button>
+                          )}
                         </div>
                       ))
                     )}
                   </div>
+                  {gitDiffOpen && (
+                    <div className="max-h-32 overflow-y-auto space-y-1 rounded border border-slate-800 bg-slate-950/70 p-1.5 text-[10px]">
+                      {gitDiffHunks.length === 0 ? (
+                        <div className="text-slate-500">No unstaged diff hunks.</div>
+                      ) : (
+                        gitDiffHunks.map((hk, hIdx) => (
+                          <div key={`hk:${hIdx}`} className="flex items-center justify-between gap-1 border-b border-slate-800/80 pb-1 last:border-b-0 last:pb-0">
+                            <span className="truncate font-mono text-slate-300" title={hk.header}>{hk.header}</span>
+                            <div className="flex shrink-0 gap-1">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const pr = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/patch`, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ projectRoot, patch: hk.patch, unstage: false, confirm: true }),
+                                  });
+                                  const pj = await pr.json();
+                                  setGitNotice(pj?.ok ? 'Staged hunk.' : (pj?.output || pj?.error || 'Stage hunk failed.'));
+                                  await refreshGitStatus();
+                                }}
+                                className="rounded border border-emerald-500/40 px-1 text-[8px] text-emerald-300 hover:bg-emerald-500/10 cursor-pointer"
+                              >
+                                Stage
+                              </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const pr = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/patch`, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ projectRoot, patch: hk.patch, unstage: true, confirm: true }),
+                                  });
+                                  const pj = await pr.json();
+                                  setGitNotice(pj?.ok ? 'Unstaged hunk.' : (pj?.output || pj?.error || 'Unstage hunk failed.'));
+                                  await refreshGitStatus();
+                                }}
+                                className="rounded border border-amber-500/40 px-1 text-[8px] text-amber-300 hover:bg-amber-500/10 cursor-pointer"
+                              >
+                                Unstage
+                              </button>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
                   <input
                     type="text"
                     value={gitCommitMessage}
@@ -7106,11 +7984,64 @@ export function CodingAgentWorkspace({
                       Push
                     </button>
                   </div>
+                  <div className="grid grid-cols-3 gap-1 pt-0.5">
+                    <div className="flex flex-col gap-0.5">
+                      <input
+                        type="text"
+                        value={gitTagName}
+                        onChange={(e) => setGitTagName(e.target.value)}
+                        placeholder="Tag"
+                        className="w-full rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5.5 text-[10px] text-slate-200"
+                      />
+                      <button
+                        type="button"
+                        disabled={!gitTagName.trim()}
+                        onClick={() => setGitConfirmAction('tag')}
+                        className="rounded border border-slate-700 px-1.5 py-0.5.5 text-[10px] text-slate-200 hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                      >
+                        Create Tag
+                      </button>
+                    </div>
+                    <div className="flex flex-col gap-0.5">
+                      <input
+                        type="text"
+                        value={gitMergeBranch}
+                        onChange={(e) => setGitMergeBranch(e.target.value)}
+                        placeholder="Merge br"
+                        className="w-full rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5.5 text-[10px] text-slate-200"
+                      />
+                      <button
+                        type="button"
+                        disabled={!gitMergeBranch.trim()}
+                        onClick={() => setGitConfirmAction('merge')}
+                        className="rounded border border-slate-700 px-1.5 py-0.5.5 text-[10px] text-slate-200 hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                      >
+                        Merge
+                      </button>
+                    </div>
+                    <div className="flex flex-col gap-0.5">
+                      <input
+                        type="text"
+                        value={gitCherryPickRef}
+                        onChange={(e) => setGitCherryPickRef(e.target.value)}
+                        placeholder="Commit ref"
+                        className="w-full rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5.5 text-[10px] text-slate-200"
+                      />
+                      <button
+                        type="button"
+                        disabled={!gitCherryPickRef.trim()}
+                        onClick={() => setGitConfirmAction('cherry-pick')}
+                        className="rounded border border-slate-700 px-1.5 py-0.5.5 text-[10px] text-slate-200 hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                      >
+                        Cherry-Pick
+                      </button>
+                    </div>
+                  </div>
                   {(gitStatusData.conflicts || []).length > 0 && (
                     <div className="rounded border border-rose-500/40 bg-rose-950/25 p-1.5 space-y-1">
                       <div className="font-semibold text-rose-300">Merge Conflicts ({gitStatusData.conflicts!.length})</div>
                       {gitStatusData.conflicts!.slice(0, 6).map((cf) => (
-                        <div key={`cf:${cf.path}`} className="flex flex-wrap items-center justify-between gap-1 text-[9px]">
+                        <div key={`cf:${cf.path}`} className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
                           <span className="truncate max-w-[120px] font-mono text-rose-200" title={cf.path}>{cf.path}</span>
                           <div className="flex gap-1">
                             <button
@@ -7119,7 +8050,7 @@ export function CodingAgentWorkspace({
                                 onInputChange(`Resolve merge conflict in @${cf.path}`);
                                 setGitPopoverOpen(false);
                               }}
-                              className="rounded border border-sky-500/40 px-1 py-0.2 text-sky-300 hover:bg-sky-500/10 cursor-pointer"
+                              className="rounded border border-sky-500/40 px-1.5 py-0.5.2 text-sky-300 hover:bg-sky-500/10 cursor-pointer"
                             >
                               Resolve in Chat
                             </button>
@@ -7135,7 +8066,7 @@ export function CodingAgentWorkspace({
                                 setGitNotice(j?.ok ? `Accepted current (ours) for ${cf.path}` : (j?.error || 'Conflict resolve failed'));
                                 await refreshGitStatus();
                               }}
-                              className="rounded border border-emerald-500/40 px-1 py-0.2 text-emerald-300 hover:bg-emerald-500/10 cursor-pointer"
+                              className="rounded border border-emerald-500/40 px-1.5 py-0.5.2 text-emerald-300 hover:bg-emerald-500/10 cursor-pointer"
                             >
                               Accept Current
                             </button>
@@ -7151,9 +8082,25 @@ export function CodingAgentWorkspace({
                                 setGitNotice(j?.ok ? `Accepted incoming (theirs) for ${cf.path}` : (j?.error || 'Conflict resolve failed'));
                                 await refreshGitStatus();
                               }}
-                              className="rounded border border-amber-500/40 px-1 py-0.2 text-amber-300 hover:bg-amber-500/10 cursor-pointer"
+                              className="rounded border border-amber-500/40 px-1.5 py-0.5.2 text-amber-300 hover:bg-amber-500/10 cursor-pointer"
                             >
                               Accept Incoming
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const r = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/resolve-conflict`, {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ projectRoot, path: cf.path, strategy: 'both', confirm: true }),
+                                });
+                                const j = await r.json();
+                                setGitNotice(j?.ok ? `Accepted both changes for ${cf.path}` : (j?.error || 'Conflict resolve failed'));
+                                await refreshGitStatus();
+                              }}
+                              className="rounded border border-purple-500/40 px-1.5 py-0.5.2 text-purple-300 hover:bg-purple-500/10 cursor-pointer"
+                            >
+                              Accept Both
                             </button>
                           </div>
                         </div>
@@ -7168,14 +8115,26 @@ export function CodingAgentWorkspace({
                           type="button"
                           data-testid="git-confirm-btn"
                           onClick={async () => {
-                            const endpoint = gitConfirmAction;
+                            const endpoint = (gitConfirmAction === 'rebase-continue' || gitConfirmAction === 'rebase-abort')
+                              ? 'rebase'
+                              : gitConfirmAction;
                             const body = gitConfirmAction === 'commit'
                               ? { projectRoot, message: gitCommitMessage.trim(), confirm: true }
                               : gitConfirmAction === 'stash'
                                 ? { projectRoot, stashAction: 'push', message: gitCommitMessage.trim(), confirm: true }
                                 : gitConfirmAction === 'checkout'
                                   ? { projectRoot, branch: gitNewBranch.trim(), confirm: true }
-                                  : { projectRoot, remote: 'origin', branch: gitNewBranch.trim() || undefined, confirm: true };
+                                  : gitConfirmAction === 'tag'
+                                    ? { projectRoot, tag: gitTagName.trim(), confirm: true }
+                                    : gitConfirmAction === 'merge'
+                                      ? { projectRoot, branch: gitMergeBranch.trim(), confirm: true }
+                                      : gitConfirmAction === 'cherry-pick'
+                                        ? { projectRoot, ref: gitCherryPickRef.trim(), confirm: true }
+                                        : gitConfirmAction === 'rebase-continue'
+                                          ? { projectRoot, action: 'continue', confirm: true }
+                                          : gitConfirmAction === 'rebase-abort'
+                                            ? { projectRoot, action: 'abort', confirm: true }
+                                            : { projectRoot, remote: 'origin', branch: gitNewBranch.trim() || undefined, confirm: true };
                             const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/${endpoint}`, {
                               method: 'POST',
                               headers: { 'Content-Type': 'application/json' },
@@ -7186,6 +8145,9 @@ export function CodingAgentWorkspace({
                             if (json?.ok) {
                               setGitNotice(`Git ${endpoint} succeeded.`);
                               if (endpoint === 'commit') setGitCommitMessage('');
+                              if (endpoint === 'tag') setGitTagName('');
+                              if (endpoint === 'merge') setGitMergeBranch('');
+                              if (endpoint === 'cherry-pick') setGitCherryPickRef('');
                               await refreshGitStatus();
                             } else {
                               setGitNotice(json?.error || json?.detail || `Git ${endpoint} failed.`);
@@ -7205,14 +8167,224 @@ export function CodingAgentWorkspace({
                       </div>
                     </div>
                   )}
+                  <div className="border-t border-slate-800 pt-1.5 space-y-1">
+                    <button
+                      type="button"
+                      data-testid="git-stashes-toggle"
+                      onClick={async () => {
+                        const nextOpen = !gitStashesOpen;
+                        setGitStashesOpen(nextOpen);
+                        if (!nextOpen || !projectRoot) return;
+                        try {
+                          const sr = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/stash`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ projectRoot, stashAction: 'list', confirm: true }),
+                          });
+                          const sj = await sr.json();
+                          setGitStashes(Array.isArray(sj?.entries) ? sj.entries : []);
+                        } catch {
+                          setGitStashes([]);
+                        }
+                      }}
+                      className="w-full flex items-center justify-between rounded border border-slate-700/80 px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+                    >
+                      <span>Stashes ({gitStashes.length})</span>
+                      <span>{gitStashesOpen ? '▾' : '▸'}</span>
+                    </button>
+                    {gitStashesOpen && (
+                      <div className="max-h-28 overflow-y-auto space-y-1 rounded border border-slate-800 bg-slate-950/60 p-1.5 text-[10px]">
+                        {gitStashes.length === 0 ? (
+                          <div className="text-slate-500">No saved stashes.</div>
+                        ) : (
+                          gitStashes.map((entry) => {
+                            const refMatch = entry.match(/^(stash@\{\d+\})/);
+                            const stashRef = refMatch ? refMatch[1] : 'stash@{0}';
+                            return (
+                              <div key={`st:${entry}`} className="flex items-center justify-between gap-1 text-slate-300">
+                                <span className="truncate font-mono" title={entry}>{entry}</span>
+                                <div className="flex shrink-0 gap-1">
+                                  {(['apply', 'pop', 'drop'] as const).map((sub) => (
+                                    <button
+                                      key={`${stashRef}:${sub}`}
+                                      type="button"
+                                      onClick={async () => {
+                                        const sr = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/stash`, {
+                                          method: 'POST',
+                                          headers: { 'Content-Type': 'application/json' },
+                                          body: JSON.stringify({ projectRoot, stashAction: sub, stashRef, confirm: true }),
+                                        });
+                                        const sj = await sr.json();
+                                        setGitNotice(sj?.ok ? `Stash ${sub} (${stashRef}) succeeded.` : (sj?.error || sj?.output || `Stash ${sub} failed.`));
+                                        const lr = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/git/stash`, {
+                                          method: 'POST',
+                                          headers: { 'Content-Type': 'application/json' },
+                                          body: JSON.stringify({ projectRoot, stashAction: 'list', confirm: true }),
+                                        });
+                                        const lj = await lr.json();
+                                        setGitStashes(Array.isArray(lj?.entries) ? lj.entries : []);
+                                        await refreshGitStatus();
+                                      }}
+                                      className={`rounded border px-1 text-[8px] cursor-pointer ${
+                                        sub === 'drop'
+                                          ? 'border-rose-500/30 text-rose-300 hover:bg-rose-500/10'
+                                          : 'border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/10'
+                                      }`}
+                                    >
+                                      {sub}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  <div className="border-t border-slate-800 pt-1.5 space-y-1">
+                    <button
+                      type="button"
+                      data-testid="git-worktrees-toggle"
+                      onClick={async () => {
+                        const nextOpen = !gitWorktreesOpen;
+                        setGitWorktreesOpen(nextOpen);
+                        if (!nextOpen || !projectRoot) return;
+                        try {
+                          const wr = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/worktree/list?projectRoot=${encodeURIComponent(projectRoot)}`);
+                          const wj = await wr.json();
+                          setGitWorktrees(Array.isArray(wj?.worktrees) ? wj.worktrees : []);
+                        } catch {
+                          setGitWorktrees([]);
+                        }
+                      }}
+                      className="w-full flex items-center justify-between rounded border border-slate-700/80 px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+                    >
+                      <span>Worktrees ({gitWorktrees.length})</span>
+                      <span>{gitWorktreesOpen ? '▾' : '▸'}</span>
+                    </button>
+                    {gitWorktreesOpen && (
+                      <div className="space-y-1 rounded border border-slate-800 bg-slate-950/60 p-1.5 text-[10px]">
+                        <div className="flex gap-1">
+                          <input
+                            type="text"
+                            value={gitNewWorktreeBranch}
+                            onChange={(e) => setGitNewWorktreeBranch(e.target.value)}
+                            placeholder="New worktree branch"
+                            className="flex-1 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-200"
+                          />
+                          <button
+                            type="button"
+                            disabled={!gitNewWorktreeBranch.trim()}
+                            onClick={async () => {
+                              const cr = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/worktree/create`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ projectRoot, branch: gitNewWorktreeBranch.trim() }),
+                              });
+                              const cj = await cr.json();
+                              setGitNotice(cj?.ok ? `Created worktree for ${gitNewWorktreeBranch.trim()}` : (cj?.detail || cj?.error || 'Worktree create failed.'));
+                              if (cj?.ok) setGitNewWorktreeBranch('');
+                              const wr = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/worktree/list?projectRoot=${encodeURIComponent(projectRoot || '')}`);
+                              const wj = await wr.json();
+                              setGitWorktrees(Array.isArray(wj?.worktrees) ? wj.worktrees : []);
+                            }}
+                            className="rounded border border-violet-500/40 px-1.5 py-0.5 text-[10px] text-violet-200 hover:bg-violet-500/15 disabled:opacity-40 cursor-pointer"
+                          >
+                            Create
+                          </button>
+                        </div>
+                        <div className="max-h-24 overflow-y-auto space-y-0.5">
+                          {gitWorktrees.length === 0 ? (
+                            <div className="text-slate-500">No extra worktrees.</div>
+                          ) : (
+                            gitWorktrees.map((wt) => (
+                              <div key={`wt:${wt.worktreePath}`} className="flex items-center justify-between gap-1 text-slate-300">
+                                <span className="truncate font-mono" title={wt.worktreePath}>
+                                  {wt.isMain ? '★ ' : ''}{wt.branch || wt.worktreePath}
+                                </span>
+                                {!wt.isMain && (
+                                  gitRemoveWorktreeTarget === wt.worktreePath ? (
+                                    <div className="flex shrink-0 gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          const rr = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/worktree/remove`, {
+                                            method: 'POST',
+                                            headers: { 'Content-Type': 'application/json' },
+                                            body: JSON.stringify({ projectRoot, worktreePath: wt.worktreePath }),
+                                          });
+                                          const rj = await rr.json();
+                                          setGitRemoveWorktreeTarget(null);
+                                          setGitNotice(rj?.ok ? 'Removed worktree.' : (rj?.detail || rj?.error || 'Remove failed.'));
+                                          const wr = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/coding/worktree/list?projectRoot=${encodeURIComponent(projectRoot || '')}`);
+                                          const wj = await wr.json();
+                                          setGitWorktrees(Array.isArray(wj?.worktrees) ? wj.worktrees : []);
+                                        }}
+                                        className="rounded bg-rose-600 px-1 text-[8px] text-white cursor-pointer"
+                                      >
+                                        Confirm
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setGitRemoveWorktreeTarget(null)}
+                                        className="rounded border border-slate-700 px-1 text-[8px] text-slate-300 cursor-pointer"
+                                      >
+                                        No
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setGitRemoveWorktreeTarget(wt.worktreePath)}
+                                      className="shrink-0 rounded border border-rose-500/30 px-1 text-[8px] text-rose-300 hover:bg-rose-500/10 cursor-pointer"
+                                    >
+                                      Remove
+                                    </button>
+                                  )
+                                )}
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
           )}
+          {artifactPanelOpen && (() => {
+            const latestArtifact = [...messages]
+              .reverse()
+              .find((m) => m.role === 'assistant' && /(?:^|\n)##\s+(?:Implementation Plan|Walkthrough|Goal)\b/i.test(String(m.content || '')));
+            if (!latestArtifact) return null;
+            const title = /##\s+Walkthrough\b/i.test(latestArtifact.content) ? 'Walkthrough Artifact' : 'Implementation Plan';
+            return (
+              <aside
+                data-testid="artifact-review-panel"
+                className="fixed right-3 top-14 z-50 w-96 max-w-[calc(100vw-2rem)] max-h-[75vh] overflow-y-auto rounded-xl border border-violet-500/40 bg-[#101012]/95 p-3 text-xs text-slate-200 shadow-2xl backdrop-blur"
+              >
+                <div className="flex items-center justify-between border-b border-slate-800 pb-1.5 mb-2">
+                  <span className="font-semibold text-violet-200">{title}</span>
+                  <button
+                    type="button"
+                    onClick={() => setArtifactPanelOpen(false)}
+                    className="rounded px-1.5 py-0.5 text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </div>
+                <pre className="whitespace-pre-wrap font-sans text-[11px] leading-relaxed text-slate-200">
+                  {latestArtifact.content}
+                </pre>
+              </aside>
+            );
+          })()}
           {testsPopoverOpen && latestParsedTests && (
             <div
               data-testid="tests-popover"
-              className="absolute bottom-full right-0 z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#10131c] p-2.5 text-[11px] shadow-2xl space-y-2"
+              className="absolute bottom-full right-0 z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#101012] p-2.5 text-[11px] shadow-2xl space-y-2"
             >
               <div className="flex items-center justify-between border-b border-slate-800 pb-1">
                 <span className="font-semibold text-slate-200">Tests ({latestParsedTests.suite})</span>
@@ -7235,8 +8407,8 @@ export function CodingAgentWorkspace({
                       className="w-full text-left rounded border border-rose-500/30 bg-rose-500/10 p-1.5 text-[10px] hover:bg-rose-500/20 cursor-pointer"
                     >
                       <div className="font-semibold text-rose-200 truncate">{f.name}</div>
-                      {f.file && <div className="font-mono text-[9px] text-sky-300">{f.file}{f.line ? `:${f.line}` : ''}</div>}
-                      {f.message && <div className="truncate text-[9px] text-slate-300">{f.message}</div>}
+                      {f.file && <div className="font-mono text-[10px] text-sky-300">{f.file}{f.line ? `:${f.line}` : ''}</div>}
+                      {f.message && <div className="truncate text-[10px] text-slate-300">{f.message}</div>}
                     </button>
                   ))
                 )}
@@ -7246,7 +8418,7 @@ export function CodingAgentWorkspace({
           {checkpointsPopoverOpen && (
             <div
               data-testid="checkpoints-popover"
-              className="absolute bottom-full right-0 z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#10131c] p-2.5 text-[11px] shadow-2xl space-y-2"
+              className="absolute bottom-full right-0 z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#101012] p-2.5 text-[11px] shadow-2xl space-y-2"
             >
               <div className="flex items-center justify-between border-b border-slate-800 pb-1">
                 <span className="font-semibold text-slate-200">File Checkpoints</span>
@@ -7300,7 +8472,7 @@ export function CodingAgentWorkspace({
                   {checkpointDiffOpen && (
                     <div
                       data-testid="checkpoint-diff-preview"
-                      className="mt-1.5 max-h-32 overflow-y-auto rounded border border-slate-800 bg-slate-950/90 p-1.5 font-mono text-[9px] space-y-1"
+                      className="mt-1.5 max-h-32 overflow-y-auto rounded border border-slate-800 bg-slate-950/90 p-1.5 font-mono text-[10px] space-y-1"
                     >
                       {checkpointPreview.willRestore.length === 0 && checkpointPreview.willRemove.length === 0 ? (
                         <div className="text-slate-500">No file changes in checkpoint.</div>
@@ -7343,7 +8515,7 @@ export function CodingAgentWorkspace({
                           setCheckpointDiffOpen(false);
                         }
                       }}
-                      className="shrink-0 rounded border border-slate-700 px-1.5 py-0.5 text-[9px] text-sky-300 hover:bg-slate-800 cursor-pointer"
+                      className="shrink-0 rounded border border-slate-700 px-1.5 py-0.5 text-[10px] text-sky-300 hover:bg-slate-800 cursor-pointer"
                     >
                       Restore
                     </button>
@@ -7355,7 +8527,7 @@ export function CodingAgentWorkspace({
           {schedulesPopoverOpen && (
             <div
               data-testid="schedules-popover"
-              className="absolute bottom-full right-0 z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#10131c] p-2.5 text-[11px] shadow-2xl space-y-2"
+              className="absolute bottom-full right-0 z-40 mb-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-700 bg-[#101012] p-2.5 text-[11px] shadow-2xl space-y-2"
             >
               <div className="flex items-center justify-between border-b border-slate-800 pb-1">
                 <span className="font-semibold text-slate-200">Project Schedules (Read-Only Default)</span>
@@ -7364,9 +8536,9 @@ export function CodingAgentWorkspace({
               {scheduleNotice && <div className="rounded bg-sky-500/10 px-2 py-1 text-[10px] text-sky-300">{scheduleNotice}</div>}
               {scheduleInboxItems.length > 0 && (
                 <div className="rounded border border-slate-800 bg-slate-950/60 p-1.5 space-y-0.5">
-                  <div className="text-[9px] font-semibold text-slate-400">Run Inbox ({scheduleInboxItems.length})</div>
+                  <div className="text-[10px] font-semibold text-slate-400">Run Inbox ({scheduleInboxItems.length})</div>
                   {scheduleInboxItems.slice(0, 3).map((item) => (
-                    <div key={`inbox:${item.runId}`} className="truncate text-[9px] text-slate-300">
+                    <div key={`inbox:${item.runId}`} className="truncate text-[10px] text-slate-300">
                       <span className={item.status === 'PASSED' ? 'text-emerald-300' : 'text-rose-300'}>{item.status}</span> · {item.jobName}: {item.summary}
                     </div>
                   ))}
@@ -7444,7 +8616,7 @@ export function CodingAgentWorkspace({
                                 setRunningScheduleJobId(null);
                               }
                             }}
-                            className="rounded border border-emerald-500/40 px-1 py-0.5 text-[9px] text-emerald-300 hover:bg-emerald-500/10 disabled:opacity-50 cursor-pointer"
+                            className="rounded border border-emerald-500/40 px-1.5 py-0.5.5 text-[10px] text-emerald-300 hover:bg-emerald-500/10 disabled:opacity-50 cursor-pointer"
                           >
                             {isRunningNow ? '...' : 'Run Now'}
                           </button>
@@ -7466,7 +8638,7 @@ export function CodingAgentWorkspace({
                                 // Keep existing cached history if request fails
                               }
                             }}
-                            className="rounded border border-sky-500/40 px-1 py-0.5 text-[9px] text-sky-300 hover:bg-sky-500/10 cursor-pointer"
+                            className="rounded border border-sky-500/40 px-1.5 py-0.5.5 text-[10px] text-sky-300 hover:bg-sky-500/10 cursor-pointer"
                           >
                             {isHistoryOpen ? 'Hide' : 'History'}
                           </button>
@@ -7478,7 +8650,7 @@ export function CodingAgentWorkspace({
                               const d = await res.json();
                               if (d?.ok && d.job) setScheduleItems((prev) => prev.map((x) => x.id === job.id ? d.job : x));
                             }}
-                            className="rounded border border-slate-700 px-1 py-0.5 text-[9px] text-slate-300 cursor-pointer"
+                            className="rounded border border-slate-700 px-1.5 py-0.5.5 text-[10px] text-slate-300 cursor-pointer"
                           >
                             {job.status === 'active' ? 'Pause' : 'Resume'}
                           </button>
@@ -7489,7 +8661,7 @@ export function CodingAgentWorkspace({
                               const d = await res.json();
                               if (d?.ok) setScheduleItems((prev) => prev.filter((x) => x.id !== job.id));
                             }}
-                            className="rounded border border-rose-500/40 px-1 py-0.5 text-[9px] text-rose-300 cursor-pointer"
+                            className="rounded border border-rose-500/40 px-1.5 py-0.5.5 text-[10px] text-rose-300 cursor-pointer"
                           >
                             Del
                           </button>
@@ -7498,9 +8670,9 @@ export function CodingAgentWorkspace({
                       {isHistoryOpen && (
                         <div className="max-h-28 overflow-y-auto border-t border-slate-800/80 pt-1 space-y-1">
                           {jobHistory.length === 0 ? (
-                            <div className="text-[9px] text-slate-500">No runs recorded yet.</div>
+                            <div className="text-[10px] text-slate-500">No runs recorded yet.</div>
                           ) : [...jobHistory].reverse().map((h) => (
-                            <div key={h.runId} className="rounded bg-slate-900/80 px-1.5 py-1 text-[9px] text-slate-300 space-y-0.5">
+                            <div key={h.runId} className="rounded bg-slate-900/80 px-1.5 py-1 text-[10px] text-slate-300 space-y-0.5">
                               <div className="flex items-center justify-between gap-1">
                                 <span className={h.status === 'PASSED' ? 'font-semibold text-emerald-300' : 'font-semibold text-rose-300'}>
                                   {h.status}
@@ -7521,7 +8693,7 @@ export function CodingAgentWorkspace({
           {toolsSkillsPopoverOpen && renderToolsSkillsPopover()}
         </div>
       )}
-      <div className="relative mx-auto flex w-full max-w-3xl flex-col gap-1.5 rounded-lg border border-slate-700/80 bg-[#111520] p-2">
+      <div className="relative mx-auto flex w-full max-w-3xl flex-col gap-1.5 rounded-lg border border-slate-700/80 bg-[#101012] p-2">
         {slashMenuOpen && !mentionMenuOpen && (
           <div
             role="listbox"
@@ -7616,6 +8788,8 @@ export function CodingAgentWorkspace({
               void handleAddImageFiles(pastedImages);
             }
           }}
+          onFocus={() => setComposerFocused(true)}
+          onBlur={() => setComposerFocused(false)}
           onChange={(event) => {
             setMentionDismissed(false);
             setSlashDismissed(false);
@@ -7685,15 +8859,146 @@ export function CodingAgentWorkspace({
           aria-label="Coding Agent message input"
           placeholder="Ask anything, @ to mention, / for actions"
           rows={2}
-          className="w-full min-w-0 resize-y bg-transparent px-2 py-1.5 text-sm text-[var(--color-text)] outline-none placeholder:text-slate-500 focus-visible:ring-1 focus-visible:ring-sky-400/50"
+          className="w-full min-w-0 resize-none overflow-y-auto bg-transparent px-2 py-1.5 text-sm leading-relaxed text-[var(--color-text)] outline-none placeholder:text-slate-500 transition-[height] duration-150 ease-out"
         />
         <div className="flex w-full items-center justify-end gap-2">
+        <div ref={addContextMenuRef} className="relative mr-auto flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            data-testid="composer-add-context"
+            aria-label="Add context"
+            aria-haspopup="menu"
+            aria-expanded={addContextMenuOpen}
+            title="Add context (Files, Folder, @Mentions, /Actions, Browser, MCP)"
+            onClick={() => setAddContextMenuOpen((open) => !open)}
+            className="ui-button-sm w-7 px-0 border-0 bg-transparent text-slate-400 hover:bg-slate-800/70 hover:text-slate-100 cursor-pointer"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
+          {(input.length > 80 || input.includes('\n') || composerExpanded) && (
+            <button
+              type="button"
+              onClick={() => setComposerExpanded((prev) => !prev)}
+              title={composerExpanded ? 'Collapse prompt box' : 'Expand prompt box'}
+              aria-label={composerExpanded ? 'Collapse prompt box' : 'Expand prompt box'}
+              className="ui-button-sm w-7 px-0 border border-slate-700/70 bg-[#101012] text-slate-400 hover:border-slate-500 hover:text-slate-100 cursor-pointer"
+            >
+              {composerExpanded ? <Minimize2 className="h-3 w-3" /> : <Maximize2 className="h-3 w-3" />}
+            </button>
+          )}
+          {addContextMenuOpen && (
+            <div
+              role="menu"
+              aria-label="Add Context"
+              className="absolute bottom-full left-0 z-50 mb-2 w-52 rounded-xl border border-slate-700/90 bg-[#101012] p-1.5 text-xs text-slate-200 shadow-2xl"
+            >
+              <div className="px-2 py-1 text-[10px] font-medium text-slate-500">Add Context</div>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setAddContextMenuOpen(false);
+                  imageFileInputRef.current?.click();
+                }}
+                className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-slate-200 transition-colors hover:bg-slate-800 cursor-pointer"
+              >
+                <Paperclip className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                <span>Files</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setAddContextMenuOpen(false);
+                  if (canSelectProject) {
+                    onSelectProject();
+                  } else {
+                    setAddProjectModalOpen(true);
+                  }
+                }}
+                className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-slate-200 transition-colors hover:bg-slate-800 cursor-pointer"
+              >
+                <Folder className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                <span>Folder</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setAddContextMenuOpen(false);
+                  const nextText = input.endsWith(' ') || !input ? `${input}@` : `${input} @`;
+                  setMentionDismissed(false);
+                  onInputChange(nextText);
+                  setMentionCursorIndex(nextText.length);
+                  window.setTimeout(() => {
+                    chatInputRef.current?.focus();
+                    chatInputRef.current?.setSelectionRange(nextText.length, nextText.length);
+                  }, 20);
+                }}
+                className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-slate-200 transition-colors hover:bg-slate-800 cursor-pointer"
+              >
+                <AtSign className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                <span>Mentions</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setAddContextMenuOpen(false);
+                  const nextText = input.trim() ? input : '/';
+                  setSlashDismissed(false);
+                  onInputChange(nextText);
+                  window.setTimeout(() => {
+                    chatInputRef.current?.focus();
+                    chatInputRef.current?.setSelectionRange(nextText.length, nextText.length);
+                  }, 20);
+                }}
+                className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-slate-200 transition-colors hover:bg-slate-800 cursor-pointer"
+              >
+                <Terminal className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                <span>Actions</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setAddContextMenuOpen(false);
+                  workspaceLayout.setIsCollapsed(false);
+                  workspaceLayout.setActiveTab('browser');
+                }}
+                className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-slate-200 transition-colors hover:bg-slate-800 cursor-pointer"
+              >
+                <Globe className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                <span>Browser</span>
+              </button>
+              {onOpenMcpSettings && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setAddContextMenuOpen(false);
+                    onOpenMcpSettings();
+                  }}
+                  className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs font-medium text-slate-200 transition-colors hover:bg-slate-800 cursor-pointer"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Plug className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                    <span>MCP / Tools</span>
+                  </span>
+                  <span className="text-[11px] font-medium text-sky-400">Set up</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
         <input
           ref={imageFileInputRef}
           type="file"
           accept="image/png,image/jpeg,image/webp,.pdf,.txt,.md,.json,.log"
           multiple
           className="hidden"
+          onFocus={() => setComposerFocused(true)}
+          onBlur={() => setComposerFocused(false)}
           onChange={(event) => {
             const files = Array.from(event.target.files || []);
             if (files.length > 0) {
@@ -7702,17 +9007,6 @@ export function CodingAgentWorkspace({
             event.currentTarget.value = '';
           }}
         />
-        <button
-          type="button"
-          data-testid="composer-attach-image"
-          aria-label="Attach image or document"
-          title="Attach image (PNG/JPEG/WebP) or document (.pdf, .txt, .md, .json, .log)"
-          disabled={busy || streaming || (composerAttachments.length >= 3 && docAttachments.length >= 3)}
-          onClick={() => imageFileInputRef.current?.click()}
-          className="rounded-md p-2 text-slate-400 transition-colors hover:bg-slate-800 hover:text-sky-300 disabled:opacity-40"
-        >
-          <Paperclip className="h-4 w-4" />
-        </button>
         {onSetExecutionMode && (
           <div
             data-testid="execution-mode-toggle"
@@ -7722,6 +9016,7 @@ export function CodingAgentWorkspace({
               type="button"
               aria-pressed={executionMode === 'local'}
               disabled={busy || streaming || Boolean(worktreePath)}
+              title="Run directly in the local workspace (switch to Worktree for an isolated Git branch)"
               onClick={() => onSetExecutionMode('local')}
               className={`rounded px-2 py-1 font-medium transition-colors ${
                 executionMode === 'local'
@@ -7748,18 +9043,62 @@ export function CodingAgentWorkspace({
           </div>
         )}
         {onSetSandboxPermissionPreset && (
-          <select
-            data-testid="sandbox-permission-preset"
-            aria-label="Sandbox permission preset"
-            title="Sandbox command approval preset (APPCONTAINER_JOB_CONTAINED · hostFallback: ZERO)"
-            value={sandboxPermissionPreset}
-            onChange={(e) => onSetSandboxPermissionPreset(e.target.value as 'ask_every_time' | 'request_review' | 'auto_readonly')}
-            className="h-[26px] shrink-0 rounded-md border border-slate-700/80 bg-slate-900/90 px-2 text-[10px] font-medium text-slate-300 outline-none focus:border-sky-500/60"
-          >
-            <option value="ask_every_time">Ask</option>
-            <option value="request_review">Review</option>
-            <option value="auto_readonly">Auto RO</option>
-          </select>
+          <div ref={permissionMenuRef} className="relative shrink-0">
+            <button
+              type="button"
+              data-testid="sandbox-permission-preset"
+              aria-label="Sandbox permission preset"
+              aria-haspopup="listbox"
+              aria-expanded={permissionMenuOpen}
+              title="Sandbox command approval preset (APPCONTAINER_JOB_CONTAINED · hostFallback: ZERO)"
+              onClick={() => setPermissionMenuOpen((open) => !open)}
+              className="ui-button-sm border border-slate-700/80 bg-[#101012] text-slate-300 hover:border-sky-500/50 hover:text-slate-100 cursor-pointer"
+            >
+              <span>
+                {sandboxPermissionPreset === 'ask_every_time'
+                  ? 'Ask'
+                  : sandboxPermissionPreset === 'request_review'
+                    ? 'Review'
+                    : 'Auto RO'}
+              </span>
+              <ChevronDown className="h-3 w-3 text-slate-400" />
+            </button>
+            {permissionMenuOpen && (
+              <div
+                role="listbox"
+                aria-label="Sandbox permission options"
+                className="absolute bottom-full right-0 z-50 mb-1.5 w-32 rounded-lg border border-slate-700/90 bg-[#101012] p-1 shadow-2xl"
+              >
+                {([
+                  { value: 'ask_every_time', label: 'Ask' },
+                  { value: 'request_review', label: 'Review' },
+                  { value: 'auto_readonly', label: 'Auto RO' },
+                ] as const).map((opt) => {
+                  const selected = sandboxPermissionPreset === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="option"
+                      aria-selected={selected}
+                      onClick={() => {
+                        onSetSandboxPermissionPreset(opt.value);
+                        setPermissionMenuOpen(false);
+                      }}
+                      className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[11px] font-medium transition-colors cursor-pointer ${
+                        selected
+                          ? 'bg-slate-800 text-sky-300'
+                          : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
+                      }`}
+                    >
+                      <span>{opt.label}</span>
+                      {selected && <Check className="h-3 w-3 text-sky-300" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         )}
         <button
           type="button"
@@ -7769,27 +9108,40 @@ export function CodingAgentWorkspace({
             workspaceLayout.setActiveTab('review');
           }}
           title="Open Review tab for staged or applied file diffs"
-          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900/90 px-2 py-1 text-[10px] font-medium text-slate-300 hover:border-sky-500/50 hover:text-sky-200 cursor-pointer"
+          className="ui-button-sm shrink-0 border border-slate-700/80 bg-[#101012] text-slate-300 hover:border-sky-500/50 hover:text-sky-200 cursor-pointer"
         >
           <span>Review</span>
           {((proposal?.files?.length || 0) + (appliedPatchLog?.length || 0)) > 0 && (
-            <span className="rounded-full bg-sky-500/20 px-1.5 py-0.2 font-mono text-[9px] text-sky-300">
+            <span className="rounded-full bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
               {(proposal?.files?.length || 0) + (appliedPatchLog?.length || 0)}
             </span>
           )}
         </button>
-        {busy && !(!busy && !streaming) && streaming && !awaitingProposalApproval
+        {(busy || streaming) && !awaitingProposalApproval
           ? (
-            <button
-              key="composer-stop-btn"
-              type="button"
-              data-testid="composer-stop-button"
-              aria-label="Stop Coding Agent"
-              onClick={onCancelRequest}
-              className="shrink-0 rounded-[var(--radius-lg)] border border-rose-400/50 px-4 py-2 text-sm font-semibold text-rose-200 hover:bg-rose-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
-            >
-              Stop
-            </button>
+            <div key="composer-stop-btn" className="flex shrink-0 items-center gap-1.5">
+              {Boolean(input.trim() || composerAttachments.length > 0 || docAttachments.length > 0) && (
+                <button
+                  type="button"
+                  data-testid="composer-queue-button"
+                  aria-label="Queue message"
+                  title="Queue message to send after agent finishes"
+                  onClick={handleSendWithComments}
+                  className="ui-button-sm border border-sky-500/50 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25 cursor-pointer"
+                >
+                  Queue
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="composer-stop-button"
+                aria-label="Stop Coding Agent"
+                onClick={onCancelRequest}
+                className="shrink-0 rounded-[var(--radius-lg)] border border-rose-400/50 px-4 py-2 text-sm font-semibold text-rose-200 hover:bg-rose-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 cursor-pointer"
+              >
+                Stop
+              </button>
+            </div>
           )
           : (
             <Fragment key="composer-send-group">
@@ -7948,68 +9300,72 @@ export function CodingAgentWorkspace({
               )
             }
             viewerContent={
-              <WorkspaceFileViewerPanel
-                openTabs={fileViewer.openTabs}
-                activeTab={fileViewer.activeTab}
-                projectRoot={projectRoot}
-                worktreePath={worktreePath}
-                targetLine={viewerTargetLine}
-                onSelectTab={fileViewer.selectTab}
-                onCloseTab={fileViewer.closeTab}
-                onCloseAllTabs={fileViewer.closeAllTabs}
-                onRetry={fileViewer.retryActiveFile}
-                onBackToTools={() => workspaceLayout.setActiveTab('home')}
-                onRequestFileEdit={handleRequestFileEdit}
-                onOpenFileAtLine={handleOpenFileAtLine}
-                onFileSaved={fileViewer.markTabSaved}
-                onSubmitInlineDiffProposal={onSubmitInlineDiffProposal
-                  ? async (fp, diff, summary) => {
-                      await onSubmitInlineDiffProposal(fp, diff, summary);
-                      workspaceLayout.setActiveTab('review');
-                    }
-                  : undefined}
-                diffFiles={
-                  (streamingDiffPreview && !proposal) || awaitingProposalApproval
-                    ? (streamingDiffPreview?.files || proposal?.files)
-                    : undefined
-                }
-                isStreamingDiff={Boolean(streamingDiffPreview && !proposal)}
-                proposalState={proposal?.state || null}
-                proposalBusy={busy}
-                canUndoProposal={proposal?.state === 'completed'}
-                onApproveProposal={onApproveProposal}
-                onUndoProposal={onUndoProposal}
-                onAcceptHunk={onAcceptHunk
-                  ? async (fp, idx) => {
-                      await onAcceptHunk(fp, idx);
-                      void fileViewer.refreshFile(fp);
-                    }
-                  : undefined}
-                onRejectHunk={onRejectHunk}
-              />
+              <Suspense fallback={DOCK_PANEL_FALLBACK}>
+                <WorkspaceFileViewerPanel
+                  openTabs={fileViewer.openTabs}
+                  activeTab={fileViewer.activeTab}
+                  projectRoot={projectRoot}
+                  worktreePath={worktreePath}
+                  targetLine={viewerTargetLine}
+                  onSelectTab={fileViewer.selectTab}
+                  onCloseTab={fileViewer.closeTab}
+                  onCloseAllTabs={fileViewer.closeAllTabs}
+                  onRetry={fileViewer.retryActiveFile}
+                  onBackToTools={() => workspaceLayout.setActiveTab('home')}
+                  onRequestFileEdit={handleRequestFileEdit}
+                  onOpenFileAtLine={handleOpenFileAtLine}
+                  onFileSaved={fileViewer.markTabSaved}
+                  onSubmitInlineDiffProposal={onSubmitInlineDiffProposal
+                    ? async (fp, diff, summary) => {
+                        await onSubmitInlineDiffProposal(fp, diff, summary);
+                        workspaceLayout.setActiveTab('review');
+                      }
+                    : undefined}
+                  diffFiles={
+                    (streamingDiffPreview && !proposal) || awaitingProposalApproval
+                      ? (streamingDiffPreview?.files || proposal?.files)
+                      : undefined
+                  }
+                  isStreamingDiff={Boolean(streamingDiffPreview && !proposal)}
+                  proposalState={proposal?.state || null}
+                  proposalBusy={busy}
+                  canUndoProposal={proposal?.state === 'completed'}
+                  onApproveProposal={onApproveProposal}
+                  onUndoProposal={onUndoProposal}
+                  onAcceptHunk={onAcceptHunk
+                    ? async (fp, idx) => {
+                        await onAcceptHunk(fp, idx);
+                        void fileViewer.refreshFile(fp);
+                      }
+                    : undefined}
+                  onRejectHunk={onRejectHunk}
+                />
+              </Suspense>
             }
             terminalContent={
               projectRoot ? (
                 <div className="h-full w-full flex-1 flex flex-col min-h-0 min-w-0 relative">
-                  <WorkspaceTerminalPanel
-                    activity={activity}
-                    projectRoot={projectRoot}
-                    projectStatus={projectStatus}
-                    brokerStatus={brokerStatus}
-                    onSynchronizeBroker={onSynchronizeBroker}
-                    onPreviewReady={setPreviewUrl}
-                    onFixWithAi={(promptText) => {
-                      onInputChange(promptText);
-                      if (workspaceLayout.isExpanded) {
-                        workspaceLayout.setIsExpanded(false);
-                      }
-                      requestAnimationFrame(() => chatInputRef.current?.focus());
-                    }}
-                    agentTerminalEntries={agentTerminalEntries}
-                    agentTerminalRunSeq={agentTerminalRunSeq}
-                    onClearAgentTerminalEntries={onClearAgentTerminalEntries}
-                    forceAgentTabSignal={forceAgentTabSignal}
-                  />
+                  <Suspense fallback={DOCK_PANEL_FALLBACK}>
+                    <WorkspaceTerminalPanel
+                      activity={activity}
+                      projectRoot={projectRoot}
+                      projectStatus={projectStatus}
+                      brokerStatus={brokerStatus}
+                      onSynchronizeBroker={onSynchronizeBroker}
+                      onPreviewReady={setPreviewUrl}
+                      onFixWithAi={(promptText) => {
+                        onInputChange(promptText);
+                        if (workspaceLayout.isExpanded) {
+                          workspaceLayout.setIsExpanded(false);
+                        }
+                        requestAnimationFrame(() => chatInputRef.current?.focus());
+                      }}
+                      agentTerminalEntries={agentTerminalEntries}
+                      agentTerminalRunSeq={agentTerminalRunSeq}
+                      onClearAgentTerminalEntries={onClearAgentTerminalEntries}
+                      forceAgentTabSignal={forceAgentTabSignal}
+                    />
+                  </Suspense>
                 </div>
               ) : (
                 <div className="rounded-lg border border-dashed border-slate-700 p-6 text-center text-xs text-slate-500">
@@ -8018,26 +9374,30 @@ export function CodingAgentWorkspace({
               )
             }
             problemsContent={
-              <WorkspaceProblemsPanel
-                projectRoot={projectRoot}
-                refreshKey={`${projectStatus || ''}:${appliedPatchLog?.length || 0}:${proposal?.id || ''}`}
-                priorityFiles={[
-                  ...fileViewer.openTabs.map((tab) => tab.path),
-                  ...(proposal?.files || []).map((file) => file.path),
-                ]}
-                onOpenProblemFile={(targetFilePath) => {
-                  void fileViewer.openFile(targetFilePath);
-                  workspaceLayout.setActiveTab('viewer');
-                }}
-                onBackToTools={() => workspaceLayout.setActiveTab('home')}
-              />
+              <Suspense fallback={DOCK_PANEL_FALLBACK}>
+                <WorkspaceProblemsPanel
+                  projectRoot={projectRoot}
+                  refreshKey={`${projectStatus || ''}:${appliedPatchLog?.length || 0}:${proposal?.id || ''}`}
+                  priorityFiles={[
+                    ...fileViewer.openTabs.map((tab) => tab.path),
+                    ...(proposal?.files || []).map((file) => file.path),
+                  ]}
+                  onOpenProblemFile={(targetFilePath) => {
+                    void fileViewer.openFile(targetFilePath);
+                    workspaceLayout.setActiveTab('viewer');
+                  }}
+                  onBackToTools={() => workspaceLayout.setActiveTab('home')}
+                />
+              </Suspense>
             }
             debugContent={
-              <WorkspaceDebugPanel
-                projectRoot={projectRoot}
-                activeFilePath={fileViewer.activeTab?.path || null}
-                onBackToTools={() => workspaceLayout.setActiveTab('home')}
-              />
+              <Suspense fallback={DOCK_PANEL_FALLBACK}>
+                <WorkspaceDebugPanel
+                  projectRoot={projectRoot}
+                  activeFilePath={fileViewer.activeTab?.path || null}
+                  onBackToTools={() => workspaceLayout.setActiveTab('home')}
+                />
+              </Suspense>
             }
             historyContent={
               <div className="space-y-3">
@@ -8295,7 +9655,7 @@ export function CodingAgentWorkspace({
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
                             <span
-                              className={`rounded px-1.5 py-0.5 font-mono text-[9px] uppercase ${
+                              className={`rounded px-1.5 py-0.5 font-mono text-[10px] uppercase ${
                                 task.status === 'running'
                                   ? 'bg-sky-500/20 text-sky-300'
                                   : task.status === 'failed'
@@ -8314,7 +9674,7 @@ export function CodingAgentWorkspace({
                                   e.stopPropagation();
                                   onCancelRunByProjectKey(task.runKey);
                                 }}
-                                className="rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 text-[9px] text-rose-200 hover:bg-rose-500/20"
+                                className="rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-200 hover:bg-rose-500/20"
                               >
                                 Stop
                               </button>
@@ -8334,22 +9694,26 @@ export function CodingAgentWorkspace({
               </div>
             }
             previewContent={
-              <WorkspaceBrowserPreviewPanel
-                projectRoot={projectRoot}
-                detectedUrl={previewUrl}
-              />
+              <Suspense fallback={DOCK_PANEL_FALLBACK}>
+                <WorkspaceBrowserPreviewPanel
+                  projectRoot={projectRoot}
+                  detectedUrl={previewUrl}
+                />
+              </Suspense>
             }
             reviewContent={
-              <WorkspaceReviewDiffPanel
-                projectRoot={projectRoot}
-                worktreePath={worktreePath}
-                isGitRepo={isGitRepo}
-                proposal={proposal}
-                streamingDiffPreview={streamingDiffPreview}
-                onApplySelectedHunks={onApplySelectedHunks}
-                applyBusy={busy}
-                onAddComment={handleAddReviewComment}
-              />
+              <Suspense fallback={DOCK_PANEL_FALLBACK}>
+                <WorkspaceReviewDiffPanel
+                  projectRoot={projectRoot}
+                  worktreePath={worktreePath}
+                  isGitRepo={isGitRepo}
+                  proposal={proposal}
+                  streamingDiffPreview={streamingDiffPreview}
+                  onApplySelectedHunks={onApplySelectedHunks}
+                  applyBusy={busy}
+                  onAddComment={handleAddReviewComment}
+                />
+              </Suspense>
             }
             artifactsContent={
               <WorkspaceArtifactsPanel
@@ -8364,10 +9728,12 @@ export function CodingAgentWorkspace({
             }
             memoryCount={memoryCount}
             memoryContent={
-              <WorkspaceMemoryPanel
-                projectRoot={worktreePath || projectRoot}
-                onEntriesCountChange={setMemoryCount}
-              />
+              <Suspense fallback={DOCK_PANEL_FALLBACK}>
+                <WorkspaceMemoryPanel
+                  projectRoot={worktreePath || projectRoot}
+                  onEntriesCountChange={setMemoryCount}
+                />
+              </Suspense>
             }
             artifactCount={conversationArtifacts.length}
             modifiedFiles={(proposal?.files || []).map((f) => {
@@ -8412,7 +9778,7 @@ export function CodingAgentWorkspace({
         >
           <form
             onSubmit={(e) => void handleSubmitAddProjectModal(e)}
-            className="w-full max-w-md rounded-xl border border-slate-700 bg-[#10131c] p-4 text-xs text-slate-200 shadow-2xl space-y-3"
+            className="w-full max-w-md rounded-xl border border-slate-700 bg-[#101012] p-4 text-xs text-slate-200 shadow-2xl space-y-3"
           >
             <div className="flex items-center justify-between gap-2">
               <h4 className="text-sm font-semibold text-sky-300">Add Workspace Project</h4>
@@ -8504,7 +9870,7 @@ export function CodingAgentWorkspace({
             const qLow = quickOpenQuery.trim().toLowerCase();
             const matches = allFiles.filter((fp) => !qLow || fp.toLowerCase().includes(qLow)).slice(0, 40);
             return (
-              <div className="w-full max-w-lg rounded-xl border border-slate-700 bg-[#10131c] shadow-2xl overflow-hidden">
+              <div className="w-full max-w-lg rounded-xl border border-slate-700 bg-[#101012] shadow-2xl overflow-hidden">
                 <div className="flex items-center gap-2 border-b border-slate-800 px-3 py-2.5">
                   <Search className="h-4 w-4 text-sky-400 shrink-0" />
                   <input
@@ -8583,7 +9949,7 @@ export function CodingAgentWorkspace({
             if (e.target === e.currentTarget) setQuickSwitcherOpen(false);
           }}
         >
-          <div className="w-full max-w-lg rounded-xl border border-slate-700 bg-[#10131c] shadow-2xl overflow-hidden">
+          <div className="w-full max-w-lg rounded-xl border border-slate-700 bg-[#101012] shadow-2xl overflow-hidden">
             <div className="flex items-center gap-2 border-b border-slate-800 px-3 py-2.5">
               <Search className="h-4 w-4 text-sky-400 shrink-0" />
               <input
@@ -8619,7 +9985,7 @@ export function CodingAgentWorkspace({
                     }
                   }
                 }}
-                placeholder="Switch project by name or path... (Ctrl+Shift+K)"
+                placeholder="Search projects, files, or past conversations... (Ctrl+Shift+K)"
                 className="flex-1 bg-transparent text-xs text-slate-100 placeholder-slate-500 outline-none"
               />
               <button
@@ -8631,68 +9997,137 @@ export function CodingAgentWorkspace({
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
-            <div className="max-h-72 overflow-y-auto p-1.5 space-y-1">
-              {quickSwitcherProjects.length === 0 ? (
+            <div className="max-h-80 overflow-y-auto p-1.5 space-y-1">
+              {quickSwitcherProjects.length === 0 && quickSwitcherFileResults.length === 0 && quickSwitcherConvResults.length === 0 ? (
                 <p className="px-3 py-4 text-center text-xs text-slate-500">
-                  No matching projects found.
+                  No matching projects, files, or conversations found.
                 </p>
               ) : (
-                quickSwitcherProjects.map((project, idx) => {
-                  const key = normalizeProjectRoot(project.root);
-                  const isActive = sameProjectRoot(project.root, projectRoot);
-                  const isAttaching = Boolean(attachingProjectRoot && sameProjectRoot(attachingProjectRoot, project.root));
-                  const isSelected = idx === quickSwitcherIndex;
-                  const isAuthorized = isTrustedDesktop
-                    || devBrowserAccess
-                    || Boolean(authorizedBrowserRoots?.some((r) => sameProjectRoot(r, project.root)));
-                  const rowRun = projectRunStates[key];
-                  const rowRunning = Boolean(rowRun?.streaming || rowRun?.busy || (isActive && (busy || streaming)));
-                  const rowNeedsApproval = Boolean(rowRun?.needsApproval || (isActive && Boolean(pendingPermissionPrompt)));
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      disabled={!isAuthorized || isAttaching}
-                      onClick={() => {
-                        if (!isAuthorized || isAttaching) return;
-                        setQuickSwitcherOpen(false);
-                        setExpandedProjects((prev) => ({ ...prev, [key]: true }));
-                        onSwitchProject?.(project.root);
-                      }}
-                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs transition-colors ${
-                        isSelected
-                          ? 'bg-sky-500/20 text-white'
-                          : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
-                      } disabled:opacity-40 cursor-pointer`}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 font-medium truncate">
-                          <Folder className={`h-3.5 w-3.5 shrink-0 ${isActive ? 'text-sky-400' : 'text-slate-400'}`} />
-                          <span className="truncate">{project.name}</span>
+                <>
+                  {quickSwitcherProjects.map((project, idx) => {
+                    const key = normalizeProjectRoot(project.root);
+                    const isActive = sameProjectRoot(project.root, projectRoot);
+                    const isAttaching = Boolean(attachingProjectRoot && sameProjectRoot(attachingProjectRoot, project.root));
+                    const isSelected = idx === quickSwitcherIndex;
+                    const isAuthorized = isTrustedDesktop
+                      || devBrowserAccess
+                      || Boolean(authorizedBrowserRoots?.some((r) => sameProjectRoot(r, project.root)));
+                    const rowRun = projectRunStates[key];
+                    const rowRunning = Boolean(rowRun?.streaming || rowRun?.busy || (isActive && (busy || streaming)));
+                    const rowNeedsApproval = Boolean(rowRun?.needsApproval || (isActive && Boolean(pendingPermissionPrompt)));
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        disabled={!isAuthorized || isAttaching}
+                        onClick={() => {
+                          if (!isAuthorized || isAttaching) return;
+                          setQuickSwitcherOpen(false);
+                          setExpandedProjects((prev) => ({ ...prev, [key]: true }));
+                          onSwitchProject?.(project.root);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs transition-colors ${
+                          isSelected
+                            ? 'bg-sky-500/20 text-white'
+                            : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
+                        } disabled:opacity-40 cursor-pointer`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 font-medium truncate">
+                            <Folder className={`h-3.5 w-3.5 shrink-0 ${isActive ? 'text-sky-400' : 'text-slate-400'}`} />
+                            <span className="truncate">{project.name}</span>
+                          </div>
+                          <p className="truncate font-mono text-[10px] text-slate-500 mt-0.5">{project.root}</p>
                         </div>
-                        <p className="truncate font-mono text-[10px] text-slate-500 mt-0.5">{project.root}</p>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1">
-                        {rowNeedsApproval && (
-                          <span className="rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
-                            Needs Approval
+                        <div className="flex shrink-0 items-center gap-1">
+                          {rowNeedsApproval && (
+                            <span className="rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                              Needs Approval
+                            </span>
+                          )}
+                          {rowRunning && (
+                            <span className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                              <span>Running</span>
+                            </span>
+                          )}
+                          {isActive && (
+                            <span className="rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
+                              Viewing
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                  {quickSwitcherQuery.trim().length > 0 && quickSwitcherFileResults.length > 0 && (
+                    <div className="mt-1 border-t border-slate-800/90 pt-1.5 space-y-1">
+                      <p className="px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                        Files &amp; Code ({quickSwitcherFileResults.length})
+                      </p>
+                      {quickSwitcherFileResults.map((match, matchIdx) => (
+                        <button
+                          key={`qs-file-${match.path}-${match.line}-${matchIdx}`}
+                          type="button"
+                          onClick={() => {
+                            setQuickSwitcherOpen(false);
+                            void handleOpenFileAtLine(match.path, match.line);
+                          }}
+                          className="flex w-full items-start justify-between gap-2 rounded-lg px-3 py-1.5 text-left text-xs text-slate-300 transition-colors hover:bg-slate-800/70 hover:text-white cursor-pointer"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate font-mono text-[11px] text-sky-300">{match.path}</p>
+                            {match.text && (
+                              <p className="truncate font-mono text-[10px] text-slate-500 mt-0.5">{match.text.trim()}</p>
+                            )}
+                          </div>
+                          <span className="shrink-0 whitespace-nowrap font-mono text-[10px] text-slate-500">
+                            L{match.line}
                           </span>
-                        )}
-                        {rowRunning && (
-                          <span className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                            <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                            <span>Running</span>
-                          </span>
-                        )}
-                        {isActive && (
-                          <span className="rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
-                            Viewing
-                          </span>
-                        )}
-                      </div>
-                    </button>
-                  );
-                })
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {quickSwitcherQuery.trim().length > 0 && quickSwitcherConvResults.length > 0 && (
+                    <div className="mt-1 border-t border-slate-800/90 pt-1.5 space-y-1">
+                      <p className="px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                        Conversations ({quickSwitcherConvResults.length})
+                      </p>
+                      {quickSwitcherConvResults.map((match) => {
+                        const existingConv = conversations.find((c) => c.id === match.id);
+                        return (
+                          <button
+                            key={`qs-conv-${match.id}`}
+                            type="button"
+                            disabled={busy || streaming}
+                            onClick={() => {
+                              setQuickSwitcherOpen(false);
+                              setShowAllMessages(false);
+                              onRestoreConversation(existingConv || {
+                                id: match.id,
+                                title: match.title || 'Coding Task',
+                                messages: [],
+                                updatedAt: match.updatedAt,
+                                projectRoot: match.projectRoot ?? null,
+                              });
+                            }}
+                            className="flex w-full items-start justify-between gap-2 rounded-lg px-3 py-1.5 text-left text-xs text-slate-300 transition-colors hover:bg-slate-800/70 hover:text-white disabled:opacity-40 cursor-pointer"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate font-medium text-slate-200">{match.title || 'Coding Task'}</p>
+                              {match.snippet && (
+                                <p className="truncate text-[10px] text-slate-500 mt-0.5">{match.snippet}</p>
+                              )}
+                            </div>
+                            <span className="shrink-0 whitespace-nowrap text-[10px] text-slate-500">
+                              {match.messageCount} msgs · {formatRelativeTime(match.updatedAt)}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
               )}
             </div>
           </div>

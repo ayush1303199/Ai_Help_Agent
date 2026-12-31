@@ -365,10 +365,10 @@ export function WorkspaceReviewDiffPanel({
       tabIndex={0}
       onKeyDown={handlePanelKeyDown}
       aria-label="Review changes panel (J/K navigate hunks, Y accept, N skip, Ctrl+Enter apply)"
-      className="h-full flex flex-col min-h-0 bg-[#0d0f12] text-slate-200 select-none outline-none focus-visible:ring-1 focus-visible:ring-sky-500/40"
+      className="h-full flex flex-col min-h-0 bg-[#08080a] text-slate-200 select-none outline-none focus-visible:ring-1 focus-visible:ring-sky-500/40"
     >
       {/* 1. Header Toolbar matching Antigravity Review dock */}
-      <div className="flex flex-wrap items-center justify-between px-3 py-2 border-b border-slate-800/80 bg-[#0a0c10] shrink-0 gap-2">
+      <div className="flex flex-wrap items-center justify-between px-3 py-2 border-b border-slate-800/80 bg-[#08080a] shrink-0 gap-2">
         <div className="flex flex-wrap items-center gap-2">
           {/* Agent Edits vs Uncommitted Switcher */}
           <div className="inline-flex rounded border border-slate-700/80 bg-slate-900 p-0.5 text-[10px]">
@@ -555,7 +555,7 @@ export function WorkspaceReviewDiffPanel({
               setCommitBusy(false);
             }
           }}
-          className="flex flex-wrap items-center gap-1.5 border-b border-slate-800/80 bg-[#121620] px-3 py-1.5 text-xs shrink-0"
+          className="flex flex-wrap items-center gap-1.5 border-b border-slate-800/80 bg-[#101012] px-3 py-1.5 text-xs shrink-0"
         >
           <input
             type="text"
@@ -634,7 +634,7 @@ export function WorkspaceReviewDiffPanel({
               setCommitBusy(false);
             }
           }}
-          className="flex flex-wrap items-center gap-2 border-b border-slate-800/80 bg-[#121620] px-3 py-2 text-xs shrink-0"
+          className="flex flex-wrap items-center gap-2 border-b border-slate-800/80 bg-[#101012] px-3 py-2 text-xs shrink-0"
         >
           <input
             type="text"
@@ -706,7 +706,7 @@ export function WorkspaceReviewDiffPanel({
             const badge = getFileBadgeColor(file.extension);
 
             return (
-              <div key={file.path} className="flex flex-col bg-[#0d0f12]">
+              <div key={file.path} className="flex flex-col bg-[#08080a]">
                 {/* File Header Row */}
                 <div
                   onClick={() => toggleExpand(file.path)}
@@ -720,7 +720,7 @@ export function WorkspaceReviewDiffPanel({
                       {file.extension}
                     </span>
                     <span
-                      className="rounded border border-slate-700 bg-slate-900 px-1 py-0.5 font-mono text-[9px] font-bold text-slate-300 shrink-0"
+                      className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5.5 font-mono text-[10px] font-bold text-slate-300 shrink-0"
                       title={file.operation}
                     >
                       {file.operation === 'create' ? 'A' : file.operation === 'delete' || file.operation === 'delete_directory' ? 'D' : file.operation === 'rename' ? 'R' : 'M'}
@@ -759,7 +759,7 @@ export function WorkspaceReviewDiffPanel({
 
                 {/* Diff Hunk Content */}
                 {isExpanded && (
-                  <div className="border-t border-slate-800/60 bg-[#080a0d] overflow-x-auto text-[11px] font-mono leading-relaxed select-text py-1">
+                  <div className="border-t border-slate-800/60 bg-[#08080a] overflow-x-auto text-[11px] font-mono leading-relaxed select-text py-1">
                     {file.lines.length === 0 ? (
                       <div className="px-4 py-2 text-slate-500 italic text-[11px]">
                         {file.operation === 'delete_directory'
@@ -1002,7 +1002,7 @@ function DiffHunkLines({
                         setCommentIdx(isCommenting ? null : idx);
                         setCommentDraft('');
                       }}
-                      className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-sans text-[9px] text-slate-300 opacity-0 transition-opacity hover:border-sky-400/60 group-hover:opacity-100"
+                      className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-sans text-[10px] text-slate-300 opacity-0 transition-opacity hover:border-sky-400/60 group-hover:opacity-100"
                     >
                       Comment
                     </button>

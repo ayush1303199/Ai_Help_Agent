@@ -23,6 +23,40 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 from urllib.parse import urlparse
 
+try:
+    from backend_config import env_timeout_seconds as _env_timeout_seconds
+except Exception:
+    def _env_timeout_seconds(name: str, default: float, min_value: float = 0.0) -> float:
+        raw = str(os.getenv(name) or "").strip()
+        if not raw:
+            return float(default)
+        try:
+            parsed = float(raw)
+        except ValueError:
+            return float(default)
+        return float(default) if parsed < min_value else parsed
+
+
+def _nav_timeout_ms() -> int:
+    return max(1000, int(_env_timeout_seconds("AI_BROWSER_NAV_TIMEOUT_S", 30.0, 1.0) * 1000))
+
+
+def _action_timeout_ms() -> int:
+    raw = str(os.getenv("AI_BROWSER_ACTION_TIMEOUT_MS") or "").strip()
+    if raw:
+        try:
+            val = int(float(raw))
+            if val >= 1000:
+                return val
+        except ValueError:
+            pass
+    return max(1000, int(_env_timeout_seconds("AI_BROWSER_ACTION_TIMEOUT_S", 15.0, 1.0) * 1000))
+
+
+def _idle_timeout_ms() -> int:
+    return max(500, int(_env_timeout_seconds("AI_BROWSER_NETWORKIDLE_TIMEOUT_S", 5.0, 0.5) * 1000))
+
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_VIEWPORT_WIDTH = 1280
@@ -69,6 +103,29 @@ def _project_storage_state_path(project_root: Optional[str]) -> Path:
     key = _norm_project_key(project_root)
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
     return _browser_profiles_root() / digest / "storage_state.json"
+
+
+async def launch_chromium_with_fallback(
+    pw: Any,
+    *,
+    headless: bool = True,
+    args: Optional[List[str]] = None,
+) -> Any:
+    """Launch installed Google Chrome, then Microsoft Edge, then bundled Playwright Chromium."""
+    launch_kwargs: Dict[str, Any] = {"headless": headless}
+    if args:
+        launch_kwargs["args"] = list(args)
+    last_exc: Optional[Exception] = None
+    for channel in ("chrome", "msedge", None):
+        try:
+            if channel is not None:
+                return await pw.chromium.launch(channel=channel, **launch_kwargs)
+            return await pw.chromium.launch(**launch_kwargs)
+        except Exception as exc:
+            last_exc = exc
+            continue
+    assert last_exc is not None
+    raise last_exc
 
 
 class MissingBrowserBinaryError(RuntimeError):
@@ -155,6 +212,7 @@ class EmbeddedTab:
     history: List[str] = field(default_factory=list)
     history_idx: int = -1
     screencast_started: bool = False
+    last_cursor: str = "default"
 
 
 @dataclass
@@ -207,10 +265,8 @@ class EmbeddedBrowserManager:
                 self._pw = await async_playwright().start()
             browsers_path = str(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "")
             try:
-                exe_path = str(getattr(self._pw.chromium, "executable_path", "") or "")
-                if exe_path and not Path(exe_path).is_file():
-                    raise MissingBrowserBinaryError(browsers_path, f"Executable not found at {exe_path}")
-                self._browser = await self._pw.chromium.launch(
+                self._browser = await launch_chromium_with_fallback(
+                    self._pw,
                     headless=True,
                     args=[
                         "--disable-gpu",
@@ -279,7 +335,7 @@ class EmbeddedBrowserManager:
                 return
             setattr(new_page, "_embedded_managed", True)
             try:
-                await new_page.wait_for_load_state("domcontentloaded", timeout=6000)
+                await new_page.wait_for_load_state("domcontentloaded", timeout=_nav_timeout_ms())
             except Exception:
                 pass
             if str(getattr(new_page, "url", "") or "") in ("", "about:blank"):
@@ -544,7 +600,7 @@ class EmbeddedBrowserManager:
             )
             return
         try:
-            jpg_bytes = await tab.page.screenshot(type="jpeg", quality=72, full_page=False, timeout=4000)
+            jpg_bytes = await tab.page.screenshot(type="jpeg", quality=72, full_page=False, timeout=_action_timeout_ms())
             b64 = base64.b64encode(jpg_bytes).decode("ascii")
             tab.last_image_base64 = b64
             tab.last_frame_ts = time.monotonic()
@@ -736,9 +792,9 @@ class EmbeddedBrowserManager:
         tab.load_error = None
         await self._broadcast_tabs_state(state)
         try:
-            await tab.page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
+            await tab.page.goto(target_url, wait_until="domcontentloaded", timeout=_nav_timeout_ms())
             try:
-                await tab.page.wait_for_load_state("networkidle", timeout=2500)
+                await tab.page.wait_for_load_state("networkidle", timeout=_idle_timeout_ms())
             except Exception:
                 pass
             tab.url = str(getattr(tab.page, "url", "") or target_url)
@@ -769,7 +825,7 @@ class EmbeddedBrowserManager:
             tab.can_go_back = tab.history_idx > 0
             tab.can_go_forward = tab.history_idx < len(tab.history) - 1
         try:
-            await tab.page.go_back(wait_until="domcontentloaded", timeout=8000)
+            await tab.page.go_back(wait_until="domcontentloaded", timeout=_nav_timeout_ms())
             tab.url = str(getattr(tab.page, "url", "") or tab.url)
             tab.title = (await tab.page.title()) or _title_from_url(tab.url)
             tab.load_error = None
@@ -789,7 +845,7 @@ class EmbeddedBrowserManager:
             tab.can_go_back = tab.history_idx > 0
             tab.can_go_forward = tab.history_idx < len(tab.history) - 1
         try:
-            await tab.page.go_forward(wait_until="domcontentloaded", timeout=8000)
+            await tab.page.go_forward(wait_until="domcontentloaded", timeout=_nav_timeout_ms())
             tab.url = str(getattr(tab.page, "url", "") or tab.url)
             tab.title = (await tab.page.title()) or _title_from_url(tab.url)
             tab.load_error = None
@@ -809,9 +865,9 @@ class EmbeddedBrowserManager:
         await self._broadcast_tabs_state(state)
         try:
             if tab.url and tab.url != "about:blank":
-                await tab.page.goto(tab.url, wait_until="domcontentloaded", timeout=15000)
+                await tab.page.goto(tab.url, wait_until="domcontentloaded", timeout=_nav_timeout_ms())
             else:
-                await tab.page.reload(wait_until="domcontentloaded", timeout=15000)
+                await tab.page.reload(wait_until="domcontentloaded", timeout=_nav_timeout_ms())
             tab.title = (await tab.page.title()) or _title_from_url(tab.url)
         except Exception as exc:
             tab.load_error = _classify_load_error(exc)
@@ -861,7 +917,49 @@ class EmbeddedBrowserManager:
         page = tab.page
         try:
             if kind == "mouse_move":
-                await page.mouse.move(float(event.get("x", 0)), float(event.get("y", 0)))
+                mx, my = float(event.get("x", 0)), float(event.get("y", 0))
+                await page.mouse.move(mx, my)
+                try:
+                    raw_cursor = await page.evaluate(
+                        """([x, y]) => {
+                            let el = document.elementFromPoint(x, y);
+                            if (!el) return 'default';
+                            while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function') {
+                                const inner = el.shadowRoot.elementFromPoint(x, y);
+                                if (!inner || inner === el) break;
+                                el = inner;
+                            }
+                            const cs = window.getComputedStyle(el);
+                            const c = (cs && cs.cursor) ? cs.cursor.toLowerCase() : 'auto';
+                            if (c && c !== 'auto') return c;
+                            if (el.tagName === 'IFRAME') return 'pointer';
+                            if (el.closest('a[href], button, summary, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], [role="option"], select, label, input[type="button"], input[type="submit"], input[type="reset"], input[type="checkbox"], input[type="radio"]')) {
+                                return 'pointer';
+                            }
+                            if (el.closest('textarea, [contenteditable="true"], [contenteditable=""], input:not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]):not([type="hidden"])')) {
+                                return 'text';
+                            }
+                            return 'default';
+                        }""",
+                        [mx, my],
+                    )
+                    allowed_cursors = {
+                        "default", "pointer", "text", "not-allowed", "wait", "progress",
+                        "grab", "grabbing", "move", "crosshair", "help", "zoom-in", "zoom-out",
+                        "col-resize", "row-resize", "ew-resize", "ns-resize", "nesw-resize", "nwse-resize",
+                    }
+                    cursor_val = str(raw_cursor or "default").strip().lower()
+                    if cursor_val not in allowed_cursors:
+                        cursor_val = "default"
+                    if cursor_val != tab.last_cursor:
+                        tab.last_cursor = cursor_val
+                        await self._broadcast(state, {
+                            "type": "cursor_style",
+                            "tabId": tab.tab_id,
+                            "cursor": cursor_val,
+                        })
+                except Exception:
+                    pass
             elif kind == "mouse_down":
                 x, y = float(event.get("x", 0)), float(event.get("y", 0))
                 await page.mouse.move(x, y)
@@ -1158,11 +1256,11 @@ async def execute_external_browser_action(
         if action == "navigate" or (url and page.url != url):
             if not url:
                 return {"ok": False, "code": "URL_REQUIRED", "error": "url is required for navigate."}
-            await page.goto(url, wait_until="domcontentloaded", timeout=15000)
+            await page.goto(url, wait_until="domcontentloaded", timeout=_nav_timeout_ms())
         if action == "click":
             if not selector:
                 return {"ok": False, "code": "SELECTOR_REQUIRED", "error": "selector is required for click."}
-            await page.locator(selector).first.click(timeout=8000)
+            await page.locator(selector).first.click(timeout=_action_timeout_ms())
             await page.wait_for_timeout(400)
 
         current_url = str(page.url or url)
@@ -1172,7 +1270,7 @@ async def execute_external_browser_action(
 
         title = SecretProtector.redact_text(str(await page.title() or ""))[:200]
         if selector and action == "extract_text":
-            text_raw = str(await page.locator(selector).first.inner_text(timeout=5000) or "")
+            text_raw = str(await page.locator(selector).first.inner_text(timeout=_action_timeout_ms()) or "")
         else:
             text_raw = str(await page.evaluate("() => (document.body && document.body.innerText) || ''") or "")
         safe_text = SecretProtector.redact_text(text_raw)[:max_chars]

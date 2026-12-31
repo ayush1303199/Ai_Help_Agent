@@ -30,8 +30,33 @@ from backend_config import (
     CODING_CONTEXT_SAFETY_RATIO,
     CODING_PROVIDER_INPUT_LIMIT_TOKENS,
     MODEL_REQUEST_TIMEOUT_SECONDS,
+    env_timeout_seconds,
 )
-_CODING_ATTEMPT_TIMEOUT_SECONDS = min(float(MODEL_REQUEST_TIMEOUT_SECONDS), 25.0)
+def _resolve_gemini_thinking_budget() -> int:
+    """Resolve Gemini thinkingBudget from env (default 2048 for rigorous multi-hop reasoning; 0 disables, <0 auto)."""
+    raw = str(os.getenv("AI_GEMINI_THINKING_BUDGET") or "").strip()
+    if not raw:
+        return 2048
+    try:
+        return int(raw)
+    except ValueError:
+        return 256
+
+
+def _resolve_coding_attempt_timeout_seconds() -> float:
+    """Resolve dynamic coding model attempt timeout from env, defaulting to >=120s (no 25s hard cap)."""
+    default_timeout = max(float(MODEL_REQUEST_TIMEOUT_SECONDS), 120.0)
+    raw = str(os.getenv("AI_CODING_MODEL_TIMEOUT_S") or "").strip()
+    if not raw:
+        return default_timeout
+    try:
+        parsed = float(raw)
+        return parsed if parsed >= 1.0 else default_timeout
+    except ValueError:
+        return default_timeout
+
+
+_CODING_ATTEMPT_TIMEOUT_SECONDS = _resolve_coding_attempt_timeout_seconds()
 from coding_intelligence import SecretTransformer
 
 _active_cancel_local = threading.local()
@@ -81,7 +106,19 @@ OPENAI_COMPATIBLE = {
     "mistral", "xai", "perplexity", "fireworks", "cerebras", "nvidia",
     "ollama", "lmstudio", "custom", "custom-openai",
 }
-CODING_MAX_COMPLETION_TOKENS = max(1024, CODING_COMPLETION_TOKENS)
+def _resolve_coding_max_completion_tokens() -> int:
+    raw = str(os.getenv("AI_CODING_MAX_OUTPUT_TOKENS") or "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed >= 256:
+                return parsed
+        except ValueError:
+            pass
+    return max(4096, CODING_COMPLETION_TOKENS)
+
+
+CODING_MAX_COMPLETION_TOKENS = _resolve_coding_max_completion_tokens()
 _logger = logging.getLogger(__name__)
 _provider_quota_blocks: Dict[str, Dict[str, Any]] = {}
 _provider_quota_blocks_lock = threading.RLock()
@@ -562,7 +599,7 @@ LOCAL_DISCOVERY_CACHE_TTL_S = 10.0
 LOCAL_NUM_CTX = max(2048, min(32768, int(os.environ.get("AI_CODING_LOCAL_NUM_CTX") or "8192")))
 
 
-def discover_local_providers(timeout_s: float = 1.2, use_cache: bool = True) -> Dict[str, Any]:
+def discover_local_providers(timeout_s: float = 1.2, use_cache: bool = False) -> Dict[str, Any]:
     """Probe loopback Ollama (11434) and LM Studio (1234) with short timeouts and 10s cache; zero secrets."""
     if use_cache:
         with _LOCAL_DISCOVERY_LOCK:
@@ -617,7 +654,7 @@ def discover_local_providers(timeout_s: float = 1.2, use_cache: bool = True) -> 
         pass
 
     result = {"ok": True, "providers": found, "count": len(found)}
-    if use_cache:
+    if use_cache and result.get("count", 0) > 0:
         with _LOCAL_DISCOVERY_LOCK:
             _LOCAL_DISCOVERY_CACHE["ts"] = time.monotonic()
             _LOCAL_DISCOVERY_CACHE["data"] = dict(result)
@@ -700,6 +737,10 @@ def _probe_local_ollama_fallback_model(timeout_seconds: float = 0.4) -> Optional
 
 
 def _append_local_ollama_fallback_if_available(candidates: List[Any]) -> List[Any]:
+    # Strict provider fidelity: never silently downgrade a configured cloud provider
+    # to a local small model unless the user explicitly opts in via env flag.
+    if os.environ.get("CODING_ALLOW_LOCAL_FALLBACK", "").strip().lower() not in ("1", "true", "yes"):
+        return candidates
     if any(
         str(getattr(c, "type", "") or "").lower() == "ollama"
         or str(getattr(c, "id", "") or "").lower() == "local-ollama"
@@ -933,20 +974,47 @@ def _trim_local_messages_and_results(
     messages: List[Dict[str, Any]],
     *,
     max_recent_messages: int = 6,
-    max_tool_chars: int = 2500,
+    max_tool_chars: int = 1500,
+    max_total_chars: int = 6000,
 ) -> List[Dict[str, Any]]:
-    """Trim older conversation turns and cap tool-result payloads for fast local KV-cache/prefill."""
+    """Trim older turns and enforce a strict <= 6000 char budget for local/small models."""
     system_msgs = [m for m in messages if isinstance(m, dict) and m.get("role") == "system"]
     non_system = [m for m in messages if isinstance(m, dict) and m.get("role") != "system"]
     if len(non_system) > max_recent_messages:
         non_system = non_system[-max_recent_messages:]
-    trimmed: List[Dict[str, Any]] = []
-    for m in [*system_msgs[:2], *non_system]:
+
+    capped_system: List[Dict[str, Any]] = []
+    for idx, sm in enumerate(system_msgs[:2]):
+        copy_s = dict(sm)
+        cap = 600 if idx == 0 else 1200
+        if isinstance(copy_s.get("content"), str) and len(copy_s["content"]) > cap:
+            copy_s["content"] = copy_s["content"][:cap] + "\n...[truncated]"
+        capped_system.append(copy_s)
+
+    capped_non_sys: List[Dict[str, Any]] = []
+    for idx, m in enumerate(non_system):
         copy_m = dict(m)
-        if copy_m.get("role") == "tool" and isinstance(copy_m.get("content"), str) and len(copy_m["content"]) > max_tool_chars:
-            copy_m["content"] = copy_m["content"][:max_tool_chars] + "\n...[truncated for local context]"
-        trimmed.append(copy_m)
-    return trimmed
+        is_last = idx == len(non_system) - 1
+        cap = 2000 if is_last else max_tool_chars
+        if isinstance(copy_m.get("content"), str) and len(copy_m["content"]) > cap:
+            copy_m["content"] = copy_m["content"][:cap] + "\n...[truncated]"
+        capped_non_sys.append(copy_m)
+
+    sys_chars = sum(len(str(m.get("content") or "")) for m in capped_system)
+    remaining_budget = max(800, max_total_chars - sys_chars)
+    selected_reversed: List[Dict[str, Any]] = []
+    used = 0
+    for m in reversed(capped_non_sys):
+        m_len = len(str(m.get("content") or ""))
+        if used + m_len > remaining_budget and selected_reversed:
+            break
+        if m_len > remaining_budget and not selected_reversed and isinstance(m.get("content"), str):
+            m = {**m, "content": m["content"][:remaining_budget]}
+            m_len = len(m["content"])
+        selected_reversed.append(m)
+        used += m_len
+
+    return [*capped_system, *reversed(selected_reversed)]
 
 
 def _is_local_ollama_provider(provider: Any) -> bool:
@@ -989,7 +1057,7 @@ _LOCAL_SLIM_READ_ONLY_TOOLS = (
     "list_directory",
     "find_files",
     "search_code",
-    "get_file_outline",
+    "web_search",
     "view_code_item",
 )
 
@@ -1010,12 +1078,32 @@ def select_local_slim_tools(
     *,
     can_execute_commands: bool = True,
     read_only: bool = False,
+    raw_request: str = "",
     max_tools: int = 8,
 ) -> List[Dict[str, Any]]:
     """Return a compact <= 8 tool subset for local/small models so schemas stay focused."""
     if not tools:
         return []
-    priority = _LOCAL_SLIM_READ_ONLY_TOOLS if read_only else _LOCAL_SLIM_CORE_TOOLS
+    wants_web = bool(re.search(
+        r"\b(?:latest|newest|current\s+version|release\s+date|lts|web\s+search|search\s+the\s+web|google|news|weather|price\s+of|wikipedia)\b",
+        str(raw_request or ""),
+        re.I,
+    ))
+    if read_only:
+        priority = _LOCAL_SLIM_READ_ONLY_TOOLS
+    elif wants_web:
+        priority = (
+            "web_search",
+            "fetch_url",
+            "read_file",
+            "list_directory",
+            "find_files",
+            "search_code",
+            "edit_file",
+            "execute_workspace_commands",
+        )
+    else:
+        priority = _LOCAL_SLIM_CORE_TOOLS
     by_name: Dict[str, Dict[str, Any]] = {}
     for tool in tools:
         if not isinstance(tool, dict):
@@ -2203,11 +2291,11 @@ def _extract_text_tool_calls(
 
 def _resolve_openai_attempt_timeout(provider: Any) -> float:
     if _is_local_ollama_provider(provider):
-        return 180.0
+        return max(180.0, _resolve_coding_attempt_timeout_seconds())
     burl = str(getattr(provider, "base_url", "") or "").strip().lower()
     if re.match(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:/|$)", burl):
-        return 180.0
-    return float(_CODING_ATTEMPT_TIMEOUT_SECONDS)
+        return max(180.0, _resolve_coding_attempt_timeout_seconds())
+    return float(_resolve_coding_attempt_timeout_seconds())
 
 
 def normalize_model_output(
@@ -2327,10 +2415,14 @@ def _candidates(registry: Any, provider_id: Optional[str] = None) -> List[Any]:
 
     candidates = [active]
     if getattr(registry, "fallback_enabled", False) and hasattr(registry, "get_eligible_providers"):
-        candidates.extend(
-            provider for provider in registry.get_eligible_providers()
-            if getattr(provider, "id", None) != getattr(active, "id", None)
-        )
+        allow_local_fb = os.environ.get("CODING_ALLOW_LOCAL_FALLBACK", "").strip().lower() in ("1", "true", "yes")
+        active_is_local = is_local_or_small_provider(active)
+        for provider in registry.get_eligible_providers():
+            if getattr(provider, "id", None) == getattr(active, "id", None):
+                continue
+            if (not active_is_local) and (not allow_local_fb) and is_local_or_small_provider(provider):
+                continue
+            candidates.append(provider)
     return candidates
 
 
@@ -2410,7 +2502,11 @@ def _request_provider_completion(
     if tools:
         raw_tools = [t for t in tools if isinstance(t, dict)]
         if len(raw_tools) > 8 and is_local_small:
-            raw_tools = select_local_slim_tools(raw_tools)
+            last_user_req = next(
+                (str(m.get("content") or "") for m in reversed(messages or []) if isinstance(m, dict) and m.get("role") == "user"),
+                "",
+            )
+            raw_tools = select_local_slim_tools(raw_tools, raw_request=last_user_req)
         if is_local_small:
             raw_tools = _compact_tool_schema(raw_tools, 1) or raw_tools
         ordered_tools = sorted(
@@ -2434,7 +2530,7 @@ def _request_provider_completion(
         "max_tokens": (
             min(CODING_MAX_COMPLETION_TOKENS, 450)
             if (ordered_tools and "qwen3.8-27b" in str(provider.model or "").lower())
-            else (min(CODING_MAX_COMPLETION_TOKENS, 1024) if is_local_ollama else CODING_MAX_COMPLETION_TOKENS)
+            else (min(CODING_MAX_COMPLETION_TOKENS, 4096) if is_local_ollama else CODING_MAX_COMPLETION_TOKENS)
         ),
     }
     if ordered_tools:
@@ -2444,7 +2540,7 @@ def _request_provider_completion(
     if is_local_ollama or is_local_small:
         request["extra_body"] = {
             "keep_alive": "15m",
-            "options": {"num_ctx": LOCAL_NUM_CTX},
+            "options": {"num_ctx": LOCAL_NUM_CTX, "repeat_penalty": 1.15},
         }
     client = OpenAI(
         api_key=api_key,
@@ -3161,9 +3257,10 @@ def _gemini_request(
         "temperature": 0.2,
     }
     if supports_thinking_cfg and _allow_thinking_cfg:
+        thinking_budget = _resolve_gemini_thinking_budget()
         gen_cfg["thinkingConfig"] = {
-            "includeThoughts": True,
-            "thinkingBudget": 1024,
+            "includeThoughts": thinking_budget != 0,
+            "thinkingBudget": thinking_budget,
         }
     body: Dict[str, Any] = {
         "contents": contents,
@@ -3362,7 +3459,7 @@ def _strip_stray_thought_prefix(text: str) -> str:
     """Strip a leaked leading 'thought ' / 'thought\\n' marker or accidental {\"type\":\"text\",\"text\":...} JSON wrapper."""
     if not text:
         return text
-    cleaned = re.sub(r"^thought(?:\s*\n+|\s+(?=[A-Z\"'\(\[\*#-]))", "", text)
+    cleaned = re.sub(r"^(?:[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff]{1,4}\s*)?thought(?:\s*\n+|\s+(?=[A-Z\"'\(\[\*#-])|\s*$)", "", text)
     stripped = cleaned.strip()
     if stripped.startswith(("{", "[")) and '"type"' in stripped[:60] and '"text"' in stripped[:80]:
         try:
@@ -3490,6 +3587,12 @@ def select_provider_for_task(
             healthy.append(cand)
 
     pool = healthy if healthy else cooled_or_blocked
+    active_prov = registry.get_active_provider() if (registry and hasattr(registry, "get_active_provider")) else None
+    active_id = str(getattr(active_prov, "id", "") or "")
+    if active_id:
+        for cand in healthy:
+            if str(getattr(cand, "id", "") or "") == active_id:
+                return cand
     is_complex = (
         str(complexity or "").lower() == "high"
         or str(loop_mode or "").upper() in ("EDIT_AND_VERIFY", "RUN_COMMAND")
@@ -3507,9 +3610,12 @@ def select_provider_for_task(
     def _score(cand: Any) -> int:
         m = str(getattr(cand, "model", "") or "").lower()
         pt = str(getattr(cand, "type", "") or "").lower()
-        is_lite_model = any(tok in m for tok in ("-lite", "flash-lite", "mini", "8b", "nano", "haiku", "instant"))
+        is_lite_model = (
+            any(tok in m for tok in ("-lite", "flash-lite", "mini", "1b", "1.5b", "3b", "4b", "7b", "8b", "nano", "haiku", "instant"))
+            or is_local_or_small_provider(cand)
+        )
         is_fast_model = is_lite_model or "flash" in m or pt == "groq"
-        is_strong_model = any(tok in m for tok in ("pro", "opus", "sonnet", "gpt-5", "gpt-4", "qwen", "70b", "32b", "27b", "120b"))
+        is_strong_model = (not is_lite_model) and any(tok in m for tok in ("pro", "opus", "sonnet", "gpt-5", "gpt-4", "qwen", "70b", "32b", "27b", "120b"))
         if is_light:
             if is_lite_model:
                 return 30
@@ -3517,7 +3623,7 @@ def select_provider_for_task(
                 return 20
             return 5
         if is_complex:
-            if is_strong_model and not is_lite_model:
+            if is_strong_model:
                 return 30
             if not is_lite_model:
                 return 20
@@ -4315,7 +4421,7 @@ def generate_coding_image(
                     if model_name == "dall-e-3":
                         body["response_format"] = "b64_json"
                     try:
-                        resp = _httpx_post_cancellable(url, headers=headers, json_body=body, timeout=45.0)
+                        resp = _httpx_post_cancellable(url, headers=headers, json_body=body, timeout=env_timeout_seconds("AI_IMAGE_GEN_TIMEOUT_S", 120.0))
                         if resp.status_code >= 400:
                             errors.append(f"openai/{model_name}: HTTP {resp.status_code}")
                             continue
@@ -4351,7 +4457,7 @@ def generate_coding_image(
                     "parameters": {"sampleCount": 1},
                 }
                 try:
-                    resp = _httpx_post_cancellable(url, headers=headers, json_body=body, timeout=45.0)
+                    resp = _httpx_post_cancellable(url, headers=headers, json_body=body, timeout=env_timeout_seconds("AI_IMAGE_GEN_TIMEOUT_S", 120.0))
                     if resp.status_code >= 400:
                         errors.append(f"gemini/imagen-3.0: HTTP {resp.status_code}")
                         continue
@@ -4390,7 +4496,7 @@ def generate_coding_image(
                         "modalities": ["image", "text"],
                     }
                     try:
-                        resp = _httpx_post_cancellable(url, headers=headers, json_body=body, timeout=45.0)
+                        resp = _httpx_post_cancellable(url, headers=headers, json_body=body, timeout=env_timeout_seconds("AI_IMAGE_GEN_TIMEOUT_S", 120.0))
                         if resp.status_code >= 400:
                             errors.append(f"openrouter/{model_name}: HTTP {resp.status_code}")
                             continue

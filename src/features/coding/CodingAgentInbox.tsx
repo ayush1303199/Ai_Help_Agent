@@ -89,9 +89,9 @@ export function CodingAgentInbox({
   return (
     <div
       data-testid="agent-inbox-panel"
-      className="flex h-full min-h-0 flex-1 flex-col bg-[#0a0d14] text-slate-100"
+      className="flex h-full min-h-0 flex-1 flex-col bg-[#08080a] text-slate-100"
     >
-      <div className="flex items-center justify-between border-b border-slate-800/80 bg-[#0f131d] px-5 py-3 shrink-0">
+      <div className="flex items-center justify-between border-b border-slate-800/80 bg-[#08080a] px-5 py-3 shrink-0">
         <div>
           <h2 className="text-sm font-semibold text-white">Agent Inbox</h2>
           <p className="text-[11px] text-slate-400">
@@ -107,7 +107,7 @@ export function CodingAgentInbox({
         </button>
       </div>
 
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-800/60 bg-[#0c1018] px-5 py-2 shrink-0">
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-800/60 bg-[#08080a] px-5 py-2 shrink-0">
         {filterChips.map((chip) => (
           <button
             key={chip.id}
@@ -138,7 +138,7 @@ export function CodingAgentInbox({
             <div key={section.id} className="space-y-2">
               <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                 <span>{section.title}</span>
-                <span className="rounded bg-slate-800/80 px-1.5 py-0.2 text-[10px] text-slate-300">
+                <span className="rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-300">
                   {section.items.length}
                 </span>
               </div>
@@ -159,7 +159,7 @@ export function CodingAgentInbox({
                           onSelectTask(task);
                         }
                       }}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800/80 bg-[#111622] px-3.5 py-2.5 text-left transition-colors hover:border-sky-500/40 hover:bg-[#151b2a] cursor-pointer"
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800/80 bg-[#101012] px-3.5 py-2.5 text-left transition-colors hover:border-sky-500/40 hover:bg-[#101012] cursor-pointer"
                     >
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
@@ -170,7 +170,7 @@ export function CodingAgentInbox({
                             {task.title}
                           </span>
                           {task.worktreeBranch && (
-                            <span className="rounded border border-violet-500/40 bg-violet-500/15 px-1.5 py-0.2 text-[10px] font-mono text-violet-200">
+                            <span className="rounded border border-violet-500/40 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-mono text-violet-200">
                               Worktree · {task.worktreeBranch}
                             </span>
                           )}

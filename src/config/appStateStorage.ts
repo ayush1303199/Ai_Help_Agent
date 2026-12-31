@@ -1,6 +1,7 @@
 const EXACT_KEYS = new Set([
   'trained-profiles-v1',
   'active-profile-id-v1',
+  'ai-help-agent-active-mode-v1',
   'ui-font-scale',
   'interview-context-v1',
   'meeting-history-retention-days',
@@ -11,7 +12,6 @@ const EXACT_KEYS = new Set([
   'coding-active-session-v1',
   'ai-help-agent-provider-settings-v1',
   'ai_help_agent_coding_project_root',
-  'coding-active-session-v1',
   'meeting-transcript-review-queue',
   'meeting-transcription-language',
   'meeting-review-before-send',

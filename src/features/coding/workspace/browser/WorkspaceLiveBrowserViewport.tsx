@@ -109,6 +109,9 @@ export function WorkspaceLiveBrowserViewport({
   const [isEditingUrl, setIsEditingUrl] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [diagTab, setDiagTab] = useState<'console' | 'network'>('console');
+  const [hoverCursor, setHoverCursor] = useState<string>('default');
+  const [clickRipples, setClickRipples] = useState<Array<{ id: number; x: number; y: number }>>([]);
+  const rippleSeqRef = useRef(0);
 
   const wsRef = useRef<WebSocket | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -167,6 +170,16 @@ export function WorkspaceLiveBrowserViewport({
             };
             setLiveFrame(nextFrame);
             onUrlChange(nextFrame.url || 'about:blank', nextFrame.title || (nextFrame.url && nextFrame.url !== 'about:blank' ? undefined : 'New Tab'));
+          } else if (msg.type === 'cursor_style' && typeof msg.cursor === 'string') {
+            const allowed = new Set([
+              'default', 'pointer', 'text', 'not-allowed', 'wait', 'progress',
+              'grab', 'grabbing', 'move', 'crosshair', 'help', 'zoom-in', 'zoom-out',
+              'col-resize', 'row-resize', 'ew-resize', 'ns-resize', 'nesw-resize', 'nwse-resize',
+            ]);
+            const nextCursor = msg.cursor.trim().toLowerCase();
+            if (allowed.has(nextCursor)) {
+              setHoverCursor(nextCursor);
+            }
           } else if (msg.type === 'agent_overlay') {
             if (msg.active === false) {
               setAgentOverlay(null);
@@ -274,7 +287,7 @@ export function WorkspaceLiveBrowserViewport({
     : (activeTab?.url || liveFrame?.url || frame?.url || status?.url || fallbackUrl || '');
   const displayTitle = (isAgentActive && frame?.title)
     ? frame.title
-    : (activeTab?.title || liveFrame?.title || frame?.title || status?.origin || 'Embedded Chromium');
+    : (activeTab?.title || liveFrame?.title || frame?.title || status?.origin || 'Embedded Browser');
   const activeLoadError = (isAgentActive && frame?.loadError)
     ? frame.loadError
     : (liveFrame?.loadError ?? activeTab?.loadError ?? null);
@@ -331,10 +344,23 @@ export function WorkspaceLiveBrowserViewport({
     viewportRef.current?.focus();
   };
 
+  const spawnClickRipple = useCallback((clientX: number, clientY: number) => {
+    const vpEl = viewportRef.current;
+    if (!vpEl) return;
+    const rect = vpEl.getBoundingClientRect();
+    const rx = clientX - rect.left;
+    const ry = clientY - rect.top;
+    const id = ++rippleSeqRef.current;
+    setClickRipples((prev) => [...prev.slice(-3), { id, x: rx, y: ry }]);
+    window.setTimeout(() => {
+      setClickRipples((prev) => prev.filter((r) => r.id !== id));
+    }, 360);
+  }, []);
+
   const handleViewportMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (isAgentActive || !imgRef.current) return;
     const now = performance.now();
-    if (now - lastMoveSentRef.current < 45) return;
+    if (now - lastMoveSentRef.current < 30) return;
     lastMoveSentRef.current = now;
     const { x, y } = scaleEventCoords(e.clientX, e.clientY);
     sendWs({ type: 'input', kind: 'mouse_move', tabId: activeTab?.tabId, x, y });
@@ -343,6 +369,7 @@ export function WorkspaceLiveBrowserViewport({
   const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (isAgentActive || !imgRef.current) return;
     viewportRef.current?.focus();
+    spawnClickRipple(e.clientX, e.clientY);
     const { x, y } = scaleEventCoords(e.clientX, e.clientY);
     sendWs({ type: 'input', kind: 'click', tabId: activeTab?.tabId, x, y, button: 'left', clickCount: 1 });
   };
@@ -408,11 +435,11 @@ export function WorkspaceLiveBrowserViewport({
   return (
     <section
       data-testid="browser-live-viewport"
-      aria-label="Embedded Chromium Browser"
-      className="relative flex h-full min-h-0 flex-col bg-[#0d1117] text-slate-200"
+      aria-label="Embedded Browser"
+      className="relative flex h-full min-h-0 flex-col bg-[#08080a] text-slate-200"
     >
       {/* Antigravity Chrome Header: Tab Strip + Omnibox */}
-      <div data-testid="embedded-chrome-bar" className="flex shrink-0 flex-col border-b border-slate-800/80 bg-[#12151b]">
+      <div data-testid="embedded-chrome-bar" className="flex shrink-0 flex-col border-b border-slate-800/80 bg-[#101012]">
         {/* Multi-Tab Strip */}
         <div
           data-testid="browser-tab-strip"
@@ -431,7 +458,7 @@ export function WorkspaceLiveBrowserViewport({
                 data-active={isTabActive ? 'true' : 'false'}
                 className={`group flex max-w-[170px] shrink-0 items-center gap-1.5 rounded-t-md border px-2 py-1 text-[11px] transition-colors ${
                   isTabActive
-                    ? 'border-slate-700/90 border-b-transparent bg-[#0d1117] text-slate-100 font-medium'
+                    ? 'border-slate-700/90 border-b-transparent bg-[#08080a] text-slate-100 font-medium'
                     : 'border-transparent bg-transparent text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
                 }`}
               >
@@ -536,7 +563,7 @@ export function WorkspaceLiveBrowserViewport({
             }`}
           >
             {isAgentActive && <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />}
-            <span>{isAgentActive ? '▶ Agent' : (wsConnected ? 'Chromium' : 'Connecting')}</span>
+            <span>{isAgentActive ? '▶ Agent' : (wsConnected ? 'Browser' : 'Connecting')}</span>
           </span>
         </div>
       </div>
@@ -546,13 +573,15 @@ export function WorkspaceLiveBrowserViewport({
         ref={viewportRef}
         tabIndex={0}
         onMouseMove={handleViewportMouseMove}
+        onMouseLeave={() => setHoverCursor('default')}
         onClick={handleViewportClick}
         onDoubleClick={handleViewportDoubleClick}
         onWheel={handleViewportWheel}
         onKeyDown={handleViewportKeyDown}
         onKeyUp={handleViewportKeyUp}
         onPaste={handleViewportPaste}
-        className="relative min-h-0 w-full flex-1 overflow-hidden bg-slate-950 p-0 outline-none"
+        style={{ cursor: isAgentActive ? 'default' : hoverCursor }}
+        className="relative min-h-0 w-full flex-1 overflow-hidden bg-slate-950 p-0 outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-sky-500/60"
       >
         {activeLoadError ? (
           <div className="flex h-full w-full items-center justify-center p-4">
@@ -587,8 +616,17 @@ export function WorkspaceLiveBrowserViewport({
               src={`data:image/jpeg;base64,${effectiveImageBase64}`}
               alt={displayTitle}
               draggable={false}
+              style={{ cursor: 'inherit' }}
               className="block h-full w-full object-fill select-none"
             />
+            {clickRipples.map((ripple) => (
+              <span
+                key={ripple.id}
+                aria-hidden="true"
+                className="pointer-events-none absolute z-10 h-6 w-6 -translate-x-1/2 -translate-y-1/2 animate-ping rounded-full border-2 border-sky-500/80 bg-sky-400/20"
+                style={{ left: ripple.x, top: ripple.y }}
+              />
+            ))}
           </div>
         ) : (
           <div className="flex h-full w-full flex-col items-center justify-center px-4 text-center text-xs text-slate-400">
@@ -605,7 +643,7 @@ export function WorkspaceLiveBrowserViewport({
             ) : (
               <>
                 <p className="coding-live-shimmer font-medium text-slate-200">
-                  {status?.label || 'Starting Embedded Chromium...'}
+                  {status?.label || 'Starting Embedded Browser...'}
                 </p>
                 <p className="mt-1 font-mono text-[10px] text-slate-500">{displayUrl}</p>
               </>
@@ -668,7 +706,7 @@ export function WorkspaceLiveBrowserViewport({
                 <path
                   d="M4 3L19 11L12.5 13.5L10 20L4 3Z"
                   fill="#38bdf8"
-                  stroke="#020617"
+                  stroke="#08080a"
                   strokeWidth="1.5"
                   strokeLinejoin="round"
                 />
@@ -721,7 +759,7 @@ export function WorkspaceLiveBrowserViewport({
       {showDiagnostics && (
         <div
           data-testid="browser-diagnostics-drawer"
-          className="flex h-32 shrink-0 flex-col border-t border-slate-800 bg-[#0d1016] text-[10px]"
+          className="flex h-32 shrink-0 flex-col border-t border-slate-800 bg-[#08080a] text-[10px]"
         >
           <div className="flex items-center justify-between border-b border-slate-800/80 px-2.5 py-1">
             <div className="flex items-center gap-1">
@@ -811,7 +849,7 @@ export function WorkspaceLiveBrowserViewport({
       )}
 
       {/* Footer status strip */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-slate-800/80 bg-[#12151b] px-3 py-1.5 text-[10px] text-slate-400">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-slate-800/80 bg-[#101012] px-3 py-1.5 text-[10px] text-slate-400">
         <span className="truncate">{isAgentActive ? (status?.label || displayTitle) : displayTitle}</span>
         <div className="flex shrink-0 items-center gap-2">
           <button

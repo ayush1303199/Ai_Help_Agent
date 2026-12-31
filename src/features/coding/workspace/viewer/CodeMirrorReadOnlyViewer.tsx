@@ -111,7 +111,7 @@ const antigravityDarkTheme = EditorView.theme(
   {
     '&': {
       color: '#e2e8f0',
-      backgroundColor: '#0a0c10',
+      backgroundColor: '#08080a',
       height: '100%',
       fontSize: '11px',
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
@@ -153,7 +153,7 @@ const antigravityDarkTheme = EditorView.theme(
     '.cm-gutters': {
       backgroundColor: '#0b0d13',
       color: '#475569',
-      borderRight: '1px solid #1e293b',
+      borderRight: '1px solid #26262a',
       userSelect: 'none',
       paddingRight: '4px',
     },
@@ -425,7 +425,7 @@ export function CodeMirrorReadOnlyViewer({
           '.cm-lsp-error': { textDecoration: 'underline wavy #f43f5e', textUnderlineOffset: '2px' },
           '.cm-lsp-warning': { textDecoration: 'underline wavy #f59e0b', textUnderlineOffset: '2px' },
           '.cm-tooltip.cm-lsp-tooltip': {
-            backgroundColor: '#0f172a',
+            backgroundColor: '#08080a',
             border: '1px solid #334155',
             borderRadius: '6px',
             color: '#e2e8f0',

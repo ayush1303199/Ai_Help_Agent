@@ -77,6 +77,7 @@ interface CachedProjectTree {
 const fileTreeByProjectCache = new Map<string, CachedProjectTree>();
 const fileTreeGenerationByProject = new Map<string, number>();
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function evictProjectFileTreeCache(projectRoot: string): void {
   const key = normalizeProjectRoot(projectRoot);
   if (!key) return;
@@ -84,6 +85,7 @@ export function evictProjectFileTreeCache(projectRoot: string): void {
   fileTreeByProjectCache.delete(key);
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
 export async function prewarmWorkspaceFileTrees(
   projectRoots: string[],
   signal?: AbortSignal,
@@ -169,8 +171,14 @@ export function ProjectFileTreeExplorer({
   const [changeBadges, setChangeBadges] = useState<Map<string, 'NEW' | 'MODIFIED'>>(() => new Map());
 
   const activeCached = nodesOwnerKey === cacheKey ? null : fileTreeByProjectCache.get(cacheKey);
-  const renderedNodes = nodesOwnerKey === cacheKey ? nodes : (activeCached?.nodes || []);
-  const renderedExpanded = nodesOwnerKey === cacheKey ? expanded : (activeCached?.expanded || new Set(['.']));
+  const renderedNodes = useMemo(
+    () => (nodesOwnerKey === cacheKey ? nodes : (activeCached?.nodes || [])),
+    [activeCached?.nodes, cacheKey, nodes, nodesOwnerKey],
+  );
+  const renderedExpanded = useMemo(
+    () => (nodesOwnerKey === cacheKey ? expanded : (activeCached?.expanded || new Set(['.']))),
+    [activeCached?.expanded, cacheKey, expanded, nodesOwnerKey],
+  );
 
   // Editor layout controls
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -221,6 +229,8 @@ export function ProjectFileTreeExplorer({
     setDraftContent(activeViewerContent);
     setSaveBadge(null);
     setSaveError(null);
+    // Reset draft only when switching the active file path.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeViewerPath]);
 
   useEffect(() => {
@@ -534,7 +544,7 @@ export function ProjectFileTreeExplorer({
           className={`group flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-xs transition-colors cursor-pointer ${
             isSelected
               ? 'bg-sky-500/20 text-sky-200 border-l-2 border-sky-400 font-medium'
-              : 'text-slate-300 hover:bg-[#181d27] hover:text-slate-100'
+              : 'text-slate-300 hover:bg-[#18181b] hover:text-slate-100'
           }`}
           style={{ paddingLeft: `${depth * 12 + 6}px` }}
         >
@@ -572,7 +582,7 @@ export function ProjectFileTreeExplorer({
 
           {badge && (
             <span
-              className={`rounded px-1 text-[9px] font-semibold tracking-wider shrink-0 ${
+              className={`rounded px-1 text-[10px] font-semibold tracking-wider shrink-0 ${
                 badge === 'NEW'
                   ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
                   : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
@@ -596,10 +606,10 @@ export function ProjectFileTreeExplorer({
     <div
       ref={containerRef}
       aria-label="Project Explorer & Editor"
-      className="flex flex-col h-full w-full flex-1 min-h-0 min-w-0 bg-[#0c0e14] text-slate-200 select-none overflow-hidden font-sans"
+      className="flex flex-col h-full w-full flex-1 min-h-0 min-w-0 bg-[#08080a] text-slate-200 select-none overflow-hidden font-sans"
     >
       {/* 1. Unified Header Bar */}
-      <div className="flex items-center justify-between px-3 py-1.5 border-b border-slate-800 bg-[#12151d] shrink-0">
+      <div className="flex items-center justify-between px-3 py-1.5 border-b border-slate-800 bg-[#101012] shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5 truncate">
             <span>📁</span> Project Explorer
@@ -668,8 +678,8 @@ export function ProjectFileTreeExplorer({
           <div
             className={
               isCompactLayout
-                ? 'absolute inset-y-0 left-0 z-20 w-64 max-w-[85%] shadow-2xl border-r border-slate-700/80 flex flex-col bg-[#0f1219] overflow-hidden'
-                : 'w-56 min-w-[190px] max-w-[300px] shrink-0 border-r border-slate-800 flex flex-col bg-[#0f1219] overflow-hidden'
+                ? 'absolute inset-y-0 left-0 z-20 w-64 max-w-[85%] shadow-2xl border-r border-slate-700/80 flex flex-col bg-[#08080a] overflow-hidden'
+                : 'w-56 min-w-[190px] max-w-[300px] shrink-0 border-r border-slate-800 flex flex-col bg-[#08080a] overflow-hidden'
             }
           >
             {/* Search Filter Box */}
@@ -681,7 +691,7 @@ export function ProjectFileTreeExplorer({
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="Filter files…"
-                  className="w-full rounded-md border border-slate-800 bg-[#161a24] pl-6 pr-6 py-1 text-[11px] text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-500/70 focus:bg-[#1a1f2c] transition-colors font-mono"
+                  className="w-full rounded-md border border-slate-800 bg-[#101012] pl-6 pr-6 py-1 text-[11px] text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-500/70 focus:bg-[#18181b] transition-colors font-mono"
                 />
                 {search && (
                   <button
@@ -701,7 +711,7 @@ export function ProjectFileTreeExplorer({
               </div>
             )}
             {truncated && (
-              <div role="status" className="p-1.5 mx-2 my-1 rounded bg-amber-500/10 border border-amber-500/20 text-amber-300 text-[9px]">
+              <div role="status" className="p-1.5 mx-2 my-1 rounded bg-amber-500/10 border border-amber-500/20 text-amber-300 text-[10px]">
                 Tree bounded at 20,000 entries.
               </div>
             )}
@@ -723,19 +733,19 @@ export function ProjectFileTreeExplorer({
             </div>
 
             {/* Tree Footer entry count */}
-            <div className="px-2.5 py-1 border-t border-slate-800/80 bg-[#12151d] text-[10px] text-slate-500 flex items-center justify-between shrink-0">
+            <div className="px-2.5 py-1 border-t border-slate-800/80 bg-[#101012] text-[10px] text-slate-500 flex items-center justify-between shrink-0">
               <span>{nodes.length} items</span>
-              <span className="font-mono text-[9px] text-slate-600">UTF-8</span>
+              <span className="font-mono text-[10px] text-slate-600">UTF-8</span>
             </div>
           </div>
         )}
 
         {/* Right Column: Code Editor / Viewer */}
-        <div className="flex-1 min-w-0 flex flex-col bg-[#0a0c10] overflow-hidden">
+        <div className="flex-1 min-w-0 flex flex-col bg-[#08080a] overflow-hidden">
           {activeTab ? (
             <>
               {/* File Tabs Bar */}
-              <div className="flex items-center justify-between border-b border-slate-800/80 bg-[#12151d] px-2 py-1 shrink-0 overflow-x-auto select-none gap-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
+              <div className="flex items-center justify-between border-b border-slate-800/80 bg-[#101012] px-2 py-1 shrink-0 overflow-x-auto select-none gap-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }}>
                 <div className="flex items-center gap-1 min-w-0 overflow-x-auto">
                   {openTabs.map((tab) => {
                     const isActive = tab.path === activeTab.path;
@@ -840,13 +850,13 @@ export function ProjectFileTreeExplorer({
               </div>
 
               {/* Breadcrumb Info Bar */}
-              <div className="flex items-center justify-between border-b border-slate-800/60 bg-[#0d1017] px-3 py-1 text-[11px] font-mono text-slate-400 shrink-0">
+              <div className="flex items-center justify-between border-b border-slate-800/60 bg-[#08080a] px-3 py-1 text-[11px] font-mono text-slate-400 shrink-0">
                 <span className="truncate max-w-[320px] text-slate-300 font-semibold" title={activeTab.path}>
                   {activeTab.path}
                 </span>
                 <div className="flex items-center gap-2 text-[10px] shrink-0">
                   <span
-                    className={`rounded px-1.5 py-0.2 text-[9px] border font-semibold ${
+                    className={`rounded px-1.5 py-0.5 text-[10px] border font-semibold ${
                       editableDraft
                         ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
                         : 'bg-sky-500/10 text-sky-300 border-sky-500/20'
@@ -856,7 +866,7 @@ export function ProjectFileTreeExplorer({
                   </span>
                   {saveBadge && (
                     <span
-                      className={`rounded px-1.5 py-0.2 text-[9px] border ${
+                      className={`rounded px-1.5 py-0.5 text-[10px] border ${
                         saveBadge.ok
                           ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
                           : 'border-amber-500/40 bg-amber-500/15 text-amber-200'

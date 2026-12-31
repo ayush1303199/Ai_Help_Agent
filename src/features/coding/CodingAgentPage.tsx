@@ -255,7 +255,7 @@ export function CodingAgentPage({ active, restoreRequest, onBusyChange, onWaitin
 
   return (
     <>
-      <section hidden={!active} className={`${active ? 'flex' : 'hidden'} w-full flex-1 flex-col bg-[#0c0e14] p-0 min-h-0`}>
+      <section hidden={!active} className={`${active ? 'flex' : 'hidden'} w-full flex-1 flex-col bg-[#08080a] p-0 min-h-0`}>
         <CodingAgentWorkspace
           {...workspace}
           onOpenMcpSettings={onOpenMcpSettings}

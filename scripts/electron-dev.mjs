@@ -150,6 +150,8 @@ async function shutdown(code = 0) {
 
 process.once('SIGINT', () => void shutdown(0));
 process.once('SIGTERM', () => void shutdown(0));
+process.once('SIGBREAK', () => void shutdown(0));
+process.once('SIGHUP', () => void shutdown(0));
 
 try {
   const backendAlreadyRunning = await portOpen(httpService.port);

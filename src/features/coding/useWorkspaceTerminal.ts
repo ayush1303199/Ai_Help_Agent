@@ -384,7 +384,7 @@ export function useWorkspaceTerminal({
     }
     const existing = pendingOutputBySessionRef.current.get(tabSessionId) || '';
     pendingOutputBySessionRef.current.set(tabSessionId, (existing + data).slice(-65536));
-  }, []);
+  }, [findTabBySessionId]);
 
   const sendResizeIfChanged = useCallback((tabSessionId: string, runtime: TabTerminalRuntime) => {
     const { cols, rows } = runtime.term;
@@ -524,7 +524,7 @@ export function useWorkspaceTerminal({
         lineHeight: 1.35,
         fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
         theme: {
-          background: '#0c0e14',
+          background: '#08080a',
           foreground: '#e2e8f0',
           cursor: '#34d399',
           selectionBackground: '#0369a166',
@@ -685,7 +685,7 @@ export function useWorkspaceTerminal({
     } catch {
       // ignore xterm initialization failures in headless test environments
     }
-  }, [disposeTabTerminal, sendResizeIfChanged]);
+  }, [disposeTabTerminal, findTabBySessionId, sendResizeIfChanged, updateTabBySessionId]);
 
   const closeAllSockets = useCallback(() => {
     for (const [, ws] of wsMapRef.current.entries()) {

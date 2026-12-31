@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import type { AgentTerminalEntry, CodingActivity } from './codingTransport';
 import { projectRunKey } from './codingSessionStore';
@@ -155,9 +156,8 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
 
     void (async () => {
       try {
-        const [{ Terminal }, { FitAddon }, { WebglAddon }] = await Promise.all([
+        const [{ Terminal }, { WebglAddon }] = await Promise.all([
           import('@xterm/xterm'),
-          import('@xterm/addon-fit'),
           import('@xterm/addon-webgl'),
         ]);
         if (cancelled || !xtermContainerRef.current) return;
@@ -170,7 +170,7 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
           lineHeight: 1.35,
           fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
           theme: {
-            background: '#080a0f',
+            background: '#08080a',
             foreground: '#e2e8f0',
             cursor: '#34d399',
             selectionBackground: '#0369a166',
@@ -513,12 +513,12 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
   return (
     <section
       aria-label="Integrated workspace terminal"
-      className="flex flex-col h-full w-full flex-1 min-h-0 min-w-0 bg-[#0c0e14] text-slate-200 select-text overflow-hidden font-mono"
+      className="flex flex-col h-full w-full flex-1 min-h-0 min-w-0 bg-[#08080a] text-slate-200 select-text overflow-hidden font-mono"
       onClick={handleContainerClick}
       onPaste={handlePaste}
     >
       {/* Single-line Terminal Toolbar */}
-      <div className="flex flex-nowrap items-center justify-between px-2.5 py-1.5 border-b border-slate-800/80 bg-[#10131c] text-xs select-none shrink-0 gap-2 overflow-x-auto">
+      <div className="flex flex-nowrap items-center justify-between px-2.5 py-1.5 border-b border-slate-800/80 bg-[#101012] text-xs select-none shrink-0 gap-2 overflow-x-auto">
         <div className="flex flex-nowrap items-center gap-1 min-w-0 flex-1 overflow-x-auto">
           {ptyMode ? (
             <span className="text-[11px] font-semibold text-slate-400 tracking-wide uppercase shrink-0">
@@ -545,7 +545,7 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
                 <span>Agent</span>
                 <span
                   title="APPCONTAINER_JOB_CONTAINED · hostFallback: ZERO"
-                  className="rounded px-1 py-0.5 leading-none text-[8px] font-semibold tracking-wider uppercase bg-sky-500/15 text-sky-300 border border-sky-500/30 hidden xl:inline"
+                  className="rounded px-1.5 py-0.5.5 leading-none text-[8px] font-semibold tracking-wider uppercase bg-sky-500/15 text-sky-300 border border-sky-500/30 hidden xl:inline"
                 >
                   APPCONTAINER_JOB_CONTAINED
                 </span>
@@ -743,7 +743,7 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
       {effectiveAgentSelected && (
         <div
           data-testid="agent-terminal-view"
-          className="flex-1 min-h-0 min-w-0 bg-[#080a0f] flex flex-col overflow-hidden font-mono text-[12px]"
+          className="flex-1 min-h-0 min-w-0 bg-[#08080a] flex flex-col overflow-hidden font-mono text-[12px]"
         >
           <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 terminal-scrollbar select-text">
             {agentEntries.length === 0 ? (
@@ -807,7 +807,7 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
         </div>
       )}
       {ptyMode ? (
-        <div className={effectiveAgentSelected ? 'hidden' : 'flex-1 min-h-0 min-w-0 bg-[#080a0f] flex flex-col relative'}>
+        <div className={effectiveAgentSelected ? 'hidden' : 'flex-1 min-h-0 min-w-0 bg-[#08080a] flex flex-col relative'}>
           <div
             ref={xtermContainerRef}
             data-testid="conpty-xterm-host"
@@ -828,7 +828,7 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
                   void window.electronAPI.writeDeveloperPty({ sessionId: ptySessionId, data: pasted });
                 }
               }}
-              className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-auto p-3 text-[12px] leading-relaxed text-slate-100 bg-[#080a0f] outline-none focus:ring-1 focus:ring-inset focus:ring-emerald-500/40 font-mono select-text terminal-scrollbar"
+              className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-auto p-3 text-[12px] leading-relaxed text-slate-100 bg-[#08080a] outline-none focus:ring-1 focus:ring-inset focus:ring-emerald-500/40 font-mono select-text terminal-scrollbar"
             >
               {ptyBuffer.lines.map((lineText, idx) => (
                 <div key={idx} className="whitespace-pre min-h-[1.25em]">
@@ -846,7 +846,7 @@ export function WorkspaceTerminalPanel(props: WorkspaceTerminalPanelProps) {
           )}
         </div>
       ) : useXtermWebSocket ? (
-        <div className={effectiveAgentSelected ? 'hidden' : 'flex-1 min-h-0 min-w-0 bg-[#0c0e14] flex flex-col relative overflow-hidden'}>
+        <div className={effectiveAgentSelected ? 'hidden' : 'flex-1 min-h-0 min-w-0 bg-[#08080a] flex flex-col relative overflow-hidden'}>
           {(terminal.allTabs || terminal.tabs).map((tab) => {
             const isActive = tab.id === terminal.activeTabId;
             return (

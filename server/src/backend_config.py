@@ -25,6 +25,22 @@ def _setting(environment_name: str, value: int | float) -> int | float:
     return type(value)(configured) if configured is not None else value
 
 
+def env_timeout_seconds(name: str, default: float, min_value: float = 0.0) -> float:
+    """Resolve a timeout in seconds from env; returns default if unset or invalid.
+    Pass min_value=0.0 to allow 0 to mean 'no fixed wall-clock cap' where callers opt in.
+    """
+    raw = str(os.getenv(name) or "").strip()
+    if not raw:
+        return float(default)
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return float(default)
+    if parsed < min_value:
+        return float(default)
+    return parsed
+
+
 PORT = int(_setting("PORT", SERVICES["http"]["port"]))
 WS_PORT = int(_setting("WS_PORT", SERVICES["websocket"]["port"]))
 CODING_WS_PORT = int(_setting("CODING_WS_PORT", SERVICES["codingWebsocket"]["port"]))

@@ -3,7 +3,7 @@ import {
   Loader2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { questionFingerprintForComparison } from './audio/transcriptUtils';
 import {
   INTERVIEW_BACKGROUND_OPTIONS,
@@ -59,10 +59,15 @@ import { createPastedDocument, extractPdfDocuments, type NormalizedDocument } fr
 import { ConfiguredProvidersPanel } from './ui/ConfiguredProvidersPanel';
 import { ConfirmationDialog } from './ui/ConfirmationDialog';
 import { ContextInputDialog } from './ui/ContextInputDialog';
-import { CodingAgentPage } from './features/coding/CodingAgentPage';
 import type { CodingHistoryRestoreRequest } from './features/coding/CodingAgentPage';
-import { MeetingAssistantPage } from './features/meeting/MeetingAssistantPage';
 import type { MeetingControllerSnapshot } from './features/meeting/MeetingAssistantPage';
+
+const CodingAgentPage = lazy(() =>
+  import('./features/coding/CodingAgentPage').then((mod) => ({ default: mod.CodingAgentPage })),
+);
+const MeetingAssistantPage = lazy(() =>
+  import('./features/meeting/MeetingAssistantPage').then((mod) => ({ default: mod.MeetingAssistantPage })),
+);
 import type { MeetingRequestContext } from './features/meeting/meetingRequestBuilder';
 import { ChatHistoryModal } from './features/history/ChatHistoryModal';
 import { AppHeader } from './ui/header/AppHeader';
@@ -211,7 +216,28 @@ function App() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historySearch, setHistorySearch] = useState('');
   const [confirmation, setConfirmation] = useState<ConfirmationRequest | null>(null);
-  const [appMode, setAppMode] = useState<AppMode>('meeting');
+  const [appMode, setAppMode] = useState<AppMode>(() => {
+    try {
+      const saved = localStorage.getItem('ai-help-agent-active-mode-v1');
+      return saved === 'developer' || saved === 'meeting' ? saved : 'meeting';
+    } catch {
+      return 'meeting';
+    }
+  });
+  useEffect(() => {
+    try {
+      writeAppState('ai-help-agent-active-mode-v1', appMode);
+    } catch {
+      // Ignore unavailable storage
+    }
+  }, [appMode]);
+  const [visitedModes, setVisitedModes] = useState<{ meeting: boolean; developer: boolean }>(() => ({
+    meeting: appMode === 'meeting',
+    developer: appMode === 'developer',
+  }));
+  useEffect(() => {
+    setVisitedModes((prev) => (prev[appMode] ? prev : { ...prev, [appMode]: true }));
+  }, [appMode]);
   const [pdfName, setPdfName] = useState('');
   const [pdfLoading, setPdfLoading] = useState(false);
   const [, setError] = useState('');
@@ -1623,7 +1649,7 @@ function App() {
         >
           <div
             className="relative max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-700 bg-slate-900 text-slate-100 p-5 shadow-2xl sm:p-6"
-            style={{ backgroundColor: '#0f172a' }}
+            style={{ backgroundColor: '#08080a' }}
             role="dialog"
             aria-modal="true"
             aria-labelledby="configuration-title"
@@ -1885,34 +1911,46 @@ function App() {
           ? 'flex flex-1 min-h-0 w-full flex-col overflow-hidden p-0'
           : 'mx-auto flex min-h-[calc(100dvh-57px)] w-full max-w-3xl flex-col px-4 py-6'
       }`}>
-        <CodingAgentPage
-          active={appMode === 'developer'}
-          defaultProvider={health ? { id: health.provider, label: health.provider, model: health.model } : null}
-          providers={configuredProviders}
-          onProviderStorageError={setError}
-          restoreRequest={codingRestoreRequest}
-          onBusyChange={setCodingBusy}
-          onWaitingForApprovalChange={setCodingWaitingApproval}
-          onOpenMcpSettings={() => {
-            setSettingsTab('mcp');
-            setSettingsOpen(true);
-          }}
-        />
-        <MeetingAssistantPage
-          active={appMode === 'meeting'}
-          providers={configuredProviders}
-          onProviderStorageError={setError}
-          interviewConfig={interviewConfig}
-          setInterviewConfig={setInterviewConfig}
-          refreshConfiguredProviders={refreshConfiguredProviders}
-          shouldAcceptQuestion={rememberAcceptedQuestion}
-          requestContext={meetingRequestContext}
-          onControllerChange={setMeetingController}
-          onScreenReadingChange={setMeetingScreenReading}
-          onHistoryEntry={addMeetingHistoryEntry}
-          onClearHistory={clearMeetingHistory}
-          onHistoryRetentionChange={changeHistoryRetention}
-        />
+        <Suspense
+          fallback={
+            <div className="flex flex-1 min-h-[40vh] w-full items-center justify-center bg-[#08080a] text-xs text-slate-400">
+              Loading workspace...
+            </div>
+          }
+        >
+          {visitedModes.developer && (
+            <CodingAgentPage
+              active={appMode === 'developer'}
+              defaultProvider={health ? { id: health.provider, label: health.provider, model: health.model } : null}
+              providers={configuredProviders}
+              onProviderStorageError={setError}
+              restoreRequest={codingRestoreRequest}
+              onBusyChange={setCodingBusy}
+              onWaitingForApprovalChange={setCodingWaitingApproval}
+              onOpenMcpSettings={() => {
+                setSettingsTab('mcp');
+                setSettingsOpen(true);
+              }}
+            />
+          )}
+          {visitedModes.meeting && (
+            <MeetingAssistantPage
+              active={appMode === 'meeting'}
+              providers={configuredProviders}
+              onProviderStorageError={setError}
+              interviewConfig={interviewConfig}
+              setInterviewConfig={setInterviewConfig}
+              refreshConfiguredProviders={refreshConfiguredProviders}
+              shouldAcceptQuestion={rememberAcceptedQuestion}
+              requestContext={meetingRequestContext}
+              onControllerChange={setMeetingController}
+              onScreenReadingChange={setMeetingScreenReading}
+              onHistoryEntry={addMeetingHistoryEntry}
+              onClearHistory={clearMeetingHistory}
+              onHistoryRetentionChange={changeHistoryRetention}
+            />
+          )}
+        </Suspense>
       </main>
 
       {/* Main content */}

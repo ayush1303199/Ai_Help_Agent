@@ -32,7 +32,7 @@ export function CodingWorkspaceLayout({
 
   return (
     <div
-      className="relative flex flex-1 flex-row w-full min-h-0 gap-0 p-0 m-0 overflow-hidden bg-[#0c0e14]"
+      className="relative flex flex-1 flex-row w-full min-h-0 gap-0 p-0 m-0 overflow-hidden bg-[var(--color-bg)]"
     >
       {leftSidebarArea && isLeftSidebarOpen && onCloseLeftSidebar && (
         <div
@@ -48,7 +48,7 @@ export function CodingWorkspaceLayout({
           style={{ width: `${leftSidebarWidth}px` }}
           className={`${
             isLeftSidebarOpen ? 'flex' : 'hidden'
-          } max-lg:absolute max-lg:inset-y-0 max-lg:left-0 max-lg:z-40 max-lg:w-[min(85vw,18rem)] max-lg:shadow-2xl lg:relative shrink-0 flex-col rounded-none border-y-0 border-l-0 border-r border-slate-800/70 bg-[#0e1117] overflow-visible p-0 m-0 min-h-0`}
+          } max-lg:absolute max-lg:inset-y-0 max-lg:left-0 max-lg:z-40 max-lg:w-[min(85vw,18rem)] max-lg:shadow-2xl lg:relative shrink-0 flex-col rounded-none border-y-0 border-l-0 border-r border-slate-800/70 bg-[var(--color-surface)] overflow-visible p-0 m-0 min-h-0`}
         >
           <div className="flex h-full w-full min-h-0 flex-col overflow-hidden">
             {leftSidebarArea}

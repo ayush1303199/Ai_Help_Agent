@@ -284,15 +284,15 @@ export function TaskActivityPanel({ projectRoot, activeTaskId, onSelectTask }: T
                   }`}
                 >
                   <div className="flex items-center justify-between gap-1">
-                    <span className={`inline-block rounded border px-1.5 py-0.5 text-[9px] font-mono font-semibold ${statusBadgeClasses(t.status)}`}>
+                    <span className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-mono font-semibold ${statusBadgeClasses(t.status)}`}>
                       {t.status}
                     </span>
-                    <span className="font-mono text-[9px] text-slate-500">
+                    <span className="font-mono text-[10px] text-slate-500">
                       {formatDuration(t.durationMs) || new Date(t.createdAt).toLocaleTimeString()}
                     </span>
                   </div>
                   <p className="mt-1 line-clamp-2 text-xs font-medium text-slate-200">{t.title}</p>
-                  <div className="mt-1 flex items-center justify-between font-mono text-[9px] text-slate-400">
+                  <div className="mt-1 flex items-center justify-between font-mono text-[10px] text-slate-400">
                     <span title={t.taskId} className="truncate max-w-[130px]">ID: {t.taskId}</span>
                     <span>{t.eventCount} events</span>
                   </div>
@@ -378,7 +378,7 @@ export function TaskActivityPanel({ projectRoot, activeTaskId, onSelectTask }: T
                           <span className="text-slate-500">$ </span>
                           <span className="text-emerald-400">{ev.command}</span>
                           {ev.exitCode !== undefined && ev.exitCode !== null && (
-                            <span className={`ml-2 rounded px-1 text-[9px] ${ev.exitCode === 0 ? 'bg-emerald-950 text-emerald-300' : 'bg-rose-950 text-rose-300'}`}>
+                            <span className={`ml-2 rounded px-1 text-[10px] ${ev.exitCode === 0 ? 'bg-emerald-950 text-emerald-300' : 'bg-rose-950 text-rose-300'}`}>
                               exit {ev.exitCode}
                             </span>
                           )}

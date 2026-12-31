@@ -135,7 +135,9 @@ export function validateUnifiedFile(lines: string[], original: string) {
         produced += 1;
       }
     }
-    if (oldCount !== consumed || newCount !== produced) return false;
+    const isPureNewFileHunk = source.length === 0 && oldStart === 0 && oldCount === 0 && consumed === 0 && produced > 0;
+    if (oldCount !== consumed) return false;
+    if (newCount !== produced && !isPureNewFileHunk) return false;
   }
   return true;
 }
@@ -149,11 +151,16 @@ export function isUnifiedDiffResponse(content: string) {
 
 export function createUnvalidatedSuggestion(content: string) {
   const suggestion = content.trim().slice(0, 4000);
+  const body = suggestion
+    ? (suggestion.includes('```')
+        ? suggestion
+        : `\`\`\`${/(?:^|\n)(?:---\s|@@\s)/.test(suggestion) ? 'diff' : ''}\n${suggestion}\n\`\`\``)
+    : 'The model returned no usable text suggestion.';
   return [
     'No validated diff was generated, so no proposal was created or applied.',
     '',
     '**Unvalidated model suggestion (not a proposal):**',
-    suggestion || 'The model returned no usable text suggestion.',
+    body,
   ].join('\n');
 }
 

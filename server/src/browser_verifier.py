@@ -24,9 +24,39 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
-DEFAULT_OVERALL_TIMEOUT_S = 30.0
-DEFAULT_SUBAGENT_TIMEOUT_S = 150.0
-DEFAULT_ACTION_TIMEOUT_MS = 8000
+def _env_float(name: str, default: float, min_value: float = 1.0) -> float:
+    raw = str(os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val >= min_value else default
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int, min_value: int = 1) -> int:
+    raw = str(os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val >= min_value else default
+    except ValueError:
+        return default
+
+
+def _is_idle_timed_out(last_progress_ts: float, now_ts: float, idle_timeout_s: float) -> bool:
+    """Return True only when no browser/planner progress occurred for idle_timeout_s seconds."""
+    if idle_timeout_s <= 0:
+        return False
+    return (now_ts - last_progress_ts) >= idle_timeout_s
+
+
+DEFAULT_OVERALL_TIMEOUT_S = _env_float("AI_BROWSER_OVERALL_TIMEOUT_S", 180.0, 5.0)
+DEFAULT_SUBAGENT_IDLE_TIMEOUT_S = _env_float("AI_BROWSER_IDLE_TIMEOUT_S", 120.0, 5.0)
+DEFAULT_SUBAGENT_TIMEOUT_S = _env_float("AI_BROWSER_OVERALL_TIMEOUT_S", 300.0, 5.0)
+DEFAULT_ACTION_TIMEOUT_MS = _env_int("AI_BROWSER_ACTION_TIMEOUT_MS", 15000, 1000)
 MAX_TEXT_EXCERPT_CHARS = 2000
 MAX_CAPTURED_ERRORS = 50
 ALLOWED_ACTIONS = ("click", "fill", "wait_for_selector", "press")
@@ -254,7 +284,8 @@ async def _run_browser_session(
     try:
         async with async_playwright() as p:
             try:
-                browser = await p.chromium.launch(headless=True)
+                from embedded_browser import launch_chromium_with_fallback
+                browser = await launch_chromium_with_fallback(p, headless=True)
             except Exception as launch_exc:
                 msg = str(launch_exc)
                 if "Executable doesn't exist" in msg or "playwright install" in msg.lower():
@@ -380,8 +411,8 @@ async def verify_in_browser(
 ) -> Dict[str, Any]:
     """Run a localhost-only headless browser verification with strict timeouts and cleanup."""
     validated_url = validate_localhost_url(url)
-    timeout_s = max(1.0, min(60.0, float(overall_timeout_s or DEFAULT_OVERALL_TIMEOUT_S)))
-    per_action_ms = max(1000, min(20000, int(action_timeout_ms or DEFAULT_ACTION_TIMEOUT_MS)))
+    timeout_s = max(1.0, float(overall_timeout_s or _env_float("AI_BROWSER_OVERALL_TIMEOUT_S", DEFAULT_OVERALL_TIMEOUT_S, 5.0)))
+    per_action_ms = max(1000, int(action_timeout_ms or _env_int("AI_BROWSER_ACTION_TIMEOUT_MS", DEFAULT_ACTION_TIMEOUT_MS, 1000)))
     try:
         return await asyncio.wait_for(
             _run_browser_session(
@@ -1202,6 +1233,16 @@ async def _execute_subagent_step(
                         return {"skipped": "Skipped Add item because item row already exists."}
             except Exception:
                 btn_txt = ""
+            try:
+                if not await locator.is_visible():
+                    raise RuntimeError(
+                        f"Element '{label_hint or selector}' is currently hidden (not visible). "
+                        "If it is inside a collapsed navbar/hamburger menu, accordion, or dropdown, click the toggle button first."
+                    )
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
             box = await locator.bounding_box(timeout=action_timeout_ms)
             vw, vh = _page_viewport_dims(page)
             pt = {
@@ -1712,7 +1753,17 @@ async def run_browser_tester_subagent(
                     return f"{act_name.replace('_', ' ').capitalize()} {detail}".strip()
                 return None
 
-            deadline = time.monotonic() + max(5.0, float(overall_timeout_s or DEFAULT_SUBAGENT_TIMEOUT_S))
+            idle_timeout_s = max(
+                5.0,
+                float(
+                    _env_float(
+                        "AI_BROWSER_IDLE_TIMEOUT_S",
+                        float(overall_timeout_s or DEFAULT_SUBAGENT_IDLE_TIMEOUT_S),
+                        5.0,
+                    )
+                ),
+            )
+            last_progress_ts = time.monotonic()
             timed_out = False
             explicit_creds_provided = has_explicit_auth_credentials(actions_hint, goal)
             auth_required = False
@@ -1720,9 +1771,10 @@ async def run_browser_tester_subagent(
             for hint_step in (actions_hint or []):
                 if ev.is_set():
                     break
-                if time.monotonic() >= deadline:
+                if _is_idle_timed_out(last_progress_ts, time.monotonic(), idle_timeout_s):
                     timed_out = True
                     break
+                last_progress_ts = time.monotonic()
                 if not isinstance(hint_step, dict):
                     continue
                 if not (
@@ -1833,7 +1885,9 @@ async def run_browser_tester_subagent(
                         if shot_url:
                             dom_summary["screenshotDataUrl"] = shot_url
                     need_vision_refresh = False
+                    last_progress_ts = time.monotonic()
                     next_step = await eff_step_cb(dom_summary, round_idx, executed_steps)
+                    last_progress_ts = time.monotonic()
                     if isinstance(next_step, dict) and isinstance(next_step.get("actions") or next_step.get("steps"), list):
                         batch = [s for s in (next_step.get("actions") or next_step.get("steps")) if isinstance(s, dict)]
                     elif isinstance(next_step, list):
@@ -1848,9 +1902,10 @@ async def run_browser_tester_subagent(
                     for batch_step in batch[:8]:
                         if ev.is_set():
                             break
-                        if time.monotonic() >= deadline:
+                        if _is_idle_timed_out(last_progress_ts, time.monotonic(), idle_timeout_s):
                             timed_out = True
                             break
+                        last_progress_ts = time.monotonic()
                         if should_block_auth_fill(batch_step, dom_summary, has_explicit_credentials=explicit_creds_provided, from_actions_hint=False):
                             auth_required = True
                             auth_blocked_fields = is_login_form_dom(dom_summary)
@@ -2110,7 +2165,8 @@ async def run_browser_tester_subagent(
 
         _ensure_staged_playwright_browsers_path()
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True)
+            from embedded_browser import launch_chromium_with_fallback
+            browser = await launch_chromium_with_fallback(p, headless=True)
             context = await browser.new_context(viewport={"width": 1280, "height": 800})
             page = await context.new_page()
             return await _drive_page_with_hooks(page)

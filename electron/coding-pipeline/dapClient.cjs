@@ -10,6 +10,13 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
+function envTimeoutMs(name, fallback, minValue = 500) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= minValue ? Math.floor(parsed) : fallback;
+}
+
 function resolveContainedTarget(projectRoot, relativeFile) {
   const cleanRel = String(relativeFile || '').replace(/\\/g, '/').replace(/^\.\//, '').trim();
   if (!cleanRel || path.isAbsolute(cleanRel)) {
@@ -24,7 +31,7 @@ function resolveContainedTarget(projectRoot, relativeFile) {
   return { absRoot, absTarget, cleanRel };
 }
 
-async function inspectNodeWithV8({ absRoot, absTarget, cleanRel, breakLine = null, expression = '', timeoutMs = 10000 }) {
+async function inspectNodeWithV8({ absRoot, absTarget, cleanRel, breakLine = null, expression = '', timeoutMs = envTimeoutMs('AI_DAP_TIMEOUT_MS', 15000, 1000) }) {
   return new Promise((resolve) => {
     const proc = spawn(process.execPath, ['--inspect-brk=0', absTarget], {
       cwd: absRoot,
@@ -200,7 +207,7 @@ async function inspectNodeWithV8({ absRoot, absTarget, cleanRel, breakLine = nul
   });
 }
 
-async function inspectPythonWithTrace({ absRoot, absTarget, cleanRel, breakLine = null, expression = '', timeoutMs = 10000 }) {
+async function inspectPythonWithTrace({ absRoot, absTarget, cleanRel, breakLine = null, expression = '', timeoutMs = envTimeoutMs('AI_DAP_TIMEOUT_MS', 15000, 1000) }) {
   const pythonBin = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
   const harness = [
     'import json, os, runpy, sys, traceback',
@@ -277,7 +284,7 @@ async function inspectPythonWithTrace({ absRoot, absTarget, cleanRel, breakLine 
   });
 }
 
-async function runDebugInspection({ projectRoot, filePath, breakLine = null, expression = '', timeoutMs = 10000 }) {
+async function runDebugInspection({ projectRoot, filePath, breakLine = null, expression = '', timeoutMs = envTimeoutMs('AI_DAP_TIMEOUT_MS', 15000, 1000) }) {
   if (!projectRoot) throw new Error('Attached project root is required for debug inspection.');
   const { absRoot, absTarget, cleanRel } = resolveContainedTarget(projectRoot, filePath);
   const stat = await fs.lstat(absTarget);
