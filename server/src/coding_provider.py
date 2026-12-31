@@ -687,6 +687,58 @@ class CodingProviderQuotaBlocked(RuntimeError):
         }
 
 
+def _is_weak_fallback_model(model_name: str) -> bool:
+    m = str(model_name or "").strip().lower()
+    if not m:
+        return False
+    return (
+        "flash-lite" in m
+        or m.endswith("-lite")
+        or "-lite-" in m
+        or "-mini" in m
+        or "_mini" in m
+        or m.endswith("nano")
+        or "-nano-" in m
+        or "haiku" in m
+        or "-instant" in m
+    )
+
+
+class CodingPrimaryModelRateLimitedError(RuntimeError):
+    def __init__(
+        self,
+        *,
+        provider: str,
+        model: str,
+        retry_after_seconds: float,
+        provider_id: Optional[str] = None,
+    ):
+        retry_after_int = max(1, int(math.ceil(float(retry_after_seconds))))
+        self.code = "PRIMARY_MODEL_RATE_LIMITED"
+        self.provider = str(provider or "").strip()
+        self.model = str(model or "").strip()
+        self.retry_after_seconds = retry_after_int
+        self.provider_classification: Dict[str, Any] = {
+            "classification": "PROVIDER_FAILURE",
+            "category": "PRIMARY_MODEL_RATE_LIMITED",
+            "code": "PRIMARY_MODEL_RATE_LIMITED",
+            "retryable": True,
+            "isCodeDefect": False,
+            "suggestedAction": "WAIT_OR_SWITCH_PROVIDER",
+            "retryAfterSeconds": retry_after_int,
+            "provider": self.provider,
+            "model": self.model,
+        }
+        if provider_id:
+            self.provider_classification["providerId"] = str(provider_id)
+        super().__init__(
+            f"Primary model {self.provider}/{self.model} is rate-limited (429 cooldown: "
+            f"{retry_after_int}s remaining). Silent fallback to a weak/lite model is disabled "
+            "in coding mode. Wait for cooldown or switch to another configured provider "
+            "(OpenAI, Anthropic, or local Ollama)."
+        )
+
+
 def _quota_block_key(provider_id: str, model: Optional[str] = None) -> str:
     pid = str(provider_id or "").strip()
     mdl = str(model or "").strip().lower()
@@ -3736,7 +3788,46 @@ def complete_coding_model(
     with _missing_model_blocks_lock:
         active_missing_loop = {k for k, exp in _missing_model_blocks.items() if exp > now_loop}
     with _provider_cooldowns_lock:
-        active_cooldown_loop = {k for k, exp in _provider_cooldowns.items() if exp > now_loop}
+        active_cooldown_map = {k: exp for k, exp in _provider_cooldowns.items() if exp > now_loop}
+        active_cooldown_loop = set(active_cooldown_map.keys())
+    allow_weak_fallback = bool(
+        (isinstance(execution_context, dict) and execution_context.get("allowWeakFallback"))
+        or os.environ.get("CODING_ALLOW_WEAK_FALLBACK", "").strip().lower() in ("1", "true", "yes")
+    )
+    if not allow_weak_fallback and candidates:
+        primary_cand = candidates[0]
+        primary_pid = str(getattr(primary_cand, "id", "") or "")
+        primary_type = str(getattr(primary_cand, "type", "") or "").lower()
+        primary_model = str(getattr(primary_cand, "model", "") or "")
+        primary_key = _quota_block_key(primary_pid, primary_model)
+        primary_cooldown_exp = max(
+            active_cooldown_map.get(primary_key, 0.0),
+            active_cooldown_map.get(primary_pid, 0.0),
+        )
+        if primary_cooldown_exp > now_loop and not _is_weak_fallback_model(primary_model):
+            strong_non_cooled = []
+            for cand in ordered_candidates:
+                cid = str(getattr(cand, "id", "") or "")
+                cmodel = str(getattr(cand, "model", "") or "")
+                ckey = _quota_block_key(cid, cmodel)
+                with _provider_quota_blocks_lock:
+                    q_blocked = bool(_provider_quota_blocks.get(ckey) or _provider_quota_blocks.get(cid))
+                if (
+                    not _is_weak_fallback_model(cmodel)
+                    and ckey not in active_missing_loop
+                    and not q_blocked
+                    and ckey not in active_cooldown_loop
+                    and cid not in active_cooldown_loop
+                ):
+                    strong_non_cooled.append(cand)
+            if not strong_non_cooled:
+                raise CodingPrimaryModelRateLimitedError(
+                    provider=primary_type or primary_pid,
+                    model=primary_model,
+                    retry_after_seconds=primary_cooldown_exp - now_loop,
+                    provider_id=primary_pid,
+                )
+            ordered_candidates = strong_non_cooled
     with _provider_quota_blocks_lock:
         has_non_missing_cand = any(
             _quota_block_key(str(getattr(c, "id", "") or ""), str(getattr(c, "model", "") or "")) not in active_missing_loop

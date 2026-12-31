@@ -538,6 +538,10 @@ def classify_provider_exception(error: Exception) -> Dict[str, Any]:
             "isCodeDefect": False,
             "suggestedAction": "VERIFY_BACKEND_PORT",
         }
+    if getattr(error, "code", None) == "PRIMARY_MODEL_RATE_LIMITED" and isinstance(
+        getattr(error, "provider_classification", None), dict
+    ):
+        return dict(error.provider_classification)
     provider_classification = classify_coding_provider_exception(error)
     if provider_classification:
         return provider_classification
@@ -558,6 +562,11 @@ def _provider_failure_user_message(
         "PROVIDER_QUOTA_EXHAUSTED": (
             "The configured provider's quota is exhausted. This task is saved as incomplete; "
             "check the provider's quota and reset window, then continue this conversation."
+        ),
+        "PRIMARY_MODEL_RATE_LIMITED": (
+            "The primary coding model is currently rate-limited (429 cooldown). "
+            "Silent fallback to a weak/lite model is disabled in coding mode. "
+            "Wait for cooldown or switch to another configured provider (OpenAI, Anthropic, or local Ollama)."
         ),
         "PROVIDER_THROTTLED": (
             "The configured provider temporarily throttled this request. This task is saved as "
@@ -25599,6 +25608,26 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         await _send(send_json, {
             "type": "error",
             "requestId": request_id,
+            **(
+                {"code": provider_classification["code"]}
+                if provider_classification.get("code")
+                else {}
+            ),
+            **(
+                {"retryAfterSeconds": provider_classification["retryAfterSeconds"]}
+                if isinstance(provider_classification.get("retryAfterSeconds"), (int, float))
+                else {}
+            ),
+            **(
+                {"provider": provider_classification["provider"]}
+                if provider_classification.get("provider")
+                else {}
+            ),
+            **(
+                {"model": provider_classification["model"]}
+                if provider_classification.get("model")
+                else {}
+            ),
             "classification": provider_classification["classification"],
             "category": provider_classification["category"],
             "retryable": provider_classification["retryable"],

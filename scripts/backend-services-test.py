@@ -23197,5 +23197,87 @@ class AntigravityWorkflowAndWalkthroughTests(unittest.TestCase):
         self.assertIn("def _httpx_post_cancellable(", cp_src)
 
 
+class PrimaryModelRateLimitFallbackTests(unittest.TestCase):
+    def test_primary_model_rate_limited_blocks_silent_weak_lite_fallback(self) -> None:
+        import time
+        import coding_provider
+        import coding_websocket
+
+        primary = SimpleNamespace(
+            id="gemini-test-1",
+            type="gemini",
+            name="Gemini Test",
+            model="gemini-3-flash-preview",
+            base_url="https://generativelanguage.googleapis.com",
+            api_key="test-key",
+            enabled=True,
+        )
+        registry = SimpleNamespace(
+            providers=[primary],
+            fallback_enabled=True,
+            get_provider=lambda pid: primary if pid == primary.id else None,
+            get_eligible_providers=lambda: [primary],
+            get_active_provider=lambda: primary,
+        )
+        primary_key = coding_provider._quota_block_key(primary.id, primary.model)
+        alt_non_lite_key = coding_provider._quota_block_key(primary.id, "gemini-2.5-flash")
+        now_mono = time.monotonic()
+
+        with coding_provider._provider_cooldowns_lock:
+            saved_cooldowns = dict(coding_provider._provider_cooldowns)
+            coding_provider._provider_cooldowns[primary_key] = now_mono + 120.0
+            coding_provider._provider_cooldowns[alt_non_lite_key] = now_mono + 120.0
+        try:
+            with patch.object(coding_provider, "_api_key", return_value="test-key"), patch.object(
+                coding_provider, "_request_provider_completion"
+            ) as mock_complete:
+                with self.assertRaises(coding_provider.CodingPrimaryModelRateLimitedError) as ctx:
+                    coding_provider.complete_coding_model(
+                        registry,
+                        Path("."),
+                        [{"role": "user", "content": "diagnose error"}],
+                        tools=None,
+                        provider_id=primary.id,
+                    )
+                mock_complete.assert_not_called()
+
+            err = ctx.exception
+            self.assertEqual(err.code, "PRIMARY_MODEL_RATE_LIMITED")
+            self.assertEqual(err.provider, "gemini")
+            self.assertEqual(err.model, "gemini-3-flash-preview")
+            self.assertGreater(err.retry_after_seconds, 0)
+            self.assertLessEqual(err.retry_after_seconds, 121)
+
+            classified = coding_websocket.classify_provider_exception(err)
+            self.assertEqual(classified["code"], "PRIMARY_MODEL_RATE_LIMITED")
+            self.assertEqual(classified["category"], "PRIMARY_MODEL_RATE_LIMITED")
+            self.assertEqual(classified["provider"], "gemini")
+            self.assertEqual(classified["model"], "gemini-3-flash-preview")
+            self.assertEqual(classified["retryAfterSeconds"], err.retry_after_seconds)
+            self.assertTrue(classified["retryable"])
+
+            # Explicitly opting into allowWeakFallback permits the Lite fallback path.
+            with patch.object(coding_provider, "_api_key", return_value="test-key"), patch.object(
+                coding_provider,
+                "_request_provider_completion",
+                return_value={"role": "assistant", "content": "fallback ok"},
+            ) as mock_complete_allowed:
+                msg, used_provider = coding_provider.complete_coding_model(
+                    registry,
+                    Path("."),
+                    [{"role": "user", "content": "diagnose error"}],
+                    tools=None,
+                    provider_id=primary.id,
+                    execution_context={"allowWeakFallback": True},
+                )
+                mock_complete_allowed.assert_called_once()
+                self.assertEqual(msg["content"], "fallback ok")
+                self.assertIn("lite", used_provider.model.lower())
+        finally:
+            with coding_provider._provider_cooldowns_lock:
+                coding_provider._provider_cooldowns.clear()
+                coding_provider._provider_cooldowns.update(saved_cooldowns)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
