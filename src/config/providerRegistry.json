@@ -100,6 +100,9 @@
     "endpoint": { "required": true, "configurable": true },
     "capabilities": { "stt": "SUPPORTED" },
     "models": [
+      { "id": "gemini-4-neon", "displayName": "Gemini 4 Neon", "supportsToolCalling": true, "contextWindowTokens": 1048576 },
+      { "id": "gemini-4-carbon", "displayName": "Gemini 4 Carbon", "supportsToolCalling": true, "contextWindowTokens": 1048576 },
+      { "id": "gemini-4-hydrogen", "displayName": "Gemini 4 Hydrogen", "supportsToolCalling": true, "contextWindowTokens": 1048576 },
       { "id": "gemini-3-flash-preview", "displayName": "Gemini 3 Flash Preview", "supportsToolCalling": true, "contextWindowTokens": 1048576 },
       { "id": "gemini-3.1-flash-lite-preview", "displayName": "Gemini 3.1 Flash-Lite Preview", "supportsToolCalling": true, "contextWindowTokens": 1048576 },
       { "id": "gemini-2.5-flash", "displayName": "Gemini 2.5 Flash", "supportsToolCalling": true, "contextWindowTokens": 1048576 },

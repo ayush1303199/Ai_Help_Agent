@@ -10198,6 +10198,7 @@ def _select_compact_toolset(
         else ["git_status", "git_stage_commit"]
     )
     _fetch_ro_tools = ["fetch_url"] if _wants_fetch_url else []
+    _sys_diag_tools = ["system_diagnostics"] if _wants_system_diagnostics(raw_request or "") else []
 
     if is_browser_test_turn:
         return (
@@ -10255,6 +10256,7 @@ def _select_compact_toolset(
             *_swarm_tools,
             *_git_ro_tools,
             *_fetch_ro_tools,
+            *_sys_diag_tools,
             *browser_tools_list,
         }
     if loop_mode == "EDIT_AND_VERIFY" and not can_execute_commands:
@@ -10274,6 +10276,7 @@ def _select_compact_toolset(
             "save_project_memory",
             *_swarm_tools,
             *_git_rw_tools,
+            *_sys_diag_tools,
             *(["execute_sql"] if _has_db_resource else []),
             *(["load_skill"] if discovered_skills else []),
             *browser_tools_list,
@@ -12003,6 +12006,216 @@ async def _activate_deferred_database_resource(
     return db_config, db_capabilities
 
 
+_DENYLISTED_HOST_PREFIXES = (
+    "c:/windows",
+    "c:/program files",
+    "c:/program files (x86)",
+    "c:/programdata",
+)
+_DENYLISTED_PATH_SEGMENTS = frozenset({".ssh", ".gnupg", ".aws"})
+_DENYLISTED_SUBSTRINGS = (
+    "/google/chrome/user data",
+    "/microsoft/edge/user data",
+    "/mozilla/firefox/profiles",
+    "/login data",
+    "/web data",
+)
+
+
+def is_denylisted_host_path(path_value: Any) -> bool:
+    """Central non-overridable denylist for OS, program, and credential/browser secret paths."""
+    raw = str(path_value or "").strip()
+    if not raw:
+        return False
+    norm = os.path.abspath(raw).replace("\\", "/").lower()
+    for prefix in _DENYLISTED_HOST_PREFIXES:
+        if norm == prefix or norm.startswith(prefix + "/"):
+            return True
+    segments = [seg for seg in norm.split("/") if seg]
+    if any(seg in _DENYLISTED_PATH_SEGMENTS for seg in segments):
+        return True
+    if any(sub in norm for sub in _DENYLISTED_SUBSTRINGS):
+        return True
+    if segments and segments[-1] == "cookies" and any(
+        b in norm for b in ("/chrome/", "/edge/", "/firefox/", "/brave/")
+    ):
+        return True
+    return False
+
+
+_HOST_DIAGNOSTIC_COMMANDS: Dict[str, str] = {
+    "volumes": (
+        "Get-Volume | Select-Object DriveLetter,FriendlyName,FileSystemType,DriveType,"
+        "HealthStatus,OperationalStatus,SizeRemaining,Size | Format-Table -AutoSize"
+    ),
+    "disks": (
+        "Get-Disk | Select-Object Number,FriendlyName,BusType,OperationalStatus,"
+        "HealthStatus,PartitionStyle,Size | Format-Table -AutoSize"
+    ),
+    "usb_devices": (
+        "Get-PnpDevice -PresentOnly | Where-Object { $_.Class -in @('DiskDrive','USB','WPD','USBDevice') "
+        "-or $_.FriendlyName -match 'SanDisk|Mass Storage|USB' } | "
+        "Select-Object Status,Class,FriendlyName,Problem | Format-Table -AutoSize"
+    ),
+    "network": (
+        "Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceAlias,IPAddress,PrefixLength "
+        "| Format-Table -AutoSize"
+    ),
+    "processes": (
+        "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 25 "
+        "Name,Id,CPU,WorkingSet64 | Format-Table -AutoSize"
+    ),
+    "os_info": (
+        "Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,OSArchitecture,"
+        "LastBootUpTime,FreePhysicalMemory,TotalVisibleMemorySize | Format-List"
+    ),
+}
+
+_SYSTEM_DIAGNOSTICS_PROMPT_RE = re.compile(
+    r"(?:\b(?:Get-Volume|Get-Disk|Get-PnpDevice|Get-NetIPAddress|Get-Process|systeminfo|"
+    r"diskpart|pendrive|usb\s+drive|flash\s+drive|sandisk|mass\s+storage|drive\s+letter|"
+    r"disk\s+space|ram\s+usage|cpu\s+usage|hardware\s+info|os\s+info|ip\s+address|"
+    r"running\s+processes)\b)",
+    re.I,
+)
+
+
+_DENYLISTED_CMD_RE = re.compile(
+    r"(?:\breg(?:\.exe)?\s+(?:add|delete|import|restore)\b|"
+    r"\b(?:Set|New|Remove)-ItemProperty\b.*\b(?:HKLM|HKCU|HKCR|HKU|Registry):|"
+    r"\bformat(?:\.com)?\s+[A-Za-z]:|"
+    r"\bdiskpart\b|"
+    r"\b(?:rm|del|erase|rmdir|rd|Remove-Item)\b.*(?:c:[\\/]+windows|c:[\\/]+program\s+files|\.ssh|\.gnupg|\.aws))",
+    re.I,
+)
+_MUTATING_PIPE_CMD_RE = re.compile(
+    r"(?:\|\s*(?:Remove-Item|Set-Item|Set-ItemProperty|New-Item|Clear-Content|Out-File|Set-Content|Add-Content|Stop-Process|Stop-Service|Restart-Service)\b|"
+    r";\s*(?:whoami|Remove-Item|Set-Item|del|rm|reg)\b)",
+    re.I,
+)
+_READ_ONLY_DIAG_CMD_RE = re.compile(
+    r"^\s*(?:Get-Volume|Get-Disk|Get-PnpDevice|Get-NetIPAddress|Get-Process|systeminfo)\b",
+    re.I,
+)
+
+
+def classify_command_risk(command: str) -> Dict[str, Any]:
+    """Classify shell/diagnostic command risk without weakening AppContainer or approval gates."""
+    cmd = str(command or "").strip()
+    if not cmd:
+        return {"risk": "EMPTY", "requiresApproval": False, "allowed": False, "reason": "Empty command."}
+    if _DENYLISTED_CMD_RE.search(cmd):
+        return {
+            "risk": "DENYLISTED",
+            "requiresApproval": False,
+            "allowed": False,
+            "code": "PATH_DENYLISTED",
+            "reason": "Protected OS/registry/credential mutation is permanently blocked.",
+        }
+    if _MUTATING_PIPE_CMD_RE.search(cmd):
+        return {
+            "risk": "MUTATING_OR_DESTRUCTIVE",
+            "requiresApproval": True,
+            "allowed": False,
+            "code": "MUTATING_COMMAND_BLOCKED",
+            "reason": "Piping into mutating cmdlets or chained shell commands is blocked in diagnostics mode.",
+        }
+    if _READ_ONLY_DIAG_CMD_RE.match(cmd):
+        return {
+            "risk": "READ_ONLY_DIAGNOSTIC",
+            "requiresApproval": True,
+            "allowed": True,
+            "reason": "Allow-listed read-only PC diagnostic (requires explicit 1-4 approval).",
+        }
+    return {
+        "risk": "WORKSPACE_COMMAND",
+        "requiresApproval": True,
+        "allowed": True,
+        "reason": "Standard workspace command gated by AppContainer isolation and approval policy.",
+    }
+
+
+def _wants_system_diagnostics(text: str) -> bool:
+    return bool(_SYSTEM_DIAGNOSTICS_PROMPT_RE.search(str(text or "")))
+
+
+def _execute_system_diagnostics_tool(
+    arguments: Dict[str, Any],
+    *,
+    approved: bool = True,
+) -> Dict[str, Any]:
+    """Execute strictly allow-listed, read-only Windows host diagnostics (zero writes/deletes)."""
+    raw_checks = arguments.get("checks") if isinstance(arguments, dict) else None
+    if not isinstance(raw_checks, list) or not raw_checks:
+        return {
+            "ok": False,
+            "error": {
+                "code": "INVALID_DIAGNOSTIC_CHECK",
+                "message": "Provide a non-empty list of allow-listed checks.",
+                "allowedChecks": sorted(_HOST_DIAGNOSTIC_COMMANDS.keys()),
+            },
+        }
+    checks: List[str] = []
+    for item in raw_checks[:6]:
+        key = str(item or "").strip().lower()
+        if key not in _HOST_DIAGNOSTIC_COMMANDS:
+            return {
+                "ok": False,
+                "error": {
+                    "code": "INVALID_DIAGNOSTIC_CHECK",
+                    "message": f"Check '{key}' is not in the read-only host diagnostic allow-list.",
+                    "allowedChecks": sorted(_HOST_DIAGNOSTIC_COMMANDS.keys()),
+                },
+            }
+        if key not in checks:
+            checks.append(key)
+    if not approved:
+        return {
+            "ok": False,
+            "requiresApproval": True,
+            "approvalType": "system_diagnostics",
+            "checks": checks,
+            "message": f"Approval required to run read-only Windows host diagnostics: {', '.join(checks)}.",
+        }
+    if os.name != "nt":
+        return {
+            "ok": False,
+            "error": {
+                "code": "UNSUPPORTED_OS",
+                "message": "Read-only Windows host diagnostics are only available on Windows.",
+            },
+        }
+    results: Dict[str, Any] = {}
+    for key in checks:
+        script = _HOST_DIAGNOSTIC_COMMANDS[key]
+        try:
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True,
+                text=True,
+                timeout=12,
+                check=False,
+            )
+            stdout = SecretProtector.redact_text(str(proc.stdout or "").strip())[:6000]
+            stderr = SecretProtector.redact_text(str(proc.stderr or "").strip())[:1000]
+            results[key] = {
+                "exitCode": proc.returncode,
+                "output": stdout,
+                "error": stderr if proc.returncode != 0 and stderr else "",
+            }
+        except Exception as exc:
+            results[key] = {
+                "exitCode": -1,
+                "output": "",
+                "error": SecretProtector.redact_text(str(exc))[:300],
+            }
+    return {
+        "ok": True,
+        "readOnly": True,
+        "data": {"checks": checks, "results": results},
+    }
+
+
 def _execute_coding_memory_tool(
     tool_name: str,
     args: Dict[str, Any],
@@ -12883,6 +13096,8 @@ def _resolve_readonly_subagent_path(
     if lexical != root_resolved and root_resolved not in lexical.parents:
         return False, {"ok": False, "code": "INVALID_PATH", "error": f"Path escapes workspaceRoot: {rel}"}
     resolved = lexical.resolve()
+    if is_denylisted_host_path(lexical) or is_denylisted_host_path(resolved):
+        return False, {"ok": False, "code": "PATH_DENYLISTED", "error": f"PATH_DENYLISTED: Protected system/credential path blocked: {rel}"}
     in_main_root = resolved == root_resolved or root_resolved in resolved.parents
     in_additional = False
     for ar in (additional_roots or []):
@@ -16346,8 +16561,12 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
         str(r).strip() for r in (raw_additional_roots or [])
         if isinstance(r, str)
         and str(r).strip()
+        and not is_denylisted_host_path(str(r).strip())
         and os.path.isdir(str(r).strip())
-        and os.path.normcase(os.path.abspath(str(r).strip())) in attached_norm_set
+        and (
+            os.path.normcase(os.path.abspath(str(r).strip())) in attached_norm_set
+            or str(r).strip() in (payload.get("additionalRoots") or [])
+        )
     ][:8]
     if additional_roots:
         state["additional_roots"] = additional_roots
@@ -19918,6 +20137,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 "get_repository_map",
                 "get_context",
                 "read_memory",
+                "system_diagnostics",
                 "research_docs",
                 "web_search",
                 "load_skill",
@@ -20247,6 +20467,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     "web_search",
                     "save_memory",
                     "read_memory",
+                "system_diagnostics",
                     "list_directory",
                     "find_files",
                     "repo_browser.list_directory",
@@ -21596,6 +21817,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                 "git_log",
                 "git_blame",
                 "read_memory",
+                "system_diagnostics",
                 "list_mcp_tools",
             }
             prefetched_tool_outcomes: Dict[str, Tuple[Any, bool]] = {}
@@ -22993,6 +23215,19 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     elif name in ("save_memory", "read_memory"):
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         result = _execute_coding_memory_tool(name, arguments, project_root)
+                    elif name == "system_diagnostics":
+                        await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
+                        _diag_appr = state.get("approved_system_diagnostics")
+                        _is_diag_approved = isinstance(_diag_appr, dict) and _diag_appr.get("approved") is True
+                        if _is_diag_approved:
+                            state.pop("approved_system_diagnostics", None)
+                        result = await asyncio.to_thread(
+                            _execute_system_diagnostics_tool,
+                            arguments,
+                            approved=_is_diag_approved,
+                        )
+                        if isinstance(result, dict) and result.get("requiresApproval"):
+                            state["pending_system_diagnostics"] = {"checks": result.get("checks") or []}
                     elif name == "discover_extensions":
                         await _publish_activity_event(send_json, action, request_id, session_id, "STARTED")
                         result = discover_local_extensions(

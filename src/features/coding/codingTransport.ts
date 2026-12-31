@@ -1607,6 +1607,16 @@ export class CodingAgentTransport {
             return false;
           }
         })(),
+        additionalRoots: (() => {
+          try {
+            if (typeof window === 'undefined') return undefined;
+            const raw = window.localStorage.getItem('ai_help_agent_approved_roots');
+            const parsed = raw ? JSON.parse(raw) : [];
+            return Array.isArray(parsed) && parsed.length > 0 ? parsed.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).slice(0, 8) : undefined;
+          } catch {
+            return undefined;
+          }
+        })(),
       }));
     } catch (error) {
       const pending = this.requests.get(requestId);

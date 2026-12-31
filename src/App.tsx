@@ -276,6 +276,14 @@ function App() {
   const [backgroundOptionsOpen, setBackgroundOptionsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'providers' | 'permissions' | 'mcp' | 'plugins'>('providers');
+  useEffect(() => {
+    const onOpenProviders = () => {
+      setSettingsTab('providers');
+      setSettingsOpen(true);
+    };
+    window.addEventListener('ai-help-agent:open-providers', onOpenProviders);
+    return () => window.removeEventListener('ai-help-agent:open-providers', onOpenProviders);
+  }, []);
   const [codingSandboxSettings, setCodingSandboxSettings] = useState<CodingExecutionSettings>(() => readCodingExecutionSettings());
   const [selectedSandboxProjectKey, setSelectedSandboxProjectKey] = useState<string>('');
   const [brokerProjectRoots, setBrokerProjectRoots] = useState<string[]>([]);
@@ -394,6 +402,54 @@ function App() {
     } catch {
       // ignore storage errors
     }
+  };
+  const [approvedRoots, setApprovedRoots] = useState<string[]>(() => {
+    try {
+      if (typeof window === 'undefined') return [];
+      const raw = window.localStorage.getItem('ai_help_agent_approved_roots');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string' && v.trim().length > 0) : [];
+    } catch {
+      return [];
+    }
+  });
+  const handleAddApprovedRoot = (folderPath: string): string | null => {
+    const cleaned = String(folderPath || '').trim();
+    if (!cleaned) return 'Folder path is required.';
+    const norm = cleaned.replace(/\\/g, '/').toLowerCase();
+    const blocked = (
+      norm === 'c:/windows' || norm.startsWith('c:/windows/')
+      || norm === 'c:/program files' || norm.startsWith('c:/program files/')
+      || norm === 'c:/program files (x86)' || norm.startsWith('c:/program files (x86)/')
+      || norm === 'c:/programdata' || norm.startsWith('c:/programdata/')
+      || /(?:^|\/)(?:\.ssh|\.gnupg|\.aws)(?:\/|$)/i.test(norm)
+      || /\/google\/chrome\/user data|\/microsoft\/edge\/user data|\/mozilla\/firefox\/profiles|\/login data|\/web data/i.test(norm)
+    );
+    if (blocked) {
+      return 'PATH_DENYLISTED: Protected system or credential path cannot be added.';
+    }
+    setApprovedRoots((prev) => {
+      if (prev.some((p) => p.toLowerCase() === cleaned.toLowerCase())) return prev;
+      const next = [...prev, cleaned].slice(0, 8);
+      try {
+        window.localStorage.setItem('ai_help_agent_approved_roots', JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+    return null;
+  };
+  const handleRemoveApprovedRoot = (folderPath: string) => {
+    setApprovedRoots((prev) => {
+      const next = prev.filter((p) => p !== folderPath);
+      try {
+        window.localStorage.setItem('ai_help_agent_approved_roots', JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
   };
   const [effectiveSpeechProviderId, setEffectiveSpeechProviderId] = useState('');
   const [providerLabel, setProviderLabel] = useState('');
@@ -1695,6 +1751,9 @@ function App() {
               onSpeechProviderChange={(value) => void changeSpeechProvider(value)}
               allowWeakFallback={allowWeakFallback}
               onAllowWeakFallbackChange={handleAllowWeakFallbackChange}
+              approvedRoots={approvedRoots}
+              onAddApprovedRoot={handleAddApprovedRoot}
+              onRemoveApprovedRoot={handleRemoveApprovedRoot}
               selfTestingProviderId={selfTestingProviderId}
               providerRefreshing={providerRefreshing}
               onRefresh={() => void refreshConfiguredProviders()}

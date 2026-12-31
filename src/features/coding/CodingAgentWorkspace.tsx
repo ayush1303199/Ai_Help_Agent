@@ -5964,6 +5964,22 @@ export function CodingAgentWorkspace({
                   </div>
                 ))}
                 <div className="pt-1 border-t border-slate-800 space-y-1">
+                  {((providerHealth?.cooldowns?.length ?? 0) > 0 || (providerHealth?.quotaBlocked?.length ?? 0) > 0) && (
+                    <div className="text-[10px] leading-snug text-slate-400">
+                      Switch model/provider or use a paid API key in AI Providers.
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="hud-open-providers-btn"
+                    onClick={() => {
+                      setProviderHealthPopoverOpen(false);
+                      window.dispatchEvent(new CustomEvent('ai-help-agent:open-providers'));
+                    }}
+                    className="w-full rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/25 cursor-pointer"
+                  >
+                    Switch Model / Provider (AI Providers)
+                  </button>
                   <button
                     type="button"
                     data-testid="scan-local-llm-btn"

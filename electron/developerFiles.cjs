@@ -122,6 +122,65 @@ function isInsideRoot(root, target) {
   return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
+const DENYLISTED_HOST_PREFIXES = [
+  'c:/windows',
+  'c:/program files',
+  'c:/program files (x86)',
+  'c:/programdata',
+];
+const DENYLISTED_PATH_SEGMENTS = new Set(['.ssh', '.gnupg', '.aws']);
+const DENYLISTED_SUBSTRINGS = [
+  '/google/chrome/user data',
+  '/microsoft/edge/user data',
+  '/mozilla/firefox/profiles',
+  '/login data',
+  '/web data',
+];
+const approvedExtraRoots = new Set();
+
+function isDenylistedPath(targetPath) {
+  if (!targetPath || typeof targetPath !== 'string') return false;
+  const norm = path.resolve(targetPath).replace(/\\/g, '/').toLowerCase();
+  for (const prefix of DENYLISTED_HOST_PREFIXES) {
+    if (norm === prefix || norm.startsWith(`${prefix}/`)) return true;
+  }
+  const segments = norm.split('/').filter(Boolean);
+  if (segments.some((seg) => DENYLISTED_PATH_SEGMENTS.has(seg))) return true;
+  if (DENYLISTED_SUBSTRINGS.some((sub) => norm.includes(sub))) return true;
+  const base = segments[segments.length - 1] || '';
+  if (base === 'cookies' && (norm.includes('/chrome/') || norm.includes('/edge/') || norm.includes('/firefox/') || norm.includes('/brave/'))) {
+    return true;
+  }
+  return false;
+}
+
+function assertNotDenylisted(targetPath) {
+  if (isDenylistedPath(targetPath)) {
+    const err = new Error(`PATH_DENYLISTED: Access to protected system or credential path is permanently blocked (${targetPath}).`);
+    err.code = 'PATH_DENYLISTED';
+    throw err;
+  }
+}
+
+function getApprovedRoots() {
+  return [...approvedExtraRoots];
+}
+
+function addApprovedRoot(dirPath) {
+  const cleaned = String(dirPath || '').trim();
+  if (!cleaned) throw new Error('Folder path is required.');
+  const resolved = path.resolve(cleaned);
+  assertNotDenylisted(resolved);
+  approvedExtraRoots.add(resolved);
+  return getApprovedRoots();
+}
+
+function removeApprovedRoot(dirPath) {
+  const resolved = path.resolve(String(dirPath || '').trim());
+  approvedExtraRoots.delete(resolved);
+  return getApprovedRoots();
+}
+
 function isSensitivePath(relativePath) {
   const segments = String(relativePath || '').replace(/\\/g, '/').split('/').filter(Boolean);
   return segments.some((segment) => SENSITIVE_DIRECTORY_NAMES.has(segment.toLowerCase()) || SENSITIVE_NAME_PATTERN.test(segment));
@@ -498,6 +557,7 @@ async function resolveWithinRoot(root, requestedPath = '.') {
   }
   const requested = path.resolve(canonicalRoot, requestedPath || '.');
   const realTarget = await realPathOrParent(requested);
+  assertNotDenylisted(realTarget);
   if (!isInsideRoot(canonicalRoot, realTarget)) {
     throw new Error('Access denied: the requested path is outside the selected project.');
   }
@@ -524,6 +584,7 @@ async function resolveReadOnlyWithinRoot(root, requestedPath = '.') {
     throw new Error('Access denied: sensitive project files are not available to the Coding Agent.');
   }
   const realTarget = await realPathOrParent(requested);
+  assertNotDenylisted(realTarget);
   const insideWorkspace = isInsideRoot(canonicalRoot, realTarget);
   const isVendorPackageLink = /^vendor[\\/][^\\/]+(?:[\\/]|$)/i.test(lexicalRel);
   if (!insideWorkspace && !isVendorPackageLink) {
@@ -1124,6 +1185,7 @@ function spawnReadOnlyGit(root, args, maxOutputChars = MAX_OUTPUT_CHARS) {
     GIT_NO_LAZY_FETCH: '1',
     GIT_OPTIONAL_LOCKS: '0',
     GIT_TERMINAL_PROMPT: '0',
+    GIT_PAGER: 'cat',
   };
   const child = spawn('git', args, { cwd: root, env, shell: false, windowsHide: true });
   let stdout = '';
@@ -2384,6 +2446,7 @@ module.exports = {
   auditAndPropagateWindowsSandboxFailure,
   getVerificationScripts, resolveWithinRoot, resolveReadOnlyWithinRoot, resolveProjectScope, normalizeScopedProjectPath, clearProject, releaseProject,
   assertProjectOwner, getProjectRoot, safeEnvironment, NETWORK_POLICY, isSensitivePath,
+  isDenylistedPath, assertNotDenylisted, getApprovedRoots, addApprovedRoot, removeApprovedRoot,
   discoverProjectByName, getProjectDiscoveryRoots, configureAuditDirectory, findEnclosingProjectRoot,
   rankProjectCandidates,
   redactRuntimeValue, parseRuntimeFailure, mapRuntimeSource, classifyProjectSignals,

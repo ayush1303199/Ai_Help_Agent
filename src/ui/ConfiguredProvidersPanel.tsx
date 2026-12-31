@@ -38,6 +38,9 @@ interface ConfiguredProvidersPanelProps {
   onSpeechProviderChange: (providerId: string) => void;
   allowWeakFallback?: boolean;
   onAllowWeakFallbackChange?: (enabled: boolean) => void;
+  approvedRoots?: string[];
+  onAddApprovedRoot?: (folderPath: string) => string | null;
+  onRemoveApprovedRoot?: (folderPath: string) => void;
   selfTestingProviderId: string | null;
   providerRefreshing: boolean;
   onRefresh: () => void;
@@ -56,6 +59,9 @@ export function ConfiguredProvidersPanel({
   onSpeechProviderChange,
   allowWeakFallback = false,
   onAllowWeakFallbackChange,
+  approvedRoots = [],
+  onAddApprovedRoot,
+  onRemoveApprovedRoot,
   selfTestingProviderId,
   providerRefreshing,
   onRefresh,
@@ -166,7 +172,7 @@ export function ConfiguredProvidersPanel({
         </p>
       </div>
       {onAllowWeakFallbackChange && (
-        <div className="mb-1 rounded-md border border-slate-700 bg-slate-900 p-2.5">
+        <div className="mb-3 rounded-md border border-slate-700 bg-slate-900 p-2.5">
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0 flex-1">
               <p className="text-[11px] font-medium text-slate-200">Allow weak/lite &amp; local fallback on 429 cooldown</p>
@@ -189,6 +195,68 @@ export function ConfiguredProvidersPanel({
               <span>{allowWeakFallback ? 'ON' : 'OFF'}</span>
             </button>
           </div>
+        </div>
+      )}
+      {onAddApprovedRoot && onRemoveApprovedRoot && (
+        <div className="mb-1 rounded-md border border-slate-700 bg-slate-900 p-2.5" data-testid="approved-roots-panel">
+          <p className="text-[11px] font-medium text-slate-200">Approved extra folders (multi-root)</p>
+          <p className="mt-0.5 text-[10px] leading-relaxed text-slate-500">
+            Search/read/proposal scope in addition to the active workspace. Protected OS and credential paths (C:\Windows, Program Files, .ssh, .gnupg, .aws, browser stores) are always blocked.
+          </p>
+          <form
+            className="mt-2 flex items-center gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const input = event.currentTarget.elements.namedItem('approvedRootInput') as HTMLInputElement | null;
+              const errorBox = event.currentTarget.parentElement?.querySelector('[data-testid="approved-root-error"]') as HTMLElement | null;
+              const val = String(input?.value || '').trim();
+              if (!val) return;
+              const err = onAddApprovedRoot(val);
+              if (err) {
+                if (errorBox) {
+                  errorBox.textContent = err;
+                  errorBox.classList.remove('hidden');
+                }
+              } else {
+                if (input) input.value = '';
+                if (errorBox) {
+                  errorBox.textContent = '';
+                  errorBox.classList.add('hidden');
+                }
+              }
+            }}
+          >
+            <input
+              name="approvedRootInput"
+              type="text"
+              placeholder="e.g. C:\xampp\htdocs\shared_lib"
+              className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-800 px-2 py-1.5 text-[11px] text-slate-100 placeholder:text-slate-500"
+            />
+            <button
+              type="submit"
+              data-testid="add-approved-root-btn"
+              className="shrink-0 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25 cursor-pointer"
+            >
+              + Allow Folder
+            </button>
+          </form>
+          <p data-testid="approved-root-error" role="alert" className="mt-1.5 hidden text-[10px] text-rose-300" />
+          {approvedRoots.length > 0 && (
+            <ul className="mt-2 space-y-1">
+              {approvedRoots.map((root) => (
+                <li key={root} className="flex items-center justify-between gap-2 rounded border border-slate-700/70 bg-slate-800/70 px-2 py-1 text-[10px] text-slate-300">
+                  <span className="min-w-0 truncate font-mono">{root}</span>
+                  <button
+                    type="button"
+                    onClick={() => onRemoveApprovedRoot(root)}
+                    className="shrink-0 text-rose-300 hover:text-rose-200 cursor-pointer"
+                  >
+                    Remove
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
     </div>

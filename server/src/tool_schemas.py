@@ -966,4 +966,28 @@ CODING_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "system_diagnostics",
+            "description": "Run allow-listed, read-only Windows host diagnostics (volumes, disks, USB/PnP devices, IPv4 network, top processes, OS info). Zero writes/deletes; fixed commands only.",
+            "parameters": {
+                "type": "object",
+                "required": ["checks"],
+                "properties": {
+                    "checks": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 6,
+                        "items": {
+                            "type": "string",
+                            "enum": ["volumes", "disks", "usb_devices", "network", "processes", "os_info"],
+                        },
+                        "description": "Read-only host diagnostic checks to run.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
 ]

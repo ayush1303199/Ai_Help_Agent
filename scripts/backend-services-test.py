@@ -23327,5 +23327,109 @@ class ReadOnlyDiagnosisGuardTests(unittest.TestCase):
             )
 
 
+class SystemDiagnosticsAllowlistTests(unittest.TestCase):
+    def test_rejects_arbitrary_non_allowlisted_commands(self) -> None:
+        import coding_websocket
+
+        with patch("subprocess.run") as mock_run:
+            for bad in (["Remove-Item C:\\foo"], ["volumes", "; whoami"], ["volumes | Out-File x"], ["reg add HKLM\\foo"], []):
+                res = coding_websocket._execute_system_diagnostics_tool({"checks": bad})
+                self.assertFalse(res["ok"], msg=bad)
+                self.assertEqual(res["error"]["code"], "INVALID_DIAGNOSTIC_CHECK", msg=bad)
+            mock_run.assert_not_called()
+
+    def test_requires_approval_when_not_approved(self) -> None:
+        import coding_websocket
+
+        with patch("subprocess.run") as mock_run:
+            res = coding_websocket._execute_system_diagnostics_tool(
+                {"checks": ["volumes", "disks"]},
+                approved=False,
+            )
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["requiresApproval"])
+            self.assertEqual(res["approvalType"], "system_diagnostics")
+            mock_run.assert_not_called()
+
+    def test_wants_system_diagnostics_scoped_to_host_queries(self) -> None:
+        import coding_websocket
+
+        self.assertTrue(coding_websocket._wants_system_diagnostics("Get-Volume | Get-Disk | Get-PnpDevice"))
+        self.assertTrue(coding_websocket._wants_system_diagnostics("check my SanDisk USB drive"))
+        self.assertFalse(coding_websocket._wants_system_diagnostics("fix FormController.php ADMPROFILE error"))
+
+
+class HostPathDenylistAndMultiRootTests(unittest.TestCase):
+    def test_denylisted_paths_are_strictly_blocked(self) -> None:
+        import coding_websocket
+
+        for p in (
+            r"C:\Windows",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Program Files\App",
+            r"C:\Program Files (x86)\App",
+            r"C:\ProgramData\secret",
+            r"C:\Users\demo\.ssh\id_rsa",
+            r"C:\Users\demo\.gnupg\secring.gpg",
+            r"C:\Users\demo\.aws\credentials",
+            r"C:\Users\demo\AppData\Local\Google\Chrome\User Data\Default\Login Data",
+        ):
+            self.assertTrue(coding_websocket.is_denylisted_host_path(p), msg=p)
+
+    def test_normal_project_paths_are_allowed(self) -> None:
+        import coding_websocket
+
+        for p in (
+            r"C:\Users\Dell\Desktop\Ai_Help_Agent",
+            r"C:\xampp\htdocs\admissions\candidate-portal-2026",
+        ):
+            self.assertFalse(coding_websocket.is_denylisted_host_path(p), msg=p)
+
+    def test_subagent_path_blocks_denylisted_additional_root_target(self) -> None:
+        import coding_websocket
+
+        with tempfile.TemporaryDirectory() as td:
+            ok, info = coding_websocket._resolve_readonly_subagent_path(
+                "..",
+                td,
+                additional_roots=[r"C:\Windows"],
+            )
+            self.assertFalse(ok)
+            self.assertIn(info.get("code"), ("INVALID_PATH", "PATH_DENYLISTED"))
+
+
+class CommandRiskPolicyAndInvariantsTests(unittest.TestCase):
+    def test_classify_command_risk_tiers(self) -> None:
+        import coding_websocket
+
+        reg = coding_websocket.classify_command_risk(r"reg add HKLM\Software\Test /v Foo /d Bar")
+        self.assertEqual(reg["risk"], "DENYLISTED")
+        self.assertFalse(reg["allowed"])
+        self.assertEqual(reg["code"], "PATH_DENYLISTED")
+
+        mut = coding_websocket.classify_command_risk("Get-Process | Stop-Process -Force")
+        self.assertEqual(mut["risk"], "MUTATING_OR_DESTRUCTIVE")
+        self.assertFalse(mut["allowed"])
+
+        diag = coding_websocket.classify_command_risk("Get-Volume")
+        self.assertEqual(diag["risk"], "READ_ONLY_DIAGNOSTIC")
+        self.assertTrue(diag["allowed"])
+        self.assertTrue(diag["requiresApproval"])
+
+        ws = coding_websocket.classify_command_risk("git status")
+        self.assertEqual(ws["risk"], "WORKSPACE_COMMAND")
+        self.assertTrue(ws["allowed"])
+        self.assertTrue(ws["requiresApproval"])
+
+    def test_agents_md_invariants_intact(self) -> None:
+        import coding_provider
+        import coding_websocket
+
+        self.assertTrue(hasattr(coding_provider, "CodingPrimaryModelRateLimitedError"))
+        self.assertTrue(coding_websocket._is_pure_diagnosis_request("why am I getting 400 error?"))
+        self.assertTrue(coding_websocket.is_denylisted_host_path(r"C:\Windows\System32"))
+        self.assertTrue(coding_websocket.is_denylisted_host_path(r"C:\Users\demo\.ssh\id_rsa"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

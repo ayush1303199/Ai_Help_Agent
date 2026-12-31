@@ -3804,6 +3804,11 @@ def complete_coding_model(
             active_cooldown_map.get(primary_key, 0.0),
             active_cooldown_map.get(primary_pid, 0.0),
         )
+        # Never silently fall back to weak/lite models when allowWeakFallback is OFF,
+        # while still honoring a user's explicitly active provider/model (e.g. Ollama).
+        _active_prov = registry.get_active_provider() if (registry and hasattr(registry, "get_active_provider")) else None
+        _active_pid = str(getattr(_active_prov, "id", "") or "")
+        _active_model = str(getattr(_active_prov, "model", "") or "").lower()
         if primary_cooldown_exp > now_loop and not _is_weak_fallback_model(primary_model):
             strong_non_cooled = []
             for cand in ordered_candidates:
@@ -3828,6 +3833,17 @@ def complete_coding_model(
                     provider_id=primary_pid,
                 )
             ordered_candidates = strong_non_cooled
+        else:
+            non_weak_candidates = [
+                cand for cand in ordered_candidates
+                if not _is_weak_fallback_model(str(getattr(cand, "model", "") or ""))
+                or (
+                    str(getattr(cand, "id", "") or "") == _active_pid
+                    and str(getattr(cand, "model", "") or "").lower() == _active_model
+                )
+            ]
+            if non_weak_candidates:
+                ordered_candidates = non_weak_candidates
     with _provider_quota_blocks_lock:
         has_non_missing_cand = any(
             _quota_block_key(str(getattr(c, "id", "") or ""), str(getattr(c, "model", "") or "")) not in active_missing_loop
