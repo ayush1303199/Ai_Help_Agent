@@ -23279,5 +23279,53 @@ class PrimaryModelRateLimitFallbackTests(unittest.TestCase):
                 coding_provider._provider_cooldowns.update(saved_cooldowns)
 
 
+class ReadOnlyDiagnosisGuardTests(unittest.TestCase):
+    def test_pure_diagnosis_question_disables_execute_workspace_commands(self) -> None:
+        import coding_websocket
+
+        req = "why am I getting 400 error? kiya reason ho skta hai?"
+        self.assertTrue(coding_websocket._is_pure_diagnosis_request(req))
+        self.assertFalse(coding_websocket._is_git_command_task(req))
+
+        # Mirrors coding_websocket.py can_execute_commands + inspection_tools gating.
+        can_exec = True
+        if (
+            not coding_websocket._is_git_command_task(req)
+            and coding_websocket._is_pure_diagnosis_request(req)
+        ):
+            can_exec = False
+        self.assertFalse(can_exec)
+        filtered = [
+            t for t in coding_websocket.CODING_TOOLS
+            if (can_exec or t.get("function", {}).get("name") != "execute_workspace_commands")
+        ]
+        self.assertNotIn(
+            "execute_workspace_commands",
+            [t.get("function", {}).get("name") for t in filtered],
+        )
+
+    def test_explicit_command_or_git_request_keeps_execute_workspace_commands(self) -> None:
+        import coding_websocket
+
+        for req in ("flush cache and fix this error", "switch the branch sb-adm27"):
+            self.assertFalse(coding_websocket._is_pure_diagnosis_request(req), msg=req)
+            can_exec = True
+            if (
+                not coding_websocket._is_git_command_task(req)
+                and coding_websocket._is_pure_diagnosis_request(req)
+            ):
+                can_exec = False
+            self.assertTrue(can_exec, msg=req)
+            filtered = [
+                t for t in coding_websocket.CODING_TOOLS
+                if (can_exec or t.get("function", {}).get("name") != "execute_workspace_commands")
+            ]
+            self.assertIn(
+                "execute_workspace_commands",
+                [t.get("function", {}).get("name") for t in filtered],
+                msg=req,
+            )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
