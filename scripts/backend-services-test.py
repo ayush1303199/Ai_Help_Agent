@@ -23430,6 +23430,28 @@ class CommandRiskPolicyAndInvariantsTests(unittest.TestCase):
         self.assertTrue(coding_websocket.is_denylisted_host_path(r"C:\Windows\System32"))
         self.assertTrue(coding_websocket.is_denylisted_host_path(r"C:\Users\demo\.ssh\id_rsa"))
 
+    def test_hard_floor_fit_drops_stub_tools_for_small_context(self) -> None:
+        import coding_provider
+
+        msgs = [
+            {"role": "system", "content": "You are a coding assistant. " * 40},
+            {"role": "user", "content": "hi"},
+        ]
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": f"tool_{i}",
+                    "description": "A long description for tool testing " * 6,
+                    "parameters": {"type": "object", "properties": {"a": {"type": "string"}}},
+                },
+            }
+            for i in range(40)
+        ]
+        fitted_msgs, fitted_tools = coding_provider._hard_floor_fit_payload(msgs, tools, target_tokens=300)
+        self.assertIsNone(fitted_tools)
+        self.assertEqual(fitted_msgs[-1]["content"], "hi")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

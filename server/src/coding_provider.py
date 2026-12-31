@@ -994,6 +994,10 @@ def _hard_floor_fit_payload(
                     },
                 })
         fitted_tools = stub_tools or None
+    if _current_tokens() > target_tokens and fitted_tools:
+        # Final guaranteed-fit step for small local models (e.g. 3b Ollama):
+        # drop stub tool schemas rather than crashing on short/casual prompts.
+        fitted_tools = None
     return fitted_msgs, fitted_tools
 
 
