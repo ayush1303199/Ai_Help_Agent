@@ -9066,7 +9066,10 @@ async def _complete_coding_model_streaming(
             return
         safe_delta = SecretProtector.redact_text(str(delta))
         if safe_delta:
-            loop.call_soon_threadsafe(token_queue.put_nowait, ("token", safe_delta))
+            # During tool-loop rounds, route intermediate model narration/planning
+            # into the collapsed Thought panel so it never pollutes the final reply.
+            kind = "thought" if tools else "token"
+            loop.call_soon_threadsafe(token_queue.put_nowait, (kind, safe_delta))
 
     def _on_thought(delta: str) -> None:
         if not delta:
