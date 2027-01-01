@@ -9996,6 +9996,24 @@ def _record_missing_read_path(rel_path: str, result: Any, missing_read_paths: Se
         missing_read_paths.add(norm)
 
 
+def _read_file_still_in_conversation(rel_path: str, conversation: List[Dict[str, Any]]) -> bool:
+    """Only dedup a read_file call if the earlier real file content is still intact in conversation."""
+    norm = _strip_leading_dot_slash(str(rel_path or "").replace("\\", "/")).lower()
+    if not norm:
+        return False
+    for msg in reversed(conversation):
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        if str(msg.get("name") or "") != "read_file":
+            continue
+        raw = str(msg.get("content") or "")
+        if not raw or "[ALREADY_READ_NOT_EMPTY" in raw or "[tool result compacted]" in raw:
+            continue
+        if norm in raw.replace("\\", "/").lower() and '"content":"' in raw.replace(" ", ""):
+            return True
+    return False
+
+
 def _check_subset_read_cache(
     rel_path: str,
     start_line: Any,
@@ -23660,7 +23678,11 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                                 arguments.get("endLine"),
                                 read_ranges_by_path,
                             )
-                            if (name == "read_file" and _seq_miss is None)
+                            if (
+                                name == "read_file"
+                                and _seq_miss is None
+                                and _read_file_still_in_conversation(_seq_rf_rel, conversation)
+                            )
                             else None
                         )
                         _cached_diag = (
