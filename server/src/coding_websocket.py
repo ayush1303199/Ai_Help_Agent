@@ -624,6 +624,7 @@ def _provider_failure_user_message(
 
 def _provider_recovery_block_message(provider_recovery: Dict[str, Any]) -> str:
     prerequisite = {
+        "PRIMARY_MODEL_RATE_LIMITED": "the primary model 429 cooldown (wait or switch model/provider in AI Providers)",
         "PROVIDER_QUOTA_EXHAUSTED": "the provider quota reset or an authorized quota change",
         "PROVIDER_THROTTLED": "the provider retry window to pass",
         "PROVIDER_LIMIT_TYPE_UNKNOWN": "the provider limit type to be checked",
@@ -631,11 +632,11 @@ def _provider_recovery_block_message(provider_recovery: Dict[str, Any]) -> str:
         "PROVIDER_NETWORK_FAILURE": "provider network access to be restored",
         "PROVIDER_SERVICE_UNAVAILABLE": "the provider service to recover",
         "LLM_PROVIDER_TIMEOUT": "provider or network availability to be restored",
-    }.get(str(provider_recovery.get("classification") or ""), "the provider issue to be resolved")
+    }.get(str(provider_recovery.get("classification") or ""), "the active provider issue")
     retry_after_seconds = provider_recovery.get("retryAfterSeconds")
     wait_detail = ""
     if (
-        provider_recovery.get("classification") == "PROVIDER_THROTTLED"
+        provider_recovery.get("classification") in {"PROVIDER_THROTTLED", "PRIMARY_MODEL_RATE_LIMITED"}
         and isinstance(retry_after_seconds, (int, float))
         and retry_after_seconds > 0
     ):

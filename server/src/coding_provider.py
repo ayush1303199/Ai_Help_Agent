@@ -3300,7 +3300,7 @@ def _gemini_request(
                 thought_signature = call.get("thought_signature") or call.get("thoughtSignature")
                 if isinstance(thought_signature, str) and thought_signature:
                     function_part["thoughtSignature"] = thought_signature
-                elif "gemini-3" in str(getattr(provider, "model", "") or "").lower():
+                elif re.search(r"gemini-(?:[3-9]|\d{2,})", str(getattr(provider, "model", "") or "").lower()):
                     function_part["thoughtSignature"] = "skip_thought_signature_validator"
                 append("model", function_part)
         elif role == "tool":

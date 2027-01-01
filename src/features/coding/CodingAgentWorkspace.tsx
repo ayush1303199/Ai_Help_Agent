@@ -1,6 +1,7 @@
 import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronRight, Copy, Folder, FolderPlus, Globe, GripVertical, ListFilter, Loader2, Maximize2, Minimize2, MoreVertical, Paperclip, Pencil, Plug, Plus, Search, ShieldCheck, Terminal, ThumbsDown, ThumbsUp, Trash2, Undo2, X } from 'lucide-react';
 import { runtimeConfig } from '../../config/runtimeConfig';
+import { authenticatedBackendFetch } from '../../config/backendAuth';
 import {
   extractProjectName,
   formatAntigravityTaskTitle,
@@ -5964,6 +5965,65 @@ export function CodingAgentWorkspace({
                   </div>
                 ))}
                 <div className="pt-1 border-t border-slate-800 space-y-1">
+                  <div className="text-[9px] font-medium uppercase tracking-wide text-slate-400">Quick-switch Gemini model</div>
+                  <div className="grid grid-cols-2 gap-1">
+                    {([
+                      ['gemini-4-hydrogen', '4 Hydrogen'],
+                      ['gemini-4-neon', '4 Neon'],
+                      ['gemini-4-carbon', '4 Carbon'],
+                      ['gemini-3-flash-preview', '3 Flash'],
+                    ] as const).map(([modelId, label]) => {
+                      const isActive = providerHealth?.activeProviderType === 'gemini' && providerHealth?.activeModel === modelId;
+                      return (
+                        <button
+                          key={`qs:${modelId}`}
+                          type="button"
+                          data-testid={`hud-quick-switch-${modelId}`}
+                          onClick={async () => {
+                            try {
+                              const listRes = await authenticatedBackendFetch(`${runtimeConfig.services.http.baseUrl}/api/settings/providers`);
+                              if (!listRes.ok) {
+                                setLocalScanNotice(`Failed to load providers (HTTP ${listRes.status}).`);
+                                return;
+                              }
+                              const listJson = await listRes.json();
+                              const allProvs = Array.isArray(listJson?.providers) ? listJson.providers : [];
+                              const geminiProv = allProvs.find((p: { adapterType?: string; id?: string }) => String(p?.adapterType || '').toLowerCase() === 'gemini');
+                              if (!geminiProv?.id) {
+                                setLocalScanNotice('No Gemini provider instance configured.');
+                                return;
+                              }
+                              const patchRes = await authenticatedBackendFetch(`${runtimeConfig.services.http.baseUrl}/api/settings/providers/${encodeURIComponent(String(geminiProv.id))}`, {
+                                method: 'PATCH',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ model: modelId }),
+                              });
+                              if (patchRes.ok) {
+                                await authenticatedBackendFetch(`${runtimeConfig.services.http.baseUrl}/api/settings/active-provider`, {
+                                  method: 'PATCH',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ providerId: geminiProv.id }),
+                                });
+                                setLocalScanNotice(`Switched Gemini to ${modelId}`);
+                              } else {
+                                setLocalScanNotice(`Failed to switch to ${modelId} (HTTP ${patchRes.status}).`);
+                              }
+                              void refreshProviderHealth();
+                            } catch {
+                              setLocalScanNotice(`Failed to switch to ${modelId}.`);
+                            }
+                          }}
+                          className={`rounded border px-1.5 py-0.5 text-[10px] font-medium cursor-pointer ${
+                            isActive
+                              ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
+                              : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-sky-500/50 hover:text-sky-200'
+                          }`}
+                        >
+                          {isActive ? `● ${label}` : label}
+                        </button>
+                      );
+                    })}
+                  </div>
                   {((providerHealth?.cooldowns?.length ?? 0) > 0 || (providerHealth?.quotaBlocked?.length ?? 0) > 0) && (
                     <div className="text-[10px] leading-snug text-slate-400">
                       Switch model/provider or use a paid API key in AI Providers.
@@ -6013,7 +6073,7 @@ export function CodingAgentWorkspace({
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  const res = await codingFetch(`${runtimeConfig.services.http.baseUrl}/api/settings/providers`, {
+                                  const res = await authenticatedBackendFetch(`${runtimeConfig.services.http.baseUrl}/api/settings/providers`, {
                                     method: 'POST',
                                     headers: { 'Content-Type': 'application/json' },
                                     body: JSON.stringify({

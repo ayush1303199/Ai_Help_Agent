@@ -23471,6 +23471,58 @@ class CommandRiskPolicyAndInvariantsTests(unittest.TestCase):
         self.assertGreater(toks, 0)
         self.assertGreater(chars, 0)
 
+    def test_gemini_4_function_call_includes_thought_signature_fallback(self) -> None:
+        import coding_provider
+
+        p = SimpleNamespace(
+            id="gemini-4-test",
+            type="gemini",
+            name="Gemini 4",
+            model="gemini-4-hydrogen",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            api_key="test-key",
+            enabled=True,
+        )
+        captured = {}
+
+        def _fake_post(url, *, headers, json_body, timeout):
+            captured["body"] = json_body
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {
+                "candidates": [{"content": {"parts": [{"text": "done"}]}}],
+                "usageMetadata": {},
+            }
+            resp.raise_for_status = lambda: None
+            return resp
+
+        msgs = [
+            {"role": "user", "content": "inspect project"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "list_directory", "arguments": '{"path": "."}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "name": "list_directory", "content": '{"entries": []}'},
+        ]
+        with patch.object(coding_provider, "_httpx_post_cancellable", side_effect=_fake_post):
+            coding_provider._gemini_request(p, "test-key", msgs, None, False)
+        parts = [
+            pt
+            for c in captured["body"]["contents"]
+            if c.get("role") == "model"
+            for pt in c.get("parts", [])
+            if "functionCall" in pt
+        ]
+        self.assertEqual(len(parts), 1)
+        self.assertEqual(parts[0].get("thoughtSignature"), "skip_thought_signature_validator")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
