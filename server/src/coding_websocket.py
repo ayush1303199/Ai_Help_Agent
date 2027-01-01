@@ -21532,6 +21532,7 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                         "source file is read.\n\n"
                         + _final_text
                     )
+                    round_streamed_live = False
                     logger.info(
                         "CODING_UNVERIFIED_DEP_CLAIM_BANNER_PREPENDED requestId=%s",
                         request_id,
