@@ -1123,6 +1123,28 @@ def require_loopback(request: Request):
         raise HTTPException(status_code=403, detail="Desktop controls are available only from this computer.")
 
 
+def _collect_runtime_capabilities_summary() -> Dict[str, Any]:
+    """Return honest coding runtime capability flags without failing health checks."""
+    try:
+        from coding_provider import get_runtime_capabilities_metadata
+
+        caps = dict(get_runtime_capabilities_metadata() or {})
+    except Exception:
+        caps = {"astEngine": "regex-fallback", "treeSitterInstalled": False, "geminiExplicitCacheEnabled": False}
+    caps["embeddingConfigured"] = bool(
+        str(os.getenv("AI_EMBEDDING_ENDPOINT") or "").strip()
+        and str(os.getenv("AI_EMBEDDING_MODEL") or "").strip()
+    )
+    caps["externalVectorDbConfigured"] = bool(str(os.getenv("AI_VECTOR_DB_URL") or "").strip())
+    return caps
+
+
+@app.get("/api/coding/capabilities")
+def coding_capabilities() -> Dict[str, Any]:
+    """Expose honest coding harness capability metadata (AST engine, cache, embeddings, vector DB)."""
+    return _collect_runtime_capabilities_summary()
+
+
 @app.get("/api/health")
 def health() -> Dict[str, Any]:
     """Health check endpoint."""
@@ -1162,6 +1184,7 @@ def health() -> Dict[str, Any]:
         "developerStatus": provider.status.value if provider else ProviderStatus.UNCONFIGURED.value,
         "wsPort": WS_PORT,
         "codingWsPort": CODING_WS_PORT,
+        "runtimeCapabilities": _collect_runtime_capabilities_summary(),
     }
     test_instance_id = os.getenv("AI_HELP_AGENT_TEST_INSTANCE_ID")
     if test_instance_id:
@@ -2573,6 +2596,7 @@ async def get_coding_capabilities_status_endpoint(request: Request, projectRoot:
         "supervisorReady": sup_exe.is_file(),
         "diagnosticsStatus": WORKSPACE_DIAGNOSTICS_CACHE.get_status(projectRoot or None),
         "providerHealth": provider_health,
+        "runtimeCapabilities": _collect_runtime_capabilities_summary(),
     }
 
 
@@ -12023,6 +12047,7 @@ def self_test(payload: Dict[str, Any]) -> Dict[str, Any]:
     # Try to use the provider
     try:
         registry.update_provider_status(provider.id, ProviderStatus.CHECKING)
+        _self_test_t0 = time.monotonic()
 
         test_messages = [{"role": "user", "content": "Call provider_self_test exactly once. Do not answer with text."}]
         test_tool = [{
@@ -12087,12 +12112,14 @@ def self_test(payload: Dict[str, Any]) -> Dict[str, Any]:
             pass
         registry.save_to_file()
         
+        _self_test_latency_ms = max(1, int(round((time.monotonic() - _self_test_t0) * 1000)))
         return {
             "provider": provider.id,
             "status": ProviderStatus.READY.value,
             "configured": True,
             "model": provider.model,
             "toolCalling": True,
+            "latencyMs": _self_test_latency_ms,
             "registryState": registry.state.value,
         }
     except Exception as e:

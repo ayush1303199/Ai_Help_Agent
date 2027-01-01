@@ -110,7 +110,7 @@
   },
   "developer": {
     "maxFileBytes": 2097152,
-    "maxSearchFileBytes": 524288,
+    "maxSearchFileBytes": 4194304,
     "maxSearchResults": 100,
     "maxSearchFiles": 2000,
     "maxCommandDurationMs": 120000,

@@ -179,6 +179,7 @@ interface ConfiguredProvider {
   };
   configurationValid?: boolean;
   configurationError?: { code?: string; message?: string };
+  lastLatencyMs?: number;
 }
 
 interface ConfirmationRequest {
@@ -1272,9 +1273,13 @@ function App() {
             ? data.failureDetails
             : undefined,
           developerToolCallingVerified: data.toolCalling === true,
+          lastLatencyMs: typeof data.latencyMs === 'number' ? data.latencyMs : item.lastLatencyMs,
         }
         : item));
-      if (data.status === 'READY') setStatusMessage(`${provider.label} self-test passed.`);
+      const latencyNote = typeof data.latencyMs === 'number'
+        ? ` (${data.latencyMs >= 1000 ? `${(data.latencyMs / 1000).toFixed(1)}s` : `${data.latencyMs}ms`})`
+        : '';
+      if (data.status === 'READY') setStatusMessage(`${provider.label} self-test passed${latencyNote}.`);
       else setError(data.failureDetails?.reason || data.configurationError?.message || data.error || `Self-test status: ${data.status || 'UNKNOWN'}.`);
     } catch (err) {
       setError((err as Error).message);
@@ -1754,6 +1759,10 @@ function App() {
               approvedRoots={approvedRoots}
               onAddApprovedRoot={handleAddApprovedRoot}
               onRemoveApprovedRoot={handleRemoveApprovedRoot}
+              onQuickSelectProvider={(adapterType) => {
+                cancelProviderEdit();
+                chooseProvider(adapterType as ProviderId);
+              }}
               selfTestingProviderId={selfTestingProviderId}
               providerRefreshing={providerRefreshing}
               onRefresh={() => void refreshConfiguredProviders()}

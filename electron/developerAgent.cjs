@@ -3423,11 +3423,303 @@ function isGateOrUnverifiedResult(result) {
     || NON_PASS_EVIDENCE_STATES.has(result?.evidenceState)
     || result?.executionBlocked === true;
 }
+const LSP_SEVERITY_MAP = Object.freeze({ 1: 'error', 2: 'warning', 3: 'info', 4: 'hint' });
+
+function parseStructuredDiagnostics(outputText, options = {}) {
+  const maxItems = Math.max(1, Math.min(200, Number(options.maxItems) || 50));
+  const defaultSource = String(options.source || 'verifier').trim() || 'verifier';
+  const raw = String(outputText || '');
+  if (!raw.trim()) return [];
+  const items = [];
+  const seen = new Set();
+  const push = (entry) => {
+    if (items.length >= maxItems) return;
+    const cleanPath = String(entry.path || '').replace(/\\/g, '/').trim();
+    const line = Number.isInteger(entry.line) && entry.line > 0 ? entry.line : null;
+    const col = Number.isInteger(entry.col) && entry.col > 0 ? entry.col : null;
+    const severity = ['error', 'warning', 'info', 'hint'].includes(String(entry.severity || '').toLowerCase())
+      ? String(entry.severity).toLowerCase()
+      : 'error';
+    const message = redact(String(entry.message || '').trim()).slice(0, 400);
+    const source = String(entry.source || defaultSource).trim() || defaultSource;
+    if (!cleanPath || !message) return;
+    const key = `${cleanPath}:${line || 0}:${col || 0}:${severity}:${message}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    items.push({ path: cleanPath, line, col, severity, message, source });
+  };
+
+  const lines = raw.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    if (items.length >= maxItems) break;
+    const lineText = String(lines[i] || '').trim();
+    if (!lineText) continue;
+
+    // 1) TypeScript / MSBuild: src/foo.ts(12,5): error TS2322: Message
+    let m = lineText.match(/^([^\s(:]+)\((\d+),(\d+)\):\s*(error|warning|info)\s*([^:]*):\s*(.+)$/i);
+    if (m) {
+      push({ path: m[1], line: Number(m[2]), col: Number(m[3]), severity: m[4], message: m[5] ? `${m[5].trim()}: ${m[6].trim()}` : m[6], source: defaultSource });
+      continue;
+    }
+    // 2) Generic file:line:col: error|warning: Message  OR  file:line:col - error TSxxxx: Message
+    m = lineText.match(/^([A-Za-z]:[\\/][^\s:]+|[^\s:()]+):(\d+):(\d+)\s*(?::|-)\s*(error|warning|info|hint)\b\s*([^:]*):?\s*(.+)$/i);
+    if (m) {
+      const code = String(m[5] || '').trim();
+      const body = String(m[6] || '').trim();
+      push({ path: m[1], line: Number(m[2]), col: Number(m[3]), severity: m[4], message: code ? `${code}: ${body}` : body, source: defaultSource });
+      continue;
+    }
+    // 3) Python traceback / py_compile: File "path/to/file.py", line 42
+    m = lineText.match(/^File\s+"([^"]+)",\s+line\s+(\d+)/);
+    if (m) {
+      let msg = '';
+      for (let j = i + 1; j < Math.min(lines.length, i + 4); j += 1) {
+        const nextLine = String(lines[j] || '').trim();
+        if (nextLine && !nextLine.startsWith('File ')) {
+          msg = nextLine;
+        }
+      }
+      push({ path: m[1], line: Number(m[2]), col: null, severity: 'error', message: msg || lineText, source: defaultSource });
+      continue;
+    }
+    // 4) PHP runtime/syntax: Parse error: ... in /path/file.php on line 19
+    m = lineText.match(/^(Parse error|Fatal error|Warning|Notice):\s*(.+?)\s+in\s+(\S+)\s+on\s+line\s+(\d+)/i);
+    if (m) {
+      const sev = /error/i.test(m[1]) ? 'error' : (/warning/i.test(m[1]) ? 'warning' : 'info');
+      push({ path: m[3], line: Number(m[4]), col: null, severity: sev, message: `${m[1]}: ${m[2]}`, source: defaultSource });
+    }
+  }
+  return items;
+}
+
+function normalizeLspDiagnostics(lspParams, options = {}) {
+  if (!lspParams || typeof lspParams !== 'object') return [];
+  const rawUri = String(lspParams.uri || '').trim();
+  const cleanPath = rawUri.replace(/^file:\/\/\//i, '').replace(/^file:\/\//i, '').replace(/\\/g, '/');
+  if (!cleanPath) return [];
+  const list = Array.isArray(lspParams.diagnostics) ? lspParams.diagnostics : [];
+  const maxItems = Math.max(1, Math.min(200, Number(options.maxItems) || 50));
+  const fallbackSource = String(options.source || 'lsp').trim() || 'lsp';
+  return list.slice(0, maxItems).map((diag) => {
+    const start = diag?.range?.start || {};
+    const line = Number.isInteger(start.line) ? start.line + 1 : null;
+    const col = Number.isInteger(start.character) ? start.character + 1 : null;
+    const severity = LSP_SEVERITY_MAP[Number(diag?.severity)] || 'error';
+    const message = redact(String(diag?.message || '').trim()).slice(0, 400);
+    const source = String(diag?.source || fallbackSource).trim() || fallbackSource;
+    return { path: cleanPath, line, col, severity, message, source };
+  }).filter((item) => item.message.length > 0);
+}
+
+const ALLOWLISTED_LSP_COMMANDS = Object.freeze(['pylsp', 'typescript-language-server', 'tsserver']);
+
+function formatStructuredDiagnostics(items, options = {}) {
+  const maxItems = Math.max(1, Math.min(50, Number(options.maxItems) || 12));
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) return '';
+  return list.slice(0, maxItems).map((item) => {
+    const loc = `${item.path || 'unknown'}${item.line ? `:${item.line}` : ''}${item.col ? `:${item.col}` : ''}`;
+    const sev = String(item.severity || 'error').toLowerCase();
+    const msg = redact(String(item.message || '').trim()).slice(0, 240);
+    return `${loc} [${sev}] ${msg}`;
+  }).join('\n');
+}
+
+function encodeLspMessage(payload) {
+  const json = JSON.stringify(payload);
+  const body = Buffer.from(json, 'utf8');
+  return Buffer.concat([
+    Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, 'ascii'),
+    body,
+  ]);
+}
+
+function guessLspLanguageId(filePath) {
+  const ext = path.extname(String(filePath || '')).toLowerCase();
+  if (ext === '.py') return 'python';
+  if (ext === '.ts' || ext === '.tsx') return 'typescript';
+  if (ext === '.js' || ext === '.jsx' || ext === '.mjs' || ext === '.cjs') return 'javascript';
+  if (ext === '.php') return 'php';
+  return 'plaintext';
+}
+
+function resolveAllowlistedLspCommand(commandName) {
+  const cmdName = String(commandName || '').trim().toLowerCase();
+  if (!cmdName || !ALLOWLISTED_LSP_COMMANDS.includes(cmdName)) return null;
+  if (cmdName === 'typescript-language-server') {
+    return { command: cmdName, args: ['--stdio'] };
+  }
+  return { command: cmdName, args: [] };
+}
+
+function runBoundedLspStdioProbe({ command, args = [], workspaceRoot, filePaths = [], timeoutMs = 3000 }) {
+  return new Promise((resolve) => {
+    const safeTimeout = Math.max(100, Math.min(10000, Number(timeoutMs) || 3000));
+    const { spawn } = require('node:child_process');
+    const fsSync = require('node:fs');
+    const { pathToFileURL } = require('node:url');
+    const collected = [];
+    let settled = false;
+    let child = null;
+    let buffer = Buffer.alloc(0);
+    let timer = null;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try {
+        if (child && !child.killed) child.kill();
+      } catch {
+        // ignore cleanup errors
+      }
+      resolve(collected);
+    };
+
+    timer = setTimeout(finish, safeTimeout);
+    try {
+      child = spawn(command, args, {
+        cwd: workspaceRoot || process.cwd(),
+        shell: false,
+        stdio: ['pipe', 'pipe', 'ignore'],
+      });
+    } catch {
+      finish();
+      return;
+    }
+
+    child.on('error', finish);
+    child.on('close', finish);
+    if (child.stdin) child.stdin.on('error', () => {});
+    if (child.stdout) child.stdout.on('error', () => {});
+
+    child.stdout.on('data', (chunk) => {
+      if (settled) return;
+      buffer = Buffer.concat([buffer, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+      while (buffer.length > 0) {
+        const headerEnd = buffer.indexOf('\r\n\r\n');
+        if (headerEnd < 0) break;
+        const headerText = buffer.slice(0, headerEnd).toString('ascii');
+        const m = headerText.match(/Content-Length:\s*(\d+)/i);
+        if (!m) {
+          buffer = buffer.slice(headerEnd + 4);
+          continue;
+        }
+        const length = Number(m[1]);
+        const totalNeeded = headerEnd + 4 + length;
+        if (!Number.isFinite(length) || length < 0 || buffer.length < totalNeeded) break;
+        const bodySlice = buffer.slice(headerEnd + 4, totalNeeded).toString('utf8');
+        buffer = buffer.slice(totalNeeded);
+        try {
+          const msg = JSON.parse(bodySlice);
+          if (msg?.method === 'textDocument/publishDiagnostics' && msg?.params) {
+            const norm = normalizeLspDiagnostics(msg.params, { source: path.basename(String(command)) });
+            collected.push(...norm);
+            if (collected.length > 0 && child?.stdin && !child.stdin.destroyed) {
+              child.stdin.write(encodeLspMessage({ jsonrpc: '2.0', id: 2, method: 'shutdown', params: null }));
+              child.stdin.write(encodeLspMessage({ jsonrpc: '2.0', method: 'exit', params: null }));
+            }
+          } else if (msg?.id === 2) {
+            finish();
+            return;
+          }
+        } catch {
+          // skip malformed LSP frame
+        }
+      }
+    });
+
+    try {
+      const rootUri = workspaceRoot ? pathToFileURL(path.resolve(workspaceRoot)).href : null;
+      child.stdin.write(encodeLspMessage({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { processId: process.pid, rootUri, capabilities: {} },
+      }));
+      child.stdin.write(encodeLspMessage({ jsonrpc: '2.0', method: 'initialized', params: {} }));
+      const files = Array.isArray(filePaths) ? filePaths.slice(0, 8) : [];
+      for (const fp of files) {
+        const absPath = path.isAbsolute(fp) ? fp : path.resolve(workspaceRoot || process.cwd(), fp);
+        if (!fsSync.existsSync(absPath)) continue;
+        const text = fsSync.readFileSync(absPath, 'utf8');
+        child.stdin.write(encodeLspMessage({
+          jsonrpc: '2.0',
+          method: 'textDocument/didOpen',
+          params: {
+            textDocument: {
+              uri: pathToFileURL(absPath).href,
+              languageId: guessLspLanguageId(absPath),
+              version: 1,
+              text,
+            },
+          },
+        }));
+      }
+    } catch {
+      finish();
+    }
+  });
+}
+
+async function collectOptionalLspDiagnostics(arg1 = {}, arg2 = null, arg3 = {}) {
+  let opts = {};
+  if (typeof arg1 === 'string') {
+    opts = { ...(arg3 && typeof arg3 === 'object' ? arg3 : {}), workspaceRoot: arg1, filePaths: Array.isArray(arg2) ? arg2 : [] };
+  } else if (arg1 && typeof arg1 === 'object') {
+    opts = arg1;
+  }
+  const cmdName = String(opts.command || '').trim().toLowerCase();
+  if (opts._testSpawnSpec && typeof opts._testSpawnSpec === 'object' && opts._testSpawnSpec.command) {
+    try {
+      return await runBoundedLspStdioProbe({
+        command: opts._testSpawnSpec.command,
+        args: Array.isArray(opts._testSpawnSpec.args) ? opts._testSpawnSpec.args : [],
+        workspaceRoot: opts.workspaceRoot,
+        filePaths: opts.filePaths,
+        timeoutMs: opts.timeoutMs,
+      });
+    } catch {
+      return [];
+    }
+  }
+  if (!cmdName || !ALLOWLISTED_LSP_COMMANDS.includes(cmdName)) return [];
+  if (opts.lspParams && typeof opts.lspParams === 'object') {
+    return normalizeLspDiagnostics(opts.lspParams, { source: cmdName });
+  }
+  if (typeof opts.queryFn === 'function') {
+    try {
+      const result = await opts.queryFn(cmdName);
+      return normalizeLspDiagnostics(result, { source: cmdName });
+    } catch {
+      return [];
+    }
+  }
+  if (Array.isArray(opts.filePaths) && opts.filePaths.length > 0) {
+    const resolved = resolveAllowlistedLspCommand(cmdName);
+    if (!resolved) return [];
+    try {
+      return await runBoundedLspStdioProbe({
+        command: resolved.command,
+        args: resolved.args,
+        workspaceRoot: opts.workspaceRoot,
+        filePaths: opts.filePaths,
+        timeoutMs: opts.timeoutMs,
+      });
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
 function diagnoseObservation(observation, metadata = {}) {
   const environment = new Set(['ENVIRONMENT_FAILURE', 'DEPENDENCY_FAILURE', 'COMMAND_NOT_AVAILABLE', 'TIMEOUT']);
   const classification = observation.classification || classifyFailureCategory(observation);
   const location = observation.extracted;
   const text = `${observation?.stderr || ''}\n${observation?.stdout || ''}\n${observation?.error || ''}`;
+  const structuredDiagnostics = parseStructuredDiagnostics(text, { source: observation?.check || 'verifier' });
+  const diagnosticsSummary = formatStructuredDiagnostics(structuredDiagnostics);
   let hypothesis = null;
   if (/TS2304|Cannot find name/i.test(text)) {
     hypothesis = `Hypothesis: Identifier not found in ${location?.file || 'code'}${location?.line ? `:${location.line}` : ''}. Likely a missing import or undeclared variable.`;
@@ -3452,12 +3744,22 @@ function diagnoseObservation(observation, metadata = {}) {
     classification,
     environmentFailure: environment.has(classification),
     location,
+    structuredDiagnostics,
+    diagnosticsSummary,
     hypothesis: redact(hypothesis),
     runtimeEvidence: observation.runtimeEvidence || null,
     context: { workspace: metadata.workspace || null, branch: metadata.branch || null },
   };
 }
-async function runVerificationChecks({ checks, runCheck, isCancelled = () => false, onProgress = () => {} }) {
+async function runVerificationChecks({
+  checks,
+  runCheck,
+  isCancelled = () => false,
+  onProgress = () => {},
+  workspaceRoot = null,
+  changedFilePaths = [],
+  lspOptions = null,
+}) {
   if (typeof runCheck !== 'function') throw new Error('Verification runner is required.');
   const selectedChecks = [...new Set(checks || [])].map((check) => commandPolicy(check).script);
   if (!selectedChecks.length) {
@@ -3485,6 +3787,23 @@ async function runVerificationChecks({ checks, runCheck, isCancelled = () => fal
     const result = normalizeObservation(rawResult, check);
     attempts.push(result);
     if (!result.ok) {
+      const diagnosis = diagnoseObservation(result);
+      let mergedDiagnostics = Array.isArray(diagnosis.structuredDiagnostics) ? [...diagnosis.structuredDiagnostics] : [];
+      if (Array.isArray(changedFilePaths) && changedFilePaths.length > 0 && lspOptions && typeof lspOptions === 'object') {
+        const lspDiags = await collectOptionalLspDiagnostics(workspaceRoot || process.cwd(), changedFilePaths, lspOptions);
+        if (Array.isArray(lspDiags) && lspDiags.length > 0) {
+          const seen = new Set(mergedDiagnostics.map((d) => `${d.path}:${d.line || 0}:${d.col || 0}:${d.severity}:${d.message}`));
+          for (const d of lspDiags) {
+            const key = `${d.path}:${d.line || 0}:${d.col || 0}:${d.severity}:${d.message}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              mergedDiagnostics.push(d);
+            }
+          }
+          diagnosis.structuredDiagnostics = mergedDiagnostics;
+          diagnosis.diagnosticsSummary = formatStructuredDiagnostics(mergedDiagnostics);
+        }
+      }
       return {
         ok: false,
         status: result.status || (result.executed && Number.isInteger(result.exitCode)
@@ -3498,7 +3817,9 @@ async function runVerificationChecks({ checks, runCheck, isCancelled = () => fal
         classification: result.classification,
         checks: selectedChecks,
         attempts,
-        diagnosis: diagnoseObservation(result),
+        structuredDiagnostics: mergedDiagnostics,
+        diagnosticsSummary: diagnosis.diagnosticsSummary,
+        diagnosis,
       };
     }
   }
@@ -3509,6 +3830,8 @@ async function runVerificationChecks({ checks, runCheck, isCancelled = () => fal
     exitCode: attempts.at(-1)?.exitCode ?? null,
     checks: selectedChecks,
     attempts,
+    structuredDiagnostics: [],
+    diagnosticsSummary: '',
   };
 }
 function updateLoopTask(taskId, owner, state, phase, message, outcome = null) {
@@ -11846,4 +12169,9 @@ module.exports = {
   TEAMWORK_INTEGRITY_MODES,
   createTeamworkFileOwnershipGuard,
   evaluateTeamworkAuditorGate,
+  parseStructuredDiagnostics,
+  normalizeLspDiagnostics,
+  formatStructuredDiagnostics,
+  collectOptionalLspDiagnostics,
+  ALLOWLISTED_LSP_COMMANDS,
 };

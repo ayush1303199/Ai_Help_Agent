@@ -2211,6 +2211,14 @@ export function CodingAgentWorkspace({
     void handleOpenFileAtLine(targetFile);
   }, [handleOpenFileAtLine, projectRoot, proposal, streamingDiffPreview]);
 
+  const {
+    refreshFile: refreshViewerFile,
+  } = fileViewer;
+  const {
+    isCollapsed: dockIsCollapsed,
+    activeTab: dockActiveTab,
+    setIsCollapsed: setDockIsCollapsed,
+  } = workspaceLayout;
   useEffect(() => {
     if (!projectRoot) return;
     const currentState = proposal?.state || null;
@@ -2225,11 +2233,11 @@ export function CodingAgentWorkspace({
     if (transitionedToAppliedOrUndone) {
       const pathsToRefresh = currentPaths.length > 0 ? currentPaths : prevPaths;
       for (const filePath of pathsToRefresh) {
-        void fileViewer.refreshFile(filePath);
+        void refreshViewerFile(filePath);
       }
-      if (pathsToRefresh.length > 0 && !(workspaceLayout.activeTab === 'browser' && isBrowserRunActiveOrPresent)) {
-        workspaceLayout.setIsCollapsed(false);
-        workspaceLayout.setActiveTab('viewer');
+      if (pathsToRefresh.length > 0 && !(dockActiveTab === 'browser' && isBrowserRunActiveOrPresent)) {
+        if (dockIsCollapsed) setDockIsCollapsed(false);
+        if (dockActiveTab !== 'viewer') setDockActiveTab('viewer');
       }
     }
 
@@ -2237,7 +2245,7 @@ export function CodingAgentWorkspace({
     if (currentPaths.length > 0) {
       prevProposalPathsRef.current = currentPaths;
     }
-  }, [fileViewer, isBrowserRunActiveOrPresent, projectRoot, proposal?.files, proposal?.state, workspaceLayout]);
+  }, [dockActiveTab, dockIsCollapsed, isBrowserRunActiveOrPresent, projectRoot, proposal?.files, proposal?.state, refreshViewerFile, setDockActiveTab, setDockIsCollapsed]);
 
   useEffect(() => {
     setIndexedFileHints([]);
@@ -3041,10 +3049,10 @@ export function CodingAgentWorkspace({
         [activeConversationId]: [...(prev[activeConversationId] || []), newArtifact],
       }));
       setActiveArtifactId(newArtifact.id);
-      workspaceLayout.setIsCollapsed(false);
-      workspaceLayout.setActiveTab('artifacts');
+      if (dockIsCollapsed) setDockIsCollapsed(false);
+      if (dockActiveTab !== 'artifacts') setDockActiveTab('artifacts');
     }
-  }, [activeConversationId, messages, streaming, workspaceLayout]);
+  }, [activeConversationId, dockActiveTab, dockIsCollapsed, messages, setDockActiveTab, setDockIsCollapsed, streaming]);
 
   useEffect(() => {
     if (!activeConversationId || proposal?.state !== 'completed') return;
@@ -4435,16 +4443,18 @@ export function CodingAgentWorkspace({
     setBrowserApprovalSteerText('');
   }, [pendingBrowserApproval?.approvalId]);
 
+  const lastAutoOpenedBrowserRunRef = useRef<string | null>(null);
   useEffect(() => {
-    if (
-      browserSubagentStatus?.phase === 'using_browser'
-      || browserSubagentStatus?.phase === 'started'
-      || browserSubagentStatus?.phase === 'thinking'
-    ) {
-      workspaceLayout.setIsCollapsed(false);
-      workspaceLayout.setActiveTab('browser');
+    const phase = browserSubagentStatus?.phase;
+    const runId = browserSubagentStatus?.runId;
+    if (phase === 'using_browser' || phase === 'started' || phase === 'thinking') {
+      const sig = `${runId || 'active'}:${phase}`;
+      if (lastAutoOpenedBrowserRunRef.current === sig) return;
+      lastAutoOpenedBrowserRunRef.current = sig;
+      if (dockIsCollapsed) setDockIsCollapsed(false);
+      if (dockActiveTab !== 'browser') setDockActiveTab('browser');
     }
-  }, [browserSubagentStatus?.phase, browserSubagentStatus?.runId, workspaceLayout]);
+  }, [browserSubagentStatus?.phase, browserSubagentStatus?.runId, dockActiveTab, dockIsCollapsed, setDockActiveTab, setDockIsCollapsed]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || workspaceLayout.isCollapsed || !showProjectBar) return;

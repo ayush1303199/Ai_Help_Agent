@@ -13,6 +13,7 @@ Provides production-grade runtime intelligence for AI Coding Agent:
   10. EvidenceEventStream: 22 standard engineering audit lifecycle events
 """
 
+import math
 import os
 import re
 import ast
@@ -14153,6 +14154,7 @@ def _rg_search_project_code(
         except Exception:
             return None
 
+    ranked_matches = _rrf_rerank_search_matches(q_raw, content_matches[:top_k])
     return {
         "ok": True,
         "engine": "ripgrep",
@@ -14160,9 +14162,600 @@ def _rg_search_project_code(
         "query": q_raw,
         "dirMatches": dir_matches[:top_k],
         "fileMatches": file_matches[:top_k],
-        "matches": content_matches[:top_k],
+        "matches": ranked_matches[:top_k],
         "scannedFiles": len(seen_files),
         "truncated": len(content_matches) >= top_k or len(file_matches) >= top_k,
+    }
+
+
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
+_TOKEN_SPLIT_RE = re.compile(r"[a-zA-Z0-9]+")
+
+
+def _tokenize_search_text(text: str) -> List[str]:
+    """Tokenize code/path text into exact identifier tokens plus camelCase/snake_case sub-tokens."""
+    raw = str(text or "")
+    if not raw:
+        return []
+    tokens: List[str] = []
+    for part in _TOKEN_SPLIT_RE.findall(raw):
+        low = part.lower()
+        tokens.append(low)
+        split_camel = _CAMEL_BOUNDARY_RE.sub(r"\1\3 \2\4", part)
+        if split_camel != part:
+            for sub in split_camel.split():
+                sub_low = sub.lower()
+                if sub_low and sub_low != low:
+                    tokens.append(sub_low)
+    return tokens
+
+
+def reciprocal_rank_fusion(
+    ranked_lists: List[List[Any]],
+    *,
+    k: int = 60,
+    key_fn: Optional[Callable[[Any], Any]] = None,
+) -> List[Any]:
+    """Fuse multiple ranked candidate lists using Reciprocal Rank Fusion (pure stdlib)."""
+    k_val = max(1, int(k))
+    scores: Dict[Any, float] = {}
+    items_by_key: Dict[Any, Any] = {}
+    first_seen: Dict[Any, int] = {}
+    seq = 0
+    for ranked in ranked_lists or []:
+        if not ranked:
+            continue
+        seen_in_list = set()
+        for rank_idx, item in enumerate(ranked, start=1):
+            if key_fn is not None:
+                item_key = key_fn(item)
+            elif isinstance(item, dict):
+                item_key = (
+                    str(item.get("path") or ""),
+                    int(item.get("line") or 0),
+                    str(item.get("preview") or item.get("text") or item.get("snippet") or ""),
+                )
+            else:
+                item_key = item
+            if item_key in seen_in_list:
+                continue
+            seen_in_list.add(item_key)
+            if item_key not in items_by_key:
+                items_by_key[item_key] = item
+                first_seen[item_key] = seq
+                seq += 1
+            scores[item_key] = scores.get(item_key, 0.0) + (1.0 / float(k_val + rank_idx))
+    ordered_keys = sorted(
+        scores.keys(),
+        key=lambda key: (-scores[key], first_seen[key]),
+    )
+    return [items_by_key[key] for key in ordered_keys]
+
+
+def bm25_rank_results(
+    query: str,
+    results: List[Dict[str, Any]],
+    *,
+    k1: float = 1.5,
+    b: float = 0.75,
+) -> List[Dict[str, Any]]:
+    """Re-rank lexical code search hits using pure-Python BM25 with identifier & path relevance."""
+    if not results or len(results) <= 1:
+        return list(results or [])
+    q_tokens = _tokenize_search_text(query)
+    if not q_tokens:
+        return list(results)
+    q_unique = list(dict.fromkeys(q_tokens))
+    q_raw_low = str(query or "").strip().lower()
+
+    docs: List[List[str]] = []
+    path_texts: List[str] = []
+    for item in results:
+        path_str = str(item.get("path") or "")
+        body_str = str(item.get("preview") or item.get("text") or item.get("snippet") or "")
+        path_texts.append(path_str.lower())
+        docs.append(_tokenize_search_text(path_str) + _tokenize_search_text(body_str))
+
+    doc_count = len(docs)
+    avgdl = sum(len(d) for d in docs) / float(doc_count) if doc_count else 1.0
+    if avgdl <= 0.0:
+        avgdl = 1.0
+
+    df: Dict[str, int] = {}
+    for tok in q_unique:
+        df[tok] = sum(1 for d in docs if tok in d)
+
+    scored: List[Tuple[float, int, Dict[str, Any]]] = []
+    for idx, item in enumerate(results):
+        tokens = docs[idx]
+        dl = len(tokens)
+        tf_map: Dict[str, int] = {}
+        for tok in tokens:
+            tf_map[tok] = tf_map.get(tok, 0) + 1
+        score = 0.0
+        for tok in q_unique:
+            tf = tf_map.get(tok, 0)
+            if tf <= 0:
+                continue
+            freq = df.get(tok, 0)
+            idf = math.log(1.0 + (doc_count - freq + 0.5) / (freq + 0.5))
+            denom = tf + k1 * (1.0 - b + b * (dl / avgdl))
+            score += idf * ((tf * (k1 + 1.0)) / denom)
+        # Mild boost for exact path substring match and multi-token path coverage.
+        path_low = path_texts[idx]
+        if q_raw_low and q_raw_low in path_low:
+            score += 2.0
+        path_hits = sum(1 for tok in q_unique if tok in path_low)
+        if path_hits > 0:
+            score += 0.35 * path_hits
+        scored.append((score, idx, item))
+
+    scored.sort(key=lambda row: (-row[0], row[1]))
+    return [row[2] for row in scored]
+
+
+def _cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
+    """Compute pure-Python cosine similarity between two numeric vectors."""
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+        return 0.0
+    dot = 0.0
+    norm_a = 0.0
+    norm_b = 0.0
+    for a, b in zip(vec_a, vec_b):
+        fa = float(a)
+        fb = float(b)
+        dot += fa * fb
+        norm_a += fa * fa
+        norm_b += fb * fb
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    return dot / (math.sqrt(norm_a) * math.sqrt(norm_b))
+
+
+class EmbeddingProvider:
+    """Minimal opt-in embedding provider interface (disabled by default; zero forced vector DB deps)."""
+
+    def __init__(self, *, enabled: bool = False, model: str = "", endpoint: str = "") -> None:
+        self.enabled = bool(enabled)
+        self.model = str(model or "").strip()
+        self.endpoint = str(endpoint or "").strip()
+
+    def embed_texts(self, texts: List[str]) -> Optional[List[List[float]]]:
+        """Return embedding vectors for texts, or None when disabled/unconfigured."""
+        if not self.enabled or not texts:
+            return None
+        return None
+
+
+class HttpEmbeddingProvider(EmbeddingProvider):
+    """Pure-stdlib opt-in OpenAI-compatible HTTP embedding provider (disabled unless env vars are set)."""
+
+    def __init__(
+        self,
+        *,
+        endpoint: str = "",
+        model: str = "",
+        api_key: str = "",
+        timeout_s: float = 5.0,
+    ) -> None:
+        clean_ep = str(endpoint or "").strip()
+        clean_model = str(model or "").strip()
+        super().__init__(
+            enabled=bool(clean_ep and clean_model),
+            model=clean_model,
+            endpoint=clean_ep,
+        )
+        self._api_key = str(api_key or "").strip()
+        self.timeout_s = max(0.5, float(timeout_s))
+
+    @classmethod
+    def from_env(cls) -> "HttpEmbeddingProvider":
+        raw_timeout = str(os.getenv("AI_EMBEDDING_TIMEOUT_S") or "").strip()
+        try:
+            timeout_s = float(raw_timeout) if raw_timeout else 5.0
+        except ValueError:
+            timeout_s = 5.0
+        return cls(
+            endpoint=str(os.getenv("AI_EMBEDDING_ENDPOINT") or "").strip(),
+            model=str(os.getenv("AI_EMBEDDING_MODEL") or "").strip(),
+            api_key=str(os.getenv("AI_EMBEDDING_API_KEY") or "").strip(),
+            timeout_s=timeout_s,
+        )
+
+    def embed_texts(self, texts: List[str]) -> Optional[List[List[float]]]:
+        if not self.enabled or not texts:
+            return None
+        import urllib.request
+
+        payload = json.dumps({"model": self.model, "input": [str(t) for t in texts]}).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        req = urllib.request.Request(self.endpoint, data=payload, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            body = json.loads(raw)
+            rows = body.get("data") if isinstance(body, dict) else None
+            if not isinstance(rows, list) or len(rows) != len(texts):
+                return None
+            ordered = sorted(rows, key=lambda r: int(r.get("index", 0)) if isinstance(r, dict) else 0)
+            vectors: List[List[float]] = []
+            for row in ordered:
+                emb = row.get("embedding") if isinstance(row, dict) else None
+                if not isinstance(emb, list) or not emb:
+                    return None
+                vectors.append([float(v) for v in emb])
+            return vectors
+        except Exception:
+            return None
+
+
+def build_default_embedding_provider() -> HttpEmbeddingProvider:
+    """Build opt-in embedding provider from env (returns disabled provider when unconfigured)."""
+    return HttpEmbeddingProvider.from_env()
+
+
+class LocalVectorIndex:
+    """Zero-dependency SQLite-backed persistent vector cache scoped per workspace."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.db_path))
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS chunk_vectors (
+                file_path TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                chunk_text TEXT NOT NULL,
+                embedding_json TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (file_path, content_hash)
+            )
+            """
+        )
+        self._conn.commit()
+
+    def get(self, file_path: str, content_hash: str) -> Optional[List[float]]:
+        row = self._conn.execute(
+            "SELECT embedding_json FROM chunk_vectors WHERE file_path = ? AND content_hash = ?",
+            (str(file_path), str(content_hash)),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            vec = json.loads(row[0])
+            return [float(v) for v in vec] if isinstance(vec, list) else None
+        except Exception:
+            return None
+
+    def upsert(self, file_path: str, content_hash: str, chunk_text: str, embedding: List[float]) -> None:
+        fp = str(file_path)
+        ch = str(content_hash)
+        # Invalidate older hashes for the same file path.
+        self._conn.execute(
+            "DELETE FROM chunk_vectors WHERE file_path = ? AND content_hash != ?",
+            (fp, ch),
+        )
+        self._conn.execute(
+            """
+            INSERT INTO chunk_vectors (file_path, content_hash, chunk_text, embedding_json, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(file_path, content_hash) DO UPDATE SET
+                chunk_text = excluded.chunk_text,
+                embedding_json = excluded.embedding_json,
+                updated_at = excluded.updated_at
+            """,
+            (fp, ch, str(chunk_text), json.dumps([float(v) for v in embedding]), time.time()),
+        )
+        self._conn.commit()
+
+    def remove_file(self, file_path: str) -> None:
+        self._conn.execute("DELETE FROM chunk_vectors WHERE file_path = ?", (str(file_path),))
+        self._conn.commit()
+
+    def search(self, query_embedding: List[float], top_k: int = 20) -> List[Dict[str, Any]]:
+        if not query_embedding:
+            return []
+        rows = self._conn.execute(
+            "SELECT file_path, content_hash, chunk_text, embedding_json FROM chunk_vectors"
+        ).fetchall()
+        scored: List[Tuple[float, Dict[str, Any]]] = []
+        for fp, ch, chunk_text, emb_json in rows:
+            try:
+                vec = json.loads(emb_json)
+                if not isinstance(vec, list):
+                    continue
+                sim = _cosine_similarity(query_embedding, [float(v) for v in vec])
+                scored.append((
+                    sim,
+                    {
+                        "path": fp,
+                        "contentHash": ch,
+                        "preview": str(chunk_text)[:220],
+                        "score": round(sim, 6),
+                    },
+                ))
+            except Exception:
+                continue
+        scored.sort(key=lambda pair: -pair[0])
+        return [item for _, item in scored[: max(1, int(top_k))]]
+
+    def close(self) -> None:
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+
+
+class ExternalVectorDbClient:
+    """Opt-in REST HTTP client for Qdrant/Chroma-compatible vector DB (activated only via AI_VECTOR_DB_URL)."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str = "",
+        api_key: str = "",
+        collection: str = "coding_chunks",
+        timeout_s: float = 3.0,
+    ) -> None:
+        self.base_url = str(base_url or "").strip().rstrip("/")
+        self._api_key = str(api_key or "").strip()
+        self.collection = str(collection or "coding_chunks").strip()
+        self.timeout_s = max(0.5, float(timeout_s))
+        self.enabled = bool(self.base_url)
+
+    @classmethod
+    def from_env(cls) -> "ExternalVectorDbClient":
+        raw_timeout = str(os.getenv("AI_VECTOR_DB_TIMEOUT_S") or "").strip()
+        try:
+            timeout_s = float(raw_timeout) if raw_timeout else 3.0
+        except ValueError:
+            timeout_s = 3.0
+        return cls(
+            base_url=str(os.getenv("AI_VECTOR_DB_URL") or "").strip(),
+            api_key=str(os.getenv("AI_VECTOR_DB_API_KEY") or "").strip(),
+            collection=str(os.getenv("AI_VECTOR_DB_COLLECTION") or "coding_chunks").strip(),
+            timeout_s=timeout_s,
+        )
+
+    def _headers(self) -> Dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers
+
+    def upsert(self, points: List[Dict[str, Any]]) -> bool:
+        if not self.enabled or not points:
+            return False
+        import urllib.request
+
+        body = json.dumps({"collection": self.collection, "points": points}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}/upsert",
+            data=body,
+            headers=self._headers(),
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                status = getattr(resp, "status", 200)
+                return 200 <= int(status) < 300
+        except Exception:
+            return False
+
+    def search(self, query_embedding: List[float], top_k: int = 20) -> List[Dict[str, Any]]:
+        if not self.enabled or not query_embedding:
+            return []
+        import urllib.request
+
+        body = json.dumps({
+            "collection": self.collection,
+            "vector": [float(v) for v in query_embedding],
+            "top_k": max(1, int(top_k)),
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}/search",
+            data=body,
+            headers=self._headers(),
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            payload = json.loads(raw)
+            rows = payload.get("results") if isinstance(payload, dict) else None
+            if not isinstance(rows, list):
+                return []
+            normalized: List[Dict[str, Any]] = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                fp = str(row.get("path") or (row.get("payload") or {}).get("path") or "").strip()
+                if not fp:
+                    continue
+                normalized.append({
+                    "path": fp,
+                    "line": int(row.get("line") or (row.get("payload") or {}).get("line") or 0),
+                    "preview": str(row.get("preview") or (row.get("payload") or {}).get("preview") or "")[:220],
+                    "score": float(row.get("score") or 0.0),
+                })
+            return normalized
+        except Exception:
+            return []
+
+
+def filter_indexable_candidates(
+    candidates: List[Dict[str, Any]],
+    *,
+    aihelp_patterns: Optional[List[str]] = None,
+    denylist_fn: Optional[Callable[[str], bool]] = None,
+) -> List[Dict[str, Any]]:
+    """Filter candidate code chunks strictly by .git, sensitive-file policy, .aihelpignore, and denylist."""
+    safe: List[Dict[str, Any]] = []
+    patterns = list(aihelp_patterns or [])
+    for item in candidates or []:
+        if not isinstance(item, dict):
+            continue
+        raw_path = str(item.get("path") or "").replace("\\", "/").strip()
+        if not raw_path:
+            continue
+        segments = [seg.lower() for seg in raw_path.split("/") if seg and seg != "."]
+        if ".git" in segments or ".." in segments:
+            continue
+        if PolicyGate.SENSITIVE_FILES_PATTERN.search(raw_path):
+            continue
+        if patterns and is_aihelpignored(raw_path.lstrip("/"), patterns, is_dir=False):
+            continue
+        if denylist_fn is not None:
+            try:
+                if denylist_fn(raw_path):
+                    continue
+            except Exception:
+                continue
+        safe.append(item)
+    return safe
+
+
+def dense_rank_results(
+    query: str,
+    results: List[Dict[str, Any]],
+    embedding_provider: Optional[EmbeddingProvider] = None,
+    *,
+    aihelp_patterns: Optional[List[str]] = None,
+    denylist_fn: Optional[Callable[[str], bool]] = None,
+    local_vector_index: Optional[LocalVectorIndex] = None,
+    external_vector_db: Optional[ExternalVectorDbClient] = None,
+) -> List[Dict[str, Any]]:
+    """Rank safe candidates by cosine similarity using optional LocalVectorIndex cache & ExternalVectorDbClient."""
+    if (
+        embedding_provider is None
+        or not getattr(embedding_provider, "enabled", False)
+        or not results
+        or not str(query or "").strip()
+    ):
+        return []
+    safe_results = filter_indexable_candidates(
+        results,
+        aihelp_patterns=aihelp_patterns,
+        denylist_fn=denylist_fn,
+    )
+    if not safe_results:
+        return []
+
+    doc_texts = [
+        f"{item.get('path') or ''}\n{item.get('preview') or item.get('text') or item.get('snippet') or ''}"
+        for item in safe_results
+    ]
+    doc_hashes = [
+        hashlib.sha256(txt.encode("utf-8", errors="replace")).hexdigest()[:16]
+        for txt in doc_texts
+    ]
+    cached_vecs: List[Optional[List[float]]] = [None] * len(safe_results)
+    missing_indices: List[int] = []
+    if local_vector_index is not None:
+        for i, (item, ch) in enumerate(zip(safe_results, doc_hashes)):
+            hit = local_vector_index.get(str(item.get("path") or ""), ch)
+            if hit:
+                cached_vecs[i] = hit
+            else:
+                missing_indices.append(i)
+    else:
+        missing_indices = list(range(len(safe_results)))
+
+    to_embed = [str(query)] + [doc_texts[i] for i in missing_indices]
+    try:
+        new_vectors = embedding_provider.embed_texts(to_embed)
+    except Exception:
+        return []
+    if not isinstance(new_vectors, list) or len(new_vectors) != len(to_embed):
+        return []
+    q_vec = new_vectors[0]
+    new_points: List[Dict[str, Any]] = []
+    for offset, idx in enumerate(missing_indices):
+        vec = new_vectors[offset + 1]
+        cached_vecs[idx] = vec
+        if local_vector_index is not None:
+            local_vector_index.upsert(
+                str(safe_results[idx].get("path") or ""),
+                doc_hashes[idx],
+                doc_texts[idx],
+                vec,
+            )
+        new_points.append({
+            "id": f"{safe_results[idx].get('path') or ''}:{doc_hashes[idx]}",
+            "path": str(safe_results[idx].get("path") or ""),
+            "line": int(safe_results[idx].get("line") or 0),
+            "preview": str(safe_results[idx].get("preview") or safe_results[idx].get("snippet") or "")[:220],
+            "vector": vec,
+        })
+
+    ext_db = external_vector_db if external_vector_db is not None else ExternalVectorDbClient.from_env()
+    if ext_db is not None and getattr(ext_db, "enabled", False):
+        if new_points:
+            try:
+                ext_db.upsert(new_points)
+            except Exception:
+                pass
+        try:
+            ext_hits = ext_db.search(q_vec, top_k=len(safe_results))
+            if ext_hits:
+                safe_paths = {str(it.get("path") or "") for it in safe_results}
+                filtered_ext = [h for h in ext_hits if str(h.get("path") or "") in safe_paths]
+                if filtered_ext:
+                    return filtered_ext
+        except Exception:
+            pass
+
+    scored = [
+        (_cosine_similarity(q_vec, doc_vec), idx, item)
+        for idx, (item, doc_vec) in enumerate(zip(safe_results, cached_vecs))
+        if doc_vec is not None
+    ]
+    scored.sort(key=lambda row: (-row[0], row[1]))
+    return [row[2] for row in scored]
+
+
+def _rrf_rerank_search_matches(
+    query: str,
+    matches: List[Dict[str, Any]],
+    *,
+    embedding_provider: Optional[EmbeddingProvider] = None,
+    aihelp_patterns: Optional[List[str]] = None,
+    denylist_fn: Optional[Callable[[str], bool]] = None,
+    local_vector_index: Optional[LocalVectorIndex] = None,
+    external_vector_db: Optional[ExternalVectorDbClient] = None,
+) -> List[Dict[str, Any]]:
+    """Fuse literal hit order, BM25 relevance, and optional dense embeddings via RRF."""
+    if not matches or len(matches) <= 1:
+        return list(matches or [])
+    bm25_list = bm25_rank_results(query, matches)
+    ranked_lists: List[List[Any]] = [list(matches), bm25_list]
+    active_provider = embedding_provider if embedding_provider is not None else build_default_embedding_provider()
+    if active_provider is not None and getattr(active_provider, "enabled", False):
+        dense_list = dense_rank_results(
+            query,
+            matches,
+            active_provider,
+            aihelp_patterns=aihelp_patterns,
+            denylist_fn=denylist_fn,
+            local_vector_index=local_vector_index,
+            external_vector_db=external_vector_db,
+        )
+        if dense_list:
+            ranked_lists.append(dense_list)
+    return reciprocal_rank_fusion(ranked_lists, k=60)
+
+
+def get_ast_engine_status() -> Dict[str, Any]:
+    """Report honestly whether optional tree_sitter_languages is installed or regex fallback is active."""
+    import importlib.util
+
+    installed = importlib.util.find_spec("tree_sitter_languages") is not None
+    return {
+        "astEngine": "tree-sitter" if installed else "regex-fallback",
+        "treeSitterInstalled": installed,
     }
 
 
@@ -14428,12 +15021,13 @@ def fast_search_project_code(
                 continue
             scanned_files += 1
 
+    ranked_matches = _rrf_rerank_search_matches(q_raw, content_matches)
     return {
         "ok": True,
         "query": q_raw,
         "dirMatches": dir_matches,
         "fileMatches": file_matches,
-        "matches": content_matches,
+        "matches": ranked_matches,
         "scannedFiles": scanned_files,
         "truncated": timed_out or len(file_matches) >= max_file_hits or len(content_matches) >= max_matches,
     }

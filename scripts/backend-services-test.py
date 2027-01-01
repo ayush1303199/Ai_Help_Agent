@@ -23523,6 +23523,802 @@ class CommandRiskPolicyAndInvariantsTests(unittest.TestCase):
         self.assertEqual(len(parts), 1)
         self.assertEqual(parts[0].get("thoughtSignature"), "skip_thought_signature_validator")
 
+    def test_high_context_model_scales_budget_and_ollama_stays_bounded(self) -> None:
+        import coding_provider
+
+        m1 = SimpleNamespace(
+            id="hi-1m",
+            type="gemini",
+            name="Gemini 4",
+            model="gemini-4-hydrogen",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            api_key="test-key",
+            enabled=True,
+        )
+        hi_toks, _ = coding_provider._request_context_budget(m1, strict=False)
+        self.assertGreater(hi_toks, 23008)
+
+        ollama = SimpleNamespace(
+            id="ollama-1",
+            type="ollama",
+            name="Ollama Proof",
+            model="qwen2.5-coder:3b",
+            base_url="http://127.0.0.1:11434/v1",
+            api_key="ollama",
+            enabled=True,
+        )
+        ol_norm, _ = coding_provider._request_context_budget(ollama, strict=False)
+        ol_strict, _ = coding_provider._request_context_budget(ollama, strict=True)
+        self.assertLessEqual(ol_norm, 6144)
+        self.assertLessEqual(ol_strict, 4096)
+
+    def test_runtime_settings_search_file_cap_synced_to_4mb(self) -> None:
+        cfg_path = Path(__file__).resolve().parents[1] / "src" / "config" / "runtimeSettings.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["developer"]["maxSearchFileBytes"], 4194304)
+
+    def test_compact_file_content_preserves_enclosing_declaration(self) -> None:
+        import coding_provider
+
+        lines = ["class BillingService:"]
+        lines.append("    def calculate_invoice(self, user_id):")
+        for i in range(60):
+            lines.append(f"        step_{i} = compute_filler_value_{i}(user_id)  # padding line for compaction")
+        lines.append("        target_fee = resolve_special_target_token(user_id)")
+        for i in range(40):
+            lines.append(f"        tail_{i} = finalize_filler_value_{i}(target_fee)  # trailing padding line")
+        long_code = "\n".join(lines)
+        compacted = coding_provider._compact_file_content(long_code, {"resolve_special_target_token"}, stage=2)
+        self.assertIn("def calculate_invoice(self, user_id):", compacted)
+        self.assertIn("resolve_special_target_token", compacted)
+        body_only = compacted.split("\n[File content compacted;", 1)[0]
+        self.assertLessEqual(len(body_only), 2000)
+
+    def test_anthropic_request_sets_ephemeral_cache_control(self) -> None:
+        import coding_provider
+
+        provider = SimpleNamespace(
+            id="claude-test",
+            type="anthropic",
+            name="Claude Test",
+            model="claude-sonnet-4-20250514",
+            base_url="https://api.anthropic.com",
+            api_key="test-key",
+            enabled=True,
+        )
+        captured = {}
+
+        def _fake_post(url, *, headers, json_body, timeout):
+            captured["body"] = json_body
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {"content": [{"type": "text", "text": "ok"}]}
+            resp.raise_for_status = lambda: None
+            return resp
+
+        tools = [
+            {"type": "function", "function": {"name": "read_file", "description": "Read", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "search_code", "description": "Search", "parameters": {"type": "object", "properties": {}}}},
+        ]
+        with patch.object(coding_provider, "_httpx_post_cancellable", side_effect=_fake_post):
+            coding_provider._anthropic_request(
+                provider,
+                "test-key",
+                [{"role": "system", "content": "Static policy."}, {"role": "user", "content": "hi"}],
+                tools,
+                False,
+            )
+        body = captured["body"]
+        self.assertEqual(body["system"][0].get("cache_control"), {"type": "ephemeral"})
+        self.assertEqual([t["name"] for t in body["tools"]], ["read_file", "search_code"])
+        self.assertEqual(body["tools"][-1].get("cache_control"), {"type": "ephemeral"})
+
+
+class Bm25RrfAndAdaptiveThinkingTests(unittest.TestCase):
+    def test_reciprocal_rank_fusion_and_bm25_boost_exact_multi_token_path(self) -> None:
+        from coding_intelligence import bm25_rank_results, reciprocal_rank_fusion
+
+        self.assertEqual(bm25_rank_results("payment resolver", []), [])
+        single = [{"path": "a.py", "line": 1, "preview": "only one"}]
+        self.assertEqual(bm25_rank_results("payment resolver", single), single)
+
+        noisy = {
+            "path": "docs/notes.txt",
+            "line": 12,
+            "preview": "misc notes mentioning payment once among lots of unrelated filler words here",
+        }
+        exact = {
+            "path": "modules/payments/services/PaymentServiceResolver.php",
+            "line": 18,
+            "preview": "class PaymentServiceResolver { public function resolvePayment() {} }",
+        }
+        secondary = {
+            "path": "modules/payments/PaymentHelper.php",
+            "line": 4,
+            "preview": "function paymentHelper() { return true; }",
+        }
+        ranked = bm25_rank_results("payment service resolver", [noisy, secondary, exact])
+        self.assertEqual(len(ranked), 3)
+        self.assertEqual(ranked[0]["path"], exact["path"])
+
+        fused = reciprocal_rank_fusion([[noisy, exact, secondary], [exact, secondary, noisy]], k=60)
+        self.assertEqual(len(fused), 3)
+        self.assertEqual(fused[0]["path"], exact["path"])
+
+    def test_resolve_adaptive_thinking_budget_and_env_override(self) -> None:
+        import os
+        import coding_provider
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AI_GEMINI_THINKING_BUDGET", None)
+            self.assertEqual(coding_provider.resolve_adaptive_thinking_budget(None), 2048)
+            self.assertEqual(coding_provider.resolve_adaptive_thinking_budget({"complexity": "light"}), 512)
+            self.assertEqual(coding_provider.resolve_adaptive_thinking_budget({"complexity": "normal"}), 2048)
+            self.assertEqual(coding_provider.resolve_adaptive_thinking_budget({"complexity": "high"}), 4096)
+            self.assertEqual(coding_provider.resolve_adaptive_thinking_budget({"loopMode": "EDIT_AND_VERIFY"}), 4096)
+            self.assertEqual(coding_provider.resolve_adaptive_thinking_budget({"escalateFromLite": True}), 4096)
+
+            provider = SimpleNamespace(
+                id="gem-test",
+                type="gemini",
+                name="Gemini Test",
+                model="gemini-2.5-flash",
+                base_url="https://generativelanguage.googleapis.com/v1beta",
+                api_key="test-key",
+                enabled=True,
+            )
+            captured = {}
+
+            def _fake_post(url, *, headers, json_body, timeout):
+                captured["body"] = json_body
+                resp = MagicMock()
+                resp.status_code = 200
+                resp.json.return_value = {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
+                resp.raise_for_status = lambda: None
+                return resp
+
+            with patch.object(coding_provider, "_httpx_post_cancellable", side_effect=_fake_post):
+                coding_provider._gemini_request(
+                    provider,
+                    "test-key",
+                    [{"role": "user", "content": "check"}],
+                    None,
+                    execution_context={"complexity": "light"},
+                )
+            self.assertEqual(captured["body"]["generationConfig"]["thinkingConfig"]["thinkingBudget"], 512)
+
+        with patch.dict(os.environ, {"AI_GEMINI_THINKING_BUDGET": "1024"}, clear=False):
+            self.assertEqual(coding_provider.resolve_adaptive_thinking_budget({"complexity": "high"}), 1024)
+            self.assertEqual(coding_provider.resolve_adaptive_thinking_budget({"complexity": "light"}), 1024)
+
+
+class OptInEmbeddingRetrievalTests(unittest.TestCase):
+    def test_disabled_embedding_provider_falls_back_cleanly(self) -> None:
+        from coding_intelligence import EmbeddingProvider, dense_rank_results, _rrf_rerank_search_matches
+
+        provider = EmbeddingProvider()  # disabled by default
+        self.assertFalse(provider.enabled)
+        self.assertIsNone(provider.embed_texts(["hello"]))
+        items = [
+            {"path": "a.py", "line": 1, "preview": "alpha helper"},
+            {"path": "b.py", "line": 2, "preview": "payment resolver target"},
+        ]
+        self.assertEqual(dense_rank_results("payment resolver", items, provider), [])
+        fused = _rrf_rerank_search_matches("payment resolver", items, embedding_provider=provider)
+        self.assertEqual(len(fused), 2)
+
+    def test_filter_indexable_candidates_blocks_sensitive_git_ignore_and_denylist(self) -> None:
+        from coding_intelligence import filter_indexable_candidates
+
+        candidates = [
+            {"path": "src/service.py", "line": 1, "preview": "ok"},
+            {"path": ".git/config", "line": 1, "preview": "nope"},
+            {"path": ".env.production", "line": 1, "preview": "secret"},
+            {"path": "build/bundle.js", "line": 1, "preview": "ignored"},
+            {"path": "C:/Windows/System32/drivers/etc/hosts", "line": 1, "preview": "denied"},
+        ]
+        safe = filter_indexable_candidates(
+            candidates,
+            aihelp_patterns=["build/"],
+            denylist_fn=lambda p: p.lower().startswith("c:/windows"),
+        )
+        self.assertEqual([item["path"] for item in safe], ["src/service.py"])
+
+    def test_enabled_embedding_provider_fuses_dense_rank_with_bm25_rrf(self) -> None:
+        from coding_intelligence import EmbeddingProvider, _rrf_rerank_search_matches, dense_rank_results
+
+        class _FakeEmbedder(EmbeddingProvider):
+            def __init__(self) -> None:
+                super().__init__(enabled=True, model="fake-embed", endpoint="local://fake")
+                self.seen_count = 0
+
+            def embed_texts(self, texts):
+                self.seen_count = len(texts)
+                # Query vector favors second item (index 2 in returned list).
+                vecs = [[1.0, 0.0]]  # query
+                for txt in texts[1:]:
+                    if "semantic_match" in txt:
+                        vecs.append([0.99, 0.01])
+                    else:
+                        vecs.append([0.0, 1.0])
+                return vecs
+
+        embedder = _FakeEmbedder()
+        docs = [
+            {"path": "notes/a.txt", "line": 1, "preview": "unrelated filler text"},
+            {"path": "services/auth.py", "line": 10, "preview": "semantic_match login guard"},
+            {"path": ".env", "line": 1, "preview": "semantic_match SECRET_TOKEN"},
+        ]
+        dense = dense_rank_results("authentication guard", docs, embedder)
+        self.assertEqual([d["path"] for d in dense], ["services/auth.py", "notes/a.txt"])
+        self.assertEqual(embedder.seen_count, 3)  # query + 2 safe docs (.env excluded)
+
+        fused = _rrf_rerank_search_matches("authentication guard", docs, embedding_provider=embedder)
+        self.assertEqual(fused[0]["path"], "services/auth.py")
+
+        class _BrokenEmbedder(EmbeddingProvider):
+            def __init__(self) -> None:
+                super().__init__(enabled=True)
+
+            def embed_texts(self, texts):
+                raise RuntimeError("embedding service offline")
+
+        self.assertEqual(dense_rank_results("auth", docs, _BrokenEmbedder()), [])
+
+    def test_http_embedding_provider_disabled_without_env_and_fails_closed(self) -> None:
+        import os
+        import urllib.request
+        from coding_intelligence import HttpEmbeddingProvider, build_default_embedding_provider
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AI_EMBEDDING_ENDPOINT", None)
+            os.environ.pop("AI_EMBEDDING_MODEL", None)
+            prov = build_default_embedding_provider()
+            self.assertFalse(prov.enabled)
+            with patch.object(urllib.request, "urlopen") as mock_open:
+                self.assertIsNone(prov.embed_texts(["query"]))
+                mock_open.assert_not_called()
+
+        with patch.dict(
+            os.environ,
+            {
+                "AI_EMBEDDING_ENDPOINT": "https://example.invalid/v1/embeddings",
+                "AI_EMBEDDING_MODEL": "text-embedding-test",
+            },
+            clear=False,
+        ):
+            prov = HttpEmbeddingProvider.from_env()
+            self.assertTrue(prov.enabled)
+            fake_resp = MagicMock()
+            fake_resp.__enter__.return_value = fake_resp
+            fake_resp.read.return_value = json.dumps({
+                "data": [
+                    {"index": 1, "embedding": [0.0, 1.0]},
+                    {"index": 0, "embedding": [1.0, 0.0]},
+                ]
+            }).encode("utf-8")
+            with patch.object(urllib.request, "urlopen", return_value=fake_resp):
+                vecs = prov.embed_texts(["q", "d"])
+            self.assertEqual(vecs, [[1.0, 0.0], [0.0, 1.0]])
+
+            with patch.object(urllib.request, "urlopen", side_effect=TimeoutError("timeout")):
+                self.assertIsNone(prov.embed_texts(["q", "d"]))
+
+
+class PromptCachingParityAndAstVisibilityTests(unittest.TestCase):
+    def test_gemini_explicit_cache_opt_in_threshold_and_graceful_fallback(self) -> None:
+        import os
+        import coding_provider
+
+        provider = SimpleNamespace(
+            id="gem-cache-test",
+            type="gemini",
+            name="Gemini Cache Test",
+            model="gemini-2.5-flash",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            api_key="test-key",
+            enabled=True,
+        )
+        # Disabled by default -> returns None without HTTP call
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AI_GEMINI_EXPLICIT_CACHE", None)
+            with patch.object(coding_provider, "_httpx_post_cancellable") as mock_post:
+                self.assertIsNone(
+                    coding_provider.maybe_create_gemini_context_cache(provider, "test-key", "x" * 200000)
+                )
+                mock_post.assert_not_called()
+
+        # Enabled but below minimum threshold -> returns None without HTTP call
+        with patch.dict(
+            os.environ,
+            {"AI_GEMINI_EXPLICIT_CACHE": "1", "AI_GEMINI_CACHE_MIN_PREFIX_TOKENS": "1000"},
+            clear=False,
+        ):
+            with patch.object(coding_provider, "_httpx_post_cancellable") as mock_post:
+                self.assertIsNone(
+                    coding_provider.maybe_create_gemini_context_cache(provider, "test-key", "short prefix")
+                )
+                mock_post.assert_not_called()
+
+        # Enabled and above threshold -> returns cache name on 200, None on 400/403/404
+        with patch.dict(
+            os.environ,
+            {"AI_GEMINI_EXPLICIT_CACHE": "1", "AI_GEMINI_CACHE_MIN_PREFIX_TOKENS": "10"},
+            clear=False,
+        ):
+            ok_resp = MagicMock(status_code=200)
+            ok_resp.json.return_value = {"name": "cachedContents/abc123"}
+            with patch.object(coding_provider, "_httpx_post_cancellable", return_value=ok_resp):
+                self.assertEqual(
+                    coding_provider.maybe_create_gemini_context_cache(provider, "test-key", "static system " * 20),
+                    "cachedContents/abc123",
+                )
+            for err_code in (400, 403, 404):
+                err_resp = MagicMock(status_code=err_code)
+                with patch.object(coding_provider, "_httpx_post_cancellable", return_value=err_resp):
+                    self.assertIsNone(
+                        coding_provider.maybe_create_gemini_context_cache(provider, "test-key", "static system " * 20)
+                    )
+
+    def test_get_ast_engine_status_reports_honestly(self) -> None:
+        from coding_intelligence import get_ast_engine_status
+
+        status = get_ast_engine_status()
+        self.assertIn(status["astEngine"], {"tree-sitter", "regex-fallback"})
+        self.assertIsInstance(status["treeSitterInstalled"], bool)
+        self.assertEqual(
+            status["astEngine"],
+            "tree-sitter" if status["treeSitterInstalled"] else "regex-fallback",
+        )
+
+    def test_gemini_request_retries_uncached_on_404_and_exposes_capabilities(self) -> None:
+        import os
+        import coding_provider
+
+        provider = SimpleNamespace(
+            id="gem-cache-wire",
+            type="gemini",
+            name="Gemini Cache Wire",
+            model="gemini-2.5-flash",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            api_key="test-key",
+            enabled=True,
+        )
+        seen_bodies = []
+
+        def _fake_post(url, *, headers, json_body, timeout):
+            seen_bodies.append(dict(json_body))
+            if "cachedContent" in json_body:
+                r = MagicMock(status_code=404)
+                return r
+            ok = MagicMock(status_code=200)
+            ok.json.return_value = {"candidates": [{"content": {"parts": [{"text": "fallback ok"}]}}]}
+            ok.raise_for_status = lambda: None
+            return ok
+
+        with patch.object(coding_provider, "maybe_create_gemini_context_cache", return_value="cachedContents/xyz"):
+            with patch.object(coding_provider, "_httpx_post_cancellable", side_effect=_fake_post):
+                out = coding_provider._gemini_request(
+                    provider,
+                    "test-key",
+                    [{"role": "system", "content": "Static system"}, {"role": "user", "content": "hi"}],
+                    None,
+                )
+        self.assertEqual(out["content"], "fallback ok")
+        self.assertEqual(len(seen_bodies), 2)
+        self.assertEqual(seen_bodies[0].get("cachedContent"), "cachedContents/xyz")
+        self.assertNotIn("cachedContent", seen_bodies[1])
+        self.assertIn("systemInstruction", seen_bodies[1])
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AI_GEMINI_EXPLICIT_CACHE", None)
+            meta = coding_provider.get_runtime_capabilities_metadata()
+            self.assertIn(meta["astEngine"], {"tree-sitter", "regex-fallback"})
+            self.assertFalse(meta["geminiExplicitCacheEnabled"])
+
+
+class AuthenticatedBenchmarkIpcTests(unittest.TestCase):
+    def test_unauthenticated_benchmark_fails_fast_401(self) -> None:
+        import os
+        import coding_provider
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AI_BENCHMARK_IPC_SECRET", None)
+            with self.assertRaises(coding_provider.BenchmarkAuthorizationError) as ctx:
+                coding_provider.complete_coding_model(
+                    registry=None,
+                    config_path=Path("unused.json"),
+                    messages=[{"role": "user", "content": "hi"}],
+                    session_id="sess-1",
+                    execution_context={"mode": "BENCHMARK", "projectId": "proj-1"},
+                )
+            self.assertEqual(ctx.exception.status_code, 401)
+
+        with patch.dict(os.environ, {"AI_BENCHMARK_IPC_SECRET": "test-ipc-secret"}, clear=False):
+            with self.assertRaises(coding_provider.BenchmarkAuthorizationError) as ctx:
+                coding_provider.verify_benchmark_ipc_authorization(
+                    {"mode": "BENCHMARK", "projectId": "proj-1"},
+                    session_id="sess-1",
+                )
+            self.assertEqual(ctx.exception.status_code, 401)
+
+    def test_cross_project_bad_sig_expired_and_write_scope_fail_fast_403(self) -> None:
+        import os
+        import coding_provider
+
+        secret = "test-ipc-secret-xyz"
+        with patch.dict(os.environ, {"AI_BENCHMARK_IPC_SECRET": secret}, clear=False):
+            good = coding_provider.issue_benchmark_ipc_token(
+                secret, session_id="sess-1", project_id="proj-A", scope="READ_ONLY_BENCHMARK", ttl_seconds=60
+            )
+            # Cross-project mismatch -> 403
+            with self.assertRaises(coding_provider.BenchmarkAuthorizationError) as ctx:
+                coding_provider.verify_benchmark_ipc_authorization(
+                    {"mode": "BENCHMARK", "projectId": "proj-B", "benchmarkAuthToken": good},
+                    session_id="sess-1",
+                )
+            self.assertEqual(ctx.exception.status_code, 403)
+            # Session mismatch -> 403
+            with self.assertRaises(coding_provider.BenchmarkAuthorizationError) as ctx:
+                coding_provider.verify_benchmark_ipc_authorization(
+                    {"mode": "BENCHMARK", "projectId": "proj-A", "benchmarkAuthToken": good},
+                    session_id="sess-OTHER",
+                )
+            self.assertEqual(ctx.exception.status_code, 403)
+            # Tampered signature -> 403
+            with self.assertRaises(coding_provider.BenchmarkAuthorizationError) as ctx:
+                coding_provider.verify_benchmark_ipc_authorization(
+                    {"mode": "BENCHMARK", "projectId": "proj-A", "benchmarkAuthToken": good + "0"},
+                    session_id="sess-1",
+                )
+            self.assertEqual(ctx.exception.status_code, 403)
+            # Non-read-only scope -> 403
+            bad_scope = coding_provider.issue_benchmark_ipc_token(
+                secret, session_id="sess-1", project_id="proj-A", scope="WRITE_ALLOWED", ttl_seconds=60
+            )
+            with self.assertRaises(coding_provider.BenchmarkAuthorizationError) as ctx:
+                coding_provider.verify_benchmark_ipc_authorization(
+                    {"mode": "BENCHMARK", "projectId": "proj-A", "benchmarkAuthToken": bad_scope},
+                    session_id="sess-1",
+                )
+            self.assertEqual(ctx.exception.status_code, 403)
+            # Valid token succeeds
+            claims = coding_provider.verify_benchmark_ipc_authorization(
+                {"mode": "BENCHMARK", "projectId": "proj-A", "benchmarkAuthToken": good},
+                session_id="sess-1",
+            )
+            self.assertEqual(claims["scope"], "READ_ONLY_BENCHMARK")
+            self.assertEqual(claims["projectId"], "proj-A")
+
+    def test_build_benchmark_metrics_shape(self) -> None:
+        import coding_provider
+
+        metrics = coding_provider.build_benchmark_metrics(
+            latency_ms=420,
+            input_tokens=1500,
+            output_tokens=220,
+            tool_calls=3,
+            unverified=False,
+            passed=True,
+        )
+        self.assertEqual(metrics, {
+            "latencyMs": 420,
+            "inputTokens": 1500,
+            "outputTokens": 220,
+            "toolCalls": 3,
+            "unverified": False,
+            "passed": True,
+            "readOnly": True,
+        })
+
+    def test_prepare_authenticated_benchmark_context_helper(self) -> None:
+        import os
+        import coding_provider
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AI_BENCHMARK_IPC_SECRET", None)
+            with self.assertRaises(coding_provider.BenchmarkAuthorizationError) as ctx:
+                coding_provider.prepare_authenticated_benchmark_context(
+                    session_id="sess-1", project_id="proj-A"
+                )
+            self.assertEqual(ctx.exception.status_code, 401)
+
+        with patch.dict(os.environ, {"AI_BENCHMARK_IPC_SECRET": "bench-secret-ok"}, clear=False):
+            ctx_dict = coding_provider.prepare_authenticated_benchmark_context(
+                session_id="sess-1", project_id="proj-A", ttl_seconds=60
+            )
+            self.assertEqual(ctx_dict["mode"], "BENCHMARK")
+            self.assertEqual(ctx_dict["loopMode"], "READ_ONLY")
+            claims = coding_provider.verify_benchmark_ipc_authorization(
+                ctx_dict, session_id="sess-1", expected_project_id="proj-A"
+            )
+            self.assertEqual(claims["scope"], "READ_ONLY_BENCHMARK")
+
+
+class PersistentVectorStoreAndExternalDbTests(unittest.TestCase):
+    def test_local_vector_index_persistence_invalidation_and_search(self) -> None:
+        from coding_intelligence import LocalVectorIndex, reciprocal_rank_fusion
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "vectors.sqlite3"
+            idx = LocalVectorIndex(db_path)
+            idx.upsert("src/pay.py", "hash-v1", "def pay(): pass", [1.0, 0.0])
+            idx.upsert("src/other.py", "hash-o1", "def other(): pass", [0.0, 1.0])
+            self.assertEqual(idx.get("src/pay.py", "hash-v1"), [1.0, 0.0])
+
+            # Content hash update invalidates stale hash cleanly
+            idx.upsert("src/pay.py", "hash-v2", "def pay_v2(): pass", [0.95, 0.05])
+            self.assertIsNone(idx.get("src/pay.py", "hash-v1"))
+            self.assertEqual(idx.get("src/pay.py", "hash-v2"), [0.95, 0.05])
+            idx.close()
+
+            # Reopen and confirm persistence + cosine ranking + RRF fusion
+            idx2 = LocalVectorIndex(db_path)
+            hits = idx2.search([1.0, 0.0], top_k=2)
+            self.assertEqual([h["path"] for h in hits], ["src/pay.py", "src/other.py"])
+            fused = reciprocal_rank_fusion(
+                [[{"path": "src/other.py", "line": 0, "preview": "def other(): pass"},
+                  {"path": "src/pay.py", "line": 0, "preview": "def pay_v2(): pass"}],
+                 [{"path": "src/pay.py", "line": 0, "preview": "def pay_v2(): pass"},
+                  {"path": "src/other.py", "line": 0, "preview": "def other(): pass"}]],
+                k=60,
+            )
+            self.assertEqual(len(fused), 2)
+            idx2.remove_file("src/pay.py")
+            self.assertIsNone(idx2.get("src/pay.py", "hash-v2"))
+            idx2.close()
+
+    def test_external_vector_db_client_opt_in_and_fail_closed(self) -> None:
+        import os
+        import urllib.request
+        from coding_intelligence import ExternalVectorDbClient
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AI_VECTOR_DB_URL", None)
+            client = ExternalVectorDbClient.from_env()
+            self.assertFalse(client.enabled)
+            self.assertFalse(client.upsert([{"id": "1"}]))
+            self.assertEqual(client.search([1.0, 0.0]), [])
+
+        with patch.dict(os.environ, {"AI_VECTOR_DB_URL": "https://vec.invalid"}, clear=False):
+            client = ExternalVectorDbClient.from_env()
+            self.assertTrue(client.enabled)
+            ok_resp = MagicMock(status=200)
+            ok_resp.__enter__.return_value = ok_resp
+            ok_resp.read.return_value = json.dumps({
+                "results": [{"path": "src/vec.py", "line": 7, "preview": "vector hit", "score": 0.91}]
+            }).encode("utf-8")
+            with patch.object(urllib.request, "urlopen", return_value=ok_resp):
+                self.assertTrue(client.upsert([{"id": "1", "vector": [1.0, 0.0]}]))
+                rows = client.search([1.0, 0.0], top_k=5)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["path"], "src/vec.py")
+            self.assertAlmostEqual(rows[0]["score"], 0.91)
+
+            with patch.object(urllib.request, "urlopen", side_effect=TimeoutError("offline")):
+                self.assertFalse(client.upsert([{"id": "1"}]))
+                self.assertEqual(client.search([1.0, 0.0]), [])
+
+    def test_rrf_hits_local_vector_cache_and_falls_back_from_external_db(self) -> None:
+        from coding_intelligence import (
+            EmbeddingProvider,
+            ExternalVectorDbClient,
+            LocalVectorIndex,
+            _rrf_rerank_search_matches,
+        )
+
+        call_sizes = []
+
+        class _CountingEmbedder(EmbeddingProvider):
+            def __init__(self) -> None:
+                super().__init__(enabled=True, model="count-embed", endpoint="local://count")
+
+            def embed_texts(self, texts):
+                call_sizes.append(len(texts))
+                return [[1.0, 0.0] if "pay" in t else [0.0, 1.0] for t in texts]
+
+        class _FailingExtDb(ExternalVectorDbClient):
+            def __init__(self) -> None:
+                super().__init__(base_url="http://127.0.0.1:1")
+
+            def upsert(self, points):
+                raise RuntimeError("ext down")
+
+            def search(self, query_embedding, top_k=20):
+                raise RuntimeError("ext down")
+
+        docs = [
+            {"path": "src/other.py", "line": 1, "preview": "def other(): pass"},
+            {"path": "src/pay.py", "line": 2, "preview": "def pay_invoice(): pass"},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            idx = LocalVectorIndex(Path(td) / "vec.sqlite3")
+            emb = _CountingEmbedder()
+            ext = _FailingExtDb()
+            first = _rrf_rerank_search_matches(
+                "pay invoice", docs, embedding_provider=emb, local_vector_index=idx, external_vector_db=ext
+            )
+            second = _rrf_rerank_search_matches(
+                "pay invoice", docs, embedding_provider=emb, local_vector_index=idx, external_vector_db=ext
+            )
+            idx.close()
+        self.assertEqual(call_sizes, [3, 1])  # 1st: query + 2 docs; 2nd: query only (docs cached!)
+        self.assertEqual(first[0]["path"], "src/pay.py")
+        self.assertEqual(second[0]["path"], "src/pay.py")
+
+    def test_coding_capabilities_endpoint_payload(self) -> None:
+        import index
+
+        payload = index.coding_capabilities()
+        self.assertIn(payload["astEngine"], {"tree-sitter", "regex-fallback"})
+        self.assertIsInstance(payload["treeSitterInstalled"], bool)
+        self.assertIsInstance(payload["geminiExplicitCacheEnabled"], bool)
+        self.assertIsInstance(payload["embeddingConfigured"], bool)
+        self.assertIsInstance(payload["externalVectorDbConfigured"], bool)
+
+    def test_final_synthesis_preserves_latest_read_file_over_large_prior_outputs(self) -> None:
+        import coding_websocket
+
+        large_noise = "x" * 25000
+        small_file = "\n".join(f"line {i}: return $resolver->lookup($key);" for i in range(1, 51))
+        messages = [
+            {"role": "user", "content": "Why does this class lookup error happen?"},
+            {"role": "tool", "name": "read_file", "content": f"old file\n{large_noise}"},
+            {"role": "tool", "name": "search_code", "content": f"huge search output\n{large_noise}"},
+            {"role": "tool", "name": "read_file", "content": small_file},
+            {"role": "tool", "name": "search_code", "content": f"trailing noisy search\n{large_noise}"},
+        ]
+        result = coding_websocket._coding_finalization_messages(messages, proposal_required=False)
+        user_content = "\n".join(str(m.get("content") or "") for m in result if m.get("role") == "user")
+        system_content = "\n".join(str(m.get("content") or "") for m in result if m.get("role") == "system")
+        self.assertIn("line 1: return $resolver->lookup($key);", user_content)
+        self.assertIn("line 50: return $resolver->lookup($key);", user_content)
+        self.assertIn("Exact Reason -> Exact Call Chain", system_content)
+
+    def test_step2_five_file_read_session_preserves_all_five_and_compacts_when_over_budget(self) -> None:
+        import coding_websocket as ws
+
+        def _make_read(call_id: str, path: str, num_lines: int) -> dict:
+            body = "\n".join(f"{i}: entry_{i} = 'val_{i}';" for i in range(1, num_lines + 1))
+            return {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": "read_file",
+                "content": json.dumps({
+                    "ok": True,
+                    "tool": "read_file",
+                    "data": {
+                        "path": path,
+                        "content": body,
+                        "lineRange": {"startLine": 1, "endLine": num_lines, "totalLines": num_lines, "complete": True},
+                    },
+                }),
+            }
+
+        files = [
+            ("c1", "controllers/ControllerA.php", 100),
+            ("c2", "vendor/pkg/autoload_map.php", 112),
+            ("c3", "models/ModelB.php", 105),
+            ("c4", "composer.json", 143),
+            ("c5", "services/ResolverC.php", 53),
+        ]
+        messages = [{"role": "user", "content": "Explain why class lookup failed"}]
+        for cid, fpath, nlines in files:
+            messages.append({
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": cid, "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
+            })
+            messages.append(_make_read(cid, fpath, nlines))
+
+        compacted = ws._compact_coding_conversation(messages)
+        for cid, fpath, _ in files:
+            m = next(x for x in compacted if x.get("role") == "tool" and x.get("tool_call_id") == cid)
+            self.assertIn("40: entry_40", m["content"], f"{fpath} was prematurely compacted under budget")
+
+        fin = ws._coding_finalization_messages(messages, proposal_required=False)
+        fin_user = "\n".join(str(m.get("content") or "") for m in fin if m.get("role") == "user")
+        for _, fpath, _ in files:
+            self.assertIn(fpath, fin_user, f"{fpath} missing from final synthesis evidence")
+        self.assertEqual(fin_user.count("40: entry_40"), 5)
+
+        # Small local model budget stays safely bounded
+        self.assertLessEqual(ws._resolve_final_evidence_char_budget(is_small_context=True), 6000)
+
+        # Over-budget session still compacts noisy search_code FIRST before touching read_file
+        big_messages = [
+            {"role": "user", "content": "Trace error"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "s1", "type": "function", "function": {"name": "search_code", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "s1", "name": "search_code", "content": json.dumps({"ok": True, "data": {"query": "foo", "matches": "x" * 45000}})},
+        ]
+        for cid, fpath, nlines in files:
+            big_messages.append({"role": "assistant", "content": None, "tool_calls": [{"id": cid, "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]})
+            big_messages.append(_make_read(cid, fpath, nlines))
+        compacted_big = ws._compact_coding_conversation(big_messages)
+        s1_msg = next(x for x in compacted_big if x.get("tool_call_id") == "s1")
+        self.assertIn("[Earlier search_code", s1_msg["content"])
+        c2_msg = next(x for x in compacted_big if x.get("tool_call_id") == "c2")
+        self.assertIn("40: entry_40", c2_msg["content"])
+
+    def test_step3_progress_aware_round_budget_and_stall_guard(self) -> None:
+        import coding_websocket as ws
+
+        # Diagnosis / exception / reason queries get full tracing budget instead of falling to bare 7
+        limit = ws._adaptive_coding_round_limit('status 400 "Class Foo does not exist" kiya reson ho skta hai')
+        self.assertGreaterEqual(limit, 12)
+
+        # Multi-hop tracing reading 6-8 distinct files continues cleanly past round 4-5
+        for r in (4, 5, 6, 7):
+            self.assertTrue(
+                ws.should_continue_investigation_round(
+                    rounds_used=r,
+                    round_limit=limit,
+                    consecutive_no_progress=0,
+                    is_small_context=False,
+                    made_novel_read_progress=True,
+                )
+            )
+
+        # Small local model stays tightly capped at 7
+        self.assertFalse(
+            ws.should_continue_investigation_round(
+                rounds_used=7,
+                round_limit=limit,
+                consecutive_no_progress=0,
+                is_small_context=True,
+                made_novel_read_progress=True,
+            )
+        )
+
+        # Stalled / repetitive duplicate-tool loop STILL terminates cleanly
+        self.assertFalse(
+            ws.should_continue_investigation_round(
+                rounds_used=2,
+                round_limit=limit,
+                consecutive_no_progress=3,
+                is_small_context=False,
+                made_novel_read_progress=False,
+            )
+        )
+
+    def test_step4_clue_first_rule_and_live_loop_wiring(self) -> None:
+        import inspect
+        import coding_websocket as ws
+
+        rule = ws.CLUE_FIRST_INVESTIGATION_RULE
+        self.assertIn("exact unique error phrases", rule.lower())
+        self.assertIn("entry -> handler -> service/resolver -> data/config source", rule.lower())
+        # Zero hardcoded project/framework/file names inside generic rule
+        for forbidden in ("yii", "samarth", "admprofile", "candidate-portal", "autoload_psr4", "laravel", "django"):
+            self.assertNotIn(forbidden, rule.lower())
+        # Confirm should_continue_investigation_round is actually wired into the module loop
+        ws_src = Path("server/src/coding_websocket.py").read_text(encoding="utf-8", errors="replace")
+        self.assertGreaterEqual(ws_src.count("should_continue_investigation_round("), 2)
+        self.assertIn("CLUE_FIRST_INVESTIGATION_RULE", ws_src)
+
+    def test_step5_speculative_claim_guard_and_live_wiring(self) -> None:
+        import coding_websocket as ws
+
+        hits_a = ws._detect_speculative_unverified_claims(
+            "The file (content wasn't fully shown in the evidence) likely does not contain the mapping."
+        )
+        self.assertGreaterEqual(len(hits_a), 2)
+        hits_b = ws._detect_speculative_unverified_claims(
+            "The resolver probably does something like new $class();"
+        )
+        self.assertEqual(len(hits_b), 1)
+
+        # Clean grounded reply with exact file:line quotes has ZERO false positives
+        grounded = (
+            "Exact Reason: `services/Resolver.php:18` throws when `class_exists($classPath)` is false.\n"
+            "Exact Fix: Update the configured `class_path` value to the full namespaced class."
+        )
+        self.assertEqual(ws._detect_speculative_unverified_claims(grounded), [])
+
+        # Confirm helper is wired live (definition + live caller in coding_websocket.py)
+        ws_src = Path("server/src/coding_websocket.py").read_text(encoding="utf-8", errors="replace")
+        self.assertGreaterEqual(ws_src.count("_detect_speculative_unverified_claims("), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

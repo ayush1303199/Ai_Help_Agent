@@ -1,6 +1,9 @@
 """Provider adapter owned exclusively by the Coding Agent pipeline."""
 
 import copy
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import math
@@ -32,15 +35,80 @@ from backend_config import (
     MODEL_REQUEST_TIMEOUT_SECONDS,
     env_timeout_seconds,
 )
+def resolve_adaptive_thinking_budget(execution_context: Optional[Dict[str, Any]] = None) -> int:
+    """Resolve Gemini thinkingBudget dynamically per turn (env override wins)."""
+    raw = str(os.getenv("AI_GEMINI_THINKING_BUDGET") or "").strip()
+    if raw:
+        try:
+            return int(raw)
+        except ValueError:
+            return 256
+    if isinstance(execution_context, dict):
+        complexity = str(execution_context.get("complexity") or "").strip().lower()
+        loop_mode = str(execution_context.get("loopMode") or "").strip().upper()
+        if (
+            complexity == "high"
+            or loop_mode == "EDIT_AND_VERIFY"
+            or bool(execution_context.get("escalateFromLite"))
+        ):
+            return 4096
+        if complexity == "light":
+            return 512
+    return 2048
+
+
 def _resolve_gemini_thinking_budget() -> int:
     """Resolve Gemini thinkingBudget from env (default 2048 for rigorous multi-hop reasoning; 0 disables, <0 auto)."""
-    raw = str(os.getenv("AI_GEMINI_THINKING_BUDGET") or "").strip()
-    if not raw:
-        return 2048
+    return resolve_adaptive_thinking_budget(None)
+
+
+def maybe_create_gemini_context_cache(
+    provider: Any,
+    api_key: str,
+    system_text: str,
+    tools: Optional[List[Dict[str, Any]]] = None,
+    *,
+    min_prefix_tokens: Optional[int] = None,
+    ttl_seconds: int = 300,
+) -> Optional[str]:
+    """Opt-in Gemini explicit cachedContents helper (env AI_GEMINI_EXPLICIT_CACHE=1; graceful fallback on 400/403/404)."""
+    if str(os.getenv("AI_GEMINI_EXPLICIT_CACHE") or "").strip().lower() not in {"1", "true", "yes", "on"}:
+        return None
+    if not api_key or not getattr(provider, "base_url", None) or not getattr(provider, "model", None):
+        return None
+    prefix_text = str(system_text or "")
+    tools_text = json.dumps(tools or [], ensure_ascii=True, sort_keys=True)
+    estimated_tokens = (len(prefix_text) + len(tools_text)) // 4
+    threshold = min_prefix_tokens
+    if threshold is None:
+        raw_min = str(os.getenv("AI_GEMINI_CACHE_MIN_PREFIX_TOKENS") or "").strip()
+        try:
+            threshold = int(raw_min) if raw_min else 32768
+        except ValueError:
+            threshold = 32768
+    if estimated_tokens < max(1, int(threshold)):
+        return None
+    body: Dict[str, Any] = {
+        "model": f"models/{str(provider.model).removeprefix('models/')}",
+        "ttl": f"{max(60, int(ttl_seconds))}s",
+    }
+    if prefix_text:
+        body["systemInstruction"] = {"parts": [{"text": prefix_text}]}
     try:
-        return int(raw)
-    except ValueError:
-        return 256
+        response = _httpx_post_cancellable(
+            f"{str(provider.base_url).rstrip('/')}/cachedContents",
+            headers={"x-goog-api-key": api_key, "content-type": "application/json"},
+            json_body=body,
+            timeout=15.0,
+        )
+        status = getattr(response, "status_code", 0)
+        if status in (400, 403, 404) or (isinstance(status, int) and status >= 400):
+            return None
+        payload = response.json()
+        cache_name = str((payload or {}).get("name") or "").strip()
+        return cache_name or None
+    except Exception:
+        return None
 
 
 def _resolve_coding_attempt_timeout_seconds() -> float:
@@ -1201,11 +1269,29 @@ def select_local_slim_tools(
     return selected
 
 
+def _resolve_high_context_budget_tokens() -> int:
+    """Resolve safe application input cap for >=200K-context models (env-configurable)."""
+    raw = str(os.getenv("AI_CODING_HIGH_CONTEXT_BUDGET_TOKENS") or "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed >= CODING_CONTEXT_BUDGET_TOKENS:
+                return parsed
+        except ValueError:
+            pass
+    return max(CODING_CONTEXT_BUDGET_TOKENS, 96000)
+
+
 def _request_context_budget(provider: Any, strict: bool) -> tuple[int, int]:
-    limits = [CODING_CONTEXT_BUDGET_TOKENS]
+    declared = _context_window_tokens(provider)
+    base_app_budget = (
+        _resolve_high_context_budget_tokens()
+        if (declared and declared >= 200000 and not _is_local_ollama_provider(provider))
+        else CODING_CONTEXT_BUDGET_TOKENS
+    )
+    limits = [base_app_budget]
     if CODING_PROVIDER_INPUT_LIMIT_TOKENS > 0:
         limits.append(CODING_PROVIDER_INPUT_LIMIT_TOKENS)
-    declared = _context_window_tokens(provider)
     if declared:
         limits.append(declared)
     else:
@@ -1552,10 +1638,35 @@ def _compact_search_result(data: Dict[str, Any], terms: set[str], stage: int) ->
     return keep
 
 
+_SYMBOL_DECL_RE = re.compile(
+    r"^\s*(?:(?:export\s+)?(?:default\s+)?(?:async\s+)?"
+    r"(?:class|interface|trait|enum|struct|function|def|fn|func)\s+\w+|"
+    r"(?:public|private|protected|static|abstract|final)\s+(?:static\s+)?function\s+\w+|"
+    r"(?:export\s+)?(?:const|let|var)\s+\w+\s*=\s*(?:async\s*)?\([^)]*\)\s*=>)"
+)
+
+
+def _find_enclosing_declaration(lines: List[str], hit_index: int) -> Optional[int]:
+    """Walk upward from hit_index to find the nearest enclosing class/function/def declaration."""
+    if not lines or hit_index <= 0 or hit_index >= len(lines):
+        return None
+    hit_line = lines[hit_index]
+    hit_indent = len(hit_line) - len(hit_line.lstrip(" \t"))
+    for idx in range(hit_index - 1, -1, -1):
+        candidate = lines[idx]
+        if not candidate.strip():
+            continue
+        if _SYMBOL_DECL_RE.match(candidate):
+            cand_indent = len(candidate) - len(candidate.lstrip(" \t"))
+            if cand_indent < hit_indent or hit_indent == 0 or "{" in candidate:
+                return idx
+    return None
+
+
 def _compact_file_content(content: str, terms: set[str], stage: int) -> str:
     lines = content.splitlines()
-    source_limit = (2000, 1000, 700, 450, 300, 200, 120)[min(stage, 6)]
-    excerpt_limit = (1500, 700, 500, 350, 220, 160, 100)[min(stage, 6)]
+    source_limit = (12000, 6000, 3000, 1200, 600, 350, 200)[min(stage, 6)]
+    excerpt_limit = (8000, 4000, 2000, 900, 450, 260, 150)[min(stage, 6)]
     if len(content) <= source_limit:
         return content
     folded_lines = [line.casefold() for line in lines]
@@ -1563,13 +1674,20 @@ def _compact_file_content(content: str, terms: set[str], stage: int) -> str:
         term: sum(1 for line in folded_lines if term in line)
         for term in terms
     }
+    _trace_anchor_tokens = (
+        "throw ", "catch", "raise ", "except", "return ", "cache(", "error",
+        "::", "import ", "use ", "require", "reflectionclass",
+    )
     ranked = sorted(
         range(len(lines)),
         key=lambda index: (
-            -sum(
-                max(1, len(lines) // (term_frequencies[term] + 1))
-                for term in terms
-                if term in folded_lines[index]
+            -(
+                sum(
+                    max(1, len(lines) // (term_frequencies[term] + 1))
+                    for term in terms
+                    if term in folded_lines[index]
+                )
+                + (2 if any(tok in folded_lines[index] for tok in _trace_anchor_tokens) else 0)
             ),
             index,
         ),
@@ -1578,6 +1696,9 @@ def _compact_file_content(content: str, terms: set[str], stage: int) -> str:
     context_lines = (12, 8, 6, 4, 3, 2, 1)[min(stage, 6)]
     for index in ranked:
         selected.update(range(max(0, index - context_lines), min(len(lines), index + context_lines + 1)))
+        enclosing = _find_enclosing_declaration(lines, index)
+        if enclosing is not None:
+            selected.add(enclosing)
         excerpt = "\n".join(lines[item] for item in sorted(selected))
         if len(excerpt) >= excerpt_limit:
             break
@@ -2561,6 +2682,7 @@ def _request_provider_completion(
     context_metrics: Optional[Dict[str, Any]] = None,
     on_token: Optional[Callable[[str], None]] = None,
     on_thought: Optional[Callable[[str], None]] = None,
+    execution_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     provider_type = str(provider.type or "").lower()
     if provider_type == "cohere" and tools:
@@ -2582,7 +2704,17 @@ def _request_provider_completion(
             )
         return result
     if provider_type == "gemini" and not provider.base_url.rstrip("/").endswith("/openai"):
-        result = _gemini_request(provider, api_key, messages, tools, require_tool_call, context_metrics, on_token=on_token, on_thought=on_thought)
+        result = _gemini_request(
+            provider,
+            api_key,
+            messages,
+            tools,
+            require_tool_call,
+            context_metrics,
+            on_token=on_token,
+            on_thought=on_thought,
+            execution_context=execution_context,
+        )
         if not tools and _is_empty_provider_response(result):
             if context_metrics is not None:
                 context_metrics["emptyResponseRetryCount"] = 1
@@ -2595,6 +2727,7 @@ def _request_provider_completion(
                 context_metrics,
                 on_token=on_token,
                 on_thought=on_thought,
+                execution_context=execution_context,
             )
         return result
     if provider_type not in OPENAI_COMPATIBLE and provider_type != "gemini":
@@ -3280,6 +3413,8 @@ def _gemini_request(
     on_token: Optional[Callable[[str], None]] = None,
     on_thought: Optional[Callable[[str], None]] = None,
     _allow_thinking_cfg: bool = True,
+    execution_context: Optional[Dict[str, Any]] = None,
+    _allow_explicit_cache: bool = True,
 ) -> Dict[str, Any]:
     system = []
     contents = []
@@ -3359,7 +3494,7 @@ def _gemini_request(
         "temperature": 0.2,
     }
     if supports_thinking_cfg and _allow_thinking_cfg:
-        thinking_budget = _resolve_gemini_thinking_budget()
+        thinking_budget = resolve_adaptive_thinking_budget(execution_context)
         gen_cfg["thinkingConfig"] = {
             "includeThoughts": thinking_budget != 0,
             "thinkingBudget": thinking_budget,
@@ -3369,7 +3504,14 @@ def _gemini_request(
         "generationConfig": gen_cfg,
     }
     system_text = "\n\n".join(part for part in system if part)
-    if system_text:
+    cache_name = (
+        maybe_create_gemini_context_cache(provider, api_key, system_text, tools)
+        if (_allow_explicit_cache and system_text)
+        else None
+    )
+    if cache_name:
+        body["cachedContent"] = cache_name
+    elif system_text:
         body["systemInstruction"] = {"parts": [{"text": system_text}]}
     if tools:
         def sanitize_schema(schema: Any) -> Any:
@@ -3491,6 +3633,20 @@ def _gemini_request(
                 if isinstance(stream_http_exc, httpx.HTTPStatusError) and stream_http_exc.response is not None
                 else (400 if "HTTP 400:" in str(stream_http_exc) else (429 if "HTTP 429:" in str(stream_http_exc) else (404 if "HTTP 404:" in str(stream_http_exc) else 0)))
             )
+            if _http_status in (400, 403, 404) and "cachedContent" in body:
+                return _gemini_request(
+                    provider,
+                    api_key,
+                    messages,
+                    tools,
+                    require_tool_call=require_tool_call,
+                    context_metrics=context_metrics,
+                    on_token=on_token,
+                    on_thought=on_thought,
+                    _allow_thinking_cfg=_allow_thinking_cfg,
+                    execution_context=execution_context,
+                    _allow_explicit_cache=False,
+                )
             if _http_status == 400 and "thinkingConfig" in (body.get("generationConfig") or {}):
                 return _gemini_request(
                     provider,
@@ -3502,6 +3658,7 @@ def _gemini_request(
                     on_token=on_token,
                     on_thought=on_thought,
                     _allow_thinking_cfg=False,
+                    execution_context=execution_context,
                 )
             if _http_status in (400, 401, 403, 404, 429):
                 raise
@@ -3516,6 +3673,20 @@ def _gemini_request(
         json_body=body,
         timeout=_CODING_ATTEMPT_TIMEOUT_SECONDS,
     )
+    if (
+        isinstance(getattr(response, "status_code", None), int)
+        and response.status_code in (400, 403, 404)
+        and "cachedContent" in body
+    ):
+        body.pop("cachedContent", None)
+        if system_text:
+            body["systemInstruction"] = {"parts": [{"text": system_text}]}
+        response = _httpx_post_cancellable(
+            f"{provider.base_url.rstrip('/')}/models/{provider.model}:generateContent",
+            headers={"x-goog-api-key": api_key, "content-type": "application/json"},
+            json_body=body,
+            timeout=_CODING_ATTEMPT_TIMEOUT_SECONDS,
+        )
     if isinstance(getattr(response, "status_code", None), int) and response.status_code == 400 and "thinkingConfig" in (body.get("generationConfig") or {}):
         body["generationConfig"].pop("thinkingConfig", None)
         response = _httpx_post_cancellable(
@@ -3736,6 +3907,151 @@ def select_provider_for_task(
     return best
 
 
+class BenchmarkAuthorizationError(PermissionError):
+    """Structured fail-fast authorization error (401/403) for Stage 1 BENCHMARK IPC."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code)
+
+
+def issue_benchmark_ipc_token(
+    secret: str,
+    *,
+    session_id: str,
+    project_id: str,
+    scope: str = "READ_ONLY_BENCHMARK",
+    ttl_seconds: int = 60,
+) -> str:
+    """Issue a short-lived HMAC-SHA256 token bound to session_id, project_id, and read-only scope."""
+    if not secret or not session_id or not project_id:
+        raise ValueError("secret, session_id, and project_id are required to issue a benchmark IPC token.")
+    payload = {
+        "sessionId": str(session_id),
+        "projectId": str(project_id),
+        "scope": str(scope),
+        "exp": int(time.time()) + max(1, int(ttl_seconds)),
+    }
+    raw_b64 = base64.urlsafe_b64encode(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+    sig = hmac.new(str(secret).encode("utf-8"), raw_b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{raw_b64}.{sig}"
+
+
+def verify_benchmark_ipc_authorization(
+    execution_context: Optional[Dict[str, Any]],
+    *,
+    session_id: Optional[str] = None,
+    expected_project_id: Optional[str] = None,
+    secret: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Validate HMAC-authenticated Stage 1 BENCHMARK IPC authorization (fail-fast 401/403)."""
+    resolved_secret = str(secret if secret is not None else (os.getenv("AI_BENCHMARK_IPC_SECRET") or "")).strip()
+    if not resolved_secret:
+        raise BenchmarkAuthorizationError(
+            401,
+            "Benchmark live inference is BLOCKED (401): Python provider dispatch lacks an "
+            "authenticated IPC secret (Stage 1 not configured).",
+        )
+    if not isinstance(execution_context, dict):
+        raise BenchmarkAuthorizationError(401, "Benchmark IPC authorization context missing (401).")
+    token = str(execution_context.get("benchmarkAuthToken") or "").strip()
+    if not token or "." not in token:
+        raise BenchmarkAuthorizationError(
+            401,
+            "Benchmark live inference is BLOCKED (401): missing or malformed benchmarkAuthToken.",
+        )
+    raw_b64, provided_sig = token.split(".", 1)
+    expected_sig = hmac.new(
+        resolved_secret.encode("utf-8"),
+        raw_b64.encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(provided_sig, expected_sig):
+        raise BenchmarkAuthorizationError(403, "Benchmark IPC authorization rejected (403): invalid signature.")
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(raw_b64.encode("ascii")).decode("utf-8"))
+    except Exception:
+        raise BenchmarkAuthorizationError(403, "Benchmark IPC authorization rejected (403): unreadable claims.")
+    if not isinstance(claims, dict):
+        raise BenchmarkAuthorizationError(403, "Benchmark IPC authorization rejected (403): invalid claims.")
+    if int(claims.get("exp") or 0) < int(time.time()):
+        raise BenchmarkAuthorizationError(403, "Benchmark IPC authorization rejected (403): token expired.")
+    if str(claims.get("scope") or "") != "READ_ONLY_BENCHMARK":
+        raise BenchmarkAuthorizationError(403, "Benchmark IPC authorization rejected (403): non-read-only scope.")
+    ctx_project_id = str(expected_project_id or execution_context.get("projectId") or "")
+    if not ctx_project_id or str(claims.get("projectId") or "") != ctx_project_id:
+        raise BenchmarkAuthorizationError(403, "Benchmark IPC authorization rejected (403): project ownership mismatch.")
+    ctx_session_id = str(session_id or execution_context.get("sessionId") or "")
+    if not ctx_session_id or str(claims.get("sessionId") or "") != ctx_session_id:
+        raise BenchmarkAuthorizationError(403, "Benchmark IPC authorization rejected (403): session ownership mismatch.")
+    return claims
+
+
+def get_runtime_capabilities_metadata() -> Dict[str, Any]:
+    """Expose honest runtime capability metadata (including astEngine status)."""
+    from coding_intelligence import get_ast_engine_status
+
+    return {
+        **get_ast_engine_status(),
+        "geminiExplicitCacheEnabled": (
+            str(os.getenv("AI_GEMINI_EXPLICIT_CACHE") or "").strip().lower() in {"1", "true", "yes", "on"}
+        ),
+    }
+
+
+def prepare_authenticated_benchmark_context(
+    *,
+    session_id: str,
+    project_id: str,
+    secret: Optional[str] = None,
+    ttl_seconds: int = 60,
+) -> Dict[str, Any]:
+    """Trusted-caller helper to build a read-only HMAC-authenticated BENCHMARK execution context."""
+    resolved_secret = str(secret if secret is not None else (os.getenv("AI_BENCHMARK_IPC_SECRET") or "")).strip()
+    if not resolved_secret:
+        raise BenchmarkAuthorizationError(
+            401,
+            "Benchmark context creation BLOCKED (401): AI_BENCHMARK_IPC_SECRET is not configured.",
+        )
+    token = issue_benchmark_ipc_token(
+        resolved_secret,
+        session_id=session_id,
+        project_id=project_id,
+        scope="READ_ONLY_BENCHMARK",
+        ttl_seconds=ttl_seconds,
+    )
+    return {
+        "mode": "BENCHMARK",
+        "loopMode": "READ_ONLY",
+        "sessionId": str(session_id),
+        "projectId": str(project_id),
+        "benchmarkAuthToken": token,
+    }
+
+
+def build_benchmark_metrics(
+    *,
+    latency_ms: int,
+    input_tokens: int,
+    output_tokens: int,
+    tool_calls: int,
+    unverified: bool,
+    passed: bool,
+) -> Dict[str, Any]:
+    """Build objective, read-only Stage 1 benchmark metrics summary."""
+    return {
+        "latencyMs": max(0, int(latency_ms)),
+        "inputTokens": max(0, int(input_tokens)),
+        "outputTokens": max(0, int(output_tokens)),
+        "toolCalls": max(0, int(tool_calls)),
+        "unverified": bool(unverified),
+        "passed": bool(passed),
+        "readOnly": True,
+    }
+
+
 def complete_coding_model(
     registry: Any,
     config_path: Path,
@@ -3753,13 +4069,10 @@ def complete_coding_model(
 ) -> tuple[Dict[str, Any], Any]:
     """Run Coding-only provider selection and response adaptation."""
     if isinstance(execution_context, dict) and execution_context.get("mode") == "BENCHMARK":
-        # In Stage 0A / Stage 1 pre-integration, the Python provider lacks an authenticated
-        # IPC channel, cryptographic verifier, or proof-of-authorization from Electron.
-        # Benchmark live inference cannot rely on caller-asserted dictionary payloads and
-        # must remain explicitly BLOCKED until trusted Stage 1 IPC is established.
-        raise RuntimeError(
-            "Benchmark live inference is BLOCKED: Python provider dispatch lacks an "
-            "authenticated IPC / verification boundary (Stage 1 not established)."
+        verify_benchmark_ipc_authorization(
+            execution_context,
+            session_id=session_id,
+            expected_project_id=execution_context.get("projectId"),
         )
     candidates = _expand_same_provider_candidates(_candidates(registry, provider_id))
     if not candidates:
@@ -4042,6 +4355,7 @@ def complete_coding_model(
                             metrics,
                             on_token=on_token,
                             on_thought=on_thought,
+                            execution_context=execution_context,
                         )
                         break
                     except Exception as _req_err:
@@ -4122,6 +4436,7 @@ def complete_coding_model(
                             metrics,
                             on_token=on_token,
                             on_thought=on_thought,
+                            execution_context=execution_context,
                         )
                         return normalize_model_output(
                             message,
@@ -4421,6 +4736,7 @@ def complete_coding_model(
                         retry_msg = _request_provider_completion(
                             cand_tpm, tpm_api_key, retry_msgs, retry_tools, require_tool_call, retry_metrics,
                             on_token=on_token, on_thought=on_thought,
+                            execution_context=execution_context,
                         )
                     finally:
                         _release_provider_slot(_retry_sem)

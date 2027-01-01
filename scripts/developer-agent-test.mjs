@@ -918,6 +918,149 @@ try {
   await assert.rejects(() => agent.flushDurability(), /audit write failed/);
   await new Promise((resolve) => setTimeout(resolve, 20));
   await fs.rm(journalRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+
+  // Phase 1: Structured compiler/linter/LSP diagnostics contract
+  const parsedDiags = agent.parseStructuredDiagnostics([
+    'src/app.ts(14,7): error TS2322: Type string is not assignable to number.',
+    'src/util.rs:8:3: warning: unused variable x',
+    '  File "server/src/example.py", line 42',
+    '    raise ValueError("bad input")',
+    'Parse error: syntax error, unexpected end of file in /app/index.php on line 19',
+  ].join('\n'), { source: 'typecheck' });
+  assert.equal(parsedDiags.length, 4);
+  assert.deepEqual(
+    { path: parsedDiags[0].path, line: parsedDiags[0].line, col: parsedDiags[0].col, severity: parsedDiags[0].severity, source: parsedDiags[0].source },
+    { path: 'src/app.ts', line: 14, col: 7, severity: 'error', source: 'typecheck' },
+  );
+  assert.equal(parsedDiags[1].severity, 'warning');
+  assert.equal(parsedDiags[2].path, 'server/src/example.py');
+  assert.equal(parsedDiags[2].line, 42);
+  assert.equal(parsedDiags[3].path, '/app/index.php');
+  assert.equal(parsedDiags[3].line, 19);
+
+  const lspDiags = agent.normalizeLspDiagnostics({
+    uri: 'file:///workspace/src/main.ts',
+    diagnostics: [
+      { range: { start: { line: 4, character: 9 } }, severity: 2, source: 'tsserver', message: 'Unused import' },
+    ],
+  });
+  assert.deepEqual(lspDiags, [{
+    path: 'workspace/src/main.ts',
+    line: 5,
+    col: 10,
+    severity: 'warning',
+    message: 'Unused import',
+    source: 'tsserver',
+  }]);
+  assert.deepEqual(agent.normalizeLspDiagnostics(null), []);
+
+  const failedCheck = await agent.runVerificationChecks({
+    checks: ['typecheck'],
+    runCheck: async () => ({
+      ok: false,
+      executed: true,
+      exitCode: 2,
+      stderr: 'src/app.ts(14,7): error TS2322: Type string is not assignable to number.',
+      stdout: '',
+    }),
+  });
+  assert.equal(failedCheck.ok, false);
+  assert.equal(failedCheck.structuredDiagnostics.length, 1);
+  assert.equal(failedCheck.structuredDiagnostics[0].path, 'src/app.ts');
+  assert.equal(failedCheck.diagnosis.structuredDiagnostics.length, 1);
+  assert.match(failedCheck.diagnosticsSummary, /src\/app\.ts:14:7 \[error\] TS2322:/);
+  assert.equal(failedCheck.diagnosticsSummary, failedCheck.diagnosis.diagnosticsSummary);
+
+  // Optional allow-listed LSP adapter fails closed when unlisted, absent, or throwing
+  assert.deepEqual(await agent.collectOptionalLspDiagnostics({ command: 'rm -rf /', lspParams: { uri: 'file:///a.ts', diagnostics: [{ range: { start: { line: 0, character: 0 } }, message: 'nope' }] } }), []);
+  assert.deepEqual(await agent.collectOptionalLspDiagnostics({ command: 'pylsp' }), []);
+  assert.deepEqual(await agent.collectOptionalLspDiagnostics({ command: 'pylsp', queryFn: async () => { throw new Error('missing'); } }), []);
+  const lspAdapterDiags = await agent.collectOptionalLspDiagnostics({
+    command: 'typescript-language-server',
+    queryFn: async () => ({
+      uri: 'file:///workspace/src/b.ts',
+      diagnostics: [{ range: { start: { line: 1, character: 2 } }, severity: 1, message: 'Bad type' }],
+    }),
+  });
+  assert.equal(lspAdapterDiags.length, 1);
+  assert.equal(lspAdapterDiags[0].line, 2);
+  assert.equal(lspAdapterDiags[0].col, 3);
+  assert.equal(lspAdapterDiags[0].source, 'typescript-language-server');
+
+  // Bounded live stdio JSON-RPC LSP probe with mock script
+  const mockLspScript = path.join(root, 'mock-lsp.cjs');
+  await fs.writeFile(mockLspScript, [
+    'const send = (obj) => {',
+    '  const body = Buffer.from(JSON.stringify(obj), "utf8");',
+    '  process.stdout.write(Buffer.concat([Buffer.from(`Content-Length: ${body.length}\\r\\n\\r\\n`, "ascii"), body]));',
+    '};',
+    'let buf = Buffer.alloc(0);',
+    'process.stdin.on("data", (chunk) => {',
+    '  buf = Buffer.concat([buf, chunk]);',
+    '  while (buf.length > 0) {',
+    '    const idx = buf.indexOf("\\r\\n\\r\\n");',
+    '    if (idx < 0) break;',
+    '    const hdr = buf.slice(0, idx).toString("ascii");',
+    '    const m = hdr.match(/Content-Length:\\s*(\\d+)/i);',
+    '    if (!m) { buf = buf.slice(idx + 4); continue; }',
+    '    const len = Number(m[1]);',
+    '    if (buf.length < idx + 4 + len) break;',
+    '    const msg = JSON.parse(buf.slice(idx + 4, idx + 4 + len).toString("utf8"));',
+    '    buf = buf.slice(idx + 4 + len);',
+    '    if (msg.method === "initialize") send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: {} } });',
+    '    if (msg.method === "textDocument/didOpen") send({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri: msg.params.textDocument.uri, diagnostics: [{ range: { start: { line: 0, character: 4 } }, severity: 1, message: "Mock syntax error" }] } });',
+    '    if (msg.method === "shutdown") send({ jsonrpc: "2.0", id: msg.id, result: null });',
+    '    if (msg.method === "exit") process.exit(0);',
+    '  }',
+    '});',
+  ].join('\n'), 'utf8');
+  const probedDiags = await agent.collectOptionalLspDiagnostics(root, ['sample.txt'], {
+    timeoutMs: 2000,
+    _testSpawnSpec: { command: process.execPath, args: [mockLspScript] },
+  });
+  assert.equal(probedDiags.length, 1);
+  assert.equal(probedDiags[0].line, 1);
+  assert.equal(probedDiags[0].col, 5);
+  assert.equal(probedDiags[0].severity, 'error');
+  assert.equal(probedDiags[0].message, 'Mock syntax error');
+
+  // Missing binary fails closed cleanly
+  assert.deepEqual(await agent.collectOptionalLspDiagnostics(root, ['sample.txt'], {
+    timeoutMs: 500,
+    _testSpawnSpec: { command: 'definitely-missing-lsp-bin-xyz', args: [] },
+  }), []);
+
+  // Hanging LSP process times out cleanly and kills child
+  const hangLspScript = path.join(root, 'hang-lsp.cjs');
+  await fs.writeFile(hangLspScript, 'setTimeout(() => {}, 10000);', 'utf8');
+  const timedOutDiags = await agent.collectOptionalLspDiagnostics(root, ['sample.txt'], {
+    timeoutMs: 200,
+    _testSpawnSpec: { command: process.execPath, args: [hangLspScript] },
+  });
+  assert.deepEqual(timedOutDiags, []);
+
+  // runVerificationChecks merges optional LSP diagnostics into diagnosticsSummary
+  const mergedCheck = await agent.runVerificationChecks({
+    checks: ['typecheck'],
+    workspaceRoot: root,
+    changedFilePaths: ['sample.txt'],
+    lspOptions: {
+      timeoutMs: 2000,
+      _testSpawnSpec: { command: process.execPath, args: [mockLspScript] },
+    },
+    runCheck: async () => ({
+      ok: false,
+      executed: true,
+      exitCode: 2,
+      stderr: 'src/app.ts(14,7): error TS2322: Type string is not assignable to number.',
+      stdout: '',
+    }),
+  });
+  assert.equal(mergedCheck.ok, false);
+  assert.equal(mergedCheck.structuredDiagnostics.length, 2);
+  assert.match(mergedCheck.diagnosticsSummary, /src\/app\.ts:14:7 \[error\] TS2322:/);
+  assert.match(mergedCheck.diagnosticsSummary, /Mock syntax error/);
+
   console.log('developer-agent tests passed');
 } finally {
   await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

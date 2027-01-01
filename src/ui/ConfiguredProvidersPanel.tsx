@@ -29,6 +29,7 @@ interface ConfiguredProvider {
   };
   configurationValid?: boolean;
   configurationError?: { code?: string; message?: string };
+  lastLatencyMs?: number;
 }
 
 interface ConfiguredProvidersPanelProps {
@@ -41,6 +42,7 @@ interface ConfiguredProvidersPanelProps {
   approvedRoots?: string[];
   onAddApprovedRoot?: (folderPath: string) => string | null;
   onRemoveApprovedRoot?: (folderPath: string) => void;
+  onQuickSelectProvider?: (adapterType: string) => void;
   selfTestingProviderId: string | null;
   providerRefreshing: boolean;
   onRefresh: () => void;
@@ -62,6 +64,7 @@ export function ConfiguredProvidersPanel({
   approvedRoots = [],
   onAddApprovedRoot,
   onRemoveApprovedRoot,
+  onQuickSelectProvider,
   selfTestingProviderId,
   providerRefreshing,
   onRefresh,
@@ -78,6 +81,32 @@ export function ConfiguredProvidersPanel({
         <div className="min-w-0 flex-1"><p className="text-xs font-medium text-slate-200">Configured providers</p><p className="text-[11px] leading-relaxed text-slate-500">Lower priority runs first; quota errors fall through enabled providers.</p></div>
         <button type="button" onClick={onRefresh} disabled={providerRefreshing} className="text-[11px] text-emerald-300 hover:text-emerald-200 disabled:cursor-not-allowed disabled:opacity-50">{providerRefreshing ? 'Refreshing...' : 'Refresh'}</button>
       </div>
+      {onQuickSelectProvider && (
+        <div data-testid="provider-quick-onboarding" className="mb-3 flex flex-wrap items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-900/70 px-2.5 py-2">
+          <span className="mr-1 text-[10px] font-medium uppercase tracking-wide text-slate-400">Quick Setup:</span>
+          <button
+            type="button"
+            onClick={() => onQuickSelectProvider('gemini')}
+            className="rounded border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-200 hover:bg-sky-500/20 cursor-pointer"
+          >
+            Gemini (Free / Paid)
+          </button>
+          <button
+            type="button"
+            onClick={() => onQuickSelectProvider('nvidia')}
+            className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/20 cursor-pointer"
+          >
+            NVIDIA NIM (Free 1M)
+          </button>
+          <button
+            type="button"
+            onClick={() => onQuickSelectProvider('ollama')}
+            className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-500/20 cursor-pointer"
+          >
+            Local Ollama (Offline)
+          </button>
+        </div>
+      )}
       {providers.length === 0 ? <p className="mb-3 text-[11px] text-slate-500">No runtime providers configured yet.</p> : <div className="mb-3 space-y-2">{providers.map((provider, index) => {
         const status = String(provider.status || 'unknown').toLowerCase();
         const statusClass = ['ready', 'configured', 'enabled'].includes(status)
@@ -103,6 +132,20 @@ export function ConfiguredProvidersPanel({
             <span className="min-w-[10rem] flex-1 truncate text-xs text-slate-200">{provider.label} <span className="text-slate-500">· {provider.adapterType} · {provider.model}</span></span>
             <span className={`text-[10px] ${provider.enabled ? 'text-emerald-300' : 'text-slate-500'}`}>{provider.enabled ? 'ON' : 'OFF'}</span>
             <span className={`text-[10px] ${failureCategory ? 'text-rose-300' : statusClass}`}>{failureCategory || provider.status || 'unknown'}</span>
+            {typeof provider.lastLatencyMs === 'number' && provider.lastLatencyMs > 0 && (
+              <span
+                data-testid={`provider-latency-${provider.id}`}
+                className={`rounded border px-1 py-0.5 text-[9px] font-mono ${
+                  provider.lastLatencyMs <= 2000
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                    : provider.lastLatencyMs <= 8000
+                      ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                      : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+                }`}
+              >
+                {provider.lastLatencyMs >= 1000 ? `${(provider.lastLatencyMs / 1000).toFixed(1)}s` : `${provider.lastLatencyMs}ms`}
+              </span>
+            )}
             <div className="ml-auto flex shrink-0 items-center gap-2">
               {activeProviderId === provider.id
                 ? <span className="text-[11px] text-emerald-300">Active</span>
