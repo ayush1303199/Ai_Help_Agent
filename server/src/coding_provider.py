@@ -758,6 +758,16 @@ _SAME_PROVIDER_FALLBACK_MODELS: Dict[str, List[str]] = {
         "gemini-3.1-flash-lite-preview",
         "gemini-3.5-flash-lite",
     ],
+    "nvidia": [
+        "moonshotai/kimi-k3.1-pro",
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        "z-ai/glm-5.3-flash",
+        "stepfun-ai/step-5-preview",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "minimaxai/minimax-m3.1-flash",
+        "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "poolside/laguna-xs-2.1",
+    ],
 }
 
 

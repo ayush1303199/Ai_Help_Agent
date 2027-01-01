@@ -172,16 +172,66 @@
     "displayName": "NVIDIA NIM",
     "baseURL": "https://integrate.api.nvidia.com/v1",
     "adapter": "openai-compatible",
-    "defaultModel": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "defaultModel": "moonshotai/kimi-k3.1-pro",
     "authentication": { "type": "apiKey" },
     "endpoint": { "required": true, "configurable": true },
     "capabilities": { "streaming": "SUPPORTED" },
     "models": [
       {
-        "id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
-        "displayName": "Nemotron 3.5 Super VL 120B (Vision)",
+        "id": "moonshotai/kimi-k3.1-pro",
+        "displayName": "Kimi K3.1 Pro (1M · Agentic Coding)",
         "supportsToolCalling": true,
+        "contextWindowTokens": 1048576,
         "capabilities": { "vision": "SUPPORTED", "streaming": "SUPPORTED" }
+      },
+      {
+        "id": "nvidia/nemotron-3-ultra-550b-a55b",
+        "displayName": "Nemotron 3 Ultra 550B (1M · Coding)",
+        "supportsToolCalling": true,
+        "contextWindowTokens": 1048576,
+        "capabilities": { "streaming": "SUPPORTED" }
+      },
+      {
+        "id": "z-ai/glm-5.3-flash",
+        "displayName": "GLM 5.3 Flash (1M · Fast Coding)",
+        "supportsToolCalling": true,
+        "contextWindowTokens": 1048576,
+        "capabilities": { "vision": "SUPPORTED", "streaming": "SUPPORTED" }
+      },
+      {
+        "id": "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "displayName": "Nemotron 3.5 Lightning 30B (1M · Fast)",
+        "supportsToolCalling": true,
+        "contextWindowTokens": 1048576,
+        "capabilities": { "streaming": "SUPPORTED" }
+      },
+      {
+        "id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "displayName": "Nemotron 3.5 Super VL 120B (262K · Vision)",
+        "supportsToolCalling": true,
+        "contextWindowTokens": 262144,
+        "capabilities": { "vision": "SUPPORTED", "streaming": "SUPPORTED" }
+      },
+      {
+        "id": "stepfun-ai/step-5-preview",
+        "displayName": "Step 5 Preview (1M · 600B MoE Coding)",
+        "supportsToolCalling": true,
+        "contextWindowTokens": 1048576,
+        "capabilities": { "streaming": "SUPPORTED" }
+      },
+      {
+        "id": "minimaxai/minimax-m3.1-flash",
+        "displayName": "MiniMax M3.1 Flash (262K · Agentic Coding)",
+        "supportsToolCalling": true,
+        "contextWindowTokens": 262144,
+        "capabilities": { "vision": "SUPPORTED", "streaming": "SUPPORTED" }
+      },
+      {
+        "id": "poolside/laguna-xs-2.1",
+        "displayName": "Poolside Laguna XS 2.1 (262K · Coding/CLI)",
+        "supportsToolCalling": true,
+        "contextWindowTokens": 262144,
+        "capabilities": { "streaming": "SUPPORTED" }
       }
     ]
   },
