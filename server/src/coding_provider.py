@@ -1529,7 +1529,7 @@ def _compact_search_result(data: Dict[str, Any], terms: set[str], stage: int) ->
             seen.add(signature)
             unique_results.append(item)
     ranked = sorted(unique_results, key=lambda item: (-_record_relevance(item, terms), str(item.get("path") or "")))
-    max_results = (8, 5, 4, 3, 2, 1, 1)[min(stage, 6)]
+    max_results = (15, 10, 6, 4, 3, 2, 1)[min(stage, 6)]
     text_limit = (220, 140, 100, 80, 60, 40, 24)[min(stage, 6)]
     compacted = []
     for item in ranked[:max_results]:

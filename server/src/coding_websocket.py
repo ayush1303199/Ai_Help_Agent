@@ -10020,10 +10020,14 @@ def _check_subset_read_cache(
                     "path": rel_path,
                     "cachedDuplicateRange": True,
                     "lineRange": {"startLine": start_line, "endLine": end_line, "coveredBy": [prev_start, prev_end]},
-                    "content": "",
+                    "content": (
+                        f"[ALREADY_READ_NOT_EMPTY: Lines {start_line}-{end_line} of '{rel_path}' are NOT empty — "
+                        f"they were already returned earlier in this turn (inside lines {prev_start}-{prev_end}). "
+                        f"Reuse that output and inspect a different unread range or file.]"
+                    ),
                     "hint": (
                         f"Lines {start_line}-{end_line} of '{rel_path}' were already returned earlier in this turn "
-                        f"(inside lines {prev_start}-{prev_end}). Reuse that output and move to the next unread range or file."
+                        f"(inside lines {prev_start}-{prev_end}). The file is NOT empty. Reuse that output and move to the next unread range or file."
                     ),
                 },
             }
