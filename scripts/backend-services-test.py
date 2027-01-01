@@ -23452,6 +23452,25 @@ class CommandRiskPolicyAndInvariantsTests(unittest.TestCase):
         self.assertIsNone(fitted_tools)
         self.assertEqual(fitted_msgs[-1]["content"], "hi")
 
+    def test_ollama_local_context_window_is_nonzero(self) -> None:
+        import coding_provider
+
+        p = SimpleNamespace(
+            id="ollama-1",
+            type="ollama",
+            name="Ollama Proof",
+            model="qwen2.5-coder:3b",
+            base_url="http://127.0.0.1:11434/v1",
+            api_key="ollama",
+            enabled=True,
+        )
+        window = coding_provider._context_window_tokens(p)
+        self.assertIsNotNone(window)
+        self.assertGreaterEqual(int(window), 4096)
+        toks, chars = coding_provider._request_context_budget(p, strict=False)
+        self.assertGreater(toks, 0)
+        self.assertGreater(chars, 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

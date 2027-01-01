@@ -1014,12 +1014,17 @@ _HIGH_CONTEXT_PROVIDER_TYPES = {
 }
 
 
+_LOCAL_DEFAULT_CONTEXT_WINDOW_TOKENS = 8192
+
+
 def _context_window_tokens(provider: Any) -> Optional[int]:
     ptype = str(getattr(provider, "type", "") or "").lower()
     pmodel = str(getattr(provider, "model", "") or "")
     declared = provider_model_context_window_tokens(ptype, pmodel)
     if declared is None and ptype in _HIGH_CONTEXT_PROVIDER_TYPES:
         declared = 128000
+    elif declared is None and (ptype in {"ollama", "lmstudio"} or _is_local_ollama_provider(provider)):
+        declared = _LOCAL_DEFAULT_CONTEXT_WINDOW_TOKENS
     runtime_value = getattr(provider, "context_window_tokens", None)
     if isinstance(runtime_value, int) and not isinstance(runtime_value, bool) and runtime_value > 0:
         declared = min(declared, runtime_value) if declared else runtime_value
@@ -1196,9 +1201,15 @@ def _request_context_budget(provider: Any, strict: bool) -> tuple[int, int]:
     else:
         limits.append(CODING_CONTEXT_FALLBACK_BUDGET_TOKENS)
     total_tokens = min(limits)
-    input_tokens = max(0, math.floor(total_tokens * CODING_CONTEXT_SAFETY_RATIO) - CODING_MAX_COMPLETION_TOKENS)
     if _is_local_ollama_provider(provider):
+        local_output_reserve = min(CODING_MAX_COMPLETION_TOKENS, max(512, total_tokens // 4))
+        input_tokens = max(
+            1024,
+            math.floor(total_tokens * CODING_CONTEXT_SAFETY_RATIO) - local_output_reserve,
+        )
         input_tokens = min(input_tokens, 4096 if strict else 6144)
+    else:
+        input_tokens = max(0, math.floor(total_tokens * CODING_CONTEXT_SAFETY_RATIO) - CODING_MAX_COMPLETION_TOKENS)
     if strict:
         input_tokens = math.floor(input_tokens * CODING_CONTEXT_RETRY_RATIO)
         if str(getattr(provider, "type", "") or "").lower() == "groq":
