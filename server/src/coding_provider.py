@@ -2375,6 +2375,26 @@ def _resolve_openai_attempt_timeout(provider: Any) -> float:
     return float(_resolve_coding_attempt_timeout_seconds())
 
 
+_THINK_BLOCK_RE = re.compile(r"<(?:think|thinking|reasoning)>([\s\S]*?)</(?:think|thinking|reasoning)>", re.I)
+
+
+def _extract_think_blocks(content: str) -> tuple[str, str]:
+    """Strip inline <think>/<thinking>/<reasoning> blocks from content into a separate thought string."""
+    raw = str(content or "")
+    if "<" not in raw:
+        return raw, ""
+    thoughts: List[str] = []
+
+    def _collect(match: re.Match[str]) -> str:
+        inner = str(match.group(1) or "").strip()
+        if inner:
+            thoughts.append(inner)
+        return ""
+
+    cleaned = _THINK_BLOCK_RE.sub(_collect, raw).strip()
+    return cleaned, "\n\n".join(thoughts)
+
+
 def normalize_model_output(
     message: Any,
     *,
@@ -2395,6 +2415,11 @@ def normalize_model_output(
             failure = "response role must be assistant"
         else:
             content = _text(message.get("content") or message.get("output_text") or message.get("text"))
+            extracted_thought = ""
+            if content:
+                content, extracted_thought = _extract_think_blocks(content)
+            if extracted_thought and not message.get("thought"):
+                message = {**message, "thought": extracted_thought}
             raw_calls = message.get("tool_calls") or []
             if not isinstance(raw_calls, list):
                 failure = "tool_calls must be an array"

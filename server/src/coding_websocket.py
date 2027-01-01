@@ -21561,6 +21561,30 @@ async def _run_coding_turn_impl(payload: Dict[str, Any], send_json, state: Dict[
                     })
                     continue
                 if (
+                    not hallucination_guard_nudged
+                    and round_number < max_coding_rounds - 1
+                    and re.search(
+                        r"(?:^|\n)\s*(?:let\s+me|now\s+i(?:'ll|\s+will)|i(?:'ll|\s+will))\s+"
+                        r"(?:check|read|inspect|open|search|verify|look\s+at)\b[^\n.!?]{1,120}[.!]?\s*$",
+                        str(message.get("content") or "").strip()[-240:],
+                        re.I,
+                    )
+                ):
+                    hallucination_guard_nudged = True
+                    logger.info(
+                        "CODING_EARLY_STOP_NARRATION_INTERCEPTED requestId=%s forcing tool call execution",
+                        request_id,
+                    )
+                    conversation.append({
+                        "role": "system",
+                        "content": (
+                            "Your last message narrated a next inspection step without calling a tool. "
+                            "Execute that inspection now using the appropriate tool (`read_file`, `search_code`, "
+                            "or `list_directory`), then provide your final grounded answer."
+                        ),
+                    })
+                    continue
+                if (
                     _should_force_browser_correction(
                         message.get("content"),
                         is_browser_test_turn=is_browser_test_turn,
